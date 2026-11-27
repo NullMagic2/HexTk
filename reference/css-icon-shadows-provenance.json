@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "purpose": "Owned source-ordered alpha byte blur and actual CSS icon-shadow mask composition",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcairoblur.c",
+      "sha256": "d166aa3daaae974584405480a973df9b5db0870118202f2596a5ba19f9e7e664",
+      "functions": [
+        "blur_xspan",
+        "blur_rows",
+        "flip_buffer",
+        "_boxblur",
+        "_gtk_cairo_blur_surface",
+        "_gtk_cairo_blur_compute_pixels"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssshadowvalue.c",
+      "sha256": "86416fad7607e998bed630771adaa3ebce538329b5780f5bd52147a909315df2",
+      "functions": [
+        "_gtk_css_shadow_value_parse",
+        "gtk_css_shadow_value_start_drawing",
+        "gtk_css_shadow_value_finish_drawing",
+        "_gtk_css_shadow_value_paint_icon"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssshadowsvalue.c",
+      "sha256": "bbadd476f248e178f208c791c3c53c1985470dfef21ec92985a3ffd7532bc152",
+      "functions": [
+        "_gtk_css_shadows_value_parse",
+        "_gtk_css_shadows_value_paint_icon",
+        "_gtk_css_shadows_value_get_extents"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrendericon.c",
+      "sha256": "9beecdbc1e70a5ea8f7a69467dbc4b34734d1bef650b69ea0ee49960434aada5",
+      "functions": [
+        "gtk_css_style_render_icon"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssstylepropertyimpl.c",
+      "sha256": "14c4a05cb8e707688c02cbfa405305654bbf1db451a363dfe1ce39c7baa493d2",
+      "functions": [
+        "_gtk_css_style_property_init_properties"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssdimensionvalue.c",
+      "sha256": "ec53bed38242b81fa21759b7b4b6dcc7d03f5dc5e89ec8f1eb6240b1bf4c2c2c",
+      "functions": [
+        "gtk_css_value_dimension_compute"
+      ]
+    }
+  ],
+  "attribution": {
+    "gtkcairoblur.c": "Copyright 2014 Red Hat; Jasper St. Pierre and Owen Taylor; LGPL-2.0-or-later; reference/gtk-alpha-blur-LICENSE.txt",
+    "remaining_gtk_sources": "GTK contributors; LGPL-2.0-or-later"
+  },
+  "review": "Partial source progress only; zero newly completed existing contracts and zero testing credit. Static icon-shadow parsing/inheritance, shared physical/font length resolution, owning alpha storage, source-shaped byte blur and actual logical-grid arrow shadow composition are implemented. Full native/device-scale mask sizing, inherited Cairo antialias/operator/group/context behavior, exact 16-bit color-clear/alpha tint rounding, original clip/surface/cache domains, GOOD/minification/two-stage image-surface filters and Cairo/Pixman byte/coverage parity remain unfinished. Source grouping currently uses four-sample coverage on the logical unit grid and mask shifts use center-sampled bilinear images; this does not establish native-scale or arbitrary Cairo target equivalence. Other icon/Widget/text/box painters do not yet consume this blur/shadow path. Icon-theme/recolor/Win32/scaled/cross-fade/other image syntax, default resources/decoder/bootstrap, compute-stage URL loading, complete CSS calc/native expressions/animations/value equality and remaining renderer/platform domains remain incomplete. Complete provider/get/get_property/render_arrow/paint_arrow/frame contracts stay partial. Explicit caps remain: 16 shadows, 65,536 length/radius magnitude, 16,777,216 initialized alpha bytes, 134,217,728 charged blur scalar visits, the existing 1Mi aggregate image texels and 1024 fill jobs plus other CSS/scene bounds. Finite padding dimensions and allocation/refusal can reject additional work. Added public alpha types/exports, computed icon_shadows and AlphaMask paint-error variant may require external literal/exhaustive-match updates. Manual pinned GTK3.24.52 source and Rust type/storage/stride/padding/axis/pass/rounding/integer-window/overflow/allocation/work/font/default/DPI/inheritance/section/profile/geometry/clip/order/error/capture/retirement review only; whole-file Rust2024 rustfmt grammar/format plus static JSON/hash/report scripts. Source uncompiled and untested under the user pause: no tests authored/run, Cargo/rustc/compiler/check/build/examples/benchmarks or toolkit/parser/kernel/mask/blur/gradient/image/callback/renderer/native/service/hardware execution. No dependencies, unsafe, C implementation/bindings/fallback, modules/Markdown, contract IDs or denominator changes. Architecture edits affect TREE only; unrelated completed anchors unchanged."
+}

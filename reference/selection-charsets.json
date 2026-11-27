@@ -1,0 +1,6119 @@
+{
+  "schema_version": 1,
+  "module": "hex_toolkit.selection_data",
+  "purpose": "Numeric Unicode source maps for Compound Text single-byte graphic sets",
+  "license": "reference/Unicode-License.txt",
+  "source_kind": "Unicode primary mapping files read through the web tool; numeric rows extracted, not a bundled codec",
+  "tables": [
+    {
+      "name": "ISO8859-2:GR",
+      "url": "https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-2.TXT",
+      "compound_final": "B",
+      "unicode_table_version": "2.0",
+      "defined_high": 96,
+      "rows": [
+        {
+          "byte": 160,
+          "scalar": 160
+        },
+        {
+          "byte": 161,
+          "scalar": 260
+        },
+        {
+          "byte": 162,
+          "scalar": 728
+        },
+        {
+          "byte": 163,
+          "scalar": 321
+        },
+        {
+          "byte": 164,
+          "scalar": 164
+        },
+        {
+          "byte": 165,
+          "scalar": 317
+        },
+        {
+          "byte": 166,
+          "scalar": 346
+        },
+        {
+          "byte": 167,
+          "scalar": 167
+        },
+        {
+          "byte": 168,
+          "scalar": 168
+        },
+        {
+          "byte": 169,
+          "scalar": 352
+        },
+        {
+          "byte": 170,
+          "scalar": 350
+        },
+        {
+          "byte": 171,
+          "scalar": 356
+        },
+        {
+          "byte": 172,
+          "scalar": 377
+        },
+        {
+          "byte": 173,
+          "scalar": 173
+        },
+        {
+          "byte": 174,
+          "scalar": 381
+        },
+        {
+          "byte": 175,
+          "scalar": 379
+        },
+        {
+          "byte": 176,
+          "scalar": 176
+        },
+        {
+          "byte": 177,
+          "scalar": 261
+        },
+        {
+          "byte": 178,
+          "scalar": 731
+        },
+        {
+          "byte": 179,
+          "scalar": 322
+        },
+        {
+          "byte": 180,
+          "scalar": 180
+        },
+        {
+          "byte": 181,
+          "scalar": 318
+        },
+        {
+          "byte": 182,
+          "scalar": 347
+        },
+        {
+          "byte": 183,
+          "scalar": 711
+        },
+        {
+          "byte": 184,
+          "scalar": 184
+        },
+        {
+          "byte": 185,
+          "scalar": 353
+        },
+        {
+          "byte": 186,
+          "scalar": 351
+        },
+        {
+          "byte": 187,
+          "scalar": 357
+        },
+        {
+          "byte": 188,
+          "scalar": 378
+        },
+        {
+          "byte": 189,
+          "scalar": 733
+        },
+        {
+          "byte": 190,
+          "scalar": 382
+        },
+        {
+          "byte": 191,
+          "scalar": 380
+        },
+        {
+          "byte": 192,
+          "scalar": 340
+        },
+        {
+          "byte": 193,
+          "scalar": 193
+        },
+        {
+          "byte": 194,
+          "scalar": 194
+        },
+        {
+          "byte": 195,
+          "scalar": 258
+        },
+        {
+          "byte": 196,
+          "scalar": 196
+        },
+        {
+          "byte": 197,
+          "scalar": 313
+        },
+        {
+          "byte": 198,
+          "scalar": 262
+        },
+        {
+          "byte": 199,
+          "scalar": 199
+        },
+        {
+          "byte": 200,
+          "scalar": 268
+        },
+        {
+          "byte": 201,
+          "scalar": 201
+        },
+        {
+          "byte": 202,
+          "scalar": 280
+        },
+        {
+          "byte": 203,
+          "scalar": 203
+        },
+        {
+          "byte": 204,
+          "scalar": 282
+        },
+        {
+          "byte": 205,
+          "scalar": 205
+        },
+        {
+          "byte": 206,
+          "scalar": 206
+        },
+        {
+          "byte": 207,
+          "scalar": 270
+        },
+        {
+          "byte": 208,
+          "scalar": 272
+        },
+        {
+          "byte": 209,
+          "scalar": 323
+        },
+        {
+          "byte": 210,
+          "scalar": 327
+        },
+        {
+          "byte": 211,
+          "scalar": 211
+        },
+        {
+          "byte": 212,
+          "scalar": 212
+        },
+        {
+          "byte": 213,
+          "scalar": 336
+        },
+        {
+          "byte": 214,
+          "scalar": 214
+        },
+        {
+          "byte": 215,
+          "scalar": 215
+        },
+        {
+          "byte": 216,
+          "scalar": 344
+        },
+        {
+          "byte": 217,
+          "scalar": 366
+        },
+        {
+          "byte": 218,
+          "scalar": 218
+        },
+        {
+          "byte": 219,
+          "scalar": 368
+        },
+        {
+          "byte": 220,
+          "scalar": 220
+        },
+        {
+          "byte": 221,
+          "scalar": 221
+        },
+        {
+          "byte": 222,
+          "scalar": 354
+        },
+        {
+          "byte": 223,
+          "scalar": 223
+        },
+        {
+          "byte": 224,
+          "scalar": 341
+        },
+        {
+          "byte": 225,
+          "scalar": 225
+        },
+        {
+          "byte": 226,
+          "scalar": 226
+        },
+        {
+          "byte": 227,
+          "scalar": 259
+        },
+        {
+          "byte": 228,
+          "scalar": 228
+        },
+        {
+          "byte": 229,
+          "scalar": 314
+        },
+        {
+          "byte": 230,
+          "scalar": 263
+        },
+        {
+          "byte": 231,
+          "scalar": 231
+        },
+        {
+          "byte": 232,
+          "scalar": 269
+        },
+        {
+          "byte": 233,
+          "scalar": 233
+        },
+        {
+          "byte": 234,
+          "scalar": 281
+        },
+        {
+          "byte": 235,
+          "scalar": 235
+        },
+        {
+          "byte": 236,
+          "scalar": 283
+        },
+        {
+          "byte": 237,
+          "scalar": 237
+        },
+        {
+          "byte": 238,
+          "scalar": 238
+        },
+        {
+          "byte": 239,
+          "scalar": 271
+        },
+        {
+          "byte": 240,
+          "scalar": 273
+        },
+        {
+          "byte": 241,
+          "scalar": 324
+        },
+        {
+          "byte": 242,
+          "scalar": 328
+        },
+        {
+          "byte": 243,
+          "scalar": 243
+        },
+        {
+          "byte": 244,
+          "scalar": 244
+        },
+        {
+          "byte": 245,
+          "scalar": 337
+        },
+        {
+          "byte": 246,
+          "scalar": 246
+        },
+        {
+          "byte": 247,
+          "scalar": 247
+        },
+        {
+          "byte": 248,
+          "scalar": 345
+        },
+        {
+          "byte": 249,
+          "scalar": 367
+        },
+        {
+          "byte": 250,
+          "scalar": 250
+        },
+        {
+          "byte": 251,
+          "scalar": 369
+        },
+        {
+          "byte": 252,
+          "scalar": 252
+        },
+        {
+          "byte": 253,
+          "scalar": 253
+        },
+        {
+          "byte": 254,
+          "scalar": 355
+        },
+        {
+          "byte": 255,
+          "scalar": 729
+        }
+      ],
+      "unicode_version": "3.0",
+      "source_headers": [
+        "# 8859-2.TXT",
+        "# Date: 2015-12-02 21:34:00 GMT [KW]",
+        "# © 2015 Unicode®, Inc.",
+        "# For terms of use, see http://www.unicode.org/terms_of_use.html",
+        "#",
+        "#\tName:             ISO 8859-2:1999 to Unicode",
+        "#\tUnicode version:  3.0",
+        "#\tTable version:    2.0",
+        "#\tTable format:     Format A",
+        "#\tDate:             1999 July 27 (header updated: 2015 December 02)",
+        "#\tAuthors:          Ken Whistler <ken@unicode.org>",
+        "#",
+        "#\tGeneral notes:",
+        "#",
+        "#\tThis table contains the data the Unicode Consortium has on how",
+        "#       ISO/IEC 8859-2:1999 characters map into Unicode.",
+        "#",
+        "#\tFormat:  Three tab-separated columns",
+        "#\t\t Column #1 is the ISO/IEC 8859-2 code (in hex as 0xXX)",
+        "#\t\t Column #2 is the Unicode (in hex as 0xXXXX)",
+        "#\t\t Column #3 the Unicode name (follows a comment sign, '#')",
+        "#",
+        "#\tThe entries are in ISO/IEC 8859-2 order.",
+        "#",
+        "#\tVersion history",
+        "#   1.0 version: updates 0.1 version by adding mappings for all",
+        "#       control characters.",
+        "#   2.0 version: updates to copyright notice and terms of use; no",
+        "#       changes to character mappings",
+        "#",
+        "#\tUpdated versions of this file may be found in:",
+        "#\t\thttp://www.unicode.org/Public/MAPPINGS/",
+        "#",
+        "#\tAny comments or problems, contact us at:",
+        "#       http://www.unicode.org/reporting.html",
+        "#",
+        "0x00\t0x0000\t#\tNULL",
+        "0x01\t0x0001\t#\tSTART OF HEADING",
+        "0x02\t0x0002\t#\tSTART OF TEXT",
+        "0x03\t0x0003\t#\tEND OF TEXT"
+      ]
+    },
+    {
+      "name": "ISO8859-3:GR",
+      "url": "https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-3.TXT",
+      "compound_final": "C",
+      "unicode_table_version": "2.0",
+      "defined_high": 89,
+      "rows": [
+        {
+          "byte": 160,
+          "scalar": 160
+        },
+        {
+          "byte": 161,
+          "scalar": 294
+        },
+        {
+          "byte": 162,
+          "scalar": 728
+        },
+        {
+          "byte": 163,
+          "scalar": 163
+        },
+        {
+          "byte": 164,
+          "scalar": 164
+        },
+        {
+          "byte": 165,
+          "scalar": null
+        },
+        {
+          "byte": 166,
+          "scalar": 292
+        },
+        {
+          "byte": 167,
+          "scalar": 167
+        },
+        {
+          "byte": 168,
+          "scalar": 168
+        },
+        {
+          "byte": 169,
+          "scalar": 304
+        },
+        {
+          "byte": 170,
+          "scalar": 350
+        },
+        {
+          "byte": 171,
+          "scalar": 286
+        },
+        {
+          "byte": 172,
+          "scalar": 308
+        },
+        {
+          "byte": 173,
+          "scalar": 173
+        },
+        {
+          "byte": 174,
+          "scalar": null
+        },
+        {
+          "byte": 175,
+          "scalar": 379
+        },
+        {
+          "byte": 176,
+          "scalar": 176
+        },
+        {
+          "byte": 177,
+          "scalar": 295
+        },
+        {
+          "byte": 178,
+          "scalar": 178
+        },
+        {
+          "byte": 179,
+          "scalar": 179
+        },
+        {
+          "byte": 180,
+          "scalar": 180
+        },
+        {
+          "byte": 181,
+          "scalar": 181
+        },
+        {
+          "byte": 182,
+          "scalar": 293
+        },
+        {
+          "byte": 183,
+          "scalar": 183
+        },
+        {
+          "byte": 184,
+          "scalar": 184
+        },
+        {
+          "byte": 185,
+          "scalar": 305
+        },
+        {
+          "byte": 186,
+          "scalar": 351
+        },
+        {
+          "byte": 187,
+          "scalar": 287
+        },
+        {
+          "byte": 188,
+          "scalar": 309
+        },
+        {
+          "byte": 189,
+          "scalar": 189
+        },
+        {
+          "byte": 190,
+          "scalar": null
+        },
+        {
+          "byte": 191,
+          "scalar": 380
+        },
+        {
+          "byte": 192,
+          "scalar": 192
+        },
+        {
+          "byte": 193,
+          "scalar": 193
+        },
+        {
+          "byte": 194,
+          "scalar": 194
+        },
+        {
+          "byte": 195,
+          "scalar": null
+        },
+        {
+          "byte": 196,
+          "scalar": 196
+        },
+        {
+          "byte": 197,
+          "scalar": 266
+        },
+        {
+          "byte": 198,
+          "scalar": 264
+        },
+        {
+          "byte": 199,
+          "scalar": 199
+        },
+        {
+          "byte": 200,
+          "scalar": 200
+        },
+        {
+          "byte": 201,
+          "scalar": 201
+        },
+        {
+          "byte": 202,
+          "scalar": 202
+        },
+        {
+          "byte": 203,
+          "scalar": 203
+        },
+        {
+          "byte": 204,
+          "scalar": 204
+        },
+        {
+          "byte": 205,
+          "scalar": 205
+        },
+        {
+          "byte": 206,
+          "scalar": 206
+        },
+        {
+          "byte": 207,
+          "scalar": 207
+        },
+        {
+          "byte": 208,
+          "scalar": null
+        },
+        {
+          "byte": 209,
+          "scalar": 209
+        },
+        {
+          "byte": 210,
+          "scalar": 210
+        },
+        {
+          "byte": 211,
+          "scalar": 211
+        },
+        {
+          "byte": 212,
+          "scalar": 212
+        },
+        {
+          "byte": 213,
+          "scalar": 288
+        },
+        {
+          "byte": 214,
+          "scalar": 214
+        },
+        {
+          "byte": 215,
+          "scalar": 215
+        },
+        {
+          "byte": 216,
+          "scalar": 284
+        },
+        {
+          "byte": 217,
+          "scalar": 217
+        },
+        {
+          "byte": 218,
+          "scalar": 218
+        },
+        {
+          "byte": 219,
+          "scalar": 219
+        },
+        {
+          "byte": 220,
+          "scalar": 220
+        },
+        {
+          "byte": 221,
+          "scalar": 364
+        },
+        {
+          "byte": 222,
+          "scalar": 348
+        },
+        {
+          "byte": 223,
+          "scalar": 223
+        },
+        {
+          "byte": 224,
+          "scalar": 224
+        },
+        {
+          "byte": 225,
+          "scalar": 225
+        },
+        {
+          "byte": 226,
+          "scalar": 226
+        },
+        {
+          "byte": 227,
+          "scalar": null
+        },
+        {
+          "byte": 228,
+          "scalar": 228
+        },
+        {
+          "byte": 229,
+          "scalar": 267
+        },
+        {
+          "byte": 230,
+          "scalar": 265
+        },
+        {
+          "byte": 231,
+          "scalar": 231
+        },
+        {
+          "byte": 232,
+          "scalar": 232
+        },
+        {
+          "byte": 233,
+          "scalar": 233
+        },
+        {
+          "byte": 234,
+          "scalar": 234
+        },
+        {
+          "byte": 235,
+          "scalar": 235
+        },
+        {
+          "byte": 236,
+          "scalar": 236
+        },
+        {
+          "byte": 237,
+          "scalar": 237
+        },
+        {
+          "byte": 238,
+          "scalar": 238
+        },
+        {
+          "byte": 239,
+          "scalar": 239
+        },
+        {
+          "byte": 240,
+          "scalar": null
+        },
+        {
+          "byte": 241,
+          "scalar": 241
+        },
+        {
+          "byte": 242,
+          "scalar": 242
+        },
+        {
+          "byte": 243,
+          "scalar": 243
+        },
+        {
+          "byte": 244,
+          "scalar": 244
+        },
+        {
+          "byte": 245,
+          "scalar": 289
+        },
+        {
+          "byte": 246,
+          "scalar": 246
+        },
+        {
+          "byte": 247,
+          "scalar": 247
+        },
+        {
+          "byte": 248,
+          "scalar": 285
+        },
+        {
+          "byte": 249,
+          "scalar": 249
+        },
+        {
+          "byte": 250,
+          "scalar": 250
+        },
+        {
+          "byte": 251,
+          "scalar": 251
+        },
+        {
+          "byte": 252,
+          "scalar": 252
+        },
+        {
+          "byte": 253,
+          "scalar": 365
+        },
+        {
+          "byte": 254,
+          "scalar": 349
+        },
+        {
+          "byte": 255,
+          "scalar": 729
+        }
+      ],
+      "unicode_version": "3.0",
+      "source_headers": [
+        "# 8859-3.TXT",
+        "# Date: 2015-12-02 21:39:00 GMT [KW]",
+        "# © 2015 Unicode®, Inc.",
+        "# For terms of use, see http://www.unicode.org/terms_of_use.html",
+        "#",
+        "#\tName:             ISO/IEC 8859-3:1999 to Unicode",
+        "#\tUnicode version:  3.0",
+        "#\tTable version:    2.0",
+        "#\tTable format:     Format A",
+        "#\tDate:             1999 July 27 (header updated: 2015 December 02)",
+        "#\tAuthors:          Ken Whistler <ken@unicode.org>",
+        "#",
+        "#\tGeneral notes:",
+        "#",
+        "#\tThis table contains the data the Unicode Consortium has on how",
+        "#       ISO/IEC 8859-3:1999 characters map into Unicode.",
+        "#",
+        "#\tFormat:  Three tab-separated columns",
+        "#\t\t Column #1 is the ISO/IEC 8859-3 code (in hex as 0xXX)",
+        "#\t\t Column #2 is the Unicode (in hex as 0xXXXX)",
+        "#\t\t Column #3 the Unicode name (follows a comment sign, '#')",
+        "#",
+        "#\tThe entries are in ISO/IEC 8859-3 order.",
+        "#",
+        "#\tVersion history",
+        "#   1.0 version: updates 0.1 version by adding mappings for all",
+        "#       control characters.",
+        "#   2.0 version: updates to copyright notice and terms of use; no",
+        "#       changes to character mappings",
+        "#",
+        "#\tUpdated versions of this file may be found in:",
+        "#\t\thttp://www.unicode.org/Public/MAPPINGS/",
+        "#",
+        "#\tAny comments or problems, contact us at:",
+        "#       http://www.unicode.org/reporting.html",
+        "#",
+        "0x00\t0x0000\t#\tNULL",
+        "0x01\t0x0001\t#\tSTART OF HEADING",
+        "0x02\t0x0002\t#\tSTART OF TEXT",
+        "0x03\t0x0003\t#\tEND OF TEXT"
+      ]
+    },
+    {
+      "name": "ISO8859-4:GR",
+      "url": "https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-4.TXT",
+      "compound_final": "D",
+      "unicode_table_version": "2.0",
+      "defined_high": 96,
+      "rows": [
+        {
+          "byte": 160,
+          "scalar": 160
+        },
+        {
+          "byte": 161,
+          "scalar": 260
+        },
+        {
+          "byte": 162,
+          "scalar": 312
+        },
+        {
+          "byte": 163,
+          "scalar": 342
+        },
+        {
+          "byte": 164,
+          "scalar": 164
+        },
+        {
+          "byte": 165,
+          "scalar": 296
+        },
+        {
+          "byte": 166,
+          "scalar": 315
+        },
+        {
+          "byte": 167,
+          "scalar": 167
+        },
+        {
+          "byte": 168,
+          "scalar": 168
+        },
+        {
+          "byte": 169,
+          "scalar": 352
+        },
+        {
+          "byte": 170,
+          "scalar": 274
+        },
+        {
+          "byte": 171,
+          "scalar": 290
+        },
+        {
+          "byte": 172,
+          "scalar": 358
+        },
+        {
+          "byte": 173,
+          "scalar": 173
+        },
+        {
+          "byte": 174,
+          "scalar": 381
+        },
+        {
+          "byte": 175,
+          "scalar": 175
+        },
+        {
+          "byte": 176,
+          "scalar": 176
+        },
+        {
+          "byte": 177,
+          "scalar": 261
+        },
+        {
+          "byte": 178,
+          "scalar": 731
+        },
+        {
+          "byte": 179,
+          "scalar": 343
+        },
+        {
+          "byte": 180,
+          "scalar": 180
+        },
+        {
+          "byte": 181,
+          "scalar": 297
+        },
+        {
+          "byte": 182,
+          "scalar": 316
+        },
+        {
+          "byte": 183,
+          "scalar": 711
+        },
+        {
+          "byte": 184,
+          "scalar": 184
+        },
+        {
+          "byte": 185,
+          "scalar": 353
+        },
+        {
+          "byte": 186,
+          "scalar": 275
+        },
+        {
+          "byte": 187,
+          "scalar": 291
+        },
+        {
+          "byte": 188,
+          "scalar": 359
+        },
+        {
+          "byte": 189,
+          "scalar": 330
+        },
+        {
+          "byte": 190,
+          "scalar": 382
+        },
+        {
+          "byte": 191,
+          "scalar": 331
+        },
+        {
+          "byte": 192,
+          "scalar": 256
+        },
+        {
+          "byte": 193,
+          "scalar": 193
+        },
+        {
+          "byte": 194,
+          "scalar": 194
+        },
+        {
+          "byte": 195,
+          "scalar": 195
+        },
+        {
+          "byte": 196,
+          "scalar": 196
+        },
+        {
+          "byte": 197,
+          "scalar": 197
+        },
+        {
+          "byte": 198,
+          "scalar": 198
+        },
+        {
+          "byte": 199,
+          "scalar": 302
+        },
+        {
+          "byte": 200,
+          "scalar": 268
+        },
+        {
+          "byte": 201,
+          "scalar": 201
+        },
+        {
+          "byte": 202,
+          "scalar": 280
+        },
+        {
+          "byte": 203,
+          "scalar": 203
+        },
+        {
+          "byte": 204,
+          "scalar": 278
+        },
+        {
+          "byte": 205,
+          "scalar": 205
+        },
+        {
+          "byte": 206,
+          "scalar": 206
+        },
+        {
+          "byte": 207,
+          "scalar": 298
+        },
+        {
+          "byte": 208,
+          "scalar": 272
+        },
+        {
+          "byte": 209,
+          "scalar": 325
+        },
+        {
+          "byte": 210,
+          "scalar": 332
+        },
+        {
+          "byte": 211,
+          "scalar": 310
+        },
+        {
+          "byte": 212,
+          "scalar": 212
+        },
+        {
+          "byte": 213,
+          "scalar": 213
+        },
+        {
+          "byte": 214,
+          "scalar": 214
+        },
+        {
+          "byte": 215,
+          "scalar": 215
+        },
+        {
+          "byte": 216,
+          "scalar": 216
+        },
+        {
+          "byte": 217,
+          "scalar": 370
+        },
+        {
+          "byte": 218,
+          "scalar": 218
+        },
+        {
+          "byte": 219,
+          "scalar": 219
+        },
+        {
+          "byte": 220,
+          "scalar": 220
+        },
+        {
+          "byte": 221,
+          "scalar": 360
+        },
+        {
+          "byte": 222,
+          "scalar": 362
+        },
+        {
+          "byte": 223,
+          "scalar": 223
+        },
+        {
+          "byte": 224,
+          "scalar": 257
+        },
+        {
+          "byte": 225,
+          "scalar": 225
+        },
+        {
+          "byte": 226,
+          "scalar": 226
+        },
+        {
+          "byte": 227,
+          "scalar": 227
+        },
+        {
+          "byte": 228,
+          "scalar": 228
+        },
+        {
+          "byte": 229,
+          "scalar": 229
+        },
+        {
+          "byte": 230,
+          "scalar": 230
+        },
+        {
+          "byte": 231,
+          "scalar": 303
+        },
+        {
+          "byte": 232,
+          "scalar": 269
+        },
+        {
+          "byte": 233,
+          "scalar": 233
+        },
+        {
+          "byte": 234,
+          "scalar": 281
+        },
+        {
+          "byte": 235,
+          "scalar": 235
+        },
+        {
+          "byte": 236,
+          "scalar": 279
+        },
+        {
+          "byte": 237,
+          "scalar": 237
+        },
+        {
+          "byte": 238,
+          "scalar": 238
+        },
+        {
+          "byte": 239,
+          "scalar": 299
+        },
+        {
+          "byte": 240,
+          "scalar": 273
+        },
+        {
+          "byte": 241,
+          "scalar": 326
+        },
+        {
+          "byte": 242,
+          "scalar": 333
+        },
+        {
+          "byte": 243,
+          "scalar": 311
+        },
+        {
+          "byte": 244,
+          "scalar": 244
+        },
+        {
+          "byte": 245,
+          "scalar": 245
+        },
+        {
+          "byte": 246,
+          "scalar": 246
+        },
+        {
+          "byte": 247,
+          "scalar": 247
+        },
+        {
+          "byte": 248,
+          "scalar": 248
+        },
+        {
+          "byte": 249,
+          "scalar": 371
+        },
+        {
+          "byte": 250,
+          "scalar": 250
+        },
+        {
+          "byte": 251,
+          "scalar": 251
+        },
+        {
+          "byte": 252,
+          "scalar": 252
+        },
+        {
+          "byte": 253,
+          "scalar": 361
+        },
+        {
+          "byte": 254,
+          "scalar": 363
+        },
+        {
+          "byte": 255,
+          "scalar": 729
+        }
+      ],
+      "unicode_version": "3.0",
+      "source_headers": [
+        "# 8859-4.TXT",
+        "# Date: 2015-12-02 21:41:00 GMT [KW]",
+        "# © 2015 Unicode®, Inc.",
+        "# For terms of use, see http://www.unicode.org/terms_of_use.html",
+        "#",
+        "#\tName:             ISO/IEC 8859-4:1998 to Unicode",
+        "#\tUnicode version:  3.0",
+        "#\tTable version:    2.0",
+        "#\tTable format:     Format A",
+        "#\tDate:             1999 July 27 (header updated: 2015 December 02)",
+        "#\tAuthors:          Ken Whistler <ken@unicode.org>",
+        "#",
+        "#\tGeneral notes:",
+        "#",
+        "#\tThis table contains the data the Unicode Consortium has on how",
+        "#       ISO/IEC 8859-4:1998 characters map into Unicode.",
+        "#",
+        "#\tFormat:  Three tab-separated columns",
+        "#\t\t Column #1 is the ISO/IEC 8859-4 code (in hex as 0xXX)",
+        "#\t\t Column #2 is the Unicode (in hex as 0xXXXX)",
+        "#\t\t Column #3 the Unicode name (follows a comment sign, '#')",
+        "#",
+        "#\tThe entries are in ISO/IEC 8859-4 order.",
+        "#",
+        "#\tVersion history",
+        "#   1.0 version: updates 0.1 version by adding mappings for all",
+        "#       control characters.",
+        "#   2.0 version: updates to copyright notice and terms of use; no",
+        "#       changes to character mappings",
+        "#",
+        "#\tUpdated versions of this file may be found in:",
+        "#\t\thttp://www.unicode.org/Public/MAPPINGS/",
+        "#",
+        "#\tAny comments or problems, contact us at:",
+        "#       http://www.unicode.org/reporting.html",
+        "#",
+        "0x00\t0x0000\t#\tNULL",
+        "0x01\t0x0001\t#\tSTART OF HEADING",
+        "0x02\t0x0002\t#\tSTART OF TEXT",
+        "0x03\t0x0003\t#\tEND OF TEXT"
+      ]
+    },
+    {
+      "name": "ISO8859-5:GR",
+      "url": "https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-5.TXT",
+      "compound_final": "L",
+      "unicode_table_version": "2.0",
+      "defined_high": 96,
+      "rows": [
+        {
+          "byte": 160,
+          "scalar": 160
+        },
+        {
+          "byte": 161,
+          "scalar": 1025
+        },
+        {
+          "byte": 162,
+          "scalar": 1026
+        },
+        {
+          "byte": 163,
+          "scalar": 1027
+        },
+        {
+          "byte": 164,
+          "scalar": 1028
+        },
+        {
+          "byte": 165,
+          "scalar": 1029
+        },
+        {
+          "byte": 166,
+          "scalar": 1030
+        },
+        {
+          "byte": 167,
+          "scalar": 1031
+        },
+        {
+          "byte": 168,
+          "scalar": 1032
+        },
+        {
+          "byte": 169,
+          "scalar": 1033
+        },
+        {
+          "byte": 170,
+          "scalar": 1034
+        },
+        {
+          "byte": 171,
+          "scalar": 1035
+        },
+        {
+          "byte": 172,
+          "scalar": 1036
+        },
+        {
+          "byte": 173,
+          "scalar": 173
+        },
+        {
+          "byte": 174,
+          "scalar": 1038
+        },
+        {
+          "byte": 175,
+          "scalar": 1039
+        },
+        {
+          "byte": 176,
+          "scalar": 1040
+        },
+        {
+          "byte": 177,
+          "scalar": 1041
+        },
+        {
+          "byte": 178,
+          "scalar": 1042
+        },
+        {
+          "byte": 179,
+          "scalar": 1043
+        },
+        {
+          "byte": 180,
+          "scalar": 1044
+        },
+        {
+          "byte": 181,
+          "scalar": 1045
+        },
+        {
+          "byte": 182,
+          "scalar": 1046
+        },
+        {
+          "byte": 183,
+          "scalar": 1047
+        },
+        {
+          "byte": 184,
+          "scalar": 1048
+        },
+        {
+          "byte": 185,
+          "scalar": 1049
+        },
+        {
+          "byte": 186,
+          "scalar": 1050
+        },
+        {
+          "byte": 187,
+          "scalar": 1051
+        },
+        {
+          "byte": 188,
+          "scalar": 1052
+        },
+        {
+          "byte": 189,
+          "scalar": 1053
+        },
+        {
+          "byte": 190,
+          "scalar": 1054
+        },
+        {
+          "byte": 191,
+          "scalar": 1055
+        },
+        {
+          "byte": 192,
+          "scalar": 1056
+        },
+        {
+          "byte": 193,
+          "scalar": 1057
+        },
+        {
+          "byte": 194,
+          "scalar": 1058
+        },
+        {
+          "byte": 195,
+          "scalar": 1059
+        },
+        {
+          "byte": 196,
+          "scalar": 1060
+        },
+        {
+          "byte": 197,
+          "scalar": 1061
+        },
+        {
+          "byte": 198,
+          "scalar": 1062
+        },
+        {
+          "byte": 199,
+          "scalar": 1063
+        },
+        {
+          "byte": 200,
+          "scalar": 1064
+        },
+        {
+          "byte": 201,
+          "scalar": 1065
+        },
+        {
+          "byte": 202,
+          "scalar": 1066
+        },
+        {
+          "byte": 203,
+          "scalar": 1067
+        },
+        {
+          "byte": 204,
+          "scalar": 1068
+        },
+        {
+          "byte": 205,
+          "scalar": 1069
+        },
+        {
+          "byte": 206,
+          "scalar": 1070
+        },
+        {
+          "byte": 207,
+          "scalar": 1071
+        },
+        {
+          "byte": 208,
+          "scalar": 1072
+        },
+        {
+          "byte": 209,
+          "scalar": 1073
+        },
+        {
+          "byte": 210,
+          "scalar": 1074
+        },
+        {
+          "byte": 211,
+          "scalar": 1075
+        },
+        {
+          "byte": 212,
+          "scalar": 1076
+        },
+        {
+          "byte": 213,
+          "scalar": 1077
+        },
+        {
+          "byte": 214,
+          "scalar": 1078
+        },
+        {
+          "byte": 215,
+          "scalar": 1079
+        },
+        {
+          "byte": 216,
+          "scalar": 1080
+        },
+        {
+          "byte": 217,
+          "scalar": 1081
+        },
+        {
+          "byte": 218,
+          "scalar": 1082
+        },
+        {
+          "byte": 219,
+          "scalar": 1083
+        },
+        {
+          "byte": 220,
+          "scalar": 1084
+        },
+        {
+          "byte": 221,
+          "scalar": 1085
+        },
+        {
+          "byte": 222,
+          "scalar": 1086
+        },
+        {
+          "byte": 223,
+          "scalar": 1087
+        },
+        {
+          "byte": 224,
+          "scalar": 1088
+        },
+        {
+          "byte": 225,
+          "scalar": 1089
+        },
+        {
+          "byte": 226,
+          "scalar": 1090
+        },
+        {
+          "byte": 227,
+          "scalar": 1091
+        },
+        {
+          "byte": 228,
+          "scalar": 1092
+        },
+        {
+          "byte": 229,
+          "scalar": 1093
+        },
+        {
+          "byte": 230,
+          "scalar": 1094
+        },
+        {
+          "byte": 231,
+          "scalar": 1095
+        },
+        {
+          "byte": 232,
+          "scalar": 1096
+        },
+        {
+          "byte": 233,
+          "scalar": 1097
+        },
+        {
+          "byte": 234,
+          "scalar": 1098
+        },
+        {
+          "byte": 235,
+          "scalar": 1099
+        },
+        {
+          "byte": 236,
+          "scalar": 1100
+        },
+        {
+          "byte": 237,
+          "scalar": 1101
+        },
+        {
+          "byte": 238,
+          "scalar": 1102
+        },
+        {
+          "byte": 239,
+          "scalar": 1103
+        },
+        {
+          "byte": 240,
+          "scalar": 8470
+        },
+        {
+          "byte": 241,
+          "scalar": 1105
+        },
+        {
+          "byte": 242,
+          "scalar": 1106
+        },
+        {
+          "byte": 243,
+          "scalar": 1107
+        },
+        {
+          "byte": 244,
+          "scalar": 1108
+        },
+        {
+          "byte": 245,
+          "scalar": 1109
+        },
+        {
+          "byte": 246,
+          "scalar": 1110
+        },
+        {
+          "byte": 247,
+          "scalar": 1111
+        },
+        {
+          "byte": 248,
+          "scalar": 1112
+        },
+        {
+          "byte": 249,
+          "scalar": 1113
+        },
+        {
+          "byte": 250,
+          "scalar": 1114
+        },
+        {
+          "byte": 251,
+          "scalar": 1115
+        },
+        {
+          "byte": 252,
+          "scalar": 1116
+        },
+        {
+          "byte": 253,
+          "scalar": 167
+        },
+        {
+          "byte": 254,
+          "scalar": 1118
+        },
+        {
+          "byte": 255,
+          "scalar": 1119
+        }
+      ],
+      "unicode_version": "3.0",
+      "source_headers": [
+        "# 8859-5.TXT",
+        "# Date: 2015-12-02 21:43:00 GMT [KW]",
+        "# © 2015 Unicode®, Inc.",
+        "# For terms of use, see http://www.unicode.org/terms_of_use.html",
+        "#",
+        "#\tName:             ISO 8859-5:1999 to Unicode",
+        "#\tUnicode version:  3.0",
+        "#\tTable version:    2.0",
+        "#\tTable format:     Format A",
+        "#\tDate:             1999 July 27 (header updated: 2015 December 02)",
+        "#\tAuthors:          Ken Whistler <ken@unicode.org>",
+        "#",
+        "#\tGeneral notes:",
+        "#",
+        "#\tThis table contains the data the Unicode Consortium has on how",
+        "#       ISO/IEC 8859-5:1999 characters map into Unicode.",
+        "#",
+        "#\tFormat:  Three tab-separated columns",
+        "#\t\t Column #1 is the ISO/IEC 8859-5 code (in hex as 0xXX)",
+        "#\t\t Column #2 is the Unicode (in hex as 0xXXXX)",
+        "#\t\t Column #3 the Unicode name (follows a comment sign, '#')",
+        "#",
+        "#\tThe entries are in ISO/IEC 8859-5 order.",
+        "#",
+        "#\tVersion history",
+        "#   1.0 version: updates 0.1 version by adding mappings for all",
+        "#       control characters.",
+        "#   2.0 version: updates to copyright notice and terms of use; no",
+        "#       changes to character mappings",
+        "#",
+        "#\tUpdated versions of this file may be found in:",
+        "#\t\thttp://www.unicode.org/Public/MAPPINGS/",
+        "#",
+        "#\tAny comments or problems, contact us at:",
+        "#       http://www.unicode.org/reporting.html",
+        "#",
+        "0x00\t0x0000\t#\tNULL",
+        "0x01\t0x0001\t#\tSTART OF HEADING",
+        "0x02\t0x0002\t#\tSTART OF TEXT",
+        "0x03\t0x0003\t#\tEND OF TEXT"
+      ]
+    },
+    {
+      "name": "ISO8859-6:GR",
+      "url": "https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-6.TXT",
+      "compound_final": "G",
+      "unicode_table_version": "2.0",
+      "defined_high": 51,
+      "rows": [
+        {
+          "byte": 160,
+          "scalar": 160
+        },
+        {
+          "byte": 161,
+          "scalar": null
+        },
+        {
+          "byte": 162,
+          "scalar": null
+        },
+        {
+          "byte": 163,
+          "scalar": null
+        },
+        {
+          "byte": 164,
+          "scalar": 164
+        },
+        {
+          "byte": 165,
+          "scalar": null
+        },
+        {
+          "byte": 166,
+          "scalar": null
+        },
+        {
+          "byte": 167,
+          "scalar": null
+        },
+        {
+          "byte": 168,
+          "scalar": null
+        },
+        {
+          "byte": 169,
+          "scalar": null
+        },
+        {
+          "byte": 170,
+          "scalar": null
+        },
+        {
+          "byte": 171,
+          "scalar": null
+        },
+        {
+          "byte": 172,
+          "scalar": 1548
+        },
+        {
+          "byte": 173,
+          "scalar": 173
+        },
+        {
+          "byte": 174,
+          "scalar": null
+        },
+        {
+          "byte": 175,
+          "scalar": null
+        },
+        {
+          "byte": 176,
+          "scalar": null
+        },
+        {
+          "byte": 177,
+          "scalar": null
+        },
+        {
+          "byte": 178,
+          "scalar": null
+        },
+        {
+          "byte": 179,
+          "scalar": null
+        },
+        {
+          "byte": 180,
+          "scalar": null
+        },
+        {
+          "byte": 181,
+          "scalar": null
+        },
+        {
+          "byte": 182,
+          "scalar": null
+        },
+        {
+          "byte": 183,
+          "scalar": null
+        },
+        {
+          "byte": 184,
+          "scalar": null
+        },
+        {
+          "byte": 185,
+          "scalar": null
+        },
+        {
+          "byte": 186,
+          "scalar": null
+        },
+        {
+          "byte": 187,
+          "scalar": 1563
+        },
+        {
+          "byte": 188,
+          "scalar": null
+        },
+        {
+          "byte": 189,
+          "scalar": null
+        },
+        {
+          "byte": 190,
+          "scalar": null
+        },
+        {
+          "byte": 191,
+          "scalar": 1567
+        },
+        {
+          "byte": 192,
+          "scalar": null
+        },
+        {
+          "byte": 193,
+          "scalar": 1569
+        },
+        {
+          "byte": 194,
+          "scalar": 1570
+        },
+        {
+          "byte": 195,
+          "scalar": 1571
+        },
+        {
+          "byte": 196,
+          "scalar": 1572
+        },
+        {
+          "byte": 197,
+          "scalar": 1573
+        },
+        {
+          "byte": 198,
+          "scalar": 1574
+        },
+        {
+          "byte": 199,
+          "scalar": 1575
+        },
+        {
+          "byte": 200,
+          "scalar": 1576
+        },
+        {
+          "byte": 201,
+          "scalar": 1577
+        },
+        {
+          "byte": 202,
+          "scalar": 1578
+        },
+        {
+          "byte": 203,
+          "scalar": 1579
+        },
+        {
+          "byte": 204,
+          "scalar": 1580
+        },
+        {
+          "byte": 205,
+          "scalar": 1581
+        },
+        {
+          "byte": 206,
+          "scalar": 1582
+        },
+        {
+          "byte": 207,
+          "scalar": 1583
+        },
+        {
+          "byte": 208,
+          "scalar": 1584
+        },
+        {
+          "byte": 209,
+          "scalar": 1585
+        },
+        {
+          "byte": 210,
+          "scalar": 1586
+        },
+        {
+          "byte": 211,
+          "scalar": 1587
+        },
+        {
+          "byte": 212,
+          "scalar": 1588
+        },
+        {
+          "byte": 213,
+          "scalar": 1589
+        },
+        {
+          "byte": 214,
+          "scalar": 1590
+        },
+        {
+          "byte": 215,
+          "scalar": 1591
+        },
+        {
+          "byte": 216,
+          "scalar": 1592
+        },
+        {
+          "byte": 217,
+          "scalar": 1593
+        },
+        {
+          "byte": 218,
+          "scalar": 1594
+        },
+        {
+          "byte": 219,
+          "scalar": null
+        },
+        {
+          "byte": 220,
+          "scalar": null
+        },
+        {
+          "byte": 221,
+          "scalar": null
+        },
+        {
+          "byte": 222,
+          "scalar": null
+        },
+        {
+          "byte": 223,
+          "scalar": null
+        },
+        {
+          "byte": 224,
+          "scalar": 1600
+        },
+        {
+          "byte": 225,
+          "scalar": 1601
+        },
+        {
+          "byte": 226,
+          "scalar": 1602
+        },
+        {
+          "byte": 227,
+          "scalar": 1603
+        },
+        {
+          "byte": 228,
+          "scalar": 1604
+        },
+        {
+          "byte": 229,
+          "scalar": 1605
+        },
+        {
+          "byte": 230,
+          "scalar": 1606
+        },
+        {
+          "byte": 231,
+          "scalar": 1607
+        },
+        {
+          "byte": 232,
+          "scalar": 1608
+        },
+        {
+          "byte": 233,
+          "scalar": 1609
+        },
+        {
+          "byte": 234,
+          "scalar": 1610
+        },
+        {
+          "byte": 235,
+          "scalar": 1611
+        },
+        {
+          "byte": 236,
+          "scalar": 1612
+        },
+        {
+          "byte": 237,
+          "scalar": 1613
+        },
+        {
+          "byte": 238,
+          "scalar": 1614
+        },
+        {
+          "byte": 239,
+          "scalar": 1615
+        },
+        {
+          "byte": 240,
+          "scalar": 1616
+        },
+        {
+          "byte": 241,
+          "scalar": 1617
+        },
+        {
+          "byte": 242,
+          "scalar": 1618
+        },
+        {
+          "byte": 243,
+          "scalar": null
+        },
+        {
+          "byte": 244,
+          "scalar": null
+        },
+        {
+          "byte": 245,
+          "scalar": null
+        },
+        {
+          "byte": 246,
+          "scalar": null
+        },
+        {
+          "byte": 247,
+          "scalar": null
+        },
+        {
+          "byte": 248,
+          "scalar": null
+        },
+        {
+          "byte": 249,
+          "scalar": null
+        },
+        {
+          "byte": 250,
+          "scalar": null
+        },
+        {
+          "byte": 251,
+          "scalar": null
+        },
+        {
+          "byte": 252,
+          "scalar": null
+        },
+        {
+          "byte": 253,
+          "scalar": null
+        },
+        {
+          "byte": 254,
+          "scalar": null
+        },
+        {
+          "byte": 255,
+          "scalar": null
+        }
+      ],
+      "unicode_version": "3.0",
+      "source_headers": [
+        "# 8859-6.TXT",
+        "# Date: 2015-12-02 21:44:00 GMT [KW]",
+        "# © 2015 Unicode®, Inc.",
+        "# For terms of use, see http://www.unicode.org/terms_of_use.html",
+        "#",
+        "#\tName:             ISO 8859-6:1999 to Unicode",
+        "#\tUnicode version:  3.0",
+        "#\tTable version:    2.0",
+        "#\tTable format:     Format A",
+        "#\tDate:             1999 July 27 (header updated: 2015 December 02)",
+        "#\tAuthors:          Ken Whistler <ken@unicode.org>",
+        "#",
+        "#\tGeneral notes:",
+        "#",
+        "#\tThis table contains the data the Unicode Consortium has on how",
+        "#       ISO/IEC 8859-6:1999 characters map into Unicode.",
+        "#",
+        "#\tFormat:  Three tab-separated columns",
+        "#\t\t Column #1 is the ISO/IEC 8859-6 code (in hex as 0xXX)",
+        "#\t\t Column #2 is the Unicode (in hex as 0xXXXX)",
+        "#\t\t Column #3 the Unicode name (follows a comment sign, '#')",
+        "#",
+        "#\tThe entries are in ISO/IEC 8859-6 order.",
+        "#",
+        "#\tVersion history",
+        "#   1.0 version: updates 0.1 version by adding mappings for all",
+        "#       control characters.",
+        "#       0x30..0x39 remapped to the ASCII digits (U+0030..U+0039) instead",
+        "#       of the Arabic digits (U+0660..U+0669).",
+        "#   2.0 version: updates to copyright notice and terms of use; no",
+        "#       changes to character mappings",
+        "#",
+        "#\tUpdated versions of this file may be found in:",
+        "#\t\thttp://www.unicode.org/Public/MAPPINGS/",
+        "#",
+        "#\tAny comments or problems, contact us at:",
+        "#       http://www.unicode.org/reporting.html",
+        "#",
+        "0x00\t0x0000\t#\tNULL",
+        "0x01\t0x0001\t#\tSTART OF HEADING"
+      ]
+    },
+    {
+      "name": "ISO8859-7:GR",
+      "url": "https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-7.TXT",
+      "compound_final": "F",
+      "unicode_table_version": "3.0",
+      "defined_high": 93,
+      "rows": [
+        {
+          "byte": 160,
+          "scalar": 160
+        },
+        {
+          "byte": 161,
+          "scalar": 8216
+        },
+        {
+          "byte": 162,
+          "scalar": 8217
+        },
+        {
+          "byte": 163,
+          "scalar": 163
+        },
+        {
+          "byte": 164,
+          "scalar": 8364
+        },
+        {
+          "byte": 165,
+          "scalar": 8367
+        },
+        {
+          "byte": 166,
+          "scalar": 166
+        },
+        {
+          "byte": 167,
+          "scalar": 167
+        },
+        {
+          "byte": 168,
+          "scalar": 168
+        },
+        {
+          "byte": 169,
+          "scalar": 169
+        },
+        {
+          "byte": 170,
+          "scalar": 890
+        },
+        {
+          "byte": 171,
+          "scalar": 171
+        },
+        {
+          "byte": 172,
+          "scalar": 172
+        },
+        {
+          "byte": 173,
+          "scalar": 173
+        },
+        {
+          "byte": 174,
+          "scalar": null
+        },
+        {
+          "byte": 175,
+          "scalar": 8213
+        },
+        {
+          "byte": 176,
+          "scalar": 176
+        },
+        {
+          "byte": 177,
+          "scalar": 177
+        },
+        {
+          "byte": 178,
+          "scalar": 178
+        },
+        {
+          "byte": 179,
+          "scalar": 179
+        },
+        {
+          "byte": 180,
+          "scalar": 900
+        },
+        {
+          "byte": 181,
+          "scalar": 901
+        },
+        {
+          "byte": 182,
+          "scalar": 902
+        },
+        {
+          "byte": 183,
+          "scalar": 183
+        },
+        {
+          "byte": 184,
+          "scalar": 904
+        },
+        {
+          "byte": 185,
+          "scalar": 905
+        },
+        {
+          "byte": 186,
+          "scalar": 906
+        },
+        {
+          "byte": 187,
+          "scalar": 187
+        },
+        {
+          "byte": 188,
+          "scalar": 908
+        },
+        {
+          "byte": 189,
+          "scalar": 189
+        },
+        {
+          "byte": 190,
+          "scalar": 910
+        },
+        {
+          "byte": 191,
+          "scalar": 911
+        },
+        {
+          "byte": 192,
+          "scalar": 912
+        },
+        {
+          "byte": 193,
+          "scalar": 913
+        },
+        {
+          "byte": 194,
+          "scalar": 914
+        },
+        {
+          "byte": 195,
+          "scalar": 915
+        },
+        {
+          "byte": 196,
+          "scalar": 916
+        },
+        {
+          "byte": 197,
+          "scalar": 917
+        },
+        {
+          "byte": 198,
+          "scalar": 918
+        },
+        {
+          "byte": 199,
+          "scalar": 919
+        },
+        {
+          "byte": 200,
+          "scalar": 920
+        },
+        {
+          "byte": 201,
+          "scalar": 921
+        },
+        {
+          "byte": 202,
+          "scalar": 922
+        },
+        {
+          "byte": 203,
+          "scalar": 923
+        },
+        {
+          "byte": 204,
+          "scalar": 924
+        },
+        {
+          "byte": 205,
+          "scalar": 925
+        },
+        {
+          "byte": 206,
+          "scalar": 926
+        },
+        {
+          "byte": 207,
+          "scalar": 927
+        },
+        {
+          "byte": 208,
+          "scalar": 928
+        },
+        {
+          "byte": 209,
+          "scalar": 929
+        },
+        {
+          "byte": 210,
+          "scalar": null
+        },
+        {
+          "byte": 211,
+          "scalar": 931
+        },
+        {
+          "byte": 212,
+          "scalar": 932
+        },
+        {
+          "byte": 213,
+          "scalar": 933
+        },
+        {
+          "byte": 214,
+          "scalar": 934
+        },
+        {
+          "byte": 215,
+          "scalar": 935
+        },
+        {
+          "byte": 216,
+          "scalar": 936
+        },
+        {
+          "byte": 217,
+          "scalar": 937
+        },
+        {
+          "byte": 218,
+          "scalar": 938
+        },
+        {
+          "byte": 219,
+          "scalar": 939
+        },
+        {
+          "byte": 220,
+          "scalar": 940
+        },
+        {
+          "byte": 221,
+          "scalar": 941
+        },
+        {
+          "byte": 222,
+          "scalar": 942
+        },
+        {
+          "byte": 223,
+          "scalar": 943
+        },
+        {
+          "byte": 224,
+          "scalar": 944
+        },
+        {
+          "byte": 225,
+          "scalar": 945
+        },
+        {
+          "byte": 226,
+          "scalar": 946
+        },
+        {
+          "byte": 227,
+          "scalar": 947
+        },
+        {
+          "byte": 228,
+          "scalar": 948
+        },
+        {
+          "byte": 229,
+          "scalar": 949
+        },
+        {
+          "byte": 230,
+          "scalar": 950
+        },
+        {
+          "byte": 231,
+          "scalar": 951
+        },
+        {
+          "byte": 232,
+          "scalar": 952
+        },
+        {
+          "byte": 233,
+          "scalar": 953
+        },
+        {
+          "byte": 234,
+          "scalar": 954
+        },
+        {
+          "byte": 235,
+          "scalar": 955
+        },
+        {
+          "byte": 236,
+          "scalar": 956
+        },
+        {
+          "byte": 237,
+          "scalar": 957
+        },
+        {
+          "byte": 238,
+          "scalar": 958
+        },
+        {
+          "byte": 239,
+          "scalar": 959
+        },
+        {
+          "byte": 240,
+          "scalar": 960
+        },
+        {
+          "byte": 241,
+          "scalar": 961
+        },
+        {
+          "byte": 242,
+          "scalar": 962
+        },
+        {
+          "byte": 243,
+          "scalar": 963
+        },
+        {
+          "byte": 244,
+          "scalar": 964
+        },
+        {
+          "byte": 245,
+          "scalar": 965
+        },
+        {
+          "byte": 246,
+          "scalar": 966
+        },
+        {
+          "byte": 247,
+          "scalar": 967
+        },
+        {
+          "byte": 248,
+          "scalar": 968
+        },
+        {
+          "byte": 249,
+          "scalar": 969
+        },
+        {
+          "byte": 250,
+          "scalar": 970
+        },
+        {
+          "byte": 251,
+          "scalar": 971
+        },
+        {
+          "byte": 252,
+          "scalar": 972
+        },
+        {
+          "byte": 253,
+          "scalar": 973
+        },
+        {
+          "byte": 254,
+          "scalar": 974
+        },
+        {
+          "byte": 255,
+          "scalar": null
+        }
+      ],
+      "unicode_version": "4.0",
+      "source_headers": [
+        "# 8859-7.TXT",
+        "# Date: 2015-12-02 21:47:00 GMT [KW]",
+        "# © 2015 Unicode®, Inc.",
+        "# For terms of use, see http://www.unicode.org/terms_of_use.html",
+        "#",
+        "#\tName:             ISO 8859-7:2003 to Unicode",
+        "#\tUnicode version:  4.0",
+        "#\tTable version:    3.0",
+        "#\tTable format:     Format A",
+        "#\tDate:             2003-Nov-12 (header updated: 2015 December 02)",
+        "#\tAuthors:          Ken Whistler <ken@unicode.org>",
+        "#",
+        "#\tGeneral notes:",
+        "#",
+        "#\tThis table contains the data the Unicode Consortium has on how",
+        "#       ISO 8859-7:2003 characters map into Unicode.",
+        "#",
+        "#\tISO 8859-7:1987 is equivalent to ISO-IR-126, ELOT 928,",
+        "#\tand ECMA 118. ISO 8859-7:2003 adds two currency signs",
+        "#\tand one other character not in the earlier standard.",
+        "#",
+        "#\tFormat:  Three tab-separated columns",
+        "#\t\t Column #1 is the ISO 8859-7 code (in hex as 0xXX)",
+        "#\t\t Column #2 is the Unicode (in hex as 0xXXXX)",
+        "#\t\t Column #3 the Unicode name (follows a comment sign, '#')",
+        "#",
+        "#\tThe entries are in ISO 8859-7 order.",
+        "#",
+        "#\tVersion history",
+        "#\t1.0 version updates 0.1 version by adding mappings for all",
+        "#\tcontrol characters.",
+        "#\tRemap 0xA1 to U+2018 (instead of 0x02BD) to match text of 8859-7",
+        "#\tRemap 0xA2 to U+2019 (instead of 0x02BC) to match text of 8859-7",
+        "#",
+        "#\t2.0 version updates 1.0 version by adding mappings for the",
+        "#\tthree newly added characters 0xA4, 0xA5, 0xAA.",
+        "#",
+        "#   3.0 version: updates to copyright notice and terms of use; no",
+        "#       changes to character mappings",
+        "#"
+      ]
+    },
+    {
+      "name": "ISO8859-8:GR",
+      "url": "https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-8.TXT",
+      "compound_final": "H",
+      "unicode_table_version": "2.0",
+      "defined_high": 60,
+      "rows": [
+        {
+          "byte": 160,
+          "scalar": 160
+        },
+        {
+          "byte": 161,
+          "scalar": null
+        },
+        {
+          "byte": 162,
+          "scalar": 162
+        },
+        {
+          "byte": 163,
+          "scalar": 163
+        },
+        {
+          "byte": 164,
+          "scalar": 164
+        },
+        {
+          "byte": 165,
+          "scalar": 165
+        },
+        {
+          "byte": 166,
+          "scalar": 166
+        },
+        {
+          "byte": 167,
+          "scalar": 167
+        },
+        {
+          "byte": 168,
+          "scalar": 168
+        },
+        {
+          "byte": 169,
+          "scalar": 169
+        },
+        {
+          "byte": 170,
+          "scalar": 215
+        },
+        {
+          "byte": 171,
+          "scalar": 171
+        },
+        {
+          "byte": 172,
+          "scalar": 172
+        },
+        {
+          "byte": 173,
+          "scalar": 173
+        },
+        {
+          "byte": 174,
+          "scalar": 174
+        },
+        {
+          "byte": 175,
+          "scalar": 175
+        },
+        {
+          "byte": 176,
+          "scalar": 176
+        },
+        {
+          "byte": 177,
+          "scalar": 177
+        },
+        {
+          "byte": 178,
+          "scalar": 178
+        },
+        {
+          "byte": 179,
+          "scalar": 179
+        },
+        {
+          "byte": 180,
+          "scalar": 180
+        },
+        {
+          "byte": 181,
+          "scalar": 181
+        },
+        {
+          "byte": 182,
+          "scalar": 182
+        },
+        {
+          "byte": 183,
+          "scalar": 183
+        },
+        {
+          "byte": 184,
+          "scalar": 184
+        },
+        {
+          "byte": 185,
+          "scalar": 185
+        },
+        {
+          "byte": 186,
+          "scalar": 247
+        },
+        {
+          "byte": 187,
+          "scalar": 187
+        },
+        {
+          "byte": 188,
+          "scalar": 188
+        },
+        {
+          "byte": 189,
+          "scalar": 189
+        },
+        {
+          "byte": 190,
+          "scalar": 190
+        },
+        {
+          "byte": 191,
+          "scalar": null
+        },
+        {
+          "byte": 192,
+          "scalar": null
+        },
+        {
+          "byte": 193,
+          "scalar": null
+        },
+        {
+          "byte": 194,
+          "scalar": null
+        },
+        {
+          "byte": 195,
+          "scalar": null
+        },
+        {
+          "byte": 196,
+          "scalar": null
+        },
+        {
+          "byte": 197,
+          "scalar": null
+        },
+        {
+          "byte": 198,
+          "scalar": null
+        },
+        {
+          "byte": 199,
+          "scalar": null
+        },
+        {
+          "byte": 200,
+          "scalar": null
+        },
+        {
+          "byte": 201,
+          "scalar": null
+        },
+        {
+          "byte": 202,
+          "scalar": null
+        },
+        {
+          "byte": 203,
+          "scalar": null
+        },
+        {
+          "byte": 204,
+          "scalar": null
+        },
+        {
+          "byte": 205,
+          "scalar": null
+        },
+        {
+          "byte": 206,
+          "scalar": null
+        },
+        {
+          "byte": 207,
+          "scalar": null
+        },
+        {
+          "byte": 208,
+          "scalar": null
+        },
+        {
+          "byte": 209,
+          "scalar": null
+        },
+        {
+          "byte": 210,
+          "scalar": null
+        },
+        {
+          "byte": 211,
+          "scalar": null
+        },
+        {
+          "byte": 212,
+          "scalar": null
+        },
+        {
+          "byte": 213,
+          "scalar": null
+        },
+        {
+          "byte": 214,
+          "scalar": null
+        },
+        {
+          "byte": 215,
+          "scalar": null
+        },
+        {
+          "byte": 216,
+          "scalar": null
+        },
+        {
+          "byte": 217,
+          "scalar": null
+        },
+        {
+          "byte": 218,
+          "scalar": null
+        },
+        {
+          "byte": 219,
+          "scalar": null
+        },
+        {
+          "byte": 220,
+          "scalar": null
+        },
+        {
+          "byte": 221,
+          "scalar": null
+        },
+        {
+          "byte": 222,
+          "scalar": null
+        },
+        {
+          "byte": 223,
+          "scalar": 8215
+        },
+        {
+          "byte": 224,
+          "scalar": 1488
+        },
+        {
+          "byte": 225,
+          "scalar": 1489
+        },
+        {
+          "byte": 226,
+          "scalar": 1490
+        },
+        {
+          "byte": 227,
+          "scalar": 1491
+        },
+        {
+          "byte": 228,
+          "scalar": 1492
+        },
+        {
+          "byte": 229,
+          "scalar": 1493
+        },
+        {
+          "byte": 230,
+          "scalar": 1494
+        },
+        {
+          "byte": 231,
+          "scalar": 1495
+        },
+        {
+          "byte": 232,
+          "scalar": 1496
+        },
+        {
+          "byte": 233,
+          "scalar": 1497
+        },
+        {
+          "byte": 234,
+          "scalar": 1498
+        },
+        {
+          "byte": 235,
+          "scalar": 1499
+        },
+        {
+          "byte": 236,
+          "scalar": 1500
+        },
+        {
+          "byte": 237,
+          "scalar": 1501
+        },
+        {
+          "byte": 238,
+          "scalar": 1502
+        },
+        {
+          "byte": 239,
+          "scalar": 1503
+        },
+        {
+          "byte": 240,
+          "scalar": 1504
+        },
+        {
+          "byte": 241,
+          "scalar": 1505
+        },
+        {
+          "byte": 242,
+          "scalar": 1506
+        },
+        {
+          "byte": 243,
+          "scalar": 1507
+        },
+        {
+          "byte": 244,
+          "scalar": 1508
+        },
+        {
+          "byte": 245,
+          "scalar": 1509
+        },
+        {
+          "byte": 246,
+          "scalar": 1510
+        },
+        {
+          "byte": 247,
+          "scalar": 1511
+        },
+        {
+          "byte": 248,
+          "scalar": 1512
+        },
+        {
+          "byte": 249,
+          "scalar": 1513
+        },
+        {
+          "byte": 250,
+          "scalar": 1514
+        },
+        {
+          "byte": 251,
+          "scalar": null
+        },
+        {
+          "byte": 252,
+          "scalar": null
+        },
+        {
+          "byte": 253,
+          "scalar": 8206
+        },
+        {
+          "byte": 254,
+          "scalar": 8207
+        },
+        {
+          "byte": 255,
+          "scalar": null
+        }
+      ],
+      "unicode_version": "3.0",
+      "source_headers": [
+        "# 8859-8.TXT",
+        "# Date: 2015-12-02 21:50:00 GMT [KW]",
+        "# © 2015 Unicode®, Inc.",
+        "# For terms of use, see http://www.unicode.org/terms_of_use.html",
+        "#",
+        "#\tName:             ISO/IEC 8859-8:1999 to Unicode",
+        "#\tUnicode version:  3.0",
+        "#\tTable version:    2.0",
+        "#\tTable format:     Format A",
+        "#\tDate:             2000-Jan-03 (header updated: 2015 December 02)",
+        "#\tAuthors:          Ken Whistler <ken@unicode.org>",
+        "#",
+        "#\tGeneral notes:",
+        "#",
+        "#\tThis table contains the data the Unicode Consortium has on how",
+        "#       ISO/IEC 8859-8:1999 characters map into Unicode.",
+        "#",
+        "#\tFormat:  Three tab-separated columns",
+        "#\t\t Column #1 is the ISO/IEC 8859-8 code (in hex as 0xXX)",
+        "#\t\t Column #2 is the Unicode (in hex as 0xXXXX)",
+        "#\t\t Column #3 the Unicode name (follows a comment sign, '#')",
+        "#",
+        "#\tThe entries are in ISO/IEC 8859-8 order.",
+        "#",
+        "#\tVersion history",
+        "#\t1.0 version updates 0.1 version by adding mappings for all",
+        "#\tcontrol characters.",
+        "#   1.1 version updates to the published 8859-8:1999, correcting",
+        "#          the mapping of 0xAF and adding mappings for LRM and RLM.",
+        "#   2.0 version: updates to copyright notice and terms of use; no",
+        "#       changes to character mappings",
+        "#",
+        "#\tUpdated versions of this file may be found in:",
+        "#\t\thttp://www.unicode.org/Public/MAPPINGS/",
+        "#",
+        "#\tAny comments or problems, contact us at:",
+        "#       http://www.unicode.org/reporting.html",
+        "#",
+        "0x00\t0x0000\t#\tNULL",
+        "0x01\t0x0001\t#\tSTART OF HEADING"
+      ]
+    },
+    {
+      "name": "ISO8859-9:GR",
+      "url": "https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-9.TXT",
+      "compound_final": "M",
+      "unicode_table_version": "2.0",
+      "defined_high": 96,
+      "rows": [
+        {
+          "byte": 160,
+          "scalar": 160
+        },
+        {
+          "byte": 161,
+          "scalar": 161
+        },
+        {
+          "byte": 162,
+          "scalar": 162
+        },
+        {
+          "byte": 163,
+          "scalar": 163
+        },
+        {
+          "byte": 164,
+          "scalar": 164
+        },
+        {
+          "byte": 165,
+          "scalar": 165
+        },
+        {
+          "byte": 166,
+          "scalar": 166
+        },
+        {
+          "byte": 167,
+          "scalar": 167
+        },
+        {
+          "byte": 168,
+          "scalar": 168
+        },
+        {
+          "byte": 169,
+          "scalar": 169
+        },
+        {
+          "byte": 170,
+          "scalar": 170
+        },
+        {
+          "byte": 171,
+          "scalar": 171
+        },
+        {
+          "byte": 172,
+          "scalar": 172
+        },
+        {
+          "byte": 173,
+          "scalar": 173
+        },
+        {
+          "byte": 174,
+          "scalar": 174
+        },
+        {
+          "byte": 175,
+          "scalar": 175
+        },
+        {
+          "byte": 176,
+          "scalar": 176
+        },
+        {
+          "byte": 177,
+          "scalar": 177
+        },
+        {
+          "byte": 178,
+          "scalar": 178
+        },
+        {
+          "byte": 179,
+          "scalar": 179
+        },
+        {
+          "byte": 180,
+          "scalar": 180
+        },
+        {
+          "byte": 181,
+          "scalar": 181
+        },
+        {
+          "byte": 182,
+          "scalar": 182
+        },
+        {
+          "byte": 183,
+          "scalar": 183
+        },
+        {
+          "byte": 184,
+          "scalar": 184
+        },
+        {
+          "byte": 185,
+          "scalar": 185
+        },
+        {
+          "byte": 186,
+          "scalar": 186
+        },
+        {
+          "byte": 187,
+          "scalar": 187
+        },
+        {
+          "byte": 188,
+          "scalar": 188
+        },
+        {
+          "byte": 189,
+          "scalar": 189
+        },
+        {
+          "byte": 190,
+          "scalar": 190
+        },
+        {
+          "byte": 191,
+          "scalar": 191
+        },
+        {
+          "byte": 192,
+          "scalar": 192
+        },
+        {
+          "byte": 193,
+          "scalar": 193
+        },
+        {
+          "byte": 194,
+          "scalar": 194
+        },
+        {
+          "byte": 195,
+          "scalar": 195
+        },
+        {
+          "byte": 196,
+          "scalar": 196
+        },
+        {
+          "byte": 197,
+          "scalar": 197
+        },
+        {
+          "byte": 198,
+          "scalar": 198
+        },
+        {
+          "byte": 199,
+          "scalar": 199
+        },
+        {
+          "byte": 200,
+          "scalar": 200
+        },
+        {
+          "byte": 201,
+          "scalar": 201
+        },
+        {
+          "byte": 202,
+          "scalar": 202
+        },
+        {
+          "byte": 203,
+          "scalar": 203
+        },
+        {
+          "byte": 204,
+          "scalar": 204
+        },
+        {
+          "byte": 205,
+          "scalar": 205
+        },
+        {
+          "byte": 206,
+          "scalar": 206
+        },
+        {
+          "byte": 207,
+          "scalar": 207
+        },
+        {
+          "byte": 208,
+          "scalar": 286
+        },
+        {
+          "byte": 209,
+          "scalar": 209
+        },
+        {
+          "byte": 210,
+          "scalar": 210
+        },
+        {
+          "byte": 211,
+          "scalar": 211
+        },
+        {
+          "byte": 212,
+          "scalar": 212
+        },
+        {
+          "byte": 213,
+          "scalar": 213
+        },
+        {
+          "byte": 214,
+          "scalar": 214
+        },
+        {
+          "byte": 215,
+          "scalar": 215
+        },
+        {
+          "byte": 216,
+          "scalar": 216
+        },
+        {
+          "byte": 217,
+          "scalar": 217
+        },
+        {
+          "byte": 218,
+          "scalar": 218
+        },
+        {
+          "byte": 219,
+          "scalar": 219
+        },
+        {
+          "byte": 220,
+          "scalar": 220
+        },
+        {
+          "byte": 221,
+          "scalar": 304
+        },
+        {
+          "byte": 222,
+          "scalar": 350
+        },
+        {
+          "byte": 223,
+          "scalar": 223
+        },
+        {
+          "byte": 224,
+          "scalar": 224
+        },
+        {
+          "byte": 225,
+          "scalar": 225
+        },
+        {
+          "byte": 226,
+          "scalar": 226
+        },
+        {
+          "byte": 227,
+          "scalar": 227
+        },
+        {
+          "byte": 228,
+          "scalar": 228
+        },
+        {
+          "byte": 229,
+          "scalar": 229
+        },
+        {
+          "byte": 230,
+          "scalar": 230
+        },
+        {
+          "byte": 231,
+          "scalar": 231
+        },
+        {
+          "byte": 232,
+          "scalar": 232
+        },
+        {
+          "byte": 233,
+          "scalar": 233
+        },
+        {
+          "byte": 234,
+          "scalar": 234
+        },
+        {
+          "byte": 235,
+          "scalar": 235
+        },
+        {
+          "byte": 236,
+          "scalar": 236
+        },
+        {
+          "byte": 237,
+          "scalar": 237
+        },
+        {
+          "byte": 238,
+          "scalar": 238
+        },
+        {
+          "byte": 239,
+          "scalar": 239
+        },
+        {
+          "byte": 240,
+          "scalar": 287
+        },
+        {
+          "byte": 241,
+          "scalar": 241
+        },
+        {
+          "byte": 242,
+          "scalar": 242
+        },
+        {
+          "byte": 243,
+          "scalar": 243
+        },
+        {
+          "byte": 244,
+          "scalar": 244
+        },
+        {
+          "byte": 245,
+          "scalar": 245
+        },
+        {
+          "byte": 246,
+          "scalar": 246
+        },
+        {
+          "byte": 247,
+          "scalar": 247
+        },
+        {
+          "byte": 248,
+          "scalar": 248
+        },
+        {
+          "byte": 249,
+          "scalar": 249
+        },
+        {
+          "byte": 250,
+          "scalar": 250
+        },
+        {
+          "byte": 251,
+          "scalar": 251
+        },
+        {
+          "byte": 252,
+          "scalar": 252
+        },
+        {
+          "byte": 253,
+          "scalar": 305
+        },
+        {
+          "byte": 254,
+          "scalar": 351
+        },
+        {
+          "byte": 255,
+          "scalar": 255
+        }
+      ],
+      "unicode_version": "3.0",
+      "source_headers": [
+        "# 8859-9.TXT",
+        "# Date: 2015-12-02 21:51:00 GMT [KW]",
+        "# © 2015 Unicode®, Inc.",
+        "# For terms of use, see http://www.unicode.org/terms_of_use.html",
+        "#",
+        "#\tName:             ISO/IEC 8859-9:1999 to Unicode",
+        "#\tUnicode version:  3.0",
+        "#\tTable version:    2.0",
+        "#\tTable format:     Format A",
+        "#\tDate:             1999 July 27 (header updated: 2015 December 02)",
+        "#\tAuthors:          Ken Whistler <ken@unicode.org>",
+        "#",
+        "#\tGeneral notes:",
+        "#",
+        "#\tThis table contains the data the Unicode Consortium has on how",
+        "#       ISO/IEC 8859-9:1999 characters map into Unicode.",
+        "#",
+        "#\tFormat:  Three tab-separated columns",
+        "#\t\t Column #1 is the ISO/IEC 8859-9 code (in hex as 0xXX)",
+        "#\t\t Column #2 is the Unicode (in hex as 0xXXXX)",
+        "#\t\t Column #3 the Unicode name (follows a comment sign, '#')",
+        "#",
+        "#\tThe entries are in ISO/IEC 8859-9 order.",
+        "#",
+        "#\tISO/IEC 8859-9 is also equivalent to ISO-IR-148.",
+        "#",
+        "#\tVersion history",
+        "#   1.0 version: updates 0.1 version by adding mappings for all",
+        "#       control characters.",
+        "#   2.0 version: updates to copyright notice and terms of use; no",
+        "#       changes to character mappings",
+        "#",
+        "#\tUpdated versions of this file may be found in:",
+        "#\t\thttp://www.unicode.org/Public/MAPPINGS/",
+        "#",
+        "#\tAny comments or problems, contact us at:",
+        "#       http://www.unicode.org/reporting.html",
+        "#",
+        "0x00\t0x0000\t#\tNULL",
+        "0x01\t0x0001\t#\tSTART OF HEADING"
+      ]
+    },
+    {
+      "name": "ISO8859-10:GR",
+      "url": "https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-10.TXT",
+      "compound_final": "V",
+      "unicode_table_version": "2.0",
+      "defined_high": 96,
+      "rows": [
+        {
+          "byte": 160,
+          "scalar": 160
+        },
+        {
+          "byte": 161,
+          "scalar": 260
+        },
+        {
+          "byte": 162,
+          "scalar": 274
+        },
+        {
+          "byte": 163,
+          "scalar": 290
+        },
+        {
+          "byte": 164,
+          "scalar": 298
+        },
+        {
+          "byte": 165,
+          "scalar": 296
+        },
+        {
+          "byte": 166,
+          "scalar": 310
+        },
+        {
+          "byte": 167,
+          "scalar": 167
+        },
+        {
+          "byte": 168,
+          "scalar": 315
+        },
+        {
+          "byte": 169,
+          "scalar": 272
+        },
+        {
+          "byte": 170,
+          "scalar": 352
+        },
+        {
+          "byte": 171,
+          "scalar": 358
+        },
+        {
+          "byte": 172,
+          "scalar": 381
+        },
+        {
+          "byte": 173,
+          "scalar": 173
+        },
+        {
+          "byte": 174,
+          "scalar": 362
+        },
+        {
+          "byte": 175,
+          "scalar": 330
+        },
+        {
+          "byte": 176,
+          "scalar": 176
+        },
+        {
+          "byte": 177,
+          "scalar": 261
+        },
+        {
+          "byte": 178,
+          "scalar": 275
+        },
+        {
+          "byte": 179,
+          "scalar": 291
+        },
+        {
+          "byte": 180,
+          "scalar": 299
+        },
+        {
+          "byte": 181,
+          "scalar": 297
+        },
+        {
+          "byte": 182,
+          "scalar": 311
+        },
+        {
+          "byte": 183,
+          "scalar": 183
+        },
+        {
+          "byte": 184,
+          "scalar": 316
+        },
+        {
+          "byte": 185,
+          "scalar": 273
+        },
+        {
+          "byte": 186,
+          "scalar": 353
+        },
+        {
+          "byte": 187,
+          "scalar": 359
+        },
+        {
+          "byte": 188,
+          "scalar": 382
+        },
+        {
+          "byte": 189,
+          "scalar": 8213
+        },
+        {
+          "byte": 190,
+          "scalar": 363
+        },
+        {
+          "byte": 191,
+          "scalar": 331
+        },
+        {
+          "byte": 192,
+          "scalar": 256
+        },
+        {
+          "byte": 193,
+          "scalar": 193
+        },
+        {
+          "byte": 194,
+          "scalar": 194
+        },
+        {
+          "byte": 195,
+          "scalar": 195
+        },
+        {
+          "byte": 196,
+          "scalar": 196
+        },
+        {
+          "byte": 197,
+          "scalar": 197
+        },
+        {
+          "byte": 198,
+          "scalar": 198
+        },
+        {
+          "byte": 199,
+          "scalar": 302
+        },
+        {
+          "byte": 200,
+          "scalar": 268
+        },
+        {
+          "byte": 201,
+          "scalar": 201
+        },
+        {
+          "byte": 202,
+          "scalar": 280
+        },
+        {
+          "byte": 203,
+          "scalar": 203
+        },
+        {
+          "byte": 204,
+          "scalar": 278
+        },
+        {
+          "byte": 205,
+          "scalar": 205
+        },
+        {
+          "byte": 206,
+          "scalar": 206
+        },
+        {
+          "byte": 207,
+          "scalar": 207
+        },
+        {
+          "byte": 208,
+          "scalar": 208
+        },
+        {
+          "byte": 209,
+          "scalar": 325
+        },
+        {
+          "byte": 210,
+          "scalar": 332
+        },
+        {
+          "byte": 211,
+          "scalar": 211
+        },
+        {
+          "byte": 212,
+          "scalar": 212
+        },
+        {
+          "byte": 213,
+          "scalar": 213
+        },
+        {
+          "byte": 214,
+          "scalar": 214
+        },
+        {
+          "byte": 215,
+          "scalar": 360
+        },
+        {
+          "byte": 216,
+          "scalar": 216
+        },
+        {
+          "byte": 217,
+          "scalar": 370
+        },
+        {
+          "byte": 218,
+          "scalar": 218
+        },
+        {
+          "byte": 219,
+          "scalar": 219
+        },
+        {
+          "byte": 220,
+          "scalar": 220
+        },
+        {
+          "byte": 221,
+          "scalar": 221
+        },
+        {
+          "byte": 222,
+          "scalar": 222
+        },
+        {
+          "byte": 223,
+          "scalar": 223
+        },
+        {
+          "byte": 224,
+          "scalar": 257
+        },
+        {
+          "byte": 225,
+          "scalar": 225
+        },
+        {
+          "byte": 226,
+          "scalar": 226
+        },
+        {
+          "byte": 227,
+          "scalar": 227
+        },
+        {
+          "byte": 228,
+          "scalar": 228
+        },
+        {
+          "byte": 229,
+          "scalar": 229
+        },
+        {
+          "byte": 230,
+          "scalar": 230
+        },
+        {
+          "byte": 231,
+          "scalar": 303
+        },
+        {
+          "byte": 232,
+          "scalar": 269
+        },
+        {
+          "byte": 233,
+          "scalar": 233
+        },
+        {
+          "byte": 234,
+          "scalar": 281
+        },
+        {
+          "byte": 235,
+          "scalar": 235
+        },
+        {
+          "byte": 236,
+          "scalar": 279
+        },
+        {
+          "byte": 237,
+          "scalar": 237
+        },
+        {
+          "byte": 238,
+          "scalar": 238
+        },
+        {
+          "byte": 239,
+          "scalar": 239
+        },
+        {
+          "byte": 240,
+          "scalar": 240
+        },
+        {
+          "byte": 241,
+          "scalar": 326
+        },
+        {
+          "byte": 242,
+          "scalar": 333
+        },
+        {
+          "byte": 243,
+          "scalar": 243
+        },
+        {
+          "byte": 244,
+          "scalar": 244
+        },
+        {
+          "byte": 245,
+          "scalar": 245
+        },
+        {
+          "byte": 246,
+          "scalar": 246
+        },
+        {
+          "byte": 247,
+          "scalar": 361
+        },
+        {
+          "byte": 248,
+          "scalar": 248
+        },
+        {
+          "byte": 249,
+          "scalar": 371
+        },
+        {
+          "byte": 250,
+          "scalar": 250
+        },
+        {
+          "byte": 251,
+          "scalar": 251
+        },
+        {
+          "byte": 252,
+          "scalar": 252
+        },
+        {
+          "byte": 253,
+          "scalar": 253
+        },
+        {
+          "byte": 254,
+          "scalar": 254
+        },
+        {
+          "byte": 255,
+          "scalar": 312
+        }
+      ],
+      "unicode_version": "3.0",
+      "source_headers": [
+        "# 8859-10.TXT",
+        "# Date: 2015-12-02 21:53:00 GMT [KW]",
+        "# © 2015 Unicode®, Inc.",
+        "# For terms of use, see http://www.unicode.org/terms_of_use.html",
+        "#",
+        "#\tName:             ISO/IEC 8859-10:1998 to Unicode",
+        "#\tUnicode version:  3.0",
+        "#\tTable version:    2.0",
+        "#\tTable format:     Format A",
+        "#\tDate:             1999 October 11 (header updated: 2015 December 02)",
+        "#\tAuthors:          Ken Whistler <ken@unicode.org>",
+        "#",
+        "#\tGeneral notes:",
+        "#",
+        "#\tThis table contains the data the Unicode Consortium has on how",
+        "#       ISO/IEC 8859-10:1998 characters map into Unicode.",
+        "#",
+        "#\tFormat:  Three tab-separated columns",
+        "#\t\t Column #1 is the ISO/IEC 8859-10 code (in hex as 0xXX)",
+        "#\t\t Column #2 is the Unicode (in hex as 0xXXXX)",
+        "#\t\t Column #3 the Unicode name (follows a comment sign, '#')",
+        "#",
+        "#\tThe entries are in ISO/IEC 8859-10 order.",
+        "#",
+        "#\tVersion history",
+        "#\t1.0 version new.",
+        "#   1.1 corrected mistake in mapping of 0xA4",
+        "#   2.0 version: updates to copyright notice and terms of use; no",
+        "#       changes to character mappings",
+        "#",
+        "#\tUpdated versions of this file may be found in:",
+        "#\t\thttp://www.unicode.org/Public/MAPPINGS/",
+        "#",
+        "#\tAny comments or problems, contact us at:",
+        "#       http://www.unicode.org/reporting.html",
+        "#",
+        "0x00\t0x0000\t#\tNULL",
+        "0x01\t0x0001\t#\tSTART OF HEADING",
+        "0x02\t0x0002\t#\tSTART OF TEXT",
+        "0x03\t0x0003\t#\tEND OF TEXT"
+      ]
+    },
+    {
+      "name": "ISO8859-11:GR",
+      "url": "https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-11.TXT",
+      "compound_final": "T",
+      "unicode_table_version": "2.0",
+      "defined_high": 88,
+      "rows": [
+        {
+          "byte": 160,
+          "scalar": 160
+        },
+        {
+          "byte": 161,
+          "scalar": 3585
+        },
+        {
+          "byte": 162,
+          "scalar": 3586
+        },
+        {
+          "byte": 163,
+          "scalar": 3587
+        },
+        {
+          "byte": 164,
+          "scalar": 3588
+        },
+        {
+          "byte": 165,
+          "scalar": 3589
+        },
+        {
+          "byte": 166,
+          "scalar": 3590
+        },
+        {
+          "byte": 167,
+          "scalar": 3591
+        },
+        {
+          "byte": 168,
+          "scalar": 3592
+        },
+        {
+          "byte": 169,
+          "scalar": 3593
+        },
+        {
+          "byte": 170,
+          "scalar": 3594
+        },
+        {
+          "byte": 171,
+          "scalar": 3595
+        },
+        {
+          "byte": 172,
+          "scalar": 3596
+        },
+        {
+          "byte": 173,
+          "scalar": 3597
+        },
+        {
+          "byte": 174,
+          "scalar": 3598
+        },
+        {
+          "byte": 175,
+          "scalar": 3599
+        },
+        {
+          "byte": 176,
+          "scalar": 3600
+        },
+        {
+          "byte": 177,
+          "scalar": 3601
+        },
+        {
+          "byte": 178,
+          "scalar": 3602
+        },
+        {
+          "byte": 179,
+          "scalar": 3603
+        },
+        {
+          "byte": 180,
+          "scalar": 3604
+        },
+        {
+          "byte": 181,
+          "scalar": 3605
+        },
+        {
+          "byte": 182,
+          "scalar": 3606
+        },
+        {
+          "byte": 183,
+          "scalar": 3607
+        },
+        {
+          "byte": 184,
+          "scalar": 3608
+        },
+        {
+          "byte": 185,
+          "scalar": 3609
+        },
+        {
+          "byte": 186,
+          "scalar": 3610
+        },
+        {
+          "byte": 187,
+          "scalar": 3611
+        },
+        {
+          "byte": 188,
+          "scalar": 3612
+        },
+        {
+          "byte": 189,
+          "scalar": 3613
+        },
+        {
+          "byte": 190,
+          "scalar": 3614
+        },
+        {
+          "byte": 191,
+          "scalar": 3615
+        },
+        {
+          "byte": 192,
+          "scalar": 3616
+        },
+        {
+          "byte": 193,
+          "scalar": 3617
+        },
+        {
+          "byte": 194,
+          "scalar": 3618
+        },
+        {
+          "byte": 195,
+          "scalar": 3619
+        },
+        {
+          "byte": 196,
+          "scalar": 3620
+        },
+        {
+          "byte": 197,
+          "scalar": 3621
+        },
+        {
+          "byte": 198,
+          "scalar": 3622
+        },
+        {
+          "byte": 199,
+          "scalar": 3623
+        },
+        {
+          "byte": 200,
+          "scalar": 3624
+        },
+        {
+          "byte": 201,
+          "scalar": 3625
+        },
+        {
+          "byte": 202,
+          "scalar": 3626
+        },
+        {
+          "byte": 203,
+          "scalar": 3627
+        },
+        {
+          "byte": 204,
+          "scalar": 3628
+        },
+        {
+          "byte": 205,
+          "scalar": 3629
+        },
+        {
+          "byte": 206,
+          "scalar": 3630
+        },
+        {
+          "byte": 207,
+          "scalar": 3631
+        },
+        {
+          "byte": 208,
+          "scalar": 3632
+        },
+        {
+          "byte": 209,
+          "scalar": 3633
+        },
+        {
+          "byte": 210,
+          "scalar": 3634
+        },
+        {
+          "byte": 211,
+          "scalar": 3635
+        },
+        {
+          "byte": 212,
+          "scalar": 3636
+        },
+        {
+          "byte": 213,
+          "scalar": 3637
+        },
+        {
+          "byte": 214,
+          "scalar": 3638
+        },
+        {
+          "byte": 215,
+          "scalar": 3639
+        },
+        {
+          "byte": 216,
+          "scalar": 3640
+        },
+        {
+          "byte": 217,
+          "scalar": 3641
+        },
+        {
+          "byte": 218,
+          "scalar": 3642
+        },
+        {
+          "byte": 219,
+          "scalar": null
+        },
+        {
+          "byte": 220,
+          "scalar": null
+        },
+        {
+          "byte": 221,
+          "scalar": null
+        },
+        {
+          "byte": 222,
+          "scalar": null
+        },
+        {
+          "byte": 223,
+          "scalar": 3647
+        },
+        {
+          "byte": 224,
+          "scalar": 3648
+        },
+        {
+          "byte": 225,
+          "scalar": 3649
+        },
+        {
+          "byte": 226,
+          "scalar": 3650
+        },
+        {
+          "byte": 227,
+          "scalar": 3651
+        },
+        {
+          "byte": 228,
+          "scalar": 3652
+        },
+        {
+          "byte": 229,
+          "scalar": 3653
+        },
+        {
+          "byte": 230,
+          "scalar": 3654
+        },
+        {
+          "byte": 231,
+          "scalar": 3655
+        },
+        {
+          "byte": 232,
+          "scalar": 3656
+        },
+        {
+          "byte": 233,
+          "scalar": 3657
+        },
+        {
+          "byte": 234,
+          "scalar": 3658
+        },
+        {
+          "byte": 235,
+          "scalar": 3659
+        },
+        {
+          "byte": 236,
+          "scalar": 3660
+        },
+        {
+          "byte": 237,
+          "scalar": 3661
+        },
+        {
+          "byte": 238,
+          "scalar": 3662
+        },
+        {
+          "byte": 239,
+          "scalar": 3663
+        },
+        {
+          "byte": 240,
+          "scalar": 3664
+        },
+        {
+          "byte": 241,
+          "scalar": 3665
+        },
+        {
+          "byte": 242,
+          "scalar": 3666
+        },
+        {
+          "byte": 243,
+          "scalar": 3667
+        },
+        {
+          "byte": 244,
+          "scalar": 3668
+        },
+        {
+          "byte": 245,
+          "scalar": 3669
+        },
+        {
+          "byte": 246,
+          "scalar": 3670
+        },
+        {
+          "byte": 247,
+          "scalar": 3671
+        },
+        {
+          "byte": 248,
+          "scalar": 3672
+        },
+        {
+          "byte": 249,
+          "scalar": 3673
+        },
+        {
+          "byte": 250,
+          "scalar": 3674
+        },
+        {
+          "byte": 251,
+          "scalar": 3675
+        },
+        {
+          "byte": 252,
+          "scalar": null
+        },
+        {
+          "byte": 253,
+          "scalar": null
+        },
+        {
+          "byte": 254,
+          "scalar": null
+        },
+        {
+          "byte": 255,
+          "scalar": null
+        }
+      ],
+      "unicode_version": "3.2",
+      "source_headers": [
+        "# 8859-11.TXT",
+        "# Date: 2015-12-02 21:55:00 GMT [KW]",
+        "# © 2015 Unicode®, Inc.",
+        "# For terms of use, see http://www.unicode.org/terms_of_use.html",
+        "#",
+        "#\tName:             ISO/IEC 8859-11:2001 to Unicode",
+        "#\tUnicode version:  3.2",
+        "#\tTable version:    2.0",
+        "#\tTable format:     Format A",
+        "#\tDate:             2002 October 7 (header updated: 2015 December 02)",
+        "#\tAuthors:          Ken Whistler <ken@unicode.org>",
+        "#",
+        "#\tGeneral notes:",
+        "#",
+        "#\tThis table contains the data the Unicode Consortium has on how",
+        "#       ISO/IEC 8859-11:2001 characters map into Unicode.",
+        "#",
+        "#\tISO/IEC 8859-11:2001 is equivalent to TIS 620-2533 (1990) with",
+        "#\tthe addition of 0xA0 NO-BREAK SPACE.",
+        "#",
+        "#\tFormat:  Three tab-separated columns",
+        "#\t\t Column #1 is the ISO/IEC 8859-11 code (in hex as 0xXX)",
+        "#\t\t Column #2 is the Unicode (in hex as 0xXXXX)",
+        "#\t\t Column #3 the Unicode name (follows a comment sign, '#')",
+        "#",
+        "#\tThe entries are in ISO/IEC 8859-11 order.",
+        "#",
+        "#\tVersion history:",
+        "#\t\t2002 October 7  Created",
+        "#   2.0 version: updates to copyright notice and terms of use; no",
+        "#       changes to character mappings",
+        "#",
+        "#\tUpdated versions of this file may be found in:",
+        "#\t\thttp://www.unicode.org/Public/MAPPINGS/",
+        "#",
+        "#\tAny comments or problems, contact us at:",
+        "#       http://www.unicode.org/reporting.html",
+        "#",
+        "0x00\t0x0000\t#\tNULL",
+        "0x01\t0x0001\t#\tSTART OF HEADING"
+      ]
+    },
+    {
+      "name": "ISO8859-13:GR",
+      "url": "https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-13.TXT",
+      "compound_final": "Y",
+      "unicode_table_version": "2.0",
+      "defined_high": 96,
+      "rows": [
+        {
+          "byte": 160,
+          "scalar": 160
+        },
+        {
+          "byte": 161,
+          "scalar": 8221
+        },
+        {
+          "byte": 162,
+          "scalar": 162
+        },
+        {
+          "byte": 163,
+          "scalar": 163
+        },
+        {
+          "byte": 164,
+          "scalar": 164
+        },
+        {
+          "byte": 165,
+          "scalar": 8222
+        },
+        {
+          "byte": 166,
+          "scalar": 166
+        },
+        {
+          "byte": 167,
+          "scalar": 167
+        },
+        {
+          "byte": 168,
+          "scalar": 216
+        },
+        {
+          "byte": 169,
+          "scalar": 169
+        },
+        {
+          "byte": 170,
+          "scalar": 342
+        },
+        {
+          "byte": 171,
+          "scalar": 171
+        },
+        {
+          "byte": 172,
+          "scalar": 172
+        },
+        {
+          "byte": 173,
+          "scalar": 173
+        },
+        {
+          "byte": 174,
+          "scalar": 174
+        },
+        {
+          "byte": 175,
+          "scalar": 198
+        },
+        {
+          "byte": 176,
+          "scalar": 176
+        },
+        {
+          "byte": 177,
+          "scalar": 177
+        },
+        {
+          "byte": 178,
+          "scalar": 178
+        },
+        {
+          "byte": 179,
+          "scalar": 179
+        },
+        {
+          "byte": 180,
+          "scalar": 8220
+        },
+        {
+          "byte": 181,
+          "scalar": 181
+        },
+        {
+          "byte": 182,
+          "scalar": 182
+        },
+        {
+          "byte": 183,
+          "scalar": 183
+        },
+        {
+          "byte": 184,
+          "scalar": 248
+        },
+        {
+          "byte": 185,
+          "scalar": 185
+        },
+        {
+          "byte": 186,
+          "scalar": 343
+        },
+        {
+          "byte": 187,
+          "scalar": 187
+        },
+        {
+          "byte": 188,
+          "scalar": 188
+        },
+        {
+          "byte": 189,
+          "scalar": 189
+        },
+        {
+          "byte": 190,
+          "scalar": 190
+        },
+        {
+          "byte": 191,
+          "scalar": 230
+        },
+        {
+          "byte": 192,
+          "scalar": 260
+        },
+        {
+          "byte": 193,
+          "scalar": 302
+        },
+        {
+          "byte": 194,
+          "scalar": 256
+        },
+        {
+          "byte": 195,
+          "scalar": 262
+        },
+        {
+          "byte": 196,
+          "scalar": 196
+        },
+        {
+          "byte": 197,
+          "scalar": 197
+        },
+        {
+          "byte": 198,
+          "scalar": 280
+        },
+        {
+          "byte": 199,
+          "scalar": 274
+        },
+        {
+          "byte": 200,
+          "scalar": 268
+        },
+        {
+          "byte": 201,
+          "scalar": 201
+        },
+        {
+          "byte": 202,
+          "scalar": 377
+        },
+        {
+          "byte": 203,
+          "scalar": 278
+        },
+        {
+          "byte": 204,
+          "scalar": 290
+        },
+        {
+          "byte": 205,
+          "scalar": 310
+        },
+        {
+          "byte": 206,
+          "scalar": 298
+        },
+        {
+          "byte": 207,
+          "scalar": 315
+        },
+        {
+          "byte": 208,
+          "scalar": 352
+        },
+        {
+          "byte": 209,
+          "scalar": 323
+        },
+        {
+          "byte": 210,
+          "scalar": 325
+        },
+        {
+          "byte": 211,
+          "scalar": 211
+        },
+        {
+          "byte": 212,
+          "scalar": 332
+        },
+        {
+          "byte": 213,
+          "scalar": 213
+        },
+        {
+          "byte": 214,
+          "scalar": 214
+        },
+        {
+          "byte": 215,
+          "scalar": 215
+        },
+        {
+          "byte": 216,
+          "scalar": 370
+        },
+        {
+          "byte": 217,
+          "scalar": 321
+        },
+        {
+          "byte": 218,
+          "scalar": 346
+        },
+        {
+          "byte": 219,
+          "scalar": 362
+        },
+        {
+          "byte": 220,
+          "scalar": 220
+        },
+        {
+          "byte": 221,
+          "scalar": 379
+        },
+        {
+          "byte": 222,
+          "scalar": 381
+        },
+        {
+          "byte": 223,
+          "scalar": 223
+        },
+        {
+          "byte": 224,
+          "scalar": 261
+        },
+        {
+          "byte": 225,
+          "scalar": 303
+        },
+        {
+          "byte": 226,
+          "scalar": 257
+        },
+        {
+          "byte": 227,
+          "scalar": 263
+        },
+        {
+          "byte": 228,
+          "scalar": 228
+        },
+        {
+          "byte": 229,
+          "scalar": 229
+        },
+        {
+          "byte": 230,
+          "scalar": 281
+        },
+        {
+          "byte": 231,
+          "scalar": 275
+        },
+        {
+          "byte": 232,
+          "scalar": 269
+        },
+        {
+          "byte": 233,
+          "scalar": 233
+        },
+        {
+          "byte": 234,
+          "scalar": 378
+        },
+        {
+          "byte": 235,
+          "scalar": 279
+        },
+        {
+          "byte": 236,
+          "scalar": 291
+        },
+        {
+          "byte": 237,
+          "scalar": 311
+        },
+        {
+          "byte": 238,
+          "scalar": 299
+        },
+        {
+          "byte": 239,
+          "scalar": 316
+        },
+        {
+          "byte": 240,
+          "scalar": 353
+        },
+        {
+          "byte": 241,
+          "scalar": 324
+        },
+        {
+          "byte": 242,
+          "scalar": 326
+        },
+        {
+          "byte": 243,
+          "scalar": 243
+        },
+        {
+          "byte": 244,
+          "scalar": 333
+        },
+        {
+          "byte": 245,
+          "scalar": 245
+        },
+        {
+          "byte": 246,
+          "scalar": 246
+        },
+        {
+          "byte": 247,
+          "scalar": 247
+        },
+        {
+          "byte": 248,
+          "scalar": 371
+        },
+        {
+          "byte": 249,
+          "scalar": 322
+        },
+        {
+          "byte": 250,
+          "scalar": 347
+        },
+        {
+          "byte": 251,
+          "scalar": 363
+        },
+        {
+          "byte": 252,
+          "scalar": 252
+        },
+        {
+          "byte": 253,
+          "scalar": 380
+        },
+        {
+          "byte": 254,
+          "scalar": 382
+        },
+        {
+          "byte": 255,
+          "scalar": 8217
+        }
+      ],
+      "unicode_version": "3.0",
+      "source_headers": [
+        "# 8859-13.TXT",
+        "# Date: 2015-12-02 22:03:00 GMT [KW]",
+        "# © 2015 Unicode®, Inc.",
+        "# For terms of use, see http://www.unicode.org/terms_of_use.html",
+        "#",
+        "#\tName:             ISO/IEC 8859-13:1998  to Unicode",
+        "#\tUnicode version:  3.0",
+        "#\tTable version:    2.0",
+        "#\tTable format:     Format A",
+        "#\tDate:             1999 July 27 (header updated: 2015 December 02)",
+        "#\tAuthors:          Ken Whistler <ken@unicode.org>",
+        "#",
+        "#\tGeneral notes:",
+        "#",
+        "#\tThis table contains the data the Unicode Consortium has on how",
+        "#       ISO/IEC 8859-13:1998 characters map into Unicode.",
+        "#",
+        "#\tFormat:  Three tab-separated columns",
+        "#\t\t Column #1 is the ISO/IEC 8859-13 code (in hex as 0xXX)",
+        "#\t\t Column #2 is the Unicode (in hex as 0xXXXX)",
+        "#\t\t Column #3 the Unicode name (follows a comment sign, '#')",
+        "#",
+        "#\tThe entries are in ISO/IEC 8859-13 order.",
+        "#",
+        "#\tVersion history",
+        "#   1.0 version: created",
+        "#   2.0 version: updates to copyright notice and terms of use; no",
+        "#       changes to character mappings",
+        "#",
+        "#\tUpdated versions of this file may be found in:",
+        "#\t\thttp://www.unicode.org/Public/MAPPINGS/",
+        "#",
+        "#\tAny comments or problems, contact us at:",
+        "#       http://www.unicode.org/reporting.html",
+        "#",
+        "0x00\t0x0000\t#\tNULL",
+        "0x01\t0x0001\t#\tSTART OF HEADING",
+        "0x02\t0x0002\t#\tSTART OF TEXT",
+        "0x03\t0x0003\t#\tEND OF TEXT",
+        "0x04\t0x0004\t#\tEND OF TRANSMISSION"
+      ]
+    },
+    {
+      "name": "ISO8859-14:GR",
+      "url": "https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-14.TXT",
+      "compound_final": "_",
+      "unicode_table_version": "2.0",
+      "defined_high": 96,
+      "rows": [
+        {
+          "byte": 160,
+          "scalar": 160
+        },
+        {
+          "byte": 161,
+          "scalar": 7682
+        },
+        {
+          "byte": 162,
+          "scalar": 7683
+        },
+        {
+          "byte": 163,
+          "scalar": 163
+        },
+        {
+          "byte": 164,
+          "scalar": 266
+        },
+        {
+          "byte": 165,
+          "scalar": 267
+        },
+        {
+          "byte": 166,
+          "scalar": 7690
+        },
+        {
+          "byte": 167,
+          "scalar": 167
+        },
+        {
+          "byte": 168,
+          "scalar": 7808
+        },
+        {
+          "byte": 169,
+          "scalar": 169
+        },
+        {
+          "byte": 170,
+          "scalar": 7810
+        },
+        {
+          "byte": 171,
+          "scalar": 7691
+        },
+        {
+          "byte": 172,
+          "scalar": 7922
+        },
+        {
+          "byte": 173,
+          "scalar": 173
+        },
+        {
+          "byte": 174,
+          "scalar": 174
+        },
+        {
+          "byte": 175,
+          "scalar": 376
+        },
+        {
+          "byte": 176,
+          "scalar": 7710
+        },
+        {
+          "byte": 177,
+          "scalar": 7711
+        },
+        {
+          "byte": 178,
+          "scalar": 288
+        },
+        {
+          "byte": 179,
+          "scalar": 289
+        },
+        {
+          "byte": 180,
+          "scalar": 7744
+        },
+        {
+          "byte": 181,
+          "scalar": 7745
+        },
+        {
+          "byte": 182,
+          "scalar": 182
+        },
+        {
+          "byte": 183,
+          "scalar": 7766
+        },
+        {
+          "byte": 184,
+          "scalar": 7809
+        },
+        {
+          "byte": 185,
+          "scalar": 7767
+        },
+        {
+          "byte": 186,
+          "scalar": 7811
+        },
+        {
+          "byte": 187,
+          "scalar": 7776
+        },
+        {
+          "byte": 188,
+          "scalar": 7923
+        },
+        {
+          "byte": 189,
+          "scalar": 7812
+        },
+        {
+          "byte": 190,
+          "scalar": 7813
+        },
+        {
+          "byte": 191,
+          "scalar": 7777
+        },
+        {
+          "byte": 192,
+          "scalar": 192
+        },
+        {
+          "byte": 193,
+          "scalar": 193
+        },
+        {
+          "byte": 194,
+          "scalar": 194
+        },
+        {
+          "byte": 195,
+          "scalar": 195
+        },
+        {
+          "byte": 196,
+          "scalar": 196
+        },
+        {
+          "byte": 197,
+          "scalar": 197
+        },
+        {
+          "byte": 198,
+          "scalar": 198
+        },
+        {
+          "byte": 199,
+          "scalar": 199
+        },
+        {
+          "byte": 200,
+          "scalar": 200
+        },
+        {
+          "byte": 201,
+          "scalar": 201
+        },
+        {
+          "byte": 202,
+          "scalar": 202
+        },
+        {
+          "byte": 203,
+          "scalar": 203
+        },
+        {
+          "byte": 204,
+          "scalar": 204
+        },
+        {
+          "byte": 205,
+          "scalar": 205
+        },
+        {
+          "byte": 206,
+          "scalar": 206
+        },
+        {
+          "byte": 207,
+          "scalar": 207
+        },
+        {
+          "byte": 208,
+          "scalar": 372
+        },
+        {
+          "byte": 209,
+          "scalar": 209
+        },
+        {
+          "byte": 210,
+          "scalar": 210
+        },
+        {
+          "byte": 211,
+          "scalar": 211
+        },
+        {
+          "byte": 212,
+          "scalar": 212
+        },
+        {
+          "byte": 213,
+          "scalar": 213
+        },
+        {
+          "byte": 214,
+          "scalar": 214
+        },
+        {
+          "byte": 215,
+          "scalar": 7786
+        },
+        {
+          "byte": 216,
+          "scalar": 216
+        },
+        {
+          "byte": 217,
+          "scalar": 217
+        },
+        {
+          "byte": 218,
+          "scalar": 218
+        },
+        {
+          "byte": 219,
+          "scalar": 219
+        },
+        {
+          "byte": 220,
+          "scalar": 220
+        },
+        {
+          "byte": 221,
+          "scalar": 221
+        },
+        {
+          "byte": 222,
+          "scalar": 374
+        },
+        {
+          "byte": 223,
+          "scalar": 223
+        },
+        {
+          "byte": 224,
+          "scalar": 224
+        },
+        {
+          "byte": 225,
+          "scalar": 225
+        },
+        {
+          "byte": 226,
+          "scalar": 226
+        },
+        {
+          "byte": 227,
+          "scalar": 227
+        },
+        {
+          "byte": 228,
+          "scalar": 228
+        },
+        {
+          "byte": 229,
+          "scalar": 229
+        },
+        {
+          "byte": 230,
+          "scalar": 230
+        },
+        {
+          "byte": 231,
+          "scalar": 231
+        },
+        {
+          "byte": 232,
+          "scalar": 232
+        },
+        {
+          "byte": 233,
+          "scalar": 233
+        },
+        {
+          "byte": 234,
+          "scalar": 234
+        },
+        {
+          "byte": 235,
+          "scalar": 235
+        },
+        {
+          "byte": 236,
+          "scalar": 236
+        },
+        {
+          "byte": 237,
+          "scalar": 237
+        },
+        {
+          "byte": 238,
+          "scalar": 238
+        },
+        {
+          "byte": 239,
+          "scalar": 239
+        },
+        {
+          "byte": 240,
+          "scalar": 373
+        },
+        {
+          "byte": 241,
+          "scalar": 241
+        },
+        {
+          "byte": 242,
+          "scalar": 242
+        },
+        {
+          "byte": 243,
+          "scalar": 243
+        },
+        {
+          "byte": 244,
+          "scalar": 244
+        },
+        {
+          "byte": 245,
+          "scalar": 245
+        },
+        {
+          "byte": 246,
+          "scalar": 246
+        },
+        {
+          "byte": 247,
+          "scalar": 7787
+        },
+        {
+          "byte": 248,
+          "scalar": 248
+        },
+        {
+          "byte": 249,
+          "scalar": 249
+        },
+        {
+          "byte": 250,
+          "scalar": 250
+        },
+        {
+          "byte": 251,
+          "scalar": 251
+        },
+        {
+          "byte": 252,
+          "scalar": 252
+        },
+        {
+          "byte": 253,
+          "scalar": 253
+        },
+        {
+          "byte": 254,
+          "scalar": 375
+        },
+        {
+          "byte": 255,
+          "scalar": 255
+        }
+      ],
+      "unicode_version": "3.0",
+      "source_headers": [
+        "# 8859-14.TXT",
+        "# Date: 2015-12-02 22:05:00 GMT [KW]",
+        "# © 2015 Unicode®, Inc.",
+        "# For terms of use, see http://www.unicode.org/terms_of_use.html",
+        "#",
+        "#\tName:             ISO/IEC 8859-14:1998 to Unicode",
+        "#\tUnicode version:  3.0",
+        "#\tTable version:    2.0",
+        "#\tTable format:     Format A",
+        "#\tDate:             1999 July 27 (header updated: 2015 December 02)",
+        "#\tAuthors:          Markus Kuhn <http://www.cl.cam.ac.uk/~mgk25/>",
+        "#\t\t\t  Ken Whistler <ken@unicode.org>",
+        "#",
+        "#\tGeneral notes:",
+        "#",
+        "#\tThis table contains the data the Unicode Consortium has on how",
+        "#       ISO/IEC 8859-14:1998 characters map into Unicode.",
+        "#",
+        "#\tFormat:  Three tab-separated columns",
+        "#\t\t Column #1 is the ISO/IEC 8859-14 code (in hex as 0xXX)",
+        "#\t\t Column #2 is the Unicode (in hex as 0xXXXX)",
+        "#\t\t Column #3 the Unicode name (follows a comment sign, '#')",
+        "#",
+        "#\tThe entries are in ISO/IEC 8859-14 order.",
+        "#",
+        "#\tVersion history",
+        "#   1.0 version: created",
+        "#   2.0 version: updates to copyright notice and terms of use; no",
+        "#       changes to character mappings",
+        "#",
+        "#\tUpdated versions of this file may be found in:",
+        "#\t\thttp://www.unicode.org/Public/MAPPINGS/",
+        "#",
+        "#\tAny comments or problems, contact us at:",
+        "#       http://www.unicode.org/reporting.html",
+        "#",
+        "0x00\t0x0000\t#\tNULL",
+        "0x01\t0x0001\t#\tSTART OF HEADING",
+        "0x02\t0x0002\t#\tSTART OF TEXT",
+        "0x03\t0x0003\t#\tEND OF TEXT"
+      ]
+    },
+    {
+      "name": "ISO8859-15:GR",
+      "url": "https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-15.TXT",
+      "compound_final": "b",
+      "unicode_table_version": "2.0",
+      "defined_high": 96,
+      "rows": [
+        {
+          "byte": 160,
+          "scalar": 160
+        },
+        {
+          "byte": 161,
+          "scalar": 161
+        },
+        {
+          "byte": 162,
+          "scalar": 162
+        },
+        {
+          "byte": 163,
+          "scalar": 163
+        },
+        {
+          "byte": 164,
+          "scalar": 8364
+        },
+        {
+          "byte": 165,
+          "scalar": 165
+        },
+        {
+          "byte": 166,
+          "scalar": 352
+        },
+        {
+          "byte": 167,
+          "scalar": 167
+        },
+        {
+          "byte": 168,
+          "scalar": 353
+        },
+        {
+          "byte": 169,
+          "scalar": 169
+        },
+        {
+          "byte": 170,
+          "scalar": 170
+        },
+        {
+          "byte": 171,
+          "scalar": 171
+        },
+        {
+          "byte": 172,
+          "scalar": 172
+        },
+        {
+          "byte": 173,
+          "scalar": 173
+        },
+        {
+          "byte": 174,
+          "scalar": 174
+        },
+        {
+          "byte": 175,
+          "scalar": 175
+        },
+        {
+          "byte": 176,
+          "scalar": 176
+        },
+        {
+          "byte": 177,
+          "scalar": 177
+        },
+        {
+          "byte": 178,
+          "scalar": 178
+        },
+        {
+          "byte": 179,
+          "scalar": 179
+        },
+        {
+          "byte": 180,
+          "scalar": 381
+        },
+        {
+          "byte": 181,
+          "scalar": 181
+        },
+        {
+          "byte": 182,
+          "scalar": 182
+        },
+        {
+          "byte": 183,
+          "scalar": 183
+        },
+        {
+          "byte": 184,
+          "scalar": 382
+        },
+        {
+          "byte": 185,
+          "scalar": 185
+        },
+        {
+          "byte": 186,
+          "scalar": 186
+        },
+        {
+          "byte": 187,
+          "scalar": 187
+        },
+        {
+          "byte": 188,
+          "scalar": 338
+        },
+        {
+          "byte": 189,
+          "scalar": 339
+        },
+        {
+          "byte": 190,
+          "scalar": 376
+        },
+        {
+          "byte": 191,
+          "scalar": 191
+        },
+        {
+          "byte": 192,
+          "scalar": 192
+        },
+        {
+          "byte": 193,
+          "scalar": 193
+        },
+        {
+          "byte": 194,
+          "scalar": 194
+        },
+        {
+          "byte": 195,
+          "scalar": 195
+        },
+        {
+          "byte": 196,
+          "scalar": 196
+        },
+        {
+          "byte": 197,
+          "scalar": 197
+        },
+        {
+          "byte": 198,
+          "scalar": 198
+        },
+        {
+          "byte": 199,
+          "scalar": 199
+        },
+        {
+          "byte": 200,
+          "scalar": 200
+        },
+        {
+          "byte": 201,
+          "scalar": 201
+        },
+        {
+          "byte": 202,
+          "scalar": 202
+        },
+        {
+          "byte": 203,
+          "scalar": 203
+        },
+        {
+          "byte": 204,
+          "scalar": 204
+        },
+        {
+          "byte": 205,
+          "scalar": 205
+        },
+        {
+          "byte": 206,
+          "scalar": 206
+        },
+        {
+          "byte": 207,
+          "scalar": 207
+        },
+        {
+          "byte": 208,
+          "scalar": 208
+        },
+        {
+          "byte": 209,
+          "scalar": 209
+        },
+        {
+          "byte": 210,
+          "scalar": 210
+        },
+        {
+          "byte": 211,
+          "scalar": 211
+        },
+        {
+          "byte": 212,
+          "scalar": 212
+        },
+        {
+          "byte": 213,
+          "scalar": 213
+        },
+        {
+          "byte": 214,
+          "scalar": 214
+        },
+        {
+          "byte": 215,
+          "scalar": 215
+        },
+        {
+          "byte": 216,
+          "scalar": 216
+        },
+        {
+          "byte": 217,
+          "scalar": 217
+        },
+        {
+          "byte": 218,
+          "scalar": 218
+        },
+        {
+          "byte": 219,
+          "scalar": 219
+        },
+        {
+          "byte": 220,
+          "scalar": 220
+        },
+        {
+          "byte": 221,
+          "scalar": 221
+        },
+        {
+          "byte": 222,
+          "scalar": 222
+        },
+        {
+          "byte": 223,
+          "scalar": 223
+        },
+        {
+          "byte": 224,
+          "scalar": 224
+        },
+        {
+          "byte": 225,
+          "scalar": 225
+        },
+        {
+          "byte": 226,
+          "scalar": 226
+        },
+        {
+          "byte": 227,
+          "scalar": 227
+        },
+        {
+          "byte": 228,
+          "scalar": 228
+        },
+        {
+          "byte": 229,
+          "scalar": 229
+        },
+        {
+          "byte": 230,
+          "scalar": 230
+        },
+        {
+          "byte": 231,
+          "scalar": 231
+        },
+        {
+          "byte": 232,
+          "scalar": 232
+        },
+        {
+          "byte": 233,
+          "scalar": 233
+        },
+        {
+          "byte": 234,
+          "scalar": 234
+        },
+        {
+          "byte": 235,
+          "scalar": 235
+        },
+        {
+          "byte": 236,
+          "scalar": 236
+        },
+        {
+          "byte": 237,
+          "scalar": 237
+        },
+        {
+          "byte": 238,
+          "scalar": 238
+        },
+        {
+          "byte": 239,
+          "scalar": 239
+        },
+        {
+          "byte": 240,
+          "scalar": 240
+        },
+        {
+          "byte": 241,
+          "scalar": 241
+        },
+        {
+          "byte": 242,
+          "scalar": 242
+        },
+        {
+          "byte": 243,
+          "scalar": 243
+        },
+        {
+          "byte": 244,
+          "scalar": 244
+        },
+        {
+          "byte": 245,
+          "scalar": 245
+        },
+        {
+          "byte": 246,
+          "scalar": 246
+        },
+        {
+          "byte": 247,
+          "scalar": 247
+        },
+        {
+          "byte": 248,
+          "scalar": 248
+        },
+        {
+          "byte": 249,
+          "scalar": 249
+        },
+        {
+          "byte": 250,
+          "scalar": 250
+        },
+        {
+          "byte": 251,
+          "scalar": 251
+        },
+        {
+          "byte": 252,
+          "scalar": 252
+        },
+        {
+          "byte": 253,
+          "scalar": 253
+        },
+        {
+          "byte": 254,
+          "scalar": 254
+        },
+        {
+          "byte": 255,
+          "scalar": 255
+        }
+      ],
+      "unicode_version": "3.0",
+      "source_headers": [
+        "# 8859-15.TXT",
+        "# Date: 2015-12-02 22:06:00 GMT [KW]",
+        "# © 2015 Unicode®, Inc.",
+        "# For terms of use, see http://www.unicode.org/terms_of_use.html",
+        "#",
+        "#\tName:             ISO/IEC 8859-15:1999 to Unicode",
+        "#\tUnicode version:  3.0",
+        "#\tTable version:    2.0",
+        "#\tTable format:     Format A",
+        "#\tDate:             1999 July 27 (header updated: 2015 December 02)",
+        "#\tAuthors:          Markus Kuhn <http://www.cl.cam.ac.uk/~mgk25/>",
+        "#\t\t\t  Ken Whistler <ken@unicode.org>",
+        "#",
+        "#\tGeneral notes:",
+        "#",
+        "#\tThis table contains the data the Unicode Consortium has on how",
+        "#       ISO/IEC 8859-15:1999 characters map into Unicode.",
+        "#",
+        "#\tFormat:  Three tab-separated columns",
+        "#\t\t Column #1 is the ISO/IEC 8859-15 code (in hex as 0xXX)",
+        "#\t\t Column #2 is the Unicode (in hex as 0xXXXX)",
+        "#\t\t Column #3 the Unicode name (follows a comment sign, '#')",
+        "#",
+        "#\tThe entries are in ISO/IEC 8859-15 order.",
+        "#",
+        "#\tVersion history",
+        "#",
+        "#\tVersion history",
+        "#   1.0 version: created",
+        "#   2.0 version: updates to copyright notice and terms of use; no",
+        "#       changes to character mappings",
+        "#",
+        "#\tUpdated versions of this file may be found in:",
+        "#\t\thttp://www.unicode.org/Public/MAPPINGS/",
+        "#",
+        "#\tAny comments or problems, contact us at:",
+        "#       http://www.unicode.org/reporting.html",
+        "#",
+        "0x00\t0x0000\t#\tNULL",
+        "0x01\t0x0001\t#\tSTART OF HEADING"
+      ]
+    },
+    {
+      "name": "ISO8859-16:GR",
+      "url": "https://www.unicode.org/Public/MAPPINGS/ISO8859/8859-16.TXT",
+      "compound_final": "f",
+      "unicode_table_version": "2.0",
+      "defined_high": 96,
+      "rows": [
+        {
+          "byte": 160,
+          "scalar": 160
+        },
+        {
+          "byte": 161,
+          "scalar": 260
+        },
+        {
+          "byte": 162,
+          "scalar": 261
+        },
+        {
+          "byte": 163,
+          "scalar": 321
+        },
+        {
+          "byte": 164,
+          "scalar": 8364
+        },
+        {
+          "byte": 165,
+          "scalar": 8222
+        },
+        {
+          "byte": 166,
+          "scalar": 352
+        },
+        {
+          "byte": 167,
+          "scalar": 167
+        },
+        {
+          "byte": 168,
+          "scalar": 353
+        },
+        {
+          "byte": 169,
+          "scalar": 169
+        },
+        {
+          "byte": 170,
+          "scalar": 536
+        },
+        {
+          "byte": 171,
+          "scalar": 171
+        },
+        {
+          "byte": 172,
+          "scalar": 377
+        },
+        {
+          "byte": 173,
+          "scalar": 173
+        },
+        {
+          "byte": 174,
+          "scalar": 378
+        },
+        {
+          "byte": 175,
+          "scalar": 379
+        },
+        {
+          "byte": 176,
+          "scalar": 176
+        },
+        {
+          "byte": 177,
+          "scalar": 177
+        },
+        {
+          "byte": 178,
+          "scalar": 268
+        },
+        {
+          "byte": 179,
+          "scalar": 322
+        },
+        {
+          "byte": 180,
+          "scalar": 381
+        },
+        {
+          "byte": 181,
+          "scalar": 8221
+        },
+        {
+          "byte": 182,
+          "scalar": 182
+        },
+        {
+          "byte": 183,
+          "scalar": 183
+        },
+        {
+          "byte": 184,
+          "scalar": 382
+        },
+        {
+          "byte": 185,
+          "scalar": 269
+        },
+        {
+          "byte": 186,
+          "scalar": 537
+        },
+        {
+          "byte": 187,
+          "scalar": 187
+        },
+        {
+          "byte": 188,
+          "scalar": 338
+        },
+        {
+          "byte": 189,
+          "scalar": 339
+        },
+        {
+          "byte": 190,
+          "scalar": 376
+        },
+        {
+          "byte": 191,
+          "scalar": 380
+        },
+        {
+          "byte": 192,
+          "scalar": 192
+        },
+        {
+          "byte": 193,
+          "scalar": 193
+        },
+        {
+          "byte": 194,
+          "scalar": 194
+        },
+        {
+          "byte": 195,
+          "scalar": 258
+        },
+        {
+          "byte": 196,
+          "scalar": 196
+        },
+        {
+          "byte": 197,
+          "scalar": 262
+        },
+        {
+          "byte": 198,
+          "scalar": 198
+        },
+        {
+          "byte": 199,
+          "scalar": 199
+        },
+        {
+          "byte": 200,
+          "scalar": 200
+        },
+        {
+          "byte": 201,
+          "scalar": 201
+        },
+        {
+          "byte": 202,
+          "scalar": 202
+        },
+        {
+          "byte": 203,
+          "scalar": 203
+        },
+        {
+          "byte": 204,
+          "scalar": 204
+        },
+        {
+          "byte": 205,
+          "scalar": 205
+        },
+        {
+          "byte": 206,
+          "scalar": 206
+        },
+        {
+          "byte": 207,
+          "scalar": 207
+        },
+        {
+          "byte": 208,
+          "scalar": 272
+        },
+        {
+          "byte": 209,
+          "scalar": 323
+        },
+        {
+          "byte": 210,
+          "scalar": 210
+        },
+        {
+          "byte": 211,
+          "scalar": 211
+        },
+        {
+          "byte": 212,
+          "scalar": 212
+        },
+        {
+          "byte": 213,
+          "scalar": 336
+        },
+        {
+          "byte": 214,
+          "scalar": 214
+        },
+        {
+          "byte": 215,
+          "scalar": 346
+        },
+        {
+          "byte": 216,
+          "scalar": 368
+        },
+        {
+          "byte": 217,
+          "scalar": 217
+        },
+        {
+          "byte": 218,
+          "scalar": 218
+        },
+        {
+          "byte": 219,
+          "scalar": 219
+        },
+        {
+          "byte": 220,
+          "scalar": 220
+        },
+        {
+          "byte": 221,
+          "scalar": 280
+        },
+        {
+          "byte": 222,
+          "scalar": 538
+        },
+        {
+          "byte": 223,
+          "scalar": 223
+        },
+        {
+          "byte": 224,
+          "scalar": 224
+        },
+        {
+          "byte": 225,
+          "scalar": 225
+        },
+        {
+          "byte": 226,
+          "scalar": 226
+        },
+        {
+          "byte": 227,
+          "scalar": 259
+        },
+        {
+          "byte": 228,
+          "scalar": 228
+        },
+        {
+          "byte": 229,
+          "scalar": 263
+        },
+        {
+          "byte": 230,
+          "scalar": 230
+        },
+        {
+          "byte": 231,
+          "scalar": 231
+        },
+        {
+          "byte": 232,
+          "scalar": 232
+        },
+        {
+          "byte": 233,
+          "scalar": 233
+        },
+        {
+          "byte": 234,
+          "scalar": 234
+        },
+        {
+          "byte": 235,
+          "scalar": 235
+        },
+        {
+          "byte": 236,
+          "scalar": 236
+        },
+        {
+          "byte": 237,
+          "scalar": 237
+        },
+        {
+          "byte": 238,
+          "scalar": 238
+        },
+        {
+          "byte": 239,
+          "scalar": 239
+        },
+        {
+          "byte": 240,
+          "scalar": 273
+        },
+        {
+          "byte": 241,
+          "scalar": 324
+        },
+        {
+          "byte": 242,
+          "scalar": 242
+        },
+        {
+          "byte": 243,
+          "scalar": 243
+        },
+        {
+          "byte": 244,
+          "scalar": 244
+        },
+        {
+          "byte": 245,
+          "scalar": 337
+        },
+        {
+          "byte": 246,
+          "scalar": 246
+        },
+        {
+          "byte": 247,
+          "scalar": 347
+        },
+        {
+          "byte": 248,
+          "scalar": 369
+        },
+        {
+          "byte": 249,
+          "scalar": 249
+        },
+        {
+          "byte": 250,
+          "scalar": 250
+        },
+        {
+          "byte": 251,
+          "scalar": 251
+        },
+        {
+          "byte": 252,
+          "scalar": 252
+        },
+        {
+          "byte": 253,
+          "scalar": 281
+        },
+        {
+          "byte": 254,
+          "scalar": 539
+        },
+        {
+          "byte": 255,
+          "scalar": 255
+        }
+      ],
+      "unicode_version": "3.0",
+      "source_headers": [
+        "# 8859-16.TXT",
+        "# Date: 2015-12-02 22:08:00 GMT [KW]",
+        "# © 2015 Unicode®, Inc.",
+        "# For terms of use, see http://www.unicode.org/terms_of_use.html",
+        "#",
+        "#\tName:             ISO/IEC 8859-16:2001 to Unicode",
+        "#\tUnicode version:  3.0",
+        "#\tTable version:    2.0",
+        "#\tTable format:     Format A",
+        "#\tDate:             2001 July 26 (header updated: 2015 December 02)",
+        "#\tAuthors:          Markus Kuhn <http://www.cl.cam.ac.uk/~mgk25/>",
+        "#",
+        "#\tCopyright (c) 1999-2001 Unicode, Inc.  All Rights reserved.",
+        "#",
+        "#\tGeneral notes:",
+        "#",
+        "#\tThis table contains the data the Unicode Consortium has on how",
+        "#       ISO/IEC 8859-16:2001 characters map into Unicode.",
+        "#",
+        "#\tFormat:  Three tab-separated columns",
+        "#\t\t Column #1 is the ISO/IEC 8859-16 code (in hex as 0xXX)",
+        "#\t\t Column #2 is the Unicode (in hex as 0xXXXX)",
+        "#\t\t Column #3 the Unicode name (follows a comment sign, '#')",
+        "#",
+        "#\tThe entries are in ISO/IEC 8859-16 order.",
+        "#",
+        "#\tVersion history",
+        "#   1.0 version: created",
+        "#   2.0 version: updates to copyright notice and terms of use; no",
+        "#       changes to character mappings",
+        "#",
+        "#\tUpdated versions of this file may be found in:",
+        "#\t\thttp://www.unicode.org/Public/MAPPINGS/",
+        "#",
+        "#\tAny comments or problems, contact us at:",
+        "#       http://www.unicode.org/reporting.html",
+        "#",
+        "0x00\t0x0000\t#\tNULL",
+        "0x01\t0x0001\t#\tSTART OF HEADING",
+        "0x02\t0x0002\t#\tSTART OF TEXT"
+      ]
+    }
+  ],
+  "jis0201": {
+    "url": "https://www.unicode.org/Public/MAPPINGS/OBSOLETE/EASTASIA/JIS/JIS0201.TXT",
+    "table_version": "2.0",
+    "mapping_policy": "This primary file describes possible Unicode mappings. Roman byte5C maps to U+00A5,7E to U+203E; Katakana A1..DF maps to U+FF61..U+FF9F. GL Katakana21..5F uses the same values after side normalization. Other bytes outside the declared graphic set refuse; these are not Windows Shift-JIS compatibility overrides."
+  },
+  "source_integrity_note": "Source views were read through web.open; numeric rows and source headers are recorded here. No raw remote file hash is asserted. Rows missing from the complete primary map become unassigned null entries. This data generation did not execute the Rust codec or any test/build."
+}

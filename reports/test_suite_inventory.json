@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "testing_status": "paused_by_user",
+  "current_suite_executed": false,
+  "original_test_functions": 290,
+  "retained_test_functions": 275,
+  "category_test_functions": {
+    "core": 77,
+    "widgets": 72,
+    "audio": 46,
+    "graphics": 80
+  },
+  "integration_entrypoints": [
+    "tests/core.rs",
+    "tests/widgets.rs",
+    "tests/audio.rs",
+    "tests/graphics.rs"
+  ],
+  "consolidated_scenarios": [
+    {
+      "removed_test": "new_widget_is_hidden_sensitive_and_live",
+      "retained_test": "property_changes_have_typed_old_and_new_values_and_deduplicate",
+      "path": "tests/widgets/widget.rs",
+      "disposition": "Original scenario retained in a scoped fixture within the survivor."
+    },
+    {
+      "removed_test": "missing_widget_handler_disconnection_is_harmless",
+      "retained_test": "text_click_and_toggle_disconnections_report_missing_handlers",
+      "path": "tests/widgets/widget.rs",
+      "disposition": "Original scenario retained in a scoped fixture within the survivor."
+    },
+    {
+      "removed_test": "repeated_press_refuses_to_replace_existing_capture",
+      "retained_test": "pointer_press_focuses_without_clicking_and_release_activates_exactly_once",
+      "path": "tests/widgets/input.rs",
+      "disposition": "Original scenario retained in a scoped fixture within the survivor."
+    },
+    {
+      "removed_test": "spacing_and_homogeneous_multiplication_overflow_are_rejected",
+      "retained_test": "invalid_configuration_and_measurement_overflows_are_explicit",
+      "path": "tests/widgets/box_layout.rs",
+      "disposition": "Original scenario retained in a scoped fixture within the survivor."
+    },
+    {
+      "removed_test": "reversed_ok_cancel_is_canonicalized_by_role_without_numeric_response_order",
+      "retained_test": "yes_no_cancel_and_ok_cancel_apply_help_follow_windows_role_order",
+      "path": "tests/widgets/dialog_actions.rs",
+      "disposition": "Original scenario retained in a scoped fixture within the survivor."
+    },
+    {
+      "removed_test": "new_dialog_defaults_to_ok_cancel_with_right_aligned_logical_layout",
+      "retained_test": "action_snapshots_and_model_replacement_do_not_complete_a_response_future",
+      "path": "tests/widgets/dialog_policy.rs",
+      "disposition": "Original scenario retained in a scoped fixture within the survivor."
+    },
+    {
+      "removed_test": "owned_catalog_and_snapshot_copies_do_not_mutate_backend",
+      "retained_test": "card_catalog_rejects_invalid_descriptors_and_duplicate_ids",
+      "path": "tests/audio/audio.rs",
+      "disposition": "Original scenario retained in a scoped fixture within the survivor."
+    },
+    {
+      "removed_test": "pcm_stream_surround_frames_are_never_split",
+      "retained_test": "pcm_stream_preserves_known_frames_and_explicit_channel_order",
+      "path": "tests/audio/audio_stream.rs",
+      "disposition": "Original scenario retained in a scoped fixture within the survivor."
+    },
+    {
+      "removed_test": "integer_deadlines_preserve_anchor_and_exact_cadence",
+      "retained_test": "rational_60_hz_and_5994_hz_use_drift_free_anchored_deadlines",
+      "path": "tests/core/frame_pacing.rs",
+      "disposition": "Original scenario retained in a scoped fixture within the survivor."
+    },
+    {
+      "removed_test": "latency_storage_stays_bounded_at_maximum_window",
+      "retained_test": "rolling_latency_evicts_oldest_sample_and_mean_uses_only_bounded_recent_window",
+      "path": "tests/core/frame_pacing.rs",
+      "disposition": "Original scenario retained in a scoped fixture within the survivor."
+    },
+    {
+      "removed_test": "equal_property_setters_are_deduplicated_without_emitting_any_signal",
+      "retained_test": "individual_bounds_and_page_setters_do_not_reclamp_an_existing_value",
+      "path": "tests/core/adjustment.rs",
+      "disposition": "Original scenario retained in a scoped fixture within the survivor."
+    },
+    {
+      "removed_test": "extreme_intersections_preserve_the_original_extent",
+      "retained_test": "intersections_are_half_open_and_allow_empty_geometry",
+      "path": "tests/graphics/rendering.rs",
+      "disposition": "Original scenario retained in a scoped fixture within the survivor."
+    },
+    {
+      "removed_test": "repeated_frames_reuse_driver_and_retain_independent_owned_readbacks",
+      "retained_test": "persistent_workers_reuse_command_buffers_and_compatible_pixel_storage",
+      "path": "tests/graphics/vulkan.rs",
+      "disposition": "Original scenario retained in a scoped fixture within the survivor."
+    }
+  ],
+  "removed_duplicate": {
+    "test": "callback_disconnection_during_delivery_prevents_later_observer_invocation",
+    "retained_lifecycle_mapping": "weak_handles_do_not_keep_models_alive_and_last_owner_releases_callback_captures",
+    "reason": "Shared Signal already checks disconnect during delivery; Adjustment routing and lifecycle remain separately covered."
+  },
+  "retired_private_guard_case": {
+    "test": "vulkan::compute::tiles::tests::tile_builder_rejects_unclipped_empty_and_over_budget_inputs",
+    "historical_mapping": [
+      [
+        "Hexface.vulkan.tiles",
+        "boundary"
+      ]
+    ],
+    "reason": "Public paint-limit fixtures retain area/job rejection; zero-storage policy is retained in the external tile fixture. Private malformed/unclipped input preconditions are now source-reviewed only, not claimed equivalent to public clipping."
+  },
+  "relocated_private_cases": [
+    "vulkan_tiles::storage_limit_falls_back_before_reference_allocation",
+    "vulkan_tiles::exact_reference_cap_is_accepted_and_sparse_excess_selects_flat"
+  ],
+  "removed_tautologies": "Literal constructor/getter roundtrips and repeated ready polling with no distinct contract were removed; independent expected values and boundary/lifetime/cancellation scenarios remain.",
+  "historical_evidence_hashes": {
+    "test_results.json": "313bfebdead001060d0f00216a731e4cbf65279511121db9b02b2afe88633e2d",
+    "verified_summary.json": "ddd45070fdedb1834189991c156ac005e40a3d0ee0f8a51603bdd7fef4bb08d6"
+  }
+}

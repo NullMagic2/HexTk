@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "purpose": "Source split/strong/weak insertion cursor selection and typed fixed-unit layout positions",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkstylecontext.c",
+      "sha256": "28c1fa178ce29f5c95bd695f9888e72da698f68142f322f922a38bccc2f0c66e"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/pango/1.56.4/pango/pango-layout.c",
+      "sha256": "5a4ae7bd55de6e04041b420d1c0bd6081329d58cd6de3c30cac3a6c497c52120"
+    }
+  ],
+  "review": "Partial source progress for named Gtk render_insertion_cursor: automatic whole-layout byte-index acquisition, full mixed-bidi/Pango strong/weak and italic caret geometry, actual display-keymap acquisition/currentness and default/native font/style bootstrap remain incomplete. Callers provide already measured rectangles and a keymap direction; the scalar/single-direction line adapter preserves its existing incomplete-provenance/ellipsis refusals rather than inventing full Pango layout positions. This pending-to-partial change completes no existing contract. Manual pinned GTK3.24.52 split/strong/weak/direction/arrow/rounding/aspect/caret comparison and actual Rust types/units/rounding/negative values/fractional origins/policy/geometry/clip/error/capacity/ownership/borrow/protected-retirement/currentness review only. Whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tools only. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks or toolkit/settings/parser/text/font/layout/callback/cursor/renderer/native/keymap/service/hardware execution. Uncompiled and untested; zero testing credit. Existing path/coordinate/storage/style/class policies apply. No dependency, unsafe, C implementation/bindings/fallback, new modules/Markdown, catalog IDs or denominator changes. Existing passive split-cursor Settings value/domain/notify behavior and default are unchanged; unrelated full anchors are not advanced."
+}

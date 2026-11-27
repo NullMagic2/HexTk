@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "purpose": "Independent Rust parent-class child-property lookup, specification-qualified freeze/thaw and ToolItem packing setters",
+  "sources": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkactionbar.c",
+      "sha256": "0aa917385282d4aa8effad0c13a24df76c3a10fffe353a48e8277b36e3bcb983"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkassistant.c",
+      "sha256": "4e321fa78f4c82b31c303e6a9c2ffe9e1393f307df823a3326a6977ef397d7a4"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkbbox.c",
+      "sha256": "f95d4404dcc2d44c3b2c640833472f8fb568750445aafdc66d14710cb1693aa2"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkbox.c",
+      "sha256": "8f618b30bd7e58d5d7a875137c6352fd72e083f821e9f11ba7425eafd391b7c4"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcontainer.c",
+      "sha256": "ed17483136f313d1177db3658a3c4c73accb72e90b60f948df7042a74dce840c"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkfixed.c",
+      "sha256": "5d34b3dee23eceb293dbf22ee1ea46ec30f18ee463f486a1261ce3d63b7bcb17"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkgrid.c",
+      "sha256": "fdd3a77d414b92e05e952084bd0e971ab5c549bd9230ac1df654ebbb9c070222"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkheaderbar.c",
+      "sha256": "42ef2c5b1f216ccb7cd0f50efa2646aeee883906eb6f77167bc3e9e0512ea11d"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtklayout.c",
+      "sha256": "9f980beba220182ef73f588b638e3988210461fba66e3ad49acb5acb6c9f1672"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtknotebook.c",
+      "sha256": "1ae15dc25ae66bebd6e13a06dbb9120ba664dfa5ddd12e673a217713b800b4d5"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkoverlay.c",
+      "sha256": "76188c24332e6f2f47b5c480fa5a877f6e1ff0362078459fe9ba99b28aa7c235"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkpaned.c",
+      "sha256": "11fb2845e1651da19d1ef6d8689279853174dd14895b5fbe1be38f4c1fad4f65"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkpopovermenu.c",
+      "sha256": "08e6dd13cb03b74b0baf2c590f8ae689ec59c2821edb12f2cfc528736f72de67"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkshortcutsgroup.c",
+      "sha256": "7feaf42ff5ff96dc14a207b9e51e7e45f14c052b3e184506a78231e39fc22872"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkshortcutssection.c",
+      "sha256": "e42a817e42057e5a4a4384a4b50da8e3eec3c703297abbe1b4358fa7fc1e3ee4"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkshortcutswindow.c",
+      "sha256": "6c2681d6da5450a459ad2e73e7435bbb311ac4594b45d9076166171b4a1890bb"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkstack.c",
+      "sha256": "49ba10ced5e477bb76cfbe8fdf38a739b947bd0891d2c7c4d75a95571b993cfa"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/deprecated/gtktable.c",
+      "sha256": "95299373753af8939f0eac6e5dc9220da2f397276db8a72d68842fd47badeffe"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktoolbar.c",
+      "sha256": "9c066cb1cd26d2e659a055160387a552c58ee4056443dabc628149f3f3829e26"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktoolitem.c",
+      "sha256": "0e3c29f7f0fb251c7c34fe3ea99c3c4f8fd48d82851c7b99582cbccd5d896e9e"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktoolitemgroup.c",
+      "sha256": "20f6ae61d57bbec63a61bcf3f157ecc5cfef233fe70432325cc6d01d442a9c39"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktoolpalette.c",
+      "sha256": "2c0b3336cd25e5757a21d96b0d94d64404a1ee64fed3590681571516884864a9"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkwidget.c",
+      "sha256": "5b490027b2271205e77b1a969e6b1690bfebde758c049d46a5b3982acc1be451"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/glib/2.84.4/gobject/gparam.c",
+      "sha256": "3991093cac86aa35e97350908654d54fb6f198492d37c25fbab9255f2a310873"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/glib/2.84.4/gobject/gobjectnotifyqueue.c",
+      "sha256": "7d41807e35ac05d14a275c07e19826a73dc8c3d88d019bf7af4caa76baf8fe4d"
+    }
+  ],
+  "license": "GTK LGPL-2.0-or-later; GLib LGPL-2.1-or-later; reference source is not bundled as implementation"
+}

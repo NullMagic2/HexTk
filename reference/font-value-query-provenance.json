@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "purpose": "Owned six-field font-value queries, settings family/size and DPI defaults",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkstylecontext.c",
+      "sha256": "28c1fa178ce29f5c95bd695f9888e72da698f68142f322f922a38bccc2f0c66e"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/deprecated/gtkthemingengine.c",
+      "sha256": "36691b95f0dcfbad2399a33d6b0a31501ba99c72fa502c9a52490d8485a7f3ba"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssstyle.c",
+      "sha256": "892b031518c7d3dc472faa682cce8efb8c7b132a834bd73204044592db3dc2eb"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssshorthandpropertyimpl.c",
+      "sha256": "648001609b6faea84daeb1bc83ca3fed16a632d0d367b393c126cca55840e9ef"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssinitialvalue.c",
+      "sha256": "8623fe81680c1c3ed8ec8a154ac20ea444855701bdf0461ca5d8ae480ec7f7fe"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssenumvalue.c",
+      "sha256": "27620e48a930e93d4ce4e4db32d21056bbe0e0225246f0295d6a8539e9d73259"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtksettings.c",
+      "sha256": "bd52c591ec530ba3bc39ad0079941ee0dacc9b7405eb9f1c2d6862bca32ecb43"
+    }
+  ],
+  "review": "Independent Rust implementation and manual source review only. No retained upstream implementation code, execution or testing credit."
+}

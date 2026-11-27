@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "purpose": "Actual radio tool group delegation, cross-environment weak owner resolution and canonical writable group notification",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkradiotoolbutton.c",
+      "sha256": "bf202fabe88603cc316022b14de12d0b1c55f15b02aa7318eae1a68541799621",
+      "functions": [
+        "gtk_radio_tool_button_set_group",
+        "gtk_radio_tool_button_get_group",
+        "gtk_radio_tool_button_set_property",
+        "gtk_radio_tool_button_class_init"
+      ]
+    }
+  ],
+  "review": "Two existing membership/property contracts complete by pinned GTK3.24.52 gtkradiotoolbutton.c and actual shared RadioButton source review. Explicit bounded group/recursion/allocation policies and typed failures replace unbounded native lists. Group handles use optional actual member references rather than raw GSList pointers; returned tool group members own their real concrete controls. Full tool constructors, stock/icon/theme/font/bootstrap, toolbar geometry/overflow, native grabs/drag windows and rendering remain separate partial contracts and receive no promotion. Source-only review: whole-file Rust2024 rustfmt grammar/format plus static JSON/hash/report scripts. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks or toolkit/radio/group/callback/notification/parser/layout/renderer/native/service/hardware execution. Source uncompiled and untested under the user pause; zero testing credit. No dependencies, unsafe, C implementation/bindings/fallback, modules/Markdown, catalog IDs or denominator changes; unrelated full anchors unchanged."
+}

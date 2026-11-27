@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "purpose": "Live-provider URL failure diagnostics and immediate cached empty-image painting",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssimageurl.c",
+      "sha256": "ecad918473baac74da78a46ee2c63541d11b78b635ae1a2f18359a7e838dfe40",
+      "functions": [
+        "gtk_css_image_url_load_image",
+        "gtk_css_image_url_compute"
+      ]
+    }
+  ],
+  "review": "Partial source progress only; zero newly completed existing contracts and zero testing credit. Live-provider diagnostic delivery and first-failure empty-image painting are implemented, but loading still occurs during frame preparation rather than CSS computation. Static sheets without live providers cannot emit a provider signal. Default resource bootstrap, runtime decoder registry/SVG/GIF/JPEG, network/data transports, deprecated URL syntax, no-document CWD resolution, complete CSS syntax/auto/calc widths, theme/font/native bootstrap and Cairo/pixman byte/filter/antialias parity remain incomplete. Bounded cache/formatting/refusal policies remain explicit. Added error variants can affect exhaustive downstream matches. Pinned GTK3.24.52 source and manual Rust type/ownership/section/borrow/revision/reentrancy/drop/error review only; whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report scripts only. Source uncompiled and untested under the user pause: no tests authored/run, compiler/build/check/Cargo/rustc/examples/benchmarks or toolkit/parser/decoder/image/callback/native/renderer/service/hardware execution. No new dependencies, unsafe, C implementation/bindings/fallback, modules/Markdown, contract IDs or denominator changes; unrelated full anchors are unchanged."
+}

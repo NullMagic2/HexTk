@@ -1,0 +1,611 @@
+{
+  "schema_version": 1,
+  "updated": "2026-10-27T03:54:16-03:00",
+  "purpose": "Manually reviewed callable implementation and explicit native/property/signal gaps in eight requested GDK scopes.",
+  "source_hashes": {
+    "src/gdk_values.rs": "628c167fc804009a4bd913c15657e37b192b844c9d91e789f44e90849900e5db",
+    "src/gdk_desktop.rs": "e4013d9260d9ba8dc516e70a3f0eb1a3a8a16d9ae2bf18bf4b8975ec42604ec9",
+    "src/gdk_device.rs": "7890ce8b0a75b91dcf379a7833f4591986eafcebe2793f8d736835fa538a2563"
+  },
+  "review": "Current source manually reviewed; native desktop/monitor/window operations and native protocol extensions have separate existing-catalog decisions. Device typed properties and caller-pumped core-event last-window observation now have concrete consumers. XI2/Wayland discovery, native multi-device state/grabs/history and general cursor theme discovery remain unfinished. No tests, builds or native execution; no testing credit.",
+  "implementation_completed": 50,
+  "implementation_total": 99,
+  "testing_completed": 0,
+  "testing_total": 297,
+  "entries": [
+    {
+      "id": "Gdk.AppLaunchContext.constructor.new",
+      "implementation": "partial",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned launch settings do not provide native default-display discovery, arbitrary Gio icon implementations or generic GObject property notifications."
+    },
+    {
+      "id": "Gdk.AppLaunchContext.method.set_desktop",
+      "implementation": "implemented",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.AppLaunchContext.method.set_display",
+      "implementation": "implemented",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.AppLaunchContext.method.set_icon",
+      "implementation": "partial",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned launch settings do not provide native default-display discovery, arbitrary Gio icon implementations or generic GObject property notifications."
+    },
+    {
+      "id": "Gdk.AppLaunchContext.method.set_icon_name",
+      "implementation": "implemented",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.AppLaunchContext.method.set_screen",
+      "implementation": "implemented",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.AppLaunchContext.method.set_timestamp",
+      "implementation": "implemented",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Atom.method.name",
+      "implementation": "implemented",
+      "source": "src/gdk_values.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Caller shares an explicit atom table; native X11 atom IDs remain transport-owned."
+    },
+    {
+      "id": "Gdk.Atom.function.intern",
+      "implementation": "implemented",
+      "source": "src/gdk_values.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Caller shares an explicit atom table; native X11 atom IDs remain transport-owned."
+    },
+    {
+      "id": "Gdk.Atom.function.intern_static_string",
+      "implementation": "implemented",
+      "source": "src/gdk_values.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Caller shares an explicit atom table; native X11 atom IDs remain transport-owned."
+    },
+    {
+      "id": "Gdk.Color.method.copy",
+      "implementation": "implemented",
+      "source": "src/gdk_values.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Color.method.equal",
+      "implementation": "implemented",
+      "source": "src/gdk_values.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Color.method.free",
+      "implementation": "implemented",
+      "source": "src/gdk_values.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Color.method.hash",
+      "implementation": "implemented",
+      "source": "src/gdk_values.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Color.method.to_string",
+      "implementation": "implemented",
+      "source": "src/gdk_values.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Color.function.parse",
+      "implementation": "partial",
+      "source": "src/gdk_values.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Four hex widths and static X11 names implemented; complete platform/Pango version-dependent name equivalence not established."
+    },
+    {
+      "id": "Gdk.Cursor.constructor.new",
+      "implementation": "partial",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Caller-resolved theme/image assets only; native cursor installation/theme discovery and scaled hyper-filter image reconstruction absent. Generic GObject properties are not implemented."
+    },
+    {
+      "id": "Gdk.Cursor.constructor.new_for_display",
+      "implementation": "partial",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Caller-resolved theme/image assets only; native cursor installation/theme discovery and scaled hyper-filter image reconstruction absent. Generic GObject properties are not implemented."
+    },
+    {
+      "id": "Gdk.Cursor.constructor.new_from_name",
+      "implementation": "partial",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Caller-resolved theme/image assets only; native cursor installation/theme discovery and scaled hyper-filter image reconstruction absent. Generic GObject properties are not implemented."
+    },
+    {
+      "id": "Gdk.Cursor.constructor.new_from_pixbuf",
+      "implementation": "partial",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Caller-resolved theme/image assets only; native cursor installation/theme discovery and scaled hyper-filter image reconstruction absent. Generic GObject properties are not implemented."
+    },
+    {
+      "id": "Gdk.Cursor.constructor.new_from_surface",
+      "implementation": "partial",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Caller-resolved theme/image assets only; native cursor installation/theme discovery and scaled hyper-filter image reconstruction absent. Generic GObject properties are not implemented."
+    },
+    {
+      "id": "Gdk.Cursor.method.get_cursor_type",
+      "implementation": "implemented",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Cursor.method.get_display",
+      "implementation": "implemented",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Cursor.method.get_image",
+      "implementation": "partial",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Caller-resolved theme/image assets only; native cursor installation/theme discovery and scaled hyper-filter image reconstruction absent. Generic GObject properties are not implemented."
+    },
+    {
+      "id": "Gdk.Cursor.method.get_surface",
+      "implementation": "partial",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Caller-resolved theme/image assets only; native cursor installation/theme discovery and scaled hyper-filter image reconstruction absent. Generic GObject properties are not implemented."
+    },
+    {
+      "id": "Gdk.Cursor.method.ref",
+      "implementation": "implemented",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Cursor.method.unref",
+      "implementation": "implemented",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.function.free_history",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.function.grab_info_libgtk_only",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.method.get_associated_device",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_axes",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_axis",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_axis_use",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_axis_value",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_device_type",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_display",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_has_cursor",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_history",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.method.get_key",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_last_event_window",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Actual caller-pumped X11 core input events update the owning device last-event window; other event kinds do not change it. The caller supplies matching display/worker provenance; public event records are not authentication. Source/manual review only; tests/builds/native execution paused. Automatic native device discovery and event pumping remain unfinished."
+    },
+    {
+      "id": "Gdk.Device.method.get_mode",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_n_axes",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_n_keys",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_name",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_position",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.method.get_position_double",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.method.get_product_id",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_seat",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.method.get_source",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_state",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.method.get_vendor_id",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.get_window_at_position",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.method.get_window_at_position_double",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.method.grab",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.method.list_axes",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.list_slave_devices",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.set_axis_use",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.set_key",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.set_mode",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.Device.method.ungrab",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.method.warp",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.DeviceManager.method.get_client_pointer",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.DeviceManager.method.get_display",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.DeviceManager.method.list_devices",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.DevicePad.method.get_feature_group",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Pad queries use validated caller-supplied layout on a TabletPad device; native pad discovery is separate."
+    },
+    {
+      "id": "Gdk.DevicePad.method.get_group_n_modes",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Pad queries use validated caller-supplied layout on a TabletPad device; native pad discovery is separate."
+    },
+    {
+      "id": "Gdk.DevicePad.method.get_n_features",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Pad queries use validated caller-supplied layout on a TabletPad device; native pad discovery is separate."
+    },
+    {
+      "id": "Gdk.DevicePad.method.get_n_groups",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Pad queries use validated caller-supplied layout on a TabletPad device; native pad discovery is separate."
+    },
+    {
+      "id": "Gdk.DeviceTool.method.get_hardware_id",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.DeviceTool.method.get_serial",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.DeviceTool.method.get_tool_type",
+      "implementation": "implemented",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused."
+    },
+    {
+      "id": "Gdk.AppLaunchContext.property.display",
+      "implementation": "partial",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned launch settings do not provide native default-display discovery, arbitrary Gio icon implementations or generic GObject property notifications."
+    },
+    {
+      "id": "Gdk.Cursor.property.cursor-type",
+      "implementation": "partial",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Caller-resolved theme/image assets only; native cursor installation/theme discovery and scaled hyper-filter image reconstruction absent. Generic GObject properties are not implemented."
+    },
+    {
+      "id": "Gdk.Cursor.property.display",
+      "implementation": "partial",
+      "source": "src/gdk_desktop.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Caller-resolved theme/image assets only; native cursor installation/theme discovery and scaled hyper-filter image reconstruction absent. Generic GObject properties are not implemented."
+    },
+    {
+      "id": "Gdk.Device.property.associated-device",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.property.axes",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.property.device-manager",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.property.display",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.property.has-cursor",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.property.input-mode",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.property.input-source",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.property.n-axes",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.property.name",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.property.num-touches",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.property.product-id",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.property.seat",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.property.tool",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.property.type",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.property.vendor-id",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.Device.signal.changed",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Typed local signals stop stale callback and dispatch stages by committed revision; committed removal is delivered once. Full GObject signal phases, inheritance and generic emission semantics are not implemented. No testing credit."
+    },
+    {
+      "id": "Gdk.Device.signal.tool-changed",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Typed local signals stop stale callback and dispatch stages by committed revision; committed removal is delivered once. Full GObject signal phases, inheritance and generic emission semantics are not implemented. No testing credit."
+    },
+    {
+      "id": "Gdk.DeviceManager.property.display",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Owned hierarchy, typed property notifications, exact native input-event observation and guarded backend calls are implemented. XI2/Wayland device discovery, native multi-device queries/grabs/history and automatic event pumping remain unfinished; seat remains caller-supplied."
+    },
+    {
+      "id": "Gdk.DeviceManager.signal.device-added",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Typed local signals stop stale callback and dispatch stages by committed revision; committed removal is delivered once. Full GObject signal phases, inheritance and generic emission semantics are not implemented. No testing credit."
+    },
+    {
+      "id": "Gdk.DeviceManager.signal.device-changed",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Typed local signals stop stale callback and dispatch stages by committed revision; committed removal is delivered once. Full GObject signal phases, inheritance and generic emission semantics are not implemented. No testing credit."
+    },
+    {
+      "id": "Gdk.DeviceManager.signal.device-removed",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Typed local signals stop stale callback and dispatch stages by committed revision; committed removal is delivered once. Full GObject signal phases, inheritance and generic emission semantics are not implemented. No testing credit."
+    },
+    {
+      "id": "Gdk.DeviceTool.property.axes",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Immutable typed construction properties implemented; generic property construction/notification machinery is absent."
+    },
+    {
+      "id": "Gdk.DeviceTool.property.hardware-id",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Immutable typed construction properties implemented; generic property construction/notification machinery is absent."
+    },
+    {
+      "id": "Gdk.DeviceTool.property.serial",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Immutable typed construction properties implemented; generic property construction/notification machinery is absent."
+    },
+    {
+      "id": "Gdk.DeviceTool.property.tool-type",
+      "implementation": "partial",
+      "source": "src/gdk_device.rs",
+      "limits": "Pure Rust local value/state behavior; source-reviewed only, testing paused. Immutable typed construction properties implemented; generic property construction/notification machinery is absent."
+    }
+  ]
+}

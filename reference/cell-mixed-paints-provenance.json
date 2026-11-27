@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "purpose": "One ordered mixed vector paint stream for cells, legacy primitives and actual draw/drag consumers",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrenderborder.c",
+      "sha256": "7f0da35307fcf3a1f9fd01531d827021c88e337e8f4446624eb518811f35c459"
+    }
+  ],
+  "review": "Manual Rust full-callsite type/producer/aggregation/clip/order/solid conversion/draw/drag dataflow and whole-file rustfmt only. The pinned border-image renderer establishes why the current solid-only return type was insufficient. No compiler/tests/toolkit/renderer execution. No full contract promotions; affected already-full solid primitive return values are re-reviewed."
+}

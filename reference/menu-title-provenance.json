@@ -1,0 +1,8 @@
+{
+  "purpose": "Primary-source metadata for independent Rust tearoff-title setter order, nullable label fallback and canonical notification; no C implementation retained.",
+  "version": "GTK3.24.52",
+  "source": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+  "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+  "license": "LGPL-2.0-or-later",
+  "validation": "Manual source/type/ownership review and Rust2024 rustfmt grammar parsing only; no tests, compilation or toolkit/native execution."
+}

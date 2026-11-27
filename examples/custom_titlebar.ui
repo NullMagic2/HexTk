@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Module: hex_toolkit.examples.custom_titlebar_ui. Purpose: Construct owned chrome
+and content using Builder. Created: 2026-10-06. Architecture: GtkWindow and
+GtkHeaderBar resolve to Rust bodies; native creation and mapping remain explicit. -->
+<interface>
+  <object class="GtkWindow" id="window">
+    <property name="title">Hex Toolkit</property>
+    <property name="visible">true</property>
+    <child type="titlebar">
+      <object class="GtkHeaderBar" id="titlebar">
+        <property name="title">Hex Toolkit</property>
+        <property name="subtitle">Custom application titlebar</property>
+        <property name="visible">true</property>
+        <child>
+          <object class="GtkButton" id="menu">
+            <property name="label">Menu</property>
+            <property name="visible">true</property>
+          </object>
+        </child>
+        <child>
+          <object class="GtkButton" id="settings">
+            <property name="label">Settings</property>
+            <property name="visible">true</property>
+          </object>
+          <packing>
+            <property name="pack-type">end</property>
+          </packing>
+        </child>
+      </object>
+    </child>
+    <child>
+      <object class="GtkLabel" id="content">
+        <property name="label">Application content</property>
+        <property name="visible">true</property>
+      </object>
+    </child>
+  </object>
+</interface>

@@ -1,0 +1,237 @@
+{
+  "schema_version": 1,
+  "purpose": "Canonical owning-body activation, source-qualified Window delegation, actual signal-name accelerators and Button run-first action snapshot/stop review.",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_popup_internal",
+        "gtk_menu_popdown"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "_gtk_menu_shell_update_mnemonics",
+        "gtk_menu_shell_key_press",
+        "gtk_menu_shell_real_select_item",
+        "gtk_menu_shell_deselect",
+        "gtk_real_menu_shell_deactivate",
+        "gtk_real_menu_shell_move_current",
+        "gtk_menu_shell_activate",
+        "gtk_menu_shell_real_select_item",
+        "gtk_real_menu_shell_deactivate",
+        "gtk_menu_shell_button_press",
+        "_gtk_menu_shell_set_grab_device"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtklabel.c",
+      "sha256": "74b0e89e8b4de6068551341d76637c543e17bdad71a193c0b5a0c1becc9e0467",
+      "functions": [
+        "gtk_label_init",
+        "mnemonics_visible_apply",
+        "_gtk_label_mnemonics_visible_apply_recursively",
+        "connect_mnemonics_visible_notify"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkwindow.c",
+      "sha256": "46e2a04509ff32de9a53296ff45d17e7e7c815f6e74a79b5ffbaa9883e7b00d7",
+      "functions": [
+        "gtk_window_init",
+        "gtk_window_map",
+        "gtk_window_focus_in_event",
+        "gtk_window_focus_out_event",
+        "gtk_window_has_mnemonic_modifier_pressed",
+        "gtk_window_get_mnemonics_visible",
+        "gtk_window_set_mnemonics_visible",
+        "schedule_mnemonics_visible_cb",
+        "_gtk_window_schedule_mnemonics_visible",
+        "gtk_window_get_focus_visible",
+        "gtk_window_set_focus_visible",
+        "gtk_window_dispose",
+        "gtk_window_is_active",
+        "gtk_window_has_toplevel_focus",
+        "window_update_has_focus",
+        "_gtk_window_set_is_active",
+        "_gtk_window_set_has_toplevel_focus",
+        "do_focus_change",
+        "gtk_window_real_set_focus",
+        "gtk_window_set_focus",
+        "_gtk_window_internal_set_focus",
+        "gtk_window_get_focus",
+        "gtk_window_show",
+        "gtk_window_activate_focus",
+        "gtk_window_activate_default",
+        "gtk_window_real_activate_focus",
+        "gtk_window_real_activate_default"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenuitem.c",
+      "sha256": "78de29f5a5237f4d2906aecf3f634e81baa136aeab2a62ad7d552d09a06b978f",
+      "functions": [
+        "gtk_menu_item_init",
+        "_gtk_menu_item_set_placement",
+        "gtk_menu_item_position_menu"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkwidget.c",
+      "sha256": "5b490027b2271205e77b1a969e6b1690bfebde758c049d46a5b3982acc1be451",
+      "functions": [
+        "gtk_widget_grab_focus",
+        "gtk_widget_real_grab_focus",
+        "gtk_widget_is_focus",
+        "gtk_widget_set_can_focus",
+        "gtk_widget_send_focus_change",
+        "gtk_widget_event_internal",
+        "_gtk_widget_set_has_focus",
+        "gtk_widget_dispose"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/glib/2.84.4/gobject/gobject.c",
+      "version": "2.84.4",
+      "functions": [
+        "g_object_real_dispose"
+      ],
+      "viewed_lines": "1654-1660",
+      "verification": "Pinned official source read with browser; full local download unavailable; no full-file hash claimed."
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkbutton.c",
+      "version": "3.24.52",
+      "functions": [
+        "gtk_button_class_init",
+        "gtk_real_button_activate",
+        "gtk_button_finish_activate"
+      ],
+      "viewed_lines": "461-478, 1866-1915",
+      "verification": "Pinned official source read through browser; no local full-file hash claimed."
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktogglebutton.c",
+      "version": "3.24.52",
+      "functions": [
+        "gtk_toggle_button_class_init"
+      ],
+      "viewed_lines": "150-170",
+      "verification": "Pinned official source read through browser; Button inheritance and clicked override verified; no local full-file hash claimed."
+    },
+    {
+      "url": "https://docs.gtk.org/gtk3/class.RadioButton.html",
+      "version": "GTK3.24 reference",
+      "viewed_lines": "137-144",
+      "verification": "Official reference read through browser for CheckButton/ToggleButton/Button ancestry; no immutable full-file hash claimed."
+    }
+  ],
+  "local_authorities": [
+    "src/widget.rs: current manual source/API/callsite/lifetime review",
+    "src/widget_object.rs: current manual source/API/callsite/lifetime review",
+    "src/window.rs: current manual source/API/callsite/lifetime review",
+    "src/lib.rs: current manual source/API/callsite/lifetime review",
+    "src/radio_button.rs: current manual source/API/callsite/lifetime review",
+    "src/check_button.rs: current manual source/API/callsite/lifetime review",
+    "src/switch.rs: current manual source/API/callsite/lifetime review",
+    "src/menu.rs: current manual source/API/callsite/lifetime review",
+    "src/expander.rs: current manual source/API/callsite/lifetime review",
+    "src/list_box.rs: current manual source/API/callsite/lifetime review",
+    "src/flow_box.rs: current manual source/API/callsite/lifetime review",
+    "src/spin_button.rs: current manual source/API/callsite/lifetime review",
+    "src/search_entry.rs: current manual source/API/callsite/lifetime review",
+    "ARCHITECTURE.md: current manual source/API/callsite/lifetime review"
+  ],
+  "attribution": "GTK contributors; LGPL-2.0-or-later; repository COPYING",
+  "review": "Canonical Widget activation now distinguishes an explicit application override, a declared owning-body class signal and a bootstrap class fallback. The shared WidgetObject protocol declares the actual static signal name, invokes that body outside borrows, and owns the original typed Result in a protected WidgetActivationReceipt. Report admission means handoff to a declared channel, independently of class refusal, callback return value, successful handler delivery or native presentation. Explicit callback booleans remain inspectable; a false override return does not revoke an admitted invocation, while callback errors retain the existing fallible Widget wrapper result. Receipts carry only source-provided emission summaries and never manufacture unknown inner deliveries. WidgetState.activate_report is caller owned; it is not cached back onto its body. Source preflight checks callback registration epoch, authoritative body-factory generation, actual parent/admission and native generation before handoff, including after class metadata callbacks. Foreign/expired factories and invalid signal names refuse instead of inventing bodies. Erased metadata/emission share the existing bounded owning class scope and catch callback panics; opaque original payloads retire protected. Thirteen owning adapters cover Button, LinkButton, ToggleButton, CheckButton, RadioButton, Entry, SearchEntry, SpinButton, MenuItem, Expander, ListBoxRow, FlowBoxChild and Switch. Button-family canonical activation uses the inherited activate action instead of an immediate click; the existing explicit MainLoop/manual-clock250ms activation, actual keyboard grab and cancellation authority remain separate. Authoritative weak factories for SpinButton, SearchEntry and MenuItem preserve the actual derived owner over Entry/Button aliases. MenuItem class activation no longer gets masked by its composed Button bootstrap callback. Switch retains its existing registered authority and original runtime-error/report cache. Window default/focused selection delegates through the shared guarded Widget activation gateway rather than a concrete downcast list; Canonical results retain actual typed class receipts and an admission getter, and Window reports expose activated separately from their ending state. Class signal name lookup also feeds mnemonic parent policy and named accelerator admission. Accelerator paths capture the actual activation signal name, query can-activate for that name, recheck the installed path identity, and invoke the canonical class slot rather than hard-coding an activate signal. Named explicit accelerator overrides retain precedence. Button actions now capture ordinary/after memberships before the run-first class, support normal/after handlers, block/disconnect and nested stop-by-action, cap combined handler membership, and retire action handlers after Widget destruction callbacks. Callback/capture retirement stays outside registry borrows. Existing focus clear/install phases, retained focus disposal/device events, grab-focus signal, weak initial routing, mnemonic policy, Label observers and original ordinary Menu grab/placement source remain reviewed.",
+  "implementation_limits": "Source progress only in this batch; zero newly completed contracts. Widget.activate and Window.activate_default/activate_focus remain partial. The shared protocol integrates existing class emitters; it does not complete all required activation adapters or their programmatic/retained/hidden class semantics. In particular Entry and SpinButton activation still impose interactive ancestry before their signal/default work; broader signal phase, class/native/bootstrap and platform gaps must be completed under their owning contracts. Some composed Button subclasses still rely on their actual registered bootstrap authority. Public Widget activation rejects terminal destroyed state. A typed class refusal is retained, not counted as delivery of missing callbacks. Generic registered callbacks expose only their real bool/error and do not fabricate an inner class report or emission summary. Exact caller-owned original receipts can contain user data and owning references; there is no new automatic self cache. Native animation/timing/device services remain explicitly bound and unexecuted; admission and queued work never prove native focus, click, presentation or acknowledgement. Generic Container focus-child adapters for some owning bodies, full Window show/Plug/embedding, and existing Menu grab-device/mapped-ancestor lease/acquisition/native/timed-navigation/class/model/rendering/platform gaps remain partial. Existing Window focus class and Widget grab-focus signal completion from the previous batch remains unchanged. Rust2024 whole-file rustfmt grammar/format, manual source/API/lifetime/callsite review and static JSON/hash/report tools only. No tests authored/run, validation builds, Cargo/rustc/check/examples/benchmarks or toolkit/native/event/callback/timer/clock/parser/font/codec/renderer/locale/service/hardware execution; zero testing credit. No new dependencies, unsafe, C/GTK/GLib implementation/binding/fallback, modules, Markdown, contract IDs or denominator changes. Architecture TREE only; locked OVERVIEW and module creation dates preserved.",
+  "contract_decisions": {
+    "newly_completed": [],
+    "unchanged_complete": [
+      "Gtk.Window.method.set_mnemonics_visible",
+      "Gtk.Window.property.mnemonics-visible",
+      "Gtk.Window.method.get_mnemonics_visible",
+      "Gtk.Window.method.get_focus_visible",
+      "Gtk.Window.method.set_focus_visible",
+      "Gtk.Window.property.focus-visible",
+      "Gtk.Window.method.is_active",
+      "Gtk.Window.method.has_toplevel_focus",
+      "Gtk.Window.virtual-method.set_focus",
+      "Gtk.Window.method.get_focus",
+      "Gtk.Window.signal.set-focus",
+      "Gtk.Widget.signal.grab-focus",
+      "Gtk.Widget.method.send_focus_change",
+      "Gtk.Widget.signal.focus-in-event",
+      "Gtk.Widget.signal.focus-out-event",
+      "Gtk.Window.virtual-method.activate_default",
+      "Gtk.Window.virtual-method.activate_focus",
+      "Gtk.Window.signal.activate-default",
+      "Gtk.Window.signal.activate-focus",
+      "Gtk.Widget.method.add_accelerator",
+      "Gtk.Widget.method.set_accel_path",
+      "Gtk.Widget.method.mnemonic_activate",
+      "Gtk.Widget.virtual-method.mnemonic_activate",
+      "Gtk.Button.virtual-method.activate",
+      "Gtk.Button.signal.activate",
+      "Gtk.Button.signal.enter",
+      "Gtk.Button.signal.leave",
+      "Gtk.Button.signal.pressed",
+      "Gtk.Button.signal.released"
+    ],
+    "partial": [
+      "Gtk.Menu.method.detach",
+      "Gtk.Menu.method.attach_to_widget",
+      "Gtk.Menu.property.attach-widget",
+      "Gtk.MenuItem.method.set_submenu",
+      "Gtk.MenuItem.property.submenu",
+      "Gtk.Menu.constructor.new",
+      "Gtk.Menu.constructor.new_from_model",
+      "Gtk.Menu.method.popup_at_rect",
+      "Gtk.Menu.method.popup_at_widget",
+      "Gtk.Menu.method.popdown",
+      "Gtk.Menu.method.set_tearoff_state",
+      "Gtk.Menu.property.tearoff-state",
+      "Gtk.MenuShell.method.deactivate",
+      "Gtk.MenuShell.virtual-method.deactivate",
+      "Gtk.MenuShell.signal.deactivate",
+      "Gtk.MenuShell.virtual-method.move_current",
+      "Gtk.MenuShell.signal.move-current",
+      "Gtk.MenuItem.virtual-method.deselect",
+      "Gtk.MenuItem.virtual-method.select",
+      "Gtk.MenuItem.virtual-method.activate_item",
+      "Gtk.MenuShell.method.select_item",
+      "Gtk.MenuShell.virtual-method.select_item",
+      "Gtk.MenuShell.method.deselect",
+      "Gtk.MenuShell.method.cancel",
+      "Gtk.MenuShell.virtual-method.cancel",
+      "Gtk.MenuShell.method.activate_item",
+      "Gtk.MenuShell.virtual-method.activate_current",
+      "Gtk.Window.constructor.new",
+      "Gtk.Window.property.is-active",
+      "Gtk.Window.property.has-toplevel-focus",
+      "Gtk.Window.method.set_focus",
+      "Gtk.Widget.method.grab_focus",
+      "Gtk.Widget.virtual-method.grab_focus",
+      "Gtk.Window.method.activate_default",
+      "Gtk.Window.method.activate_focus",
+      "Gtk.Widget.method.activate",
+      "Gtk.SpinButton.constructor.new",
+      "Gtk.SearchEntry.constructor.new",
+      "Gtk.MenuItem.constructor.new"
+    ]
+  },
+  "manual_review": [
+    "Pinned GTK Widget.activate 7853-7868 dispatches the class activation signal and returns whether an activation channel exists; a callback return value is separate from channel availability.",
+    "Pinned GTK Button activate declaration/class and ToggleButton class inheritance confirm use of the inherited activation action instead of immediate clicked; existing explicit timing/grab services were not executed.",
+    "Reviewed all 13 owning adapter signatures, actual class emitter Results, caller-owned opaque receipt downcasts/retirement, public exports and weak derived factories.",
+    "Reviewed Widget registered override/class fallback precedence, malformed/foreign/expired ownership, callback and body epochs, parent/admission/native changes, recursive metadata/emission depth, class panic and capture retirement.",
+    "Reviewed both Window direct/action report constructors and new Canonical result handling, actual selection checks before/after body preflight and the distinction between activated admission, original class failure and native acknowledgement.",
+    "Reviewed named accelerator versus default class-slot paths, query signal names, installed path epochs, mnemonic source paths and RefCell borrow release before metadata callbacks.",
+    "Reviewed Button run-first class, fixed normal/after memberships, nested same/different action stops, block/disconnect, handler capacity/depth, in-flight destruction and protected capture retirement.",
+    "Broad activation methods remain partial because existing class emitters and all required constructor/native/lifecycle/visibility/timing behavior are not completed by the shared gateway.",
+    "Rust2024 whole-file rustfmt and static metadata only; no compiler, tests or toolkit/native/timing execution."
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "purpose": "Primary-source metadata for independent Rust nullable WM_CLASS policy, pre-realization write order and raw byte encoding; no C implementation retained.",
+  "gtk_version": "GTK3.24.52",
+  "libx11_commit": "ff8706a5eae25b8bafce300527079f68a201d27f",
+  "sources": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkwindow.c",
+      "sha256": "46e2a04509ff32de9a53296ff45d17e7e7c815f6e74a79b5ffbaa9883e7b00d7"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gdk/x11/gdkwindow-x11.c",
+      "sha256": "c61a76585da8c0a8a074442a3e429728c01d211d0bef83306b3444354da43756"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/mirror/libX11/ff8706a5eae25b8bafce300527079f68a201d27f/src/SetHints.c",
+      "sha256": "6cbe7acb12b7aa4178159928b1378e62ab5b7b9387c5ea34ab45b08d7316861c"
+    }
+  ],
+  "validation": "Manual source review and Rust2024 rustfmt grammar parsing only; no tests, compilation or toolkit/native execution."
+}

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "sources": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktextview.c",
+      "sha256": "e3f5df6948b2a38a60a20c6b755cc931f4a43e1207e29270cf97bfe93a8783cb"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktextlayout.c",
+      "sha256": "a35554873f3c7881ec6f0b25be4598efa6c8af2b442bc46212117009b02013ea"
+    }
+  ],
+  "license": "GTK LGPL-2.0-or-later; independently written safe Rust implementation; reference C is not bundled"
+}

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "purpose": "Shared CSS border-image numerical longhands and actual resolved-image frame consumption",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssstylepropertyimpl.c",
+      "sha256": "14c4a05cb8e707688c02cbfa405305654bbf1db451a363dfe1ce39c7baa493d2"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssbordervalue.c",
+      "sha256": "c17979f8008c0c388e7382e09349cc4e3e4cf5aa098c1f0d1bd4af798a67267d"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrenderborder.c",
+      "sha256": "7f0da35307fcf3a1f9fd01531d827021c88e337e8f4446624eb518811f35c459"
+    }
+  ],
+  "review": "Source progress only; zero newly completed rows or testing credit. Automatic border-image-source parsing/resource URL loading/decoding/source rasterization, border-image shorthand, calc expressions and auto width remain incomplete. Frames still require caller-resolved image pixels or a complete resolved StyleBorderImage override; this does not complete the named render_frame or broad provider/property query contracts. Existing generic source-encoded 2x2 bilinear image sampling does not establish Cairo byte-premultiply, subsurface, filter GOOD/BEST minification or antialias parity. Manual pinned GTK3.24.52 parser/default/query/compute/render comparison, actual Rust type/side/unit/scope/cascade/inheritance/order/checked conversion/error/currentness/capacity review, whole-file Rust2024 rustfmt grammar/format and static metadata/hash/report scripts only. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks, toolkit/CSS/parser/image/geometry/sampler/shader/Naga/renderer/native/driver/service/hardware execution. Uncompiled and untested; zero testing credit. Existing shared 65536 numerical cap, i16 query cap and path/image/scene/work/class budgets remain explicit. No dependencies, unsafe, C implementation/bindings/fallback, new modules/Markdown, catalog IDs or denominator changes. Unrelated full source anchors remain untouched."
+}

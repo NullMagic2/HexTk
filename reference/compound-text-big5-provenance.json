@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "purpose": "Owned numeric mappings for X.Org private Compound Text Big5 planes and exact property-list termination policy",
+  "release": {
+    "version": "libX11 1.8.12",
+    "url": "https://www.x.org/releases/individual/lib/libX11-1.8.12.tar.xz",
+    "sha256": "fa026f9bb0124f4d6c808f9aef4057aad65e7b35d8ff43951cef0abe06bb9a9a"
+  },
+  "inspected_archive_files_sha256": {
+    "lcCT.c": "d028d14ab39597c8e0f9eda438cdd420641539a32991adef1a5dbb8f031b065d",
+    "lcUTF8.c": "9602c26214a3d67966ca3f1e7c6b246c8a4d313fe03c6ac673fe1af81f7ed1c7",
+    "lcPrTxt.c": "f67a68724233e435649901d6a684d017965797e0bccf41c8932de531813debc1",
+    "big5-emacs.h": "f5834663150205ebc1226c7589c96a6d1d51d28c5d891a9126f1934152a31be7",
+    "big5.h": "920d3bab48000b27442bf23b6b80497aa22e11ace32ef7e29b150885a3ed539a",
+    "COPYING": "2e7012a140f000735a7172674a2d314398d79622444fba65d108b029b29ab283"
+  },
+  "numeric_tables": [
+    {
+      "source_table": "big5_2uni_pagea1",
+      "rust_table": "COMPOUND_BIG5_E0",
+      "entries": 6121,
+      "unassigned": 70,
+      "numeric_sha256": "281120e9a56ec1a63b2ced5df0c2951b2aa299be0f9d9fe0423894092fbf2739"
+    },
+    {
+      "source_table": "big5_2uni_pagec9",
+      "rust_table": "COMPOUND_BIG5_E1",
+      "entries": 7652,
+      "unassigned": 0,
+      "numeric_sha256": "c538b7a785d80ba1599eccf9bb968cb089a6d26e8bf15781d853d4e65e763558"
+    }
+  ],
+  "license": {
+    "path": "reference/libX11-CompoundText-LICENSE.txt",
+    "sha256": "df1008ee281f0e322976458e58f4b0cdaaa9f075016716a71bf7974ea65ad5e9"
+  },
+  "review": "Only numeric Unicode mapping data and verbatim permission notice retained. Independently written Rust bounds, designation, pair lookup, output append and error handling. No C implementation or Xlib binding retained. Static data/hash inspection only; no decoder, codec or runtime execution."
+}

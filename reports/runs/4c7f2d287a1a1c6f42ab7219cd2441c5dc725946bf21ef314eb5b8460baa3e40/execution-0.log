@@ -1,0 +1,579 @@
+   Compiling hex-toolkit v0.1.0 (/home/x/Documentos/ChatGPT/HexTk)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 07s
+     Running unittests src/lib.rs (/home/x/.cache/hextk-verify/target/debug/deps/hex_toolkit-a2b022f87726099b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/audio.rs (/home/x/.cache/hextk-verify/target/debug/deps/audio-1b4e1e2d7ebc92e3)
+
+running 35 tests
+test audio::async_capability_failure_preserves_state_and_has_terminal_error_result ... ok
+test audio::async_commands_preserve_schedule_order_and_wake_only_latest_waiter ... ok
+test audio::async_control_is_deferred_until_context_turn_and_retains_completed_result ... ok
+test audio::cancel_and_drop_of_queued_future_prevent_backend_changes ... ok
+test audio::card_catalog_rejects_invalid_descriptors_and_duplicate_ids ... ok
+test audio::change_callbacks_see_committed_state_deduplicate_and_schedule_reentrantly ... ok
+test audio::change_handler_disconnection_is_owner_specific_and_weak_capture_releases_controller ... ok
+test audio::changing_profile_resets_channel_controls_but_reselecting_preserves_them ... ok
+test audio::channel_mute_preserves_volume_and_unmute_restores_gain_in_all_profiles ... ok
+test audio::controller_last_owner_drop_completes_future_and_does_not_form_registry_cycle ... ok
+test audio::mode_channel_orders_are_explicit_stereo_51_and_71 ... ok
+test audio::pcm_without_selection_malformed_samples_and_large_frames_are_explicit_errors ... ok
+test audio::rejected_selection_and_channel_requests_preserve_prior_settings_atomically ... ok
+test audio::stereo_pcm_applies_global_channel_gain_and_preserves_input ... ok
+test audio::volume_rejects_nonfinite_and_out_of_range_values_including_negative_gain ... ok
+test audio_stream::pcm_stream_consumer_drop_rejects_new_requests_including_empty ... ok
+test audio_stream::pcm_stream_full_rejects_whole_request_and_accepts_after_read ... ok
+test audio_stream::pcm_stream_invalid_input_cannot_publish_a_valid_prefix ... ok
+test audio_stream::pcm_stream_invalid_output_preserves_buffer_and_queued_frames ... ok
+test audio_stream::pcm_stream_non_power_of_two_capacity_wraps_without_reordering ... ok
+test audio_stream::pcm_stream_preserves_known_frames_and_explicit_channel_order ... ok
+test audio_stream::pcm_stream_preserves_normalized_extremes_and_signed_zero_bits ... ok
+test audio_stream::pcm_stream_producer_drop_drains_pending_before_terminal_close ... ok
+test audio_stream::pcm_stream_rejects_invalid_configurations_and_bounds ... ok
+test audio_stream::pcm_stream_silence_is_explicit_and_not_counted_as_received_frames ... ok
+test audio_stream::pcm_stream_simultaneous_workers_preserve_thousands_of_complete_frames ... ok
+test audio_stream::pcm_stream_single_frame_capacity_distinguishes_full_from_empty ... ok
+test pulse_audio::discovery_accepts_profile_arrays_and_channel_map_arrays_without_guessing_positions ... ok
+test pulse_audio::discovery_parses_owned_cards_profiles_and_ordered_sink_channels_on_worker ... ok
+test pulse_audio::invalid_discovery_shapes_and_duplicate_channel_maps_fail_explicitly ... ok
+test pulse_audio::latest_waiter_wakes_once_and_running_operation_cannot_be_cancelled ... ok
+test pulse_audio::missing_utility_unavailable_service_and_malformed_json_have_distinct_errors ... ok
+test pulse_audio::percentages_outside_zero_through_hundred_are_rejected ... ok
+test pulse_audio::queued_cancel_and_drop_prevent_requests_behind_running_request ... ok
+test pulse_audio::worker_runner_panics_complete_future_and_keep_worker_usable ... ok
+
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/core.rs (/home/x/.cache/hextk-verify/target/debug/deps/core-e0e8ce0768d7c132)
+
+running 74 tests
+test adjustment::changed_callback_reentry_is_safe_and_outer_value_signal_observes_current_state ... ok
+test adjustment::clamp_page_emits_when_two_moves_restore_the_original_value ... ok
+test adjustment::clamp_page_fixture_covers_visible_left_right_oversized_and_clipped_requests ... ok
+test adjustment::configure_batches_committed_properties_before_changed_then_value_changed ... ok
+test adjustment::configure_identical_or_only_value_arguments_still_emit_changed ... ok
+test adjustment::constructor_clamps_to_page_adjusted_range_and_oversized_page_collapses_to_lower ... ok
+test adjustment::constructor_getters_snapshot_and_clone_preserve_owned_numeric_properties ... ok
+test adjustment::finite_extremes_and_equal_signed_zero_never_store_nonfinite_or_spurious_changes ... ok
+test adjustment::foreign_cross_signal_and_removed_handler_ids_cannot_disconnect_other_observers ... ok
+test adjustment::individual_bounds_and_page_setters_do_not_reclamp_an_existing_value ... ok
+test adjustment::invalid_constructor_and_configure_inputs_are_rejected_atomically ... ok
+test adjustment::invalid_setter_and_page_inputs_leave_out_of_range_state_and_events_untouched ... ok
+test adjustment::manual_signals_deliver_current_snapshots_without_mutating_values ... ok
+test adjustment::minimum_increment_preserves_sign_ignores_zero_and_breaks_ties_with_page ... ok
+test adjustment::set_value_emits_only_after_a_distinct_clamped_value_is_committed ... ok
+test adjustment::value_callback_reentry_does_not_borrow_panic_or_restore_a_stale_value ... ok
+test adjustment::weak_handles_do_not_keep_models_alive_and_last_owner_releases_callback_captures ... ok
+test adjustment::zero_and_oversized_pages_have_explicit_clamp_page_fixtures ... ok
+test behavior::additions_wait_for_next_emission ... ok
+test behavior::async_response_and_unrelated_work_share_nonblocking_context ... ok
+test behavior::blocked_handlers_can_be_restored ... ok
+test behavior::callback_handles_cannot_affect_another_registry ... ok
+test behavior::callbacks_may_recursively_emit_without_borrow_failure ... ok
+test behavior::callbacks_preserve_order_and_values ... ok
+test behavior::cancellation_and_destruction_wake_pending_futures ... ok
+test behavior::competing_waiter_is_rejected_without_losing_first_waiter ... ok
+test behavior::completion_wakes_only_latest_waiter_once ... ok
+test behavior::custom_response_identifiers_round_trip ... ok
+test behavior::destruction_releases_waiter_and_rejects_new_operations ... ok
+test behavior::disconnect_during_emission_skips_later_handler ... ok
+test behavior::disconnect_releases_borrow_before_captured_value_destructors ... ok
+test behavior::dropping_future_releases_request_and_modal_flag ... ok
+test behavior::empty_signal_and_missing_handlers_are_harmless ... ok
+test behavior::explicit_cancellation_is_terminal_and_idempotent ... ok
+test behavior::external_thread_wakes_task_polled_on_owner_thread ... ok
+test behavior::last_owner_drop_completes_future_but_clone_keeps_owner_alive ... ok
+test behavior::natural_allocation_conserves_space_and_is_monotonic_exhaustively ... ok
+test behavior::natural_allocation_matches_independent_partial_fixture ... ok
+test behavior::natural_allocation_rejects_invalid_sizes_before_mutation ... ok
+test behavior::natural_allocation_returns_surplus_and_handles_empty_input ... ok
+test behavior::nested_iteration_is_rejected_and_context_recovers ... ok
+test behavior::old_future_drop_cannot_cancel_new_request ... ok
+test behavior::posted_callbacks_are_deferred_and_preserve_order ... ok
+test behavior::repeated_wakes_do_not_starve_other_tasks ... ok
+test behavior::response_before_first_poll_is_retained ... ok
+test behavior::response_callback_can_begin_next_request ... ok
+test behavior::response_completes_once_and_callbacks_receive_all_emissions ... ok
+test behavior::task_cancellation_releases_response_waiter ... ok
+test behavior::task_handles_cannot_cancel_another_context ... ok
+test behavior::work_posted_during_turn_waits_until_next_turn ... ok
+test frame_pacing::backward_request_and_completion_errors_preserve_clock_outstanding_and_metrics ... ok
+test frame_pacing::cadence_and_configuration_reject_zero_subnanosecond_and_unbounded_inputs ... ok
+test frame_pacing::deadline_and_index_overflow_are_explicit_and_failed_reset_is_atomic ... ok
+test frame_pacing::foreign_and_repeated_completion_ids_are_rejected_without_changing_active_state ... ok
+test frame_pacing::last_representable_deadline_completes_but_future_deadline_overflow_remains_explicit ... ok
+test frame_pacing::late_poll_skips_intermediate_slots_and_same_timestamp_never_bursts ... ok
+test frame_pacing::lead_time_issues_once_at_render_boundary_and_completion_releases_next_slot ... ok
+test frame_pacing::one_outstanding_opportunity_blocks_new_work_and_later_skips_are_conserved ... ok
+test frame_pacing::rational_60_hz_and_5994_hz_use_drift_free_anchored_deadlines ... ok
+test frame_pacing::rational_latest_due_slots_conserve_skips_and_follow_independent_dither_fixture ... ok
+test frame_pacing::reset_returns_abandoned_work_clears_metrics_and_never_reuses_opportunity_identity ... ok
+test frame_pacing::rolling_latency_evicts_oldest_sample_and_mean_uses_only_bounded_recent_window ... ok
+test frame_queue::bounded_fifo_returns_rejected_owned_input_and_preserves_accepted_order ... ok
+test frame_queue::cancellation_notification_coalescing_never_loses_replacement_work ... ok
+test frame_queue::default_worker_renders_owned_pixels_with_actual_backend_report ... ok
+test frame_queue::factory_panic_completes_queued_work_without_stranding_futures ... ok
+test frame_queue::last_queue_owner_drop_detaches_without_waiting_and_futures_do_not_keep_worker_open ... ok
+test frame_queue::owned_frame_completes_once_latest_waker_only_and_second_poll_reports_already_taken ... ok
+test frame_queue::panicking_waker_closes_the_worker_without_stranding_accepted_frames ... ok
+test frame_queue::queued_cancel_and_drop_suppress_rendering_while_running_cancel_refuses ... ok
+test frame_queue::render_error_is_owned_terminal_result_and_does_not_abort_later_frames ... ok
+test frame_queue::render_panic_closes_worker_and_completes_every_accepted_request_explicitly ... ok
+test frame_queue::renderer_factory_runs_once_on_persistent_thread_and_can_own_non_send_local_state ... ok
+test frame_queue::shutdown_is_nonblocking_finishes_running_frame_and_marks_queued_work_closed ... ok
+
+test result: ok. 74 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+     Running tests/graphics.rs (/home/x/.cache/hextk-verify/target/debug/deps/graphics-eff7666cdf232d21)
+
+running 80 tests
+test color_scaling::adjacent_fractional_edges_conserve_extent_without_gaps ... ok
+test color_scaling::all_byte_channels_round_trip_without_quantization_drift ... ok
+test color_scaling::fractional_damage_covers_pixels_and_keeps_empty_axes_empty ... ok
+test color_scaling::input_inverse_uses_the_same_output_ratio ... ok
+test color_scaling::linear_compositing_preserves_transparent_and_opaque_identities ... ok
+test color_scaling::linear_light_compositing_matches_independent_half_white_reference ... ok
+test color_scaling::profile_inputs_reject_nonfinite_or_out_of_range_values ... ok
+test color_scaling::profile_round_trips_preserve_in_gamut_colors_and_white ... ok
+test color_scaling::rational_scales_reduce_and_reject_zero_components ... ok
+test color_scaling::same_profile_preserves_encoded_channels_and_alpha_exactly ... ok
+test color_scaling::scale_identity_preserves_extreme_representable_edges ... ok
+test color_scaling::scaling_overflow_is_rejected_without_mutating_input_geometry ... ok
+test color_scaling::signed_half_edges_round_toward_positive_infinity ... ok
+test color_scaling::srgb_red_matches_independent_display_p3_reference ... ok
+test color_scaling::subnormal_opacity_preserves_straight_color_over_transparent_destination ... ok
+test color_scaling::wide_gamut_clipping_is_explicit_and_preserves_alpha ... ok
+test renderer::compute_blending_preserves_fractional_geometry_and_unclipped_profile_math ... ok
+test renderer::compute_blends_survive_capacity_growth_shrink_and_renderer_destruction ... ok
+test renderer::exceeding_compute_job_budget_falls_back_without_truncating_commands ... ok
+test renderer::excess_transfer_commands_use_compute_without_losing_any_pixels ... ok
+test renderer::explicit_cpu_mode_uses_bounded_workers_and_reports_its_reason ... ok
+test renderer::fractional_profiled_fills_match_independent_physical_pixel_fixture ... ok
+test renderer::integrated_linear_blending_defaults_to_compute_and_preserves_known_light_value ... ok
+test renderer::output_gamut_diagnostic_is_explicit_and_alpha_replacement_is_preserved ... ok
+test renderer::overlapping_fills_preserve_command_order_and_default_to_compute_when_supported ... ok
+test renderer::renderer_clips_negative_and_disjoint_fills_without_changing_other_pixels ... ok
+test renderer::renderer_defaults_choose_vulkan_when_a_device_is_available_and_report_actual_execution ... ok
+test renderer::renderer_frames_remain_independent_after_subsequent_renders ... ok
+test renderer::renderer_rejects_collapsed_or_oversized_physical_dimensions_before_work ... ok
+test renderer::subnormal_source_opacity_uses_cpu_to_preserve_transparent_hidden_color ... ok
+test rendering::allocation_policy_rejects_excess_area_before_allocating ... ok
+test rendering::blit_clips_source_and_destination_right_and_bottom_edges ... ok
+test rendering::blit_overflow_errors_are_atomic_and_disjoint_inputs_are_noops ... ok
+test rendering::blit_preserves_mapping_when_destination_is_clipped ... ok
+test rendering::blit_preserves_mapping_when_source_top_and_left_are_clipped ... ok
+test rendering::blit_uses_source_over_and_conserves_unvisited_pixels ... ok
+test rendering::clipped_fill_changes_only_the_intersection ... ok
+test rendering::composite_rectangle_obeys_clipping_and_known_pixel_math ... ok
+test rendering::dimensions_reject_empty_and_oversized_inputs ... ok
+test rendering::disjoint_and_empty_fills_preserve_all_pixels ... ok
+test rendering::intersections_are_half_open_and_allow_empty_geometry ... ok
+test rendering::rectangle_endpoints_and_translation_reject_overflow ... ok
+test rendering::source_over_agrees_with_independent_fractional_reference ... ok
+test rendering::source_over_conserves_equal_colors_and_never_reduces_opacity ... ok
+test rendering::source_over_matches_known_straight_alpha_results ... ok
+test rendering::source_over_respects_transparent_and_opaque_identities ... ok
+test rendering::surface_initialization_and_direct_access_preserve_storage ... ok
+test rendering::transparent_fill_replaces_and_transparent_composite_preserves ... ok
+test vulkan::actual_vulkan_clipped_rows_match_independent_cpu_pixel_fixture ... ok
+test vulkan::actual_vulkan_disjoint_quadrant_jobs_match_cpu_fixture ... ok
+test vulkan::actual_vulkan_initialization_reports_device_and_executes_background_transfer ... ok
+test vulkan::actual_vulkan_transparent_fill_replaces_without_blending ... ok
+test vulkan::discarded_ticket_does_not_block_the_next_frame ... ok
+test vulkan::empty_and_extreme_disjoint_jobs_leave_only_background ... ok
+test vulkan::exact_maximum_vulkan_jobs_execute_in_one_frame ... ok
+test vulkan::fence_poll_returns_owned_pixels_once_without_a_blocking_wait ... ok
+test vulkan::outstanding_tickets_keep_workers_and_driver_alive_after_renderer_drop ... ok
+test vulkan::overlapping_jobs_are_rejected_and_touching_jobs_execute ... ok
+test vulkan::repeated_and_smaller_frames_return_independent_owned_pixels ... ok
+test vulkan::shared_renderer_handles_concurrent_frames_without_cross_buffer_writes ... ok
+test vulkan::three_submitted_tickets_enforce_backpressure ... ok
+test vulkan::vulkan_job_and_surface_limits_reject_before_rendering ... ok
+test vulkan_compute::actual_shader_background_covers_partial_edge_workgroups ... ok
+test vulkan_compute::changed_tile_grid_keeps_independent_owned_readbacks ... ok
+test vulkan_compute::compute_clipping_ignores_empty_extreme_and_outside_jobs ... ok
+test vulkan_compute::concurrent_compute_calls_and_transfer_tickets_use_independent_resources ... ok
+test vulkan_compute::dense_and_sparse_frames_alternate_and_match_reference ... ok
+test vulkan_compute::exact_job_limit_executes_and_excess_jobs_or_area_are_rejected ... ok
+test vulkan_compute::half_white_over_black_matches_known_linear_light_byte ... ok
+test vulkan_compute::layered_mixed_paints_match_independent_quantized_reference ... ok
+test vulkan_compute::malformed_source_over_payloads_are_rejected_even_when_bypassing_constructor ... ok
+test vulkan_compute::opaque_and_minimum_normal_alpha_preserve_straight_source_color ... ok
+test vulkan_compute::ordered_overlapping_replacements_are_exact_and_order_dependent ... ok
+test vulkan_compute::out_of_gamut_source_is_clipped_after_blending ... ok
+test vulkan_compute::repeated_compute_frames_retain_old_readbacks ... ok
+test vulkan_compute::sparse_tile_bins_preserve_overlapping_layer_order_and_empty_background ... ok
+test vulkan_compute::tiled_edge_clipping_and_unused_workgroup_invocations_preserve_exact_bytes ... ok
+test vulkan_compute::transparent_hidden_rgb_and_encoded_replacements_stay_exact ... ok
+test vulkan_tiles::exact_reference_cap_is_accepted_and_sparse_excess_selects_flat ... ok
+test vulkan_tiles::storage_limit_falls_back_before_reference_allocation ... ok
+
+test result: ok. 80 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.95s
+
+     Running tests/verify_v01_input.rs (/home/x/.cache/hextk-verify/target/debug/deps/verify_v01_input-43f23c007b695648)
+
+running 1 test
+test v01_keyboard_focus::focused_toplevel_receives_key_press_and_release ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/verify_v02_window.rs (/home/x/.cache/hextk-verify/target/debug/deps/verify_v02_window-c3389823e57e48b7)
+
+running 1 test
+test v02_window_native::shown_toplevel_creates_and_maps_its_own_native_window ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+     Running tests/verify_v03_xembed.rs (/home/x/.cache/hextk-verify/target/debug/deps/verify_v03_xembed-504b7453d2bcda6b)
+
+running 8 tests
+test v03_plug_local::embedded_and_plug_added_handlers_may_disconnect_during_emission ... ok
+test v03_plug_local::local_plug_child_realizes_inside_the_socket_window ... ok
+test v03_plug_local::plug_construct_refuses_missing_and_non_socket_windows ... ok
+test v03_plug_local::plug_constructed_for_local_socket_becomes_its_child ... ok
+test v03_plug_local::plug_new_for_display_joins_and_constructs_like_new ... ok
+test v03_plug_local::socket_get_id_realizes_anchored_socket_and_refuses_unanchored ... ok
+test v03_plug_local::unhandled_plug_removal_destroys_the_socket ... ok
+test v03_plug_local::unrealizing_the_socket_removes_its_local_plug ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.86s
+
+     Running tests/verify_v04_app.rs (/home/x/.cache/hextk-verify/target/debug/deps/verify_v04_app-1cec5e0f82ad828c)
+
+running 13 tests
+test v04_app_registration::anonymous_application_registers_at_the_anonymous_path ... ok
+test v04_app_registration::application_id_rules_follow_gio ... ok
+test v04_app_registration::constructor_accepts_none_and_rejects_invalid_ids ... ok
+test v04_app_registration::debug_flags_are_scoped_to_the_runtime ... ok
+test v04_app_registration::gtk_version_functions_match_the_declared_revision ... ok
+test v04_app_registration::name_lost_handler_returning_true_keeps_running ... ok
+test v04_app_registration::non_unique_application_does_not_request_its_name ... ok
+test v04_app_registration::object_path_maps_dots_and_dashes ... ok
+test v04_app_registration::primary_registration_owns_the_name_and_runs_startup_once ... ok
+test v04_app_registration::replace_without_permission_becomes_remote ... ok
+test v04_app_registration::replacement_hands_the_name_over_and_name_lost_quits ... ok
+test v04_app_registration::service_registration_fails_when_the_name_is_taken ... ok
+test v04_app_registration::set_flags_before_registration_notifies_once ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.66s
+
+     Running tests/verify_v05_dnd.rs (/home/x/.cache/hextk-verify/target/debug/deps/verify_v05_dnd-a7b84b551e9acb05)
+
+running 1 test
+test v05_clipboard::text_crosses_connections ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+     Running tests/verify_v06_builder.rs (/home/x/.cache/hextk-verify/target/debug/deps/verify_v06_builder-4c8efb199087c9ca)
+
+running 18 tests
+test containers::v06_containers::label_attributes_style_class_and_accessibility ... ok
+test containers::v06_containers::notebook_pages_tabs_and_grid_page ... ok
+test containers::v06_containers::outer_box_orders_children_with_packing_and_border_width ... ok
+test containers::v06_containers::tool_button_clicked_handler_and_placeholder_children ... ok
+test containers::v06_containers::toolbar_style_items_and_child_packing ... ok
+test containers::v06_containers::toolbar_style_rejects_unknown_nick_without_publishing ... ok
+test menus::v06_menus::accelerator_tags_join_their_toplevel_accel_group ... ok
+test menus::v06_menus::activate_handler_connects_and_disconnects ... ok
+test menus::v06_menus::menu_bar_owns_items_submenu_and_typed_menu_items ... ok
+test menus::v06_menus::menu_button_references_the_published_model ... ok
+test menus::v06_menus::menu_model_sections_items_and_targets_follow_the_definition ... ok
+test treeview::v06_treeview::columns_renderers_and_attributes_are_packed_in_order ... ok
+test treeview::v06_treeview::connect_signals_routes_selection_changed_to_its_handler ... ok
+test treeview::v06_treeview::filter_and_sort_models_wrap_their_construct_only_child_models ... ok
+test treeview::v06_treeview::list_store_columns_and_rows_follow_the_definition ... ok
+test treeview::v06_treeview::missing_handlers_are_skipped_and_reload_rejects_duplicate_ids ... ok
+test treeview::v06_treeview::selection_internal_child_is_the_view_selection ... ok
+test treeview::v06_treeview::window_and_scroller_own_the_view ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+
+     Running tests/verify_v07_css.rs (/home/x/.cache/hextk-verify/target/debug/deps/verify_v07_css-def24d6fa7073d6e)
+
+running 21 tests
+test v07_css_parse::border_radius_shorthand_assigns_corners ... ok
+test v07_css_parse::border_width_computes_to_zero_without_a_visible_style ... ok
+test v07_css_parse::calc_and_units_compute_to_pixels ... ok
+test v07_css_parse::color_and_font_size_inherit_while_box_properties_reset ... ok
+test v07_css_parse::css_wide_keywords_apply_to_color_properties ... ignored, CSS-wide keywords on color/background-color and GTK's white initial color unsupported
+test v07_css_parse::current_color_resolves_after_the_winning_foreground ... ok
+test v07_css_parse::define_color_and_color_expressions_compute_like_gtk ... ok
+test v07_css_parse::descendant_and_child_combinators_match_ancestors ... ok
+test v07_css_parse::equal_specificity_uses_later_rule_and_later_declaration ... ok
+test v07_css_parse::linear_gradient_background_parses_stops_and_directions ... ok
+test v07_css_parse::node_identity_validation_and_class_bookkeeping ... ok
+test v07_css_parse::opacity_min_size_and_shadow_values_parse ... ok
+test v07_css_parse::padding_margin_and_border_shorthands_expand_like_css ... ok
+test v07_css_parse::provider_priority_outranks_specificity_and_order_breaks_equal_priority ... ok
+test v07_css_parse::scoped_resolution_keeps_ancestor_values_and_inheritance ... ok
+test v07_css_parse::sibling_and_structural_selectors_use_captured_siblings ... ok
+test v07_css_parse::specificity_orders_id_over_class_over_name_regardless_of_source_order ... ok
+test v07_css_parse::state_pseudo_classes_match_only_their_flags ... ok
+test v07_css_parse::strict_parse_refuses_unknown_properties_bad_values_and_comments ... ok
+test v07_css_parse::undefined_color_reference_falls_back_to_the_initial_value ... ok
+test v07_css_parse::unknown_property_error_points_at_the_declaration ... ok
+
+test result: ok. 20 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/verify_v08_text.rs (/home/x/.cache/hextk-verify/target/debug/deps/verify_v08_text-c6dea3b259bb6339)
+
+running 16 tests
+test buffer::v08_buffer::backspace_deletes_one_cursor_cluster ... ok
+test buffer::v08_buffer::changed_handler_may_edit_the_buffer_again ... ok
+test buffer::v08_buffer::child_anchors_and_images_occupy_one_replacement_character ... ok
+test buffer::v08_buffer::empty_and_invalid_edits_change_nothing ... ok
+test buffer::v08_buffer::insert_emits_insert_text_changed_modified_then_cursor_notify ... ok
+test buffer::v08_buffer::insert_markup_tags_each_attribute_run ... ok
+test buffer::v08_buffer::interactive_edits_respect_non_editable_tags ... ok
+test buffer::v08_buffer::invisible_text_is_skipped_by_visible_queries ... ok
+test buffer::v08_buffer::iterators_navigate_lines_and_characters ... ok
+test buffer::v08_buffer::marks_follow_gravity_and_report_deletion ... ok
+test buffer::v08_buffer::new_buffer_inserts_deletes_and_counts_lines ... ok
+test buffer::v08_buffer::search_and_find_char_honour_flags_and_limits ... ok
+test buffer::v08_buffer::select_range_and_delete_selection_follow_gtk_order ... ok
+test buffer::v08_buffer::stopped_insert_and_class_override_control_the_default_handler ... ok
+test buffer::v08_buffer::tags_apply_toggle_and_resolve_by_priority ... ok
+test buffer::v08_buffer::user_actions_nest_and_only_outer_boundaries_emit ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/verify_v09_entry.rs (/home/x/.cache/hextk-verify/target/debug/deps/verify_v09_entry-9c4d639fa7c32d5e)
+
+running 18 tests
+test native::v09_event_source::blocking_main_iteration_wakes_on_native_input ... ok
+test native::v09_event_source::main_loop_delivers_typed_keys_until_a_handler_quits ... ok
+test native::v09_event_source::pointer_crossing_reaches_the_toplevel_through_the_event_source ... ok
+test native::v09_event_source::typed_text_arrives_by_context_iteration_alone ... ok
+test native::v09_layout::child_queue_resize_grows_the_mapped_toplevel_and_ignores_late_default_size ... ok
+test native::v09_layout::click_at_the_entry_focuses_it_and_typing_arrives ... ignored, open bug: Entry creates no text-area input window and EventRuntime routes only windows in its coordinate registry, so the press reaches the toplevel, not the Entry
+test native::v09_layout::click_at_the_entry_position_lands_inside_its_allocation ... ok
+test native::v09_layout::default_size_set_before_show_sizes_the_native_window ... ok
+test native::v09_layout::shown_toplevel_maps_at_its_natural_size_with_allocated_children ... ok
+test native::v09_native::arrow_home_end_and_word_movement_keys ... ok
+test native::v09_native::backspace_delete_and_word_deletion_keys ... ok
+test native::v09_native::clipboard_keys_copy_cut_and_paste_through_x_selection ... ok
+test native::v09_native::insert_key_toggles_overwrite_for_typed_characters ... ok
+test native::v09_native::max_length_truncates_typed_text ... ok
+test native::v09_native::password_mode_masks_typing_and_word_moves_reach_ends ... ok
+test native::v09_native::read_only_entry_ignores_typing_but_moves_cursor ... ok
+test native::v09_native::shift_selection_select_all_and_replacement_typing ... ok
+test native::v09_native::typed_keys_insert_at_cursor_through_insert_text ... ok
+
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 9.25s
+
+     Running tests/verify_v10_menus.rs (/home/x/.cache/hextk-verify/target/debug/deps/verify_v10_menus-a8050bd6f4afea0a)
+
+running 21 tests
+test v10_items::accel_path_round_trip_and_validation ... ok
+test v10_items::activate_handler_disconnect_and_reentrancy ... ok
+test v10_items::activate_select_deselect_signals ... ok
+test v10_items::check_indicator_paint_tracks_kind ... ok
+test v10_items::check_item_active_toggled_and_notify ... ok
+test v10_items::check_item_inconsistent_and_draw_as_radio ... ok
+test v10_items::check_toggled_reentrant_handler ... ok
+test v10_items::constructors_label_and_mnemonic ... ok
+test v10_items::image_item_from_stock_and_use_stock ... ok
+test v10_items::image_item_properties_and_notify ... ok
+test v10_items::item_use_after_destroy_is_safe ... ok
+test v10_items::label_and_underline_notify ... ok
+test v10_items::radio_group_construction_and_exclusivity ... ok
+test v10_items::radio_group_survives_member_drop ... ok
+test v10_items::radio_set_group_join_and_group_changed ... ok
+test v10_items::radio_toggled_order_on_switch ... ok
+test v10_items::right_justified_and_reserve_indicator ... ok
+test v10_items::separator_and_tearoff_items ... ok
+test v10_items::submenu_set_get_and_notify ... ok
+test v10_items::toggle_size_request_and_allocate ... ok
+test v10_smoke::popup_maps ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+
+     Running tests/verify_v11_choosers.rs (/home/x/.cache/hextk-verify/target/debug/deps/verify_v11_choosers-700fc3e1bef64b3d)
+
+running 14 tests
+test v11_file_chooser::v11_file_chooser_core::action_change_resets_selection_and_multiple ... ok
+test v11_file_chooser::v11_file_chooser_core::boolean_properties_round_trip_and_notify_once ... ok
+test v11_file_chooser::v11_file_chooser_core::current_name_needs_a_saving_action ... ok
+test v11_file_chooser::v11_file_chooser_core::defaults_match_gtk ... ok
+test v11_file_chooser::v11_file_chooser_core::generic_property_interface_round_trips ... ok
+test v11_file_chooser::v11_file_chooser_core::locations_reject_relative_remote_and_malformed_input ... ok
+test v11_file_chooser::v11_file_chooser_filters::duplicate_unknown_and_removed_filters_follow_gtk ... ok
+test v11_file_chooser::v11_file_chooser_filters::filter_change_notifies_filter_property ... ok
+test v11_file_chooser::v11_file_chooser_filters::first_added_filter_becomes_current_and_hides_files ... ok
+test v11_file_chooser::v11_file_chooser_filters::selecting_a_filtered_file_drops_the_filter ... ok
+test v11_file_chooser::v11_file_chooser_folders::folder_listing_discovers_and_orders_rows ... ok
+test v11_file_chooser::v11_file_chooser_folders::missing_folder_falls_back_to_parent_and_selects_nothing_missing ... ok
+test v11_file_chooser::v11_file_chooser_folders::newer_folder_request_supersedes_older_listing ... ok
+test v11_file_chooser::v11_file_chooser_folders::up_into_subfolder_and_back_through_activation ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.10s
+
+     Running tests/verify_v12_tree.rs (/home/x/.cache/hextk-verify/target/debug/deps/verify_v12_tree-0dcbf64878f0975f)
+
+running 37 tests
+test v12_proxy::filter_drop_disconnects_from_child ... ok
+test v12_proxy::filter_forwards_child_changes_as_insert_delete_and_change ... ok
+test v12_proxy::filter_modify_func_supplies_columns ... ok
+test v12_proxy::filter_over_tree_hides_subtrees_and_honours_virtual_root ... ok
+test v12_proxy::filter_refilter_reevaluates_func_with_changed_external_state ... ok
+test v12_proxy::filter_tree_child_toggle_and_has_child_forwarding ... ok
+test v12_proxy::filter_visibility_is_set_once_and_checks_column_type ... ok
+test v12_proxy::filter_visible_column_hides_rows_and_converts_paths ... ok
+test v12_proxy::proxies_stack_filter_over_sort_and_drop_safely ... ok
+test v12_proxy::sort_proxy_comparator_receives_child_model_rows ... ok
+test v12_proxy::sort_proxy_construction_and_setters_reject_bad_input ... ok
+test v12_proxy::sort_proxy_over_tree_sorts_every_level ... ok
+test v12_proxy::sort_proxy_places_child_inserts_and_changes ... ok
+test v12_proxy::sort_proxy_sorts_without_touching_child_and_maps_paths ... ok
+test v12_store::custom_sort_func_and_default_sort_func ... ok
+test v12_store::foreach_visits_depth_first_and_stops_on_true ... ok
+test v12_store::insert_with_values_emits_only_row_inserted ... ok
+test v12_store::iterators_walk_list_and_reject_foreign_or_stale_iters ... ok
+test v12_store::list_append_prepend_insert_emit_inserted_at_final_position ... ok
+test v12_store::list_clear_emits_deleted_from_front_per_row ... ok
+test v12_store::list_constructors_validate_schema_and_report_columns ... ok
+test v12_store::list_insert_before_and_after_follow_sibling_rules ... ok
+test v12_store::list_remove_advances_iter_and_invalidates_removed_row ... ok
+test v12_store::list_reorder_swap_and_moves_emit_rows_reordered_new_order ... ok
+test v12_store::manual_row_signal_emitters_validate_inputs ... ok
+test v12_store::row_handlers_reenter_store_and_disconnect_during_emission ... ok
+test v12_store::set_column_types_only_before_rows_or_use ... ok
+test v12_store::set_value_set_and_valuesv_emit_one_changed_and_convert ... ok
+test v12_store::sort_column_changed_handler_may_reenter_and_disconnect ... ok
+test v12_store::sorted_list_places_rows_and_emits_sort_column_changed ... ok
+test v12_store::store_drop_with_live_handlers_and_iters_is_safe ... ok
+test v12_store::tree_clear_removes_children_first_with_toggles ... ok
+test v12_store::tree_first_child_and_last_removal_toggle_parent ... ok
+test v12_store::tree_insert_variants_with_parent_and_sibling ... ok
+test v12_store::tree_remove_parent_drops_subtree_and_reports_one_deletion ... ok
+test v12_store::tree_reorder_swap_move_emit_reordered_with_parent_path ... ok
+test v12_store::value_types_round_trip_and_transform ... ok
+
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/widgets.rs (/home/x/.cache/hextk-verify/target/debug/deps/widgets-9680219686c18f23)
+
+running 69 tests
+test box_layout::empty_and_hidden_boxes_consume_only_outer_padding ... ok
+test box_layout::expansion_remainders_favor_earlier_expanding_children ... ok
+test box_layout::extreme_representable_parent_coordinates_and_zero_content_are_supported ... ok
+test box_layout::homogeneous_slots_share_all_space_and_exclude_hidden_children ... ok
+test box_layout::horizontal_measurement_includes_visible_padding_gaps_and_cross_maximum ... ok
+test box_layout::invalid_configuration_and_measurement_overflows_are_explicit ... ok
+test box_layout::natural_growth_prioritizes_smaller_gaps_before_expansion ... ok
+test box_layout::nonexpanding_boxes_report_trailing_unused_pixels ... ok
+test box_layout::nonfill_content_centers_with_odd_spare_pixel_on_trailing_side ... ok
+test box_layout::pixel_conservation_and_containment_hold_across_size_and_flag_combinations ... ok
+test box_layout::repeated_allocation_is_deterministic_and_retained_snapshots_are_independent ... ok
+test box_layout::undersized_allocation_rejects_each_axis_without_mutating_inputs ... ok
+test box_layout::vertical_measurement_and_allocation_swap_physical_axes ... ok
+test dialog_actions::custom_ids_unicode_labels_and_explicit_roles_are_preserved_and_stable ... ok
+test dialog_actions::default_layout_places_ok_then_cancel_at_the_bottom_right ... ok
+test dialog_actions::default_model_owns_ok_cancel_and_requires_explicit_default_activation_choice ... ok
+test dialog_actions::duplicate_responses_are_rejected_but_duplicate_roles_remain_stable ... ok
+test dialog_actions::empty_models_return_no_placements_and_zero_button_sizes_are_rejected ... ok
+test dialog_actions::exact_fit_is_valid_and_one_unit_short_fails_without_changing_the_model ... ok
+test dialog_actions::layout_snapshots_survive_model_drop_without_response_or_label_changes ... ok
+test dialog_actions::measured_variable_button_sizes_share_bottom_edge_with_custom_padding ... ok
+test dialog_actions::near_signed_coordinate_extremes_stay_inside_validated_bounds ... ok
+test dialog_actions::oversized_padding_gap_and_group_width_report_insufficient_space ... ok
+test dialog_actions::resizing_translates_the_whole_group_and_preserves_order_sizes_and_gap ... ok
+test dialog_actions::single_close_button_and_nonzero_origin_keep_right_and_bottom_insets ... ok
+test dialog_actions::yes_no_cancel_and_ok_cancel_apply_help_follow_windows_role_order ... ok
+test dialog_actions::zero_gap_allows_touching_half_open_buttons_without_overlap ... ok
+test dialog_policy::action_snapshots_and_model_replacement_do_not_complete_a_response_future ... ok
+test dialog_policy::destroyed_dialog_rejects_action_changes_without_replacing_previous_state ... ok
+test input::callback_destruction_clears_focus_after_keyboard_activation ... ok
+test input::changed_bounds_apply_to_hit_tests_and_existing_capture_without_reordering ... ok
+test input::destroyed_button_registration_fails_without_creating_a_target ... ok
+test input::drag_out_cancels_permanently_even_when_pointer_reenters ... ok
+test input::empty_bounds_receive_no_pointer_hits_but_remain_keyboard_focusable ... ok
+test input::empty_router_ignores_pointer_keyboard_and_focus_requests ... ok
+test input::explicit_focus_deduplicates_and_refusal_preserves_valid_focus ... ok
+test input::focus_traversal_wraps_and_skips_hidden_insensitive_destroyed_and_dropped_targets ... ok
+test input::hidden_insensitive_and_destroyed_targets_clear_stale_focus_and_capture ... ok
+test input::hit_tests_use_half_open_negative_origin_bounds_without_overflow ... ok
+test input::latest_registration_is_topmost_and_unavailable_targets_are_skipped ... ok
+test input::pointer_and_keyboard_route_toggle_state_before_click_callbacks ... ok
+test input::pointer_press_focuses_without_clicking_and_release_activates_exactly_once ... ok
+test input::registration_bounds_and_removed_handles_are_checked ... ok
+test input::registration_never_keeps_targets_alive_and_drop_clears_stale_state ... ok
+test input::release_routes_to_original_capture_even_if_another_target_becomes_topmost ... ok
+test input::removal_clears_capture_focus_and_makes_release_harmless ... ok
+test input::routed_callbacks_can_remove_target_and_start_another_capture_without_borrow_failure ... ok
+test input::router_clones_share_state_and_do_not_own_registered_toggle ... ok
+test input::space_and_enter_activate_only_the_focused_target_once_per_call ... ok
+test input::toggle_destroyed_by_toggled_callback_clears_router_state ... ok
+test widget::accepted_button_click_finishes_observers_after_reentrant_destruction ... ok
+test widget::active_callback_reentry_is_depth_first_and_click_observes_latest_state ... ok
+test widget::button_label_changes_do_not_click_and_callbacks_can_reenter ... ok
+test widget::button_refuses_hidden_insensitive_and_destroyed_activation ... ok
+test widget::callbacks_see_committed_state_and_can_reenter_properties ... ok
+test widget::clones_share_properties_but_weak_handles_do_not_keep_them_alive ... ok
+test widget::destruction_prevents_label_mutation_but_keeps_snapshot ... ok
+test widget::direct_active_changes_deduplicate_and_click_hidden_insensitive_toggle ... ok
+test widget::dropping_last_label_owner_destroys_once_and_releases_callbacks ... ok
+test widget::explicit_destruction_hides_first_then_is_terminal_idempotent_and_observable ... ok
+test widget::explicit_destruction_retains_callbacks_until_disconnect_or_last_owner_drop ... ok
+test widget::label_callback_reentry_keeps_independent_transition_snapshots ... ok
+test widget::label_owns_unicode_text_and_deduplicates_changes ... ok
+test widget::property_changes_have_typed_old_and_new_values_and_deduplicate ... ok
+test widget::refused_toggle_activation_never_mutates_active_or_notifies ... ok
+test widget::text_click_and_toggle_disconnections_report_missing_handlers ... ok
+test widget::toggle_activation_notifies_all_active_observers_before_clicks ... ok
+test widget::toggle_clone_and_weak_callback_ownership_release_on_last_drop ... ok
+test widget::widget_handler_ids_cannot_disconnect_other_signal_registries ... ok
+
+test result: ok. 69 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running unittests examples/async_response.rs (/home/x/.cache/hextk-verify/target/debug/examples/async_response-4cb2579c035bc96c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests examples/blend_benchmark.rs (/home/x/.cache/hextk-verify/target/debug/examples/blend_benchmark-4e4c76017cfccf04)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests examples/custom_titlebar.rs (/home/x/.cache/hextk-verify/target/debug/examples/custom_titlebar-2a76706369328f88)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests examples/frame_benchmark.rs (/home/x/.cache/hextk-verify/target/debug/examples/frame_benchmark-1c2067193bb33825)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests examples/notification_policy.rs (/home/x/.cache/hextk-verify/target/debug/examples/notification_policy-f4653f677edbab2a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests examples/paced_frames.rs (/home/x/.cache/hextk-verify/target/debug/examples/paced_frames-d20dc1c6a4d748cb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests examples/render_frame.rs (/home/x/.cache/hextk-verify/target/debug/examples/render_frame-12bafd731b278d05)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests examples/sparse_benchmark.rs (/home/x/.cache/hextk-verify/target/debug/examples/sparse_benchmark-ee323740f6d62cb4)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

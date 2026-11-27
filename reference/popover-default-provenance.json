@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "sources": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkpopover.c",
+      "sha256": "e17964c1978df7d70e82b3c584c6ef1bcdfcb848ee9fe81cc1ac4f10b91c7739"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkwindow.c",
+      "sha256": "46e2a04509ff32de9a53296ff45d17e7e7c815f6e74a79b5ffbaa9883e7b00d7"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkwidget.c",
+      "sha256": "5b490027b2271205e77b1a969e6b1690bfebde758c049d46a5b3982acc1be451"
+    }
+  ],
+  "license": "GTK LGPL-2.0-or-later; independent Rust translation; reference C implementation is not bundled"
+}

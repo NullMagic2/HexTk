@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "purpose": "Source-only owned TTC/OTC face selection and sfnt reconstruction",
+  "references": [
+    {
+      "url": "https://learn.microsoft.com/en-us/typography/opentype/spec/otff",
+      "version": "OpenType1.9.1",
+      "reviewed": "2026-11-10"
+    },
+    {
+      "url": "https://learn.microsoft.com/en-us/typography/opentype/spec/head",
+      "version": "OpenType1.9.1",
+      "reviewed": "2026-11-10"
+    }
+  ],
+  "parser_reference": "read-fonts0.45 generated/font.rs TTCHeader; exact archive checksum is recorded in static-cff-outlines-provenance.json",
+  "execution": "Manual source review, full-file rustfmt grammar/formatting and static metadata only; no font/parser/checksum/collection/shaper/native execution."
+}

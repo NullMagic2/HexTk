@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "purpose": "Connect CSS gradients to existing explicit encoded-sRGB interpolation",
+  "references": [
+    {
+      "url": "https://gitlab.freedesktop.org/cairo/cairo/-/blob/1.18.4/src/cairo-pattern.c",
+      "sha256": "cb8f096a31a89d0cdbbc89c288e33c41705d8f3af8c5ae755246b14c3980aadc"
+    },
+    {
+      "url": "https://gitlab.freedesktop.org/cairo/cairo/-/blob/1.18.4/src/cairo-image-source.c",
+      "sha256": "7ef78c296c1a70463f34550f497dec8473918eb5ca70e0e3b4a2c7f1934d1e6a"
+    },
+    {
+      "url": "https://gitlab.freedesktop.org/pixman/pixman/-/blob/pixman-0.44.2/pixman/pixman-gradient-walker.c",
+      "sha256": "2ec7f7817c7de7eac94f7fb970cc429b7a9efac3885929840d610798bdcae37e"
+    }
+  ],
+  "review": "Partial source progress only, zero newly completed contracts and testing credit. Existing broad provider/query/frame statuses remain partial. This repairs CSS interpolation policy but does not establish Cairo16-bit stop/offset quantization, pixman byte-rounding, fixed-coordinate projection, degenerate-period, GOOD/BEST image filtering, analytic antialias, subsurface or native pixel parity. Non-sRGB source stops refuse encoded preparation explicitly; normal sRGB CSS gradients can still compose into sRGB/P3 output through the existing renderer. Automatic URL/resource loading/decoding, other CSS image/gradient syntax, calc/auto widths and full default/native theme/font/bootstrap remain incomplete. Manual primary Cairo1.18.4/pixman0.44.2 stop-storage/straight-channel/alpha/premultiplication comparison and actual Rust CSS/gradient/paint/source-image/error/profile/policy/flags/packed words/CPU/WGSL/sample-work/capacity review only. Whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tools only. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks, shader/Naga parsing/compilation or toolkit/CSS/parser/gradient/sampler/CPU/Vulkan/renderer/native/driver/service/hardware execution. Source uncompiled and untested. No dependencies, new unsafe, C implementation/bindings/fallback, modules/Markdown, catalog IDs or denominator changes. Unrelated complete source anchors are not advanced."
+}

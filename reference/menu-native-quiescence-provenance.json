@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "purpose": "Owned menu popup actor suspension, task-retirement qualification and retained two-pass native barrier prefixes",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_detach",
+        "gtk_menu_destroy",
+        "gtk_menu_popdown"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkwidget.c",
+      "sha256": "5b490027b2271205e77b1a969e6b1690bfebde758c049d46a5b3982acc1be451",
+      "functions": [
+        "gtk_widget_dispose"
+      ]
+    }
+  ],
+  "local_authorities": [
+    "src/context.rs: TaskExecution covers polling, cancellation and all owned future/capture retirement",
+    "src/menu.rs: active actor identity set, vacated cancellation slots, generation/suspension tokens and exact explicit resumption",
+    "src/x11_worker.rs: FIFO normal/mandatory job identity ordering; abandoned creation completion queues resource retirement before worker wake; detached native operation futures",
+    "src/x11.rs: synchronization request and original observed-error report",
+    "src/gdk_window.rs: native display/worker authority and queued logical retirement",
+    "src/widget.rs: actual class unrealize future, terminal destruction and retained ownership"
+  ],
+  "attribution": "GTK contributors; LGPL-2.0-or-later; repository COPYING",
+  "review": "Detach admission now suspends the exact bound popup observation actor, invalidates its placement generation and retires its pending owned task before the source attachment prefix. Automatic property observations and actor source checks cannot remap/unrealize against that suspended operation. Explicit popup/popdown/tearoff synchronization or a new attachment resumes observations and supersedes an older detach token; old receipt/epoch/binding checks stop its obsolete suffix. Normal detach reentry from an executing/retiring actor refuses before attachment mutation. Terminal destruction may continue with deferred task retirement but retains native uncertainty instead of claiming that the callback stack has quiesced. MainContext now shares one task-execution lease for polling and explicit cancellation retirement; it keeps the identity active through future/capture destruction, so reentrant native admission cannot mistake an unwinding task for an idle actor. Before ordinary unrealization, both detach entry paths use the actual popup worker for two retained synchronization barriers. The first drains already accepted work; abandoned creation completion can queue mandatory retirement behind it, and the second covers that cleanup. Only actual worker-operation futures enter X11Worker.wait_native; no Widget/class/custom future enters that restricted bridge. Receipts retain both X11SyncReport request IDs and their original observed errors. A native-error cause owns the original error-bearing barrier report without a report/failure cycle. These are observed connection errors, not fabricated attribution to a particular menu request. Completed barrier prefixes survive later failures, capacity/busy errors, stale operations and cancellation. An old native binding stays suspended after detach until a new explicit intent; arbitrary external native writers remain caller-serialized. Direct Menu.popdown explicitly requests native synchronization for both popup and tearoff branches. New NativeQuiescence phase and quiescence getter expose the retained prefix; terminal native binding destruction remains uncertain beyond this detach report. Cancellation vacates the original scheduling slot before future retirement, so a destructor-issued explicit request can schedule a replacement without being erased by old cleanup. Started actor identities stay in a private active set until their report/captures retire, allowing normal reentry checks to detect a still-executing old actor even after its scheduling slot is empty or names a replacement. That set inherits the actual MainContext nested-turn bound. Barrier submission occurs only when the permitted worker-only future is polled; a WouldDeadlock refusal submits no unobserved barrier job. The worker bridge comment explicitly includes this known barrier operation while continuing to exclude Widget/custom/context futures.",
+  "implementation_limits": "Partial source progress only; no newly completed existing contracts and no testing credit. Ordinary owned popup observation retirement and its known same-worker prefix now have explicit suspension and two-pass native barrier receipts, but complete automatic native bootstrap, terminal Widget/class unrealize/unmap and window destruction, screen migration, full callback ordering across asynchronous phases, arbitrary custom-class work, other explicit native writers/workers, actor reentry/cancellation recovery and platform parity remain incomplete. In particular normal reentry is refused before mutation and terminal actor reentry is retained as uncertain; neither refusal nor a completed local report earns full lifecycle credit. Mandatory creation cleanup is reviewed against the actual worker FIFO/completion/retirement code. Barriers cover the stopped owned actor prefix on that connection, not every client, future writer, grab, mapped pixel or presentation. Missing live runtime still requires explicit detach_async for Widget futures; source screen/bootstrap and broad MenuItem gadget/image/geometry/CSS/renderer/popup/device/grab/transfer/tearoff/navigation gaps remain separately partial. Existing bounded actor observations, menu/widget hierarchy, callback, source, identity/revision, native queue, report and allocation domains remain; quiescence storage is bounded to the two passes. The new public phase variant can require downstream exhaustive-match updates. Source remains uncompiled/untested: manual pinned GTK3.24.52 and actual Rust ownership/task/drop/worker/FIFO/barrier/identity/intent/error/callsite review, whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tooling only. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks, shaders/Naga or toolkit/parser/font/codec/callback/timer/clock/layout/render/native/locale/service/hardware execution. No dependencies, unsafe, C/GTK/GLib implementation/bindings/fallback, modules, Markdown, contract IDs or denominator changes; ARCHITECTURE TREE only and OVERVIEW preserved.",
+  "contract_decisions": {
+    "newly_completed": [],
+    "unchanged_complete": [],
+    "partial": [
+      "Gtk.Menu.method.detach",
+      "Gtk.Menu.method.attach_to_widget",
+      "Gtk.Menu.property.attach-widget",
+      "Gtk.MenuItem.method.set_submenu",
+      "Gtk.MenuItem.property.submenu",
+      "Gtk.Menu.constructor.new",
+      "Gtk.Menu.constructor.new_from_model",
+      "Gtk.Menu.method.popup_at_rect",
+      "Gtk.Menu.method.popup_at_widget",
+      "Gtk.Menu.method.popdown",
+      "Gtk.Menu.method.set_tearoff_state",
+      "Gtk.Menu.property.tearoff-state",
+      "Gtk.Widget.method.destroy",
+      "Gtk.Widget.virtual-method.destroy",
+      "Gtk.Widget.signal.destroy",
+      "Gtk.Dialog.method.run"
+    ],
+    "net_complete_change": 0
+  }
+}

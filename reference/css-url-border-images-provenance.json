@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "purpose": "Captured CSS URL image identity, declaring file/resource origins and actual bounded frame loading",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssimageurl.c",
+      "sha256": "ecad918473baac74da78a46ee2c63541d11b78b635ae1a2f18359a7e838dfe40"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssparser.c",
+      "sha256": "5fe96632ad1a8b9a7bb82a834129d71c298e311cfd7684ab9171a7bca344b385"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssstylepropertyimpl.c",
+      "sha256": "14c4a05cb8e707688c02cbfa405305654bbf1db451a363dfe1ce39c7baa493d2"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssshorthandpropertyimpl.c",
+      "sha256": "648001609b6faea84daeb1bc83ca3fed16a632d0d367b393c126cca55840e9ef"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrenderborder.c",
+      "sha256": "7f0da35307fcf3a1f9fd01531d827021c88e337e8f4446624eb518811f35c459"
+    }
+  ],
+  "review": "Partial source progress only; zero newly completed existing contracts and zero testing credit. Source loading currently occurs during frame preparation, not GTK CSS compute; automatic per-image success/failure caching, source provider parsing-error delivery and GTK empty-image fallback on decode failure remain incomplete. Files may therefore be reopened on subsequent frames and loading returns explicit errors rather than silently treating failures as completed GTK fallback behavior. Default resource namespace/bootstrap, GdkPixdata, SVG, other decoder formats, network/data URI transports, encoded resource URI paths, deprecated URL syntax and no-document relative/CWD source resolution remain unfinished. Resource URLs require a supplied ImageResourceProvider; unqualified relative file bases refuse explicitly. Other CSS image/gradient syntax, calc/auto widths, default theme/font/native bootstrap and Cairo/pixman stop/offset/byte/filter/subsurface/antialias parity remain incomplete. These changes do not complete named render_frame, broad CSS provider/property-query or Image constructor contracts. Existing complete source-section/file getters retain their named stored-origin/section behavior and receive re-review only, not new credit. New public CssBorderImageSource and StylePropertyValue::BorderImage represent the URL/gradient distinction; CssComputedStyle.border_image_source changes its element type. StyleRenderRequest gains image_resources and image_decode_options; external literals/exhaustive matches may need updates. Existing input/path/PNG/style/scene/texel/work/callback caps stay explicit, with fallible URI/string/registry/reader storage. Manual pinned GTK3.24.52 URL parser/image load/compute/failure/source-base/frame comparison, Rust source review, whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report scripts only. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks, toolkit/CSS/parser/URI/file/resource/PNG/image/geometry/sampler/CPU/Vulkan/shader/Naga/native/driver/service/hardware execution as validation. Source remains uncompiled and untested. No new dependencies, unsafe, C implementation/bindings/fallback, modules/Markdown, catalog IDs or denominator changes; unrelated full anchors are not advanced."
+}

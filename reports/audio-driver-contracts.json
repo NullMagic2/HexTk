@@ -1,0 +1,571 @@
+{
+  "schema_version": 2,
+  "module": "hex_toolkit.audio_device_design",
+  "purpose": "Current bounded Linux direct-device audio source implementation and separate acceptance contracts.",
+  "created": "2026-10-05",
+  "architecture": "Linux ALSA kernel UAPI platform boundary beneath the asynchronous audio controller; no bundled C implementation or libasound/libpulse binding.",
+  "status": "source_implementation_complete",
+  "scope_note": "The tracked bounded Linux source contracts cover selected streams, explicit shared controls and conflict/disconnection handling. Whole-device isolation is outside scope. Source completion is separate from execution, unsupported hardware/platforms, GTK3 parity and hardware certification.",
+  "implementation_completed": 29,
+  "implementation_total": 29,
+  "testing_completed": 0,
+  "testing_total": 90,
+  "sources": [
+    {
+      "title": "Linux ALSA UAPI, pinned Linux v6.12",
+      "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/include/uapi/sound/asound.h",
+      "role": "Protocol constants, structures, ioctl families and external kernel boundary; reference only, no retained C code."
+    },
+    {
+      "title": "Linux ALSA channel-mapping API",
+      "url": "https://docs.kernel.org/sound/designs/channel-mapping-api.html",
+      "role": "Negotiated speaker positions and optional device channel-map changes."
+    },
+    {
+      "title": "Linux ALSA standard control names",
+      "url": "https://docs.kernel.org/sound/designs/control-names.html",
+      "role": "Hardware control names and channel/direction distinctions."
+    },
+    {
+      "title": "ALSA PCM interface documentation",
+      "url": "https://www.alsa-project.org/alsa-doc/alsa-lib/pcm.html",
+      "role": "PCM lifecycle concepts; not a dependency or libasound implementation plan."
+    },
+    {
+      "title": "PulseAudio writing volume control UIs",
+      "url": "https://wiki.freedesktop.org/www/Software/PulseAudio/Documentation/Developer/Clients/WritingVolumeControlUIs/",
+      "role": "Dynamic cards/profiles, channel volumes and external-service compatibility semantics."
+    },
+    {
+      "title": "Linux PCM attachment and shared-open semantics, pinned v6.12",
+      "url": "https://github.com/torvalds/linux/blob/v6.12/sound/core/pcm.c",
+      "role": "External selected-substream access and busy-device semantics; no kernel implementation retained."
+    },
+    {
+      "title": "Linux selected-control lock lifetime and value-writer exclusion, pinned v6.12",
+      "url": "https://github.com/torvalds/linux/blob/v6.12/sound/core/control.c",
+      "role": "External ABI and scope reference only; no kernel implementation retained."
+    },
+    {
+      "title": "Linux selected-control LOCK/UNLOCK ioctl declarations, pinned v6.12",
+      "url": "https://github.com/torvalds/linux/blob/v6.12/include/uapi/sound/asound.h",
+      "role": "External ABI and scope reference only; no kernel implementation retained."
+    }
+  ],
+  "contracts": [
+    {
+      "id": "Hexface.audio_device.discovery",
+      "phase": 1,
+      "behavior": "Discover authorized ALSA cards, PCM directions and controls without mutating audio state.",
+      "normal": "Physical USB and internal cards are listed with correct playback/capture capabilities.",
+      "boundary": "No devices, denied access and malformed metadata return typed results without panic.",
+      "lifecycle": "Unplug during discovery leaves a consistent snapshot and a removal event.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_inventory.rs",
+        "src/audio_device.rs"
+      ],
+      "implementation_limits": "Bounded read-only scans retain healthy per-card observations and original errors. Only stable complete class listings establish removal; failed metadata is not removal. Incomplete scans revoke admission; missing roots preserve their original errors.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.identity",
+      "phase": 1,
+      "behavior": "Separate persistent physical identity from session handles and hotplug generations.",
+      "normal": "Reordered kernel card indices do not retarget a saved selection.",
+      "boundary": "Identical serial-less devices are reported as ambiguous rather than silently matched.",
+      "lifecycle": "A stale generation cannot change a newly connected card at a reused device path.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_inventory.rs",
+        "src/audio_direct.rs"
+      ],
+      "implementation_limits": "Physical serial identity is separate from location consent and origin generations. Duplicate serials and indistinguishable location-only candidates are explicit; exact-location restore requires consent. Descriptor and before/after checks are observations, not an atomic physical-generation lease.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.permissions",
+      "phase": 1,
+      "behavior": "Respect user-session device permissions without requesting elevated privileges automatically.",
+      "normal": "Authorized device opens succeed through owned file descriptors.",
+      "boundary": "Permission denied and device busy are distinct recoverable errors.",
+      "lifecycle": "Permission revocation or descriptor failure invalidates affected sessions and releases resources.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_direct.rs",
+        "src/audio_device.rs",
+        "src/audio_pcm.rs"
+      ],
+      "implementation_limits": "Owned explicit opens preserve permission/busy errors without elevation. Fatal permission/descriptor/disconnect observations retire admissions; in-flight native work retains ownership until acknowledgment.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.control_metadata",
+      "phase": 1,
+      "behavior": "Expose typed readable/writable integer, boolean and enumerated controls with ranges and units.",
+      "normal": "Known hardware volume and switch controls match an independent read-only observer.",
+      "boundary": "Read-only, unsupported and nonstandard controls cannot be guessed or coerced.",
+      "lifecycle": "Control changes invalidate cached capabilities and publish fresh revisions.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_device.rs",
+        "src/audio_device_worker.rs",
+        "src/audio_session.rs"
+      ],
+      "implementation_limits": "Typed Boolean/integer/enumerated capabilities, ranges, TLV metadata and explicit fresh revalidation. Element lock state and ownership are qualified to the querying control descriptor; owner PID alone is not ownership. No guessed units.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.control_gain",
+      "phase": 1,
+      "behavior": "Apply supported hardware gain with declared quantization and read back actual values.",
+      "normal": "A bounded requested gain yields the nearest advertised hardware setting.",
+      "boundary": "Clipping, unavailable decibel metadata and unsupported per-channel gain are explicit.",
+      "lifecycle": "External changes update the snapshot without overwriting user state silently.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_device.rs",
+        "src/native_mixer.rs"
+      ],
+      "implementation_limits": "Explicit raw steps and supported dB conversion/rounding, prewrite conflict checks, partial commits and actual readback.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.control_mute",
+      "phase": 1,
+      "behavior": "Keep hardware switches separate from software channel silence.",
+      "normal": "Supported independent switches change only the selected hardware channels.",
+      "boundary": "Shared hardware mute is labeled shared; absent switches are unsupported.",
+      "lifecycle": "Mute/unmute restores declared state after external mutation or reports a conflict.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/native_mixer.rs",
+        "src/audio_session.rs"
+      ],
+      "implementation_limits": "Caller-declared independent/shared/global scope; shared writes require equal requests for the entire affected group. Overlapping bindings are explicitly refused.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.channel_map",
+      "phase": 1,
+      "behavior": "Translate explicit logical speaker positions to a negotiated device channel map.",
+      "normal": "Stereo, supported 5.1 variants and 7.1 play each tagged channel through its expected output.",
+      "boundary": "Unknown or driver-specific positions remain explicit and do not inherit a guessed surround order.",
+      "lifecycle": "Mode changes renegotiate mapping before the next prepared stream starts.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_channel_map.rs",
+        "src/audio_direct.rs",
+        "src/audio_device.rs"
+      ],
+      "implementation_limits": "Explicit rear, side and rear-center layouts, paired map association and exact configured readback; unknown flags/positions are not guessed. Readback is not an audible speaker qualification.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.mode_support",
+      "phase": 1,
+      "behavior": "Offer only modes backed by a satisfiable route, channel map and PCM configuration.",
+      "normal": "Supported stereo and surround configurations are selected and read back accurately.",
+      "boundary": "Unsupported 5.1/7.1 and disconnected HDMI receivers fail without claiming success.",
+      "lifecycle": "Failed route changes preserve old state where possible or publish partial-commit state.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_direct.rs",
+        "src/audio_session.rs",
+        "src/audio_receiver.rs",
+        "src/audio_device.rs",
+        "src/audio_route_plan.rs",
+        "src/audio_route_executor.rs"
+      ],
+      "implementation_limits": "Bounded Linux candidates require an exact accepted PCM configuration and actual native channel-map readback. Recipes can be scoped separately per candidate; fixed routes without jacks require nonempty observed Mixer predicates and an exact configuration scope. Sealed selection receipts repeat qualification under their inventory generation. ELD-qualified modes and predicate-bound routes remain distinct; unbound, missing-map and unknown driver routes are unavailable. Explicit route transactions retain stop/release/configure/optional-prepare/map/control receipts and partial effects; failed predicates never perform implicit route writes. HDA 5.1/7.1 and significant-bit integer service output are represented. This is source completion of the supported-path contract, not universal hardware coverage or executed speaker qualification.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.abi_boundary",
+      "phase": 1,
+      "behavior": "Confine kernel ABI pointer, layout and descriptor operations to an audited platform module.",
+      "normal": "Verified structure sizes, alignment and ioctl numbers match the supported Linux target ABI.",
+      "boundary": "Unsupported architecture, incompatible protocol and truncated responses are rejected before use.",
+      "lifecycle": "Every failed operation preserves descriptor and buffer ownership without leaks.",
+      "requires_hardware": false,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_device/linux_uapi.rs",
+        "src/audio_pcm/linux_uapi.rs"
+      ],
+      "implementation_limits": "Owned initialized records and descriptors; unsafe driver/socket ABI remains private. Supported target is Linux x86-64 LP64; other targets refuse explicitly.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.async_commit",
+      "phase": 1,
+      "behavior": "Complete each control request once with committed, rejected or indeterminate status and a revision.",
+      "normal": "Successful readback commits a snapshot before callbacks run on the UI context.",
+      "boundary": "Reentrant callbacks, stale revisions and out-of-order replies cannot overwrite newer state.",
+      "lifecycle": "Backend shutdown completes all pending requests without invoking user callbacks on driver threads.",
+      "requires_hardware": false,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_direct.rs",
+        "src/audio_session.rs",
+        "src/context.rs"
+      ],
+      "implementation_limits": "Once-owned revisioned results commit before callbacks on the supplied UI context. Scheduling rejection returns future/callback owners; cancellation never asserts native rollback.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.cancellation",
+      "phase": 1,
+      "behavior": "Distinguish cancelling a wait from reversing a hardware command.",
+      "normal": "Cancellation before dispatch prevents the device command.",
+      "boundary": "Cancellation after dispatch reports a committed or unknown external result without false rollback.",
+      "lifecycle": "Dropping a future unregisters delivery; the worker still reconciles any in-flight device result.",
+      "requires_hardware": false,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_pcm_worker.rs",
+        "src/audio_device_worker.rs",
+        "src/audio_session.rs"
+      ],
+      "implementation_limits": "Queued cancellation is distinct from dispatched uncertainty; original buffers and terminal acknowledgments survive observer cancellation. Element-lock reports retain original dispatch/readback errors independently. Worker failures expose lock uncertainty separately from PCM effects; the dedicated Direct lock wrapper retires all clone admissions after abandonment or loss of its dispatched reply. Generic Direct forwarding refuses lock changes to preserve that policy. Actual descriptor close remains required to release a retained native lock.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.hotplug",
+      "phase": 1,
+      "behavior": "Detect removal, addition and changed capabilities with generation-tagged events.",
+      "normal": "USB disconnect and reconnect emit ordered transitions with fresh session handles.",
+      "boundary": "Event storms are coalesced with a rescan marker instead of unbounded allocation.",
+      "lifecycle": "Removal completes requests and stops affected streams before descriptor reuse.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_inventory.rs",
+        "src/audio_direct.rs",
+        "src/audio_device/linux_uapi.rs"
+      ],
+      "implementation_limits": "Explicit authenticated kernel monitor tracks sequence/loss and invalidates tokens. Registry pump conservatively retires tracked sessions before rediscovery. Drain-scan-pump is required; no implicit monitoring thread or physical-lifetime lease.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.pcm_negotiation",
+      "phase": 2,
+      "behavior": "Negotiate jointly valid format, rate, channel count, access mode and period/buffer geometry.",
+      "normal": "Hardware accepts a requested or explicitly permitted alternative configuration.",
+      "boundary": "Individually supported but mutually incompatible parameters return negotiation failure.",
+      "lifecycle": "Reconfiguration requires an explicit stop/prepare transaction and fresh stream generation.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_session.rs",
+        "src/audio_pcm.rs"
+      ],
+      "implementation_limits": "Exact joint refinement and negotiated format/rate/access/channels/geometry with distinct session identities; no independent-parameter Cartesian inference.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.pcm_state",
+      "phase": 2,
+      "behavior": "Model closed, open, configured, prepared, running, draining, stopped and failed transitions.",
+      "normal": "Playback and capture enter valid kernel states through their documented sequence.",
+      "boundary": "Invalid transitions and unavailable pause are typed errors without implicit destructive actions.",
+      "lifecycle": "Drop/stop releases or reuses a stream only after the worker acknowledges termination.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_pcm.rs",
+        "src/audio_session.rs",
+        "src/audio_realtime.rs"
+      ],
+      "implementation_limits": "Explicit lifecycle, finite recovery, shutdown and worker completion; no implicit destructive recovery or claimed rollback.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.pcm_transfer",
+      "phase": 2,
+      "behavior": "Transfer bounded interleaved frames with checked counts and explicit partial progress.",
+      "normal": "Recorded or loopback output contains expected frames in negotiated channel order.",
+      "boundary": "Short transfers, interrupted calls and would-block are handled without lost or duplicated frames.",
+      "lifecycle": "Cancellation and disconnect stop further transfers and reclaim owned buffers.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_pcm.rs",
+        "src/audio_pcm/linux_uapi.rs",
+        "src/audio_pcm_worker.rs"
+      ],
+      "implementation_limits": "Bounded directional typed RW/flat interleaved mmap transfers, original buffers and explicit prefix/uncertainty accounting. Planar mmap and mapping-fault containment are unsupported.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.capture",
+      "phase": 2,
+      "behavior": "Keep capture sessions distinct from playback and report direction-specific capabilities.",
+      "normal": "An independently generated signal is captured with expected format, channel count and timing.",
+      "boundary": "Input-only cards and unavailable duplex combinations are not treated as playback devices.",
+      "lifecycle": "Stopping capture prevents callbacks from reading released buffers.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_pcm.rs",
+        "src/audio_realtime.rs",
+        "src/audio_pcm_worker/streaming.rs"
+      ],
+      "implementation_limits": "Direction-specific transfers preserve initialized storage, confirmed/invalid extents, backpressure and cancellation ownership. No recording starts implicitly.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.xrun",
+      "phase": 2,
+      "behavior": "Report underrun, overrun and suspend and recover according to an explicit policy.",
+      "normal": "An injected scheduling stall produces a recovery event and a fresh prepared stream.",
+      "boundary": "Repeated recovery failures terminate with a reason rather than spinning.",
+      "lifecycle": "Recovered audio never replays stale buffers or exposes uninitialized samples.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_session.rs",
+        "src/audio_pcm.rs"
+      ],
+      "implementation_limits": "Finite status/resume/optional-prepare/reobserve policy; no replay of stale buffers or automatic retry loop.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.latency",
+      "phase": 2,
+      "behavior": "Publish negotiated latency, consumed frames and a monotonic timestamp with validity flags.",
+      "normal": "Independent loopback measurement agrees within a declared hardware-specific tolerance.",
+      "boundary": "Timestamp discontinuity, unavailable hardware timing and counter overflow are explicit.",
+      "lifecycle": "Reconfiguration resets timing generation so old observations cannot mix with new ones.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_pcm.rs",
+        "src/audio_realtime.rs"
+      ],
+      "implementation_limits": "Actual stream-bound DMA pointer/time accounting publishes owned observations, bounded-wrap segment totals, discontinuities and exact signed nominal delay. Explicit rate/gap/skew assumptions are required. Driver DMA timestamps are a consistency witness, not an independent hardware clock or measured acoustic latency.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.realtime",
+      "phase": 2,
+      "behavior": "Use preallocated bounded audio work without allocation, locks, callbacks or formatting in the sample path.",
+      "normal": "Instrumentation observes zero allocations and mutex acquisitions while processing prepared blocks.",
+      "boundary": "Command and telemetry overflow follow declared coalescing/drop policy without blocking audio.",
+      "lifecycle": "Shutdown joins workers outside the UI and realtime paths and releases pools exactly once.",
+      "requires_hardware": false,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_realtime.rs",
+        "src/audio_stream.rs",
+        "src/audio_process.rs"
+      ],
+      "implementation_limits": "Opt-in exclusive FLOAT_LE/RW_INTERLEAVED steps use preallocated scratch, atomic SPSC rings and static DSP without toolkit sample-step allocations/mutexes/callbacks/formatting. Kernel calls may block; service mixing and queued bridges have different contracts. No measured deadline claim.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.frame_pool",
+      "phase": 2,
+      "behavior": "Own a fixed-capacity frame pool with generation-checked producer and consumer ownership.",
+      "normal": "Stress and model checks conserve buffer ownership across playback and capture queues.",
+      "boundary": "Pool exhaustion returns backpressure and cannot overwrite frames still in use.",
+      "lifecycle": "Dropped streams and disconnected devices return all buffers after acknowledgment.",
+      "requires_hardware": false,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_stream.rs",
+        "src/audio_pcm_worker.rs",
+        "src/audio_pcm_worker/streaming.rs"
+      ],
+      "implementation_limits": "Bounded generation-checked slots; abandoned pooled FLOAT work retains leases until actual native acknowledgment. Only exact returned storage recycles; malformed storage retires conservatively.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.software_gain",
+      "phase": 3,
+      "behavior": "Apply independent master and per-channel linear gain/mute to Hex Toolkit-owned PCM only.",
+      "normal": "Independent numerical vectors verify gains and exactly zero muted channels.",
+      "boundary": "NaN, infinity, invalid channels and gain overflow are rejected at control boundaries.",
+      "lifecycle": "Muting preserves target gain and a later unmute restores it with a bounded ramp.",
+      "requires_hardware": false,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_process.rs",
+        "src/audio_direct.rs",
+        "src/audio_pcm_worker/bridge.rs"
+      ],
+      "implementation_limits": "Normalized master/channel gain and mute, bounded ramps and confirmed-prefix commit. Explicit integer playback quantizes to reported significant bits using exact f32 dyadic integer arithmetic, asymmetric full-scale nearest rounding and zero low padding in logical S16/S24/S32 words; packed/padded S24 stay distinct. Shared encoding serves the bridge without broadening its original precision policies. Encoding/allocation refusal aborts preview before dispatch; dropped unknown-progress writes block replay. No arithmetic or hardware execution has been performed.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.mixing",
+      "phase": 3,
+      "behavior": "Mix multiple owned streams using an explicit headroom and clipping policy.",
+      "normal": "Independent summation vectors and physical loopback verify mixed output.",
+      "boundary": "Saturated input uses the declared limiter/clamp policy without integer wraparound.",
+      "lifecycle": "Stream removal at a block boundary cannot leave stale samples in the mix.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_process.rs",
+        "src/audio_service.rs",
+        "src/audio_direct.rs"
+      ],
+      "implementation_limits": "Explicit matrices/headroom/clipping, independent bounded service queues and preserved native short-write suffixes. Native service pumping supports exact caller-selected service-to-device routing and opt-in integer output. Routing failures retain the dequeued source; routed output is reused across short writes, and partial native acceptance refuses route replacement. Retired-session replacement retains both sample domains, the accepted prefix and pending suffix without dequeuing or rerouting; unknown transfer progress or live local work refuses handoff. Consuming parts retain both sample domains and progress. Service mixing uses a mutex and is not the realtime sample path.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.resampling",
+      "phase": 3,
+      "behavior": "Use a specified Rust resampler only when explicit conversion policy permits it.",
+      "normal": "Independent spectral vectors meet published passband, stopband and latency requirements.",
+      "boundary": "Extreme supported ratios, finite sample validation and unsupported conversion fail predictably.",
+      "lifecycle": "Rate changes reset or migrate filter history according to an explicit discontinuity policy.",
+      "requires_hardware": false,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_resample.rs",
+        "src/audio_pcm_worker/bridge.rs"
+      ],
+      "implementation_limits": "Bounded 64-tap Blackman sinc supports explicit drain-or-discard rate changes and caller-specified passband/stopband admission over all stored phases. Numerical complex-error estimates include a centered derivative grid envelope and explicit engineering allowance; this is not independently measured spectral qualification or a formal floating-point bound. No calculations were executed.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.routing",
+      "phase": 3,
+      "behavior": "Use explicit channel matrices for permitted upmix/downmix and leave unmapped outputs silent.",
+      "normal": "Independent tagged-channel vectors verify stereo, rear/side 5.1 and 7.1 routing.",
+      "boundary": "Unsupported layouts and low-frequency synthesis are never guessed.",
+      "lifecycle": "Route changes occur at block boundaries with reported transition policy.",
+      "requires_hardware": false,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_process.rs",
+        "src/audio_route_plan.rs",
+        "src/audio_route_executor.rs",
+        "src/audio_direct.rs"
+      ],
+      "implementation_limits": "Explicit named-channel matrices, exact SoundMode position sets, silent unmapped outputs and block-boundary replacement. Service pump input/output maps match actual slot order; side-to-HDA-rear-center mapping requires explicit coefficients and clipping rejection/clamping. Routing failure preserves the source block and permits explicit replacement before any native acceptance; no inferred LFE synthesis or rate conversion.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.device_access",
+      "phase": 3,
+      "behavior": "Acquire selected direct PCM streams with explicit busy/conflict handling and no automatic changes to external services.",
+      "normal": "An available device is acquired and released predictably.",
+      "boundary": "Busy devices report conflict; no process is killed or service suspended automatically.",
+      "lifecycle": "Loss of device ownership terminates direct sessions and offers an explicit alternative.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_direct.rs",
+        "src/audio_pcm.rs",
+        "src/audio_inventory.rs",
+        "src/audio_session.rs",
+        "src/audio_device.rs",
+        "src/audio_device/linux_uapi.rs",
+        "src/audio_device_worker.rs",
+        "src/audio_pcm_worker.rs"
+      ],
+      "implementation_limits": "Selected PCM streams use owned nonblocking descriptors and preserve permission/busy conflicts. Checked opens require read-only shared controls and bounded before/after activity observations; preparation/commit requalifies retained evidence and reserves local admission. Raw sessions without monitors cannot use guarded backend preparation. Refresh failure/abandonment, fatal descriptor errors and explicit registry hotplug observations retire clone admissions and request shutdown; old resources survive until acknowledgment, with explicit backend alternatives. Optional Mixer element locks preserve dispatch/readback outcomes and release through unlock or actual descriptor close. No process is killed, server suspended or stronger kernel reservation required. Activity observations do not exclude future external access; shared hardware writes remain explicit. This completes the supported stream-access source contract, not device/driver execution qualification.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.backend_switch",
+      "phase": 3,
+      "behavior": "Switch virtual, PulseAudio and direct-device sessions through prepare/commit and backend generations.",
+      "normal": "Logical settings are translated only where capabilities and identities match.",
+      "boundary": "Failed target preparation retains the old backend; post-commit faults expose recovery state.",
+      "lifecycle": "Late replies from the old backend cannot mutate or complete the new session.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_direct.rs",
+        "src/pulse_audio.rs",
+        "src/audio_session.rs"
+      ],
+      "implementation_limits": "Explicit endpoint mappings, exact named layouts, gain policy, Pulse cubic conversion/tolerance, sequential outcomes and fresh readback qualify migration. Direct target commit requires current retained activity evidence and Ready/idle native worker admission; direct migrated source and target admissions are reserved across the synchronous swap. Failed reservations preserve owners and migration revisions. Closed worker admission is a distinct health fault. Explicit prepared-target refresh retains its owner, invalidates old migration revisions, and requires fresh mapping snapshots; taking its full old receipt clears guards without undoing applied controls. Service-pump replacement requires a retired locally quiescent source with known transfer progress, a fresh checked target, exact native map/rate and sufficient capacity. It preserves unaccepted pre-control samples, requires explicit encoding/control policy and returns the old owner for teardown; copied software controls start a new ramp without copying its old phase or writing native controls. This is an explicit stream discontinuity, not qualified acoustic continuity. External service/hardware writers are not excluded.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.pulse_translation",
+      "phase": 3,
+      "behavior": "Translate PulseAudio profile, channel and volume semantics explicitly rather than treating its percentages as linear PCM gain.",
+      "normal": "A server-observed snapshot matches translated card, profile and channel targets.",
+      "boundary": "Profile replacement, absent channels and unavailable mute restoration return honest capabilities.",
+      "lifecycle": "Server restart invalidates adapter session identities and reacquires fresh snapshots.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/pulse_audio.rs",
+        "src/audio_direct.rs"
+      ],
+      "implementation_limits": "Observed server identities scope endpoints, selections and mute journals. Before/after guards revoke stale tokens; explicit discovery reacquires replacement sessions. Profile-only and mode APIs retain actual profile readback without requiring an invented sink/card association; default endpoints are selected explicitly. Combined convenience refuses missing association before changing profiles. Bounded Unix pactl capture retains output prefixes, timeout and teardown observations; interrupted writes remain indeterminate. Profile/channel/default readbacks and cubic gain translation retain original errors and partial outcomes. Separate connections/cookies are not atomic restart exclusion, PCM transport, stream relocation or a hard OS deadline. No service commands were executed.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.persisted_policy",
+      "phase": 3,
+      "behavior": "Store user routing and gain preferences by stable identity with explicit ambiguity and versioning.",
+      "normal": "Restart restores settings to the same identifiable card without automatically starting capture.",
+      "boundary": "Missing or ambiguous cards retain preferences but do not target unrelated hardware.",
+      "lifecycle": "Changed capabilities trigger renegotiation before any persisted setting is applied.",
+      "requires_hardware": true,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_policy.rs",
+        "src/audio_direct.rs"
+      ],
+      "implementation_limits": "Version 3 preserves exact PCM slot order including distinct HDA rear-center positions, software gains/mutes and identity. Versions 1/2 still decode with their original position vocabulary; new tags are rejected under old versions. Ambiguous/missing identities refuse restore; fresh negotiation precedes controls. Native route recipes/hardware control preferences are not serialized.",
+      "executed_checks": 0
+    },
+    {
+      "id": "Hexface.audio_device.service_isolation",
+      "phase": 4,
+      "behavior": "Expose an optional Rust audio service through authenticated, versioned, bounded IPC.",
+      "normal": "Authorized clients mix independent streams without gaining unrestricted device-control access.",
+      "boundary": "Malformed packets, excessive buffers and unauthorized clients are rejected without resource growth.",
+      "lifecycle": "Client death returns resources and service death completes client futures with disconnection.",
+      "requires_hardware": false,
+      "implementation": "implemented",
+      "implementation_sources": [
+        "src/audio_service.rs",
+        "src/audio_direct.rs",
+        "src/audio_device/linux_uapi.rs"
+      ],
+      "implementation_limits": "Actual optional same-user authenticated bounded/versioned Unix IPC, generation-owned queues, independent mixing and disconnect cleanup. Wire clients receive no raw device/control/capture access.",
+      "executed_checks": 0
+    }
+  ],
+  "updated": "2026-10-27T09:12:56-03:00",
+  "implementation_percentage": 100.0,
+  "implementation_partial": 0,
+  "testing_percentage": 0.0,
+  "testing_status": "paused_by_user",
+  "source_review": "Current scope removal and selected-stream access reviewed manually by root; previous mixer-lock and handoff source reviews also involved dedicated audio agents. No compilation or execution.",
+  "qualification_contracts": [
+    {
+      "id": "Hexface.audio_device.hardware_certification",
+      "phase": 4,
+      "behavior": "Qualify explicit device/driver/kernel configurations rather than claiming all sound cards work.",
+      "normal": "Internal stereo, USB multichannel and HDMI receiver fixtures pass measured playback/capture matrices.",
+      "boundary": "Unsupported 5.1/7.1, unplug, permissions and busy-device fixtures remain explicit negative tests.",
+      "lifecycle": "Suspend/resume, repeated hotplug and server/direct switching pass endurance checks with no resource leaks.",
+      "requires_hardware": true,
+      "executed_checks": 0,
+      "execution_status": "not_executed",
+      "limitation": "No device/driver/kernel configuration is qualified. Physical playback/capture, unplug, suspend/resume, switching, latency and endurance checks remain unexecuted while testing is paused."
+    }
+  ],
+  "implementation_denominator_change": 0,
+  "implementation_denominator_note": "29 implementation contracts and 90 acceptance checks, including separate hardware qualification. Device access covers owned streams and ordinary conflicts; whole-device isolation is excluded by user instruction. The access row was reassessed against this supported scope, without adding testing credit.",
+  "implementation_blockers": []
+}

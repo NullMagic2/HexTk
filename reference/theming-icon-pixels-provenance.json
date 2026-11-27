@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "purpose": "Typed ThemingEngine icon pixbuf return and CSS default dispatch",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrender.c",
+      "sha256": "cf98f20578d7855787fa2c301a9446bb29c58bb8f84a7cce60fb86d1fbe2e422"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/deprecated/gtkthemingengine.c",
+      "sha256": "36691b95f0dcfbad2399a33d6b0a31501ba99c72fa502c9a52490d8485a7f3ba"
+    }
+  ],
+  "review": "Manual pinned primary-source and Rust request/return/trait/default/custom dispatch/wildcard/error/source retirement review; whole-file rustfmt only. Existing scaler/filter/effect parity gaps remain explicit; zero full promotion or testing credit."
+}

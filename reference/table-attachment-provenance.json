@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "purpose": "Source-only deprecated Table child publication, growth, properties and class layout review",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/deprecated/gtktable.c",
+      "sha256": "95299373753af8939f0eac6e5dc9220da2f397276db8a72d68842fd47badeffe"
+    }
+  ],
+  "execution": "Manual source review, Rustfmt grammar/formatting and metadata/report scripts only; no compiler or toolkit execution."
+}

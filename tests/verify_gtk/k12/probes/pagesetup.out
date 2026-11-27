@@ -1,0 +1,30 @@
+async_return|ok|dialogs=1|done=0
+dialog|title|Page Setup|modal=1|visible=1
+async|ok|na_letter/1/6.350000/14.224000/6.350000/6.350000|dialogs=0
+async_after|ok|done=1|dialogs=0
+async_return|ok custom margins|dialogs=1|done=0
+dialog|title|Page Setup|modal=1|visible=1
+async|ok custom margins|na_letter/1/5.000000/14.224000/6.350000/6.350000|dialogs=0
+async_after|ok custom margins|done=1|dialogs=0
+async_return|cancel|dialogs=1|done=0
+dialog|title|Page Setup|modal=1|visible=1
+async|cancel|null|dialogs=0
+async_after|cancel|done=1|dialogs=0
+async_return|cancel without setup|dialogs=1|done=0
+dialog|title|Page Setup|modal=1|visible=1
+async|cancel without setup|null|dialogs=0
+async_after|cancel without setup|done=1|dialogs=0
+async_return|ok without setup|dialogs=1|done=0
+dialog|title|Page Setup|modal=1|visible=1
+async|ok without setup|iso_a4/0/6.350000/14.224000/6.350000/6.350000|dialogs=0
+async_after|ok without setup|done=1|dialogs=0
+async_return|delete|dialogs=1|done=0
+dialog|title|Page Setup|modal=1|visible=1
+async|delete|null|dialogs=0
+async_after|delete|done=1|dialogs=0
+dialog|title|Page Setup|modal=1|visible=1
+sync|ok|na_letter/1/6.350000/14.224000/6.350000/6.350000|same=0|dialogs=0
+dialog|title|Page Setup|modal=1|visible=1
+sync|cancel|na_letter/1/6.350000/14.224000/6.350000/6.350000|same=0|dialogs=0
+dialog|title|Page Setup|modal=1|visible=1
+sync|cancel without setup|iso_a4/0/6.350000/14.224000/6.350000/6.350000|same=0|dialogs=0

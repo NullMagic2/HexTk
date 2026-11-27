@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "purpose": "Shared widget-anchored native popup frontend and source horizontal gravity reflection",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_popup_at_widget",
+        "gtk_menu_position",
+        "get_horizontally_flipped_anchor"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcombobox.c",
+      "sha256": "829e5ab623a503d00148120206c92cf84f55cad29117affcb45479def1e59139",
+      "functions": [
+        "gtk_combo_box_menu_popup"
+      ]
+    }
+  ],
+  "attribution": "GTK contributors, LGPL-2.0-or-later; repository COPYING",
+  "review": "Partial source progress only; zero newly completed existing contracts and zero testing credit. Menu.popup_at_widget advances from pending to partial. This typed Rust frontend requires the actual caller-owned native popup binding and captures one rectangle/direction snapshot; it does not yet retain/watch arbitrary live widget anchors or automatically re-place after allocation/ancestry/direction changes. Full source arbitrary GdkWindow/offscreen/embedder anchors, trigger/current-event/device/time/button state, native seat/device grabs and parent MenuShell/MenuItem routing, default/native/context bootstrap, complete ComboBox cell-view/content/border/active-row placement variants and full popup class behavior remain incomplete. The existing ComboBox root rectangle/SouthWest-NorthWest policy is retained, with the shared source RTL reflection now applied; this is not completion of all GTK ComboBox positioning. Source generic bounds, finite Menu observation/reentry/task/Widget hierarchy/geometry/allocation limits and original typed refusals remain. Native requests/completed reports are not evidence of server mapping/input ownership or compositor display. Manual pinned GTK3.24.52 gtk_menu_popup_at_widget/menu_position/get_horizontally_flipped_anchor/gtk_combo_box_menu_popup and Rust type/API/callsite/coordinate/direction/ownership/temporary/borrow/native-prefix/error review only. Whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tooling; source remains uncompiled and untested. No tests authored/run, Cargo/rustc/compiler/check/build/examples/benchmarks or toolkit/widget/popup/geometry/callback/native/renderer/service/hardware execution. No dependencies, unsafe, C code/bindings/fallback, new modules/Markdown/contracts or denominator changes. Existing unrelated complete review anchors unchanged."
+}

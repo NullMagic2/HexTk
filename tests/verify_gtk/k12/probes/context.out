@@ -1,0 +1,12 @@
+pango_context|pixel|serif 12|72.000000|hint_metrics=1
+pango_layout|pixel|text=|layout_font=null|context_font=serif 12|72.000000
+state|pixel|fontmap=1|cairo=1
+set_cairo|pixel|2330.314961/1632.437008/300.000000/150.000000
+pango_context|points|serif 12|72.000000|hint_metrics=1
+pango_layout|points|text=|layout_font=null|context_font=serif 12|72.000000
+state|points|fontmap=1|cairo=1
+set_cairo|points|559.275591/783.569764/300.000000/150.000000
+pango_context|mm|serif 12|25.400000|hint_metrics=1
+pango_layout|mm|text=|layout_font=null|context_font=serif 12|25.400000
+state|mm|fontmap=1|cairo=1
+set_cairo|mm|197.300000/276.426000/300.000000/150.000000

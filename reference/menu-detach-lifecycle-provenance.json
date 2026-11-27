@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "purpose": "Ordered menu attachment/detach prefix, real asynchronous Widget unrealization and actual tearoff title refresh",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_attach_to_widget",
+        "gtk_menu_detach",
+        "menu_toplevel_attached_to",
+        "gtk_menu_update_title",
+        "gtk_menu_set_title"
+      ]
+    }
+  ],
+  "local_authorities": [
+    "src/widget.rs: Widget.unrealize and native lifecycle emission",
+    "src/window.rs: Window.set_attached_to and WindowNative.set_title",
+    "src/x11_worker.rs: wait_native permits only known worker-completed native futures, excluding Widget/custom futures",
+    "src/context.rs: caller-owned future scheduling"
+  ],
+  "attribution": "GTK contributors and Benjamin Otte, LGPL-2.0-or-later; repository COPYING",
+  "review": "Partial source progress only; zero newly completed existing contracts and zero testing credit. The full synchronous GTK detach entry remains partial: realized live menus return AsyncDetachRequired without admission and callers must drive detach_async on their runtime. This is an implementation gap, not completed synchronous GTK behavior. The new async path requires caller serialization against popup/tearoff native writers; automatic actor quiescence, uncertain-prefix recovery and all cancellation/platform branches remain incomplete. Source attached-menu ownership/list/prepend ordering and per-anchor storage, automatic attach-widget screen transfer, exact toplevel attached-to notification lease/disconnection and full anchor/final-drop lifecycle remain unfinished; the existing environment inventory and weak anchor/menu attachment are not credited as full GTK attachment ownership. Logical Window attachment, action-parent mutation or a completed receipt alone does not establish native acceptance, mapping, grabs or physical presentation. Broader popup/device/grab/transfer/tearoff/navigation/font/theme/native bootstrap, all MenuItem class/arrow/image/geometry and CSS/renderer parity gaps remain separately partial. Existing bounded menu/widget/style ancestry, callback, geometry, revision, identity, allocation and native-observation domains remain. The new public error variant can require downstream exhaustive-match updates. Manual pinned GTK3.24.52 detach/attach/title source and actual Rust type/API/future/worker restriction/owner/epoch/drop/reentry/notification/prefix/cancellation review plus whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tooling only; source remains uncompiled and untested. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks, shaders/Naga, or toolkit/parser/font/codec/event/callback/timer/clock/layout/render/native/service/hardware execution. No new dependency, unsafe, C implementation/bindings/fallback, module/Markdown/contract IDs or denominator changes. ARCHITECTURE TREE only; OVERVIEW preserved.",
+  "contract_decisions": {
+    "newly_completed": [],
+    "unchanged_complete": [
+      "Gtk.Menu.method.set_title",
+      "Gtk.Menu.property.tearoff-title"
+    ],
+    "partial": [
+      "Gtk.Menu.method.detach",
+      "Gtk.Menu.method.attach_to_widget",
+      "Gtk.Menu.property.attach-widget",
+      "Gtk.MenuItem.method.set_submenu",
+      "Gtk.MenuItem.property.submenu",
+      "Gtk.Menu.constructor.new",
+      "Gtk.Menu.constructor.new_from_model",
+      "Gtk.Menu.method.popup_at_rect",
+      "Gtk.Menu.method.popup_at_widget"
+    ],
+    "net_complete_change": 0
+  }
+}

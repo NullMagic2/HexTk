@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "purpose": "Source-owned URL pixel/failure retention qualified by decoder options and resource namespace",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssimageurl.c",
+      "sha256": "ecad918473baac74da78a46ee2c63541d11b78b635ae1a2f18359a7e838dfe40",
+      "functions": [
+        "gtk_css_image_url_load_image",
+        "gtk_css_image_url_compute"
+      ]
+    }
+  ],
+  "review": "Partial source progress only; zero newly completed existing contracts and zero testing credit. Successful/failure caching and later empty-image behavior are now implemented. Loading still occurs during frame preparation rather than GTK CSS compute, and the first error is returned to the painter caller rather than emitted once as the original provider parsing-error diagnostic with immediate empty-image fallback; that bridge remains incomplete. Default resource namespace/bootstrap, GdkPixdata, SVG/other decoder formats, network/data URI transports, encoded resource URI paths, deprecated URL syntax and no-document relative/CWD source resolution remain unfinished. Resource namespaces must be supplied explicitly; alive entries are not evicted and finite entry/pixel/load admission can refuse additional work. Other CSS image/gradient syntax, calc/auto widths, theme/font/native bootstrap and Cairo/pixman stop/offset/byte/filter/subsurface/antialias parity remain incomplete. Named Gtk render_frame and broad provider/property/Image contracts stay partial. StyleRenderRequest.image_resources now takes ImageResourceNamespace instead of raw Rc<dyn ImageResourceProvider>; callers construct once and clone the namespace to share cache authority. ImageError/StylePaintError gain variants; exhaustive external matches may need updates. Manual pinned GTK3.24.52 URL load/compute/cache/empty-result source and actual Rust types/thread ownership/cache keys/options/liveness/token/lease/reentry/cancellation/error/publication/drop ordering/locking/budget/source-capture review only. Whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report scripts only. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks or toolkit/CSS/parser/file/resource/PNG/image/cache/thread/callback/renderer/native/shader/service/hardware execution as validation. Source uncompiled and untested. No dependencies, new unsafe, C implementation/bindings/fallback, modules/Markdown, catalog IDs or denominator changes; unrelated full anchors are not advanced."
+}

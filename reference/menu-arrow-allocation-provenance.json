@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "purpose": "Retained menu arrow gadget lifetime/allocation, exact source clip arithmetic and full reserve-indicator setter review",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenuitem.c",
+      "sha256": "78de29f5a5237f4d2906aecf3f634e81baa136aeab2a62ad7d552d09a06b978f",
+      "functions": [
+        "gtk_menu_item_set_reserve_indicator",
+        "gtk_menu_item_get_reserve_indicator",
+        "update_arrow_gadget",
+        "update_node_classes",
+        "gtk_menu_item_allocate",
+        "gtk_menu_item_render",
+        "gtk_menu_item_detacher"
+      ],
+      "license": "LGPL-2.0-or-later"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_size_allocate",
+        "gtk_menu_detach"
+      ],
+      "license": "LGPL-2.0-or-later"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkbuiltinicon.c",
+      "sha256": "eacd5585d9c9966c50086866fe113ceace4afb4fad6115952b6efd64165e669d",
+      "functions": [
+        "gtk_builtin_icon_get_preferred_size",
+        "gtk_builtin_icon_allocate",
+        "gtk_builtin_icon_draw"
+      ],
+      "license": "LGPL-2.1-or-later"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssgadget.c",
+      "sha256": "7273e612752b4b1f9ac34c9913eeca7b95ff8907a6df942675d57e05ef7fe685",
+      "functions": [
+        "get_number",
+        "gtk_css_gadget_allocate",
+        "gtk_css_gadget_draw",
+        "gtk_css_gadget_get_content_allocation"
+      ],
+      "license": "LGPL-2.1-or-later"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrendericon.c",
+      "sha256": "9beecdbc1e70a5ea8f7a69467dbc4b34734d1bef650b69ea0ee49960434aada5",
+      "functions": [
+        "gtk_css_style_render_icon_get_extents",
+        "gtk_cairo_rectangle_transform"
+      ],
+      "license": "LGPL-2.0-or-later"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrenderborder.c",
+      "sha256": "7f0da35307fcf3a1f9fd01531d827021c88e337e8f4446624eb518811f35c459",
+      "functions": [
+        "gtk_css_style_render_has_outline",
+        "compute_outline_rect",
+        "gtk_css_style_render_outline_get_clip"
+      ],
+      "license": "LGPL-2.0-or-later"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcheckmenuitem.c",
+      "sha256": "d2af3e3dc3d417857a073295503a8e77ae8d4c2ce66588aaa4714f9a14d7c93f",
+      "functions": [
+        "gtk_check_menu_item_init",
+        "update_node_state",
+        "gtk_check_menu_item_direction_changed",
+        "gtk_check_menu_item_set_draw_as_radio"
+      ],
+      "license": "LGPL-2.0-or-later"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcontainer.c",
+      "sha256": "ed17483136f313d1177db3658a3c4c73accb72e90b60f948df7042a74dce840c",
+      "functions": [
+        "union_with_clip",
+        "gtk_container_get_children_clip"
+      ],
+      "license": "LGPL-2.0-or-later"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gdk/gdkrectangle.c",
+      "sha256": "e093462572467e835f59f72c90748c4a351b451c875e4860d8c2de8a8cd0477b",
+      "functions": [
+        "gdk_rectangle_union"
+      ],
+      "license": "LGPL-2.0-or-later"
+    }
+  ],
+  "attribution": "GTK/GDK contributors and Benjamin Otte; individual upstream license versions retained in source records; repository COPYING",
+  "review": "Source implementation/review only; no testing credit. Broader MenuItem/CheckMenuItem/RadioMenuItem/ImageMenuItem/Separator/Tearoff constructor and class contracts remain partial: complete indicator gadget allocation/painting and custom class routing, all image/internal-child CSS histories, automatic theme/font/runtime/native bootstrap, negative/fractional CSS box domains, legacy value overlays, full CSS animations/effects/rounded/background/border image painting and exact Cairo filtering/operators remain unfinished. Menu allocation still has separate source table/scroll/native/tearoff/positioning domains; full source reposition on item allocation and all popup/device/grab/transfer/navigation/mnemonic/platform lifecycle remain incomplete. Shared clip queries do not prove corresponding native mapping, received input or rendered presentation. Row clip publication is local during class allocation; broader ancestor/container clip integration remains owned by the affected container classes. Explicit service/resource authorities and existing bounded menu/style/widget ancestry, native observation, revision, identity, callback, geometry and allocation limits remain. Manual pinned GTK3.24.52 and actual Rust trait/API/source/state/tag/parent/drop/reentry/ordering/capture/clip/matrix/rounding/cache/visibility/metadata review plus whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tooling only. Source remains uncompiled and untested: no tests authored/run, Cargo/rustc/check/build/examples/benchmarks, shader/Naga work or toolkit/parser/font/codec/callback/timer/clock/layout/paint/native/service/hardware execution. No dependencies, unsafe, C implementation/bindings/fallback, modules/Markdown/contract IDs or denominator changes. ARCHITECTURE TREE only; OVERVIEW preserved.",
+  "contract_decisions": {
+    "newly_completed": [
+      "Gtk.MenuItem.method.set_reserve_indicator"
+    ],
+    "corrected_to_partial": [
+      "Gtk.Menu.method.detach"
+    ],
+    "unchanged_complete": [
+      "Gtk.MenuItem.method.get_reserve_indicator"
+    ],
+    "net_complete_change": 0
+  }
+}

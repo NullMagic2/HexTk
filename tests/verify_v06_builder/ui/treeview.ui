@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Generated with glade 3.22.2 -->
+<interface>
+  <requires lib="gtk+" version="3.20"/>
+  <object class="GtkListStore" id="contacts_store">
+    <columns>
+      <!-- column-name name -->
+      <column type="gchararray"/>
+      <!-- column-name age -->
+      <column type="gint"/>
+      <!-- column-name active -->
+      <column type="gboolean"/>
+    </columns>
+    <data>
+      <row>
+        <col id="0" translatable="yes">Alice</col>
+        <col id="1">34</col>
+        <col id="2">True</col>
+      </row>
+      <row>
+        <col id="0">Bob</col>
+        <col id="1">27</col>
+        <col id="2">False</col>
+      </row>
+      <row>
+        <col id="0">Carol</col>
+        <col id="1">45</col>
+        <col id="2">True</col>
+      </row>
+    </data>
+  </object>
+  <object class="GtkTreeModelFilter" id="contacts_filter">
+    <property name="child_model">contacts_store</property>
+  </object>
+  <object class="GtkTreeModelSort" id="contacts_sort">
+    <property name="model">contacts_filter</property>
+  </object>
+  <object class="GtkWindow" id="main_window">
+    <property name="can_focus">False</property>
+    <property name="title" translatable="yes">Contacts</property>
+    <property name="default_width">480</property>
+    <property name="default_height">320</property>
+    <signal name="destroy" handler="on_main_window_destroy" swapped="no"/>
+    <child>
+      <object class="GtkScrolledWindow" id="scroller">
+        <property name="visible">True</property>
+        <property name="can_focus">True</property>
+        <property name="hscrollbar_policy">never</property>
+        <property name="shadow_type">in</property>
+        <child>
+          <object class="GtkTreeView" id="contacts_view">
+            <property name="visible">True</property>
+            <property name="can_focus">True</property>
+            <property name="model">contacts_sort</property>
+            <property name="headers_clickable">True</property>
+            <property name="search_column">0</property>
+            <signal name="row-activated" handler="on_row_activated" swapped="no"/>
+            <child internal-child="selection">
+              <object class="GtkTreeSelection" id="contacts_selection">
+                <property name="mode">multiple</property>
+                <signal name="changed" handler="on_selection_changed" swapped="no"/>
+              </object>
+            </child>
+            <child>
+              <object class="GtkTreeViewColumn" id="name_column">
+                <property name="title" translatable="yes">Name</property>
+                <property name="resizable">True</property>
+                <property name="sort_column_id">0</property>
+                <child>
+                  <object class="GtkCellRendererText" id="name_renderer">
+                    <property name="editable">True</property>
+                  </object>
+                  <attributes>
+                    <attribute name="text">0</attribute>
+                  </attributes>
+                </child>
+              </object>
+            </child>
+            <child>
+              <object class="GtkTreeViewColumn" id="age_column">
+                <property name="title" translatable="yes">Age</property>
+                <property name="sort_column_id">1</property>
+                <child>
+                  <object class="GtkCellRendererText" id="age_renderer">
+                    <property name="xalign">1</property>
+                  </object>
+                  <attributes>
+                    <attribute name="text">1</attribute>
+                  </attributes>
+                </child>
+              </object>
+            </child>
+            <child>
+              <object class="GtkTreeViewColumn" id="active_column">
+                <property name="title" translatable="yes">Active</property>
+                <child>
+                  <object class="GtkCellRendererToggle" id="active_renderer">
+                    <signal name="toggled" handler="on_active_toggled" swapped="no"/>
+                  </object>
+                  <attributes>
+                    <attribute name="active">2</attribute>
+                  </attributes>
+                </child>
+              </object>
+            </child>
+          </object>
+        </child>
+      </object>
+    </child>
+  </object>
+</interface>

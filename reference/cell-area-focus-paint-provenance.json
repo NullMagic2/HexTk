@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "purpose": "Aligned CellArea focus geometry, edit/visible-focus suppression and background clipping",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcellarea.c",
+      "sha256": "093e39e3b3ad22f5d042a82ab594d6219871f79ade93cfb7ec2d8c180e2ec9f2"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcellareabox.c",
+      "sha256": "761d01af6628ec6409dd1ebabaa33919fdac6ea1bfe4bf4133edde00aebb2efb"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcellrenderer.c",
+      "sha256": "2e29c770a3a5166bdde1f7d6b07ad3c26da8c7d4cd58c0260423f91843e08cc9"
+    }
+  ],
+  "review": "Independent Rust implementation and manual source/dataflow/ownership review only; full-file rustfmt grammar/format, no compiler, tests or toolkit execution. CSS focus primitive fidelity and TreeView row-spanning decoration remain separate incomplete work."
+}

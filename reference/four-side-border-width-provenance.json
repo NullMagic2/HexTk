@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "purpose": "Four-sided fractional CSS widths/styles and computed integer border queries",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkstylecontext.c",
+      "sha256": "28c1fa178ce29f5c95bd695f9888e72da698f68142f322f922a38bccc2f0c66e"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/deprecated/gtkthemingengine.c",
+      "sha256": "36691b95f0dcfbad2399a33d6b0a31501ba99c72fa502c9a52490d8485a7f3ba"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssstylepropertyimpl.c",
+      "sha256": "14c4a05cb8e707688c02cbfa405305654bbf1db451a363dfe1ce39c7baa493d2"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssshorthandpropertyimpl.c",
+      "sha256": "648001609b6faea84daeb1bc83ca3fed16a632d0d367b393c126cca55840e9ef"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssdimensionvalue.c",
+      "sha256": "ec53bed38242b81fa21759b7b4b6dcc7d03f5dc5e89ec8f1eb6240b1bf4c2c2c"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssenumvalue.c",
+      "sha256": "27620e48a930e93d4ce4e4db32d21056bbe0e0225246f0295d6a8539e9d73259"
+    }
+  ],
+  "review": "Independent Rust implementation and finite manual source review. No retained upstream C implementation or runtime/testing evidence."
+}

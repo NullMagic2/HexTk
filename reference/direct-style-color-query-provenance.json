@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "purpose": "Source-only direct StyleContext/ThemingEngine color-value query comparison",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkstylecontext.c",
+      "sha256": "28c1fa178ce29f5c95bd695f9888e72da698f68142f322f922a38bccc2f0c66e"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/deprecated/gtkthemingengine.c",
+      "sha256": "36691b95f0dcfbad2399a33d6b0a31501ba99c72fa502c9a52490d8485a7f3ba"
+    }
+  ],
+  "execution": "Manual source review, rustfmt grammar/formatting and static metadata/report tools only."
+}

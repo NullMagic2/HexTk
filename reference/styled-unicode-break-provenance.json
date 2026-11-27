@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "purpose": "Shared Unicode/GTK break-map integration into real styled and shaped line fitting",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktexttag.c",
+      "sha256": "356b19abc6c095da3156c3de6ce4f47ff84163786a9371edb09eb77ab4f4b762"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktextlayout.c",
+      "sha256": "a35554873f3c7881ec6f0b25be4598efa6c8af2b442bc46212117009b02013ea"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/pango/1.56.4/pango/pango-layout.c",
+      "sha256": "5a4ae7bd55de6e04041b420d1c0bd6081329d58cd6de3c30cac3a6c497c52120"
+    },
+    {
+      "url": "https://www.unicode.org/reports/tr14/tr14-53.html",
+      "data_authority": "Existing independently implemented text_boundaries Unicode16 map; no new data table or algorithm translation."
+    }
+  ],
+  "execution": "Manual source review, rustfmt grammar and static metadata only; no algorithm or toolkit execution."
+}

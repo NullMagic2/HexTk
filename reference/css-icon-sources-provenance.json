@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "purpose": "Owned static CSS icon sources, inherited builtin/currentColor and actual mixed arrow painting",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssimagebuiltin.c",
+      "sha256": "1bddb993f8b4e9d90597abfe3ac89401a9f190d0135365a12502a5ad3b62f009",
+      "functions": [
+        "gtk_css_image_builtin_parse",
+        "gtk_css_image_builtin_compute",
+        "gtk_css_image_builtin_draw"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssinheritvalue.c",
+      "sha256": "3135a82e7f160146444dd3347f431fd9e59e1013819e03551ce14ea111fad7ad",
+      "functions": [
+        "gtk_css_value_inherit_compute"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssimagevalue.c",
+      "sha256": "f9112fbe07660c7851176c5e9628a1a93ceb5496171f474cef00690a6d2aa718",
+      "functions": [
+        "gtk_css_value_image_compute"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssstylepropertyimpl.c",
+      "sha256": "14c4a05cb8e707688c02cbfa405305654bbf1db451a363dfe1ce39c7baa493d2",
+      "functions": [
+        "_gtk_css_style_property_init_properties",
+        "css_image_value_parse_with_builtin"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrendericon.c",
+      "sha256": "9beecdbc1e70a5ea8f7a69467dbc4b34734d1bef650b69ea0ee49960434aada5",
+      "functions": [
+        "gtk_css_style_render_icon"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssimagesurface.c",
+      "sha256": "8c143df904b8290aa73c211d696c1986df5ae5eee868131d35bff47ee88bad9d",
+      "functions": [
+        "gtk_css_image_surface_draw"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssimageurl.c",
+      "sha256": "ecad918473baac74da78a46ee2c63541d11b78b635ae1a2f18359a7e838dfe40",
+      "functions": [
+        "gtk_css_image_url_load_image",
+        "gtk_css_image_url_compute"
+      ]
+    }
+  ],
+  "attribution": {
+    "gtkcssimagebuiltin.c": "Copyright 2012 Red Hat Inc.; Benjamin Otte; LGPL-2.1-or-later; reference/gtk-builtin-arrow-LICENSE.txt",
+    "remaining_gtk_sources": "GTK contributors, LGPL-2.0-or-later; original project COPYING"
+  },
+  "review": "Partial source progress only; zero newly completed existing contracts and zero testing credit. Static builtin/none/linear-gradient/URL source parsing, scoped computation/inheritance and actual arrow consumers are implemented. Other icon/Widget painters do not yet consume these new source values. Icon-theme/recolor/Win32/scaled/cross-fade/other image syntax, SVG/GIF/JPEG/runtime decoder registry, default resources, no-document CWD resolution, network/data transports, complete CSS-compute-stage loading and full image/transform value equality remain unfinished. URL loading is still paint-time. Direct transformed bilinear image paint does not yet implement GTK Cairo image-surface cache recreation at ceil(size*device_scale), the 0.001 size tolerance, two-stage cache sampling, GOOD/minification filters or byte/antialias parity. These are implementation gaps, not execution-only qualifications. CSS icon shadows/extents/animation/default/native bootstrap and other transform expression/callback/native/platform gaps remain incomplete, so full render_arrow/paint_arrow/provider/get/get_property/frame rows remain partial. Input/source/decode/cache/vector budgets remain explicit; icon gradients cap at 64, while ordinary icon records use existing stylesheet declaration/rule limits. The original parsed border declaration storage remains outside this new icon-table storage repair. Added computed source field, public image reference/source types and root exports may require external literal/API updates; CssBorderImageSource remains compatible as an alias. Manual pinned GTK3.24.52 source and Rust type/interface/table/owner/scope/currentColor/root/parent/cascade/borrow/I/O/cache/profile/transform/clip/error/retirement/capacity review only. Whole-file Rust2024 rustfmt grammar/format plus static JSON/hash/report scripts; source remains uncompiled and untested under the user pause. No tests authored/run, Cargo/rustc/compiler/check/build/examples/benchmarks or toolkit/parser/matrix/gradient/image/resource/decoder/cache/callback/renderer/native/service/hardware execution. No dependencies, unsafe, C implementation/bindings/fallback, modules/Markdown, contract IDs or denominator changes. Architecture edits affect TREE only; unrelated completed anchors unchanged."
+}

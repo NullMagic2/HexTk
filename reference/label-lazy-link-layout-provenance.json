@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "purpose": "Lazy Label hyperlink layout independent of frame painting",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtklabel.c",
+      "sha256": "74b0e89e8b4de6068551341d76637c543e17bdad71a193c0b5a0c1becc9e0467"
+    }
+  ],
+  "previous_source_geometry": "reference/label-link-motion-provenance.json",
+  "review": "Manual GTK3.24.52 active-link layout-index path, actual Rust shape/font/wrap/ellipsis/placement/baseline/capture/retirement/error/cache interfaces, and unchanged non-Label caption placement. Full-file rustfmt grammar/format only; no compiler/tests or toolkit/font/shaper/layout/paint/native execution. No full contract promotion."
+}

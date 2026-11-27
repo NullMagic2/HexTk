@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "purpose": "Pinned source authority and manual review for initial root-menu native grab-transfer ownership and sibling event coordinates.",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "popup_grab_on_window",
+        "gtk_menu_popup_internal",
+        "menu_grab_transfer_window_get",
+        "menu_grab_transfer_window_destroy",
+        "gtk_menu_unrealize",
+        "gtk_menu_popdown"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "gtk_menu_shell_activate",
+        "_gtk_menu_shell_set_grab_device",
+        "gtk_real_menu_shell_deactivate"
+      ]
+    }
+  ],
+  "local_authorities": [
+    "src/menu.rs: owned transfer acquisition/report, actual Menu registration, weak runtime capture, grab epochs and guarded popup/drop cleanup",
+    "src/gdk_device.rs: same-worker native master verification and original seat operation receipts",
+    "src/event_controller.rs: owned sibling paths, common root/scale/worker and actual content-origin coordinate snapshots",
+    "src/context.rs: shared exact native runtime registration completion and rollback",
+    "src/gdk_window.rs and src/x11_worker.rs: original InputOnly creation adoption, cancellation journal and mandatory queued destruction",
+    "src/widget.rs and src/window_group.rs: actual auxiliary-window ownership and independent ordinary toolkit grab membership",
+    "src/lib.rs: public report re-export",
+    "src/x11/input.rs and src/x11/drag_grab.rs: existing durable XI2 lease descriptors, core replacement/refusal interaction and managed drag channel supersession reviewed as handoff prerequisites; no general Menu core lease inferred"
+  ],
+  "attribution": "GTK contributors; LGPL-2.0-or-later; repository COPYING",
+  "review": "Root/fallback Menu popup observations now acquire the initial native no-touch seat grab through an exclusively owned temporary InputOnly transfer window. Its logical geometry is (-100,-100,10,10), scaled through the supplied native window scale, with override-redirect enabled, no ordinary event selection and the actual popup screen root. The Menu registers the window as its real auxiliary resource. An explicit event runtime from the actual current hierarchy, the bound popup Window or the original trigger runtime weak reference must match the actor context; no ambient runtime or retained-event impersonation is introduced. Reusable EventCoordinates/EventRuntime registration accepts actual widget-owned sibling windows only after validating both bounded local native paths, common root, worker, scale and original widget source, and uses observed content origins with stale-epoch refusal. Existing descendant registration shares the exact native-binding completion/rollback path. The actor realizes the allocated Menu before the first acquisition, retaining the source-order difference as a partial limitation. GdkSeat checks that both master devices have actual native dispatch on the same worker before creation and again immediately before grabbing; supplied backends are refused because window destruction does not define their release contract. The grab uses POINTER, TABLET_STYLUS and KEYBOARD, excludes TOUCH, enables owner-events and supplies no cursor, event or preparation callback. Its original report is published before polling, preserving accepted, refused, rollback and uncertain native prefixes. Refusal of a still-current opening uses guarded Menu.popdown for logical parent/active cleanup; newer popup intents are preserved. A private role owns the transfer window through actor awaits/callbacks and commits it only after mapped ordinary toolkit-grab admission. Failure, cancellation, changed input, lost registration, unmap, unrealize, detach and binding drop retire the original resource through exact runtime admission removal, widget unregister and mandatory queued window destruction. Capture retirement stays outside storage borrows. Cleanup never invokes broad GdkSeat.ungrab, so it cannot release a replacement grab on another window. A separate grab epoch invalidates resources without cancelling tearoff lifecycle work in the same actor. Reused resources require the original input identity, live window, current grab epoch and exact event registration. Creation/mapping/grab/rollback/registration-retirement/cleanup failures and actual native cleanup handles remain separately observable; public MenuGrabTransferReport owns no GdkWindow, so retaining a receipt cannot prolong a grant. The popup report aggregates acquisition uncertainty while keeping selected-device metadata, ordinary toolkit admission and actual seat receipts distinct. New explicit popup input and popdown invalidate the old grab epoch before retiring captures or invoking selection/hide callbacks, preventing a nested actor from committing an earlier acquisition during the logical transition.",
+  "implementation_limits": "Partial source implementation and manual review only; zero newly completed existing contracts and zero testing credit. This completes a bounded initial transfer-window acquisition/lifetime stage, not full Menu native grab behavior. The viewable-ancestor branch deliberately retains its existing logical/toolkit path without a new native acquisition; final handoff onto the mapped Menu window remains missing. A successful initial seat receipt is historical acceptance, not perpetual ownership or proof of later handoff/presentation. Acquisition occurs after allocation/realization in this Rust path rather than before all GTK popup setup. Sibling coordinates are explicit snapshots over owned local parent paths and actual origin replies, not an atomic server hierarchy snapshot; unregistered peer/offscreen paths, cross-root/worker/scale cases and stale geometry are refused. Automatic raw XI2 event routing, missing runtime/display/seat bootstrap, screen migration, touch-first ordering, keyboard-mode/mnemonic propagation, timed scrolling/navigation, pointer fallback, live anchor repositioning, full class/rendering/platform parity remain incomplete. Window destruction retires grants targeting this exclusively owned transfer resource; original cancellation uncertainty and the destruction completion receipt remain independent observations. No historical menu cleanup calls a current-seat ungrab. Existing hierarchy/callback/identity/revision/queue/resource limits remain. Source is uncompiled and untested under the user pause: pinned GTK3.24.52 and actual Rust source/API/callsite/lifetime review, whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tooling only. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks, shader/Naga or toolkit/parser/font/codec/event/callback/timer/clock/layout/render/native/locale/service/hardware execution. No dependency, unsafe, C/GTK/GLib implementation/bindings/fallback, source module, Markdown, contract ID or denominator change. ARCHITECTURE TREE only; OVERVIEW and creation dates preserved.",
+  "contract_decisions": {
+    "newly_completed": [],
+    "unchanged_complete": [],
+    "partial": [
+      "Gtk.Menu.method.detach",
+      "Gtk.Menu.method.attach_to_widget",
+      "Gtk.Menu.property.attach-widget",
+      "Gtk.MenuItem.method.set_submenu",
+      "Gtk.MenuItem.property.submenu",
+      "Gtk.Menu.constructor.new",
+      "Gtk.Menu.constructor.new_from_model",
+      "Gtk.Menu.method.popup_at_rect",
+      "Gtk.Menu.method.popup_at_widget",
+      "Gtk.Menu.method.popdown",
+      "Gtk.Menu.method.set_tearoff_state",
+      "Gtk.Menu.property.tearoff-state",
+      "Gtk.MenuShell.method.deactivate",
+      "Gtk.MenuShell.virtual-method.deactivate",
+      "Gtk.MenuShell.signal.deactivate",
+      "Gtk.MenuShell.virtual-method.move_current",
+      "Gtk.MenuShell.signal.move-current",
+      "Gtk.MenuItem.virtual-method.deselect",
+      "Gtk.MenuItem.virtual-method.select",
+      "Gtk.MenuItem.virtual-method.activate_item"
+    ],
+    "net_complete_change": 0
+  },
+  "manual_review": [
+    "Actual source/API and callsite review only; no toolkit execution or compilation.",
+    "The core raw grab path supersedes managed drag channels only on accepted grants and restores prior XI2 records on observed refusal; a current logical request intent cannot substitute for durable grant ownership.",
+    "XI2 already has connection-qualified original-grant leases and descriptor-qualified release. A common ownership-qualified core/seat handoff cleanup path remains a prerequisite for final Menu handoff.",
+    "Cancellation preserves published acquisition receipts and retires the exclusive transfer target through the canonical mandatory worker queue; neither cleanup nor report retention calls current-seat ungrab.",
+    "Runtime admission removal is qualified by its original identity and shared by tearoff and transfer roles. Input runtime capture stays weak and never changes the installed current event.",
+    "Unmap/unrealize use an independent grab epoch, preserving the existing tearoff actor lifecycle. Explicit input replacement and popdown invalidate that epoch before callback/capture retirement."
+  ]
+}

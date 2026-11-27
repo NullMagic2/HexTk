@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "purpose": "Actual popup parent state, source popdown/deactivate separation and retained native transient relation writes",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_popup_internal",
+        "gtk_menu_popup_at_widget",
+        "gtk_menu_popdown",
+        "gtk_menu_deactivate",
+        "gtk_menu_stop_scrolling"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "gtk_menu_shell_get_parent_shell",
+        "gtk_menu_shell_deactivate",
+        "gtk_real_menu_shell_deactivate"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenuitem.c",
+      "sha256": "78de29f5a5237f4d2906aecf3f634e81baa136aeab2a62ad7d552d09a06b978f",
+      "functions": [
+        "gtk_menu_item_real_popup_submenu",
+        "gtk_real_menu_item_deselect"
+      ]
+    }
+  ],
+  "local_authorities": [
+    "src/menu.rs: weak popup family state, popdown epoch/revisions, selected-item retention and actual PopupMenuShellClass dispatch",
+    "src/menu.rs: native popup owner, weak original rectangle parent, actual transient receipt and root observation",
+    "src/widget.rs: MenuItem body tag, current container/containing Window/coordinate translation and ordinary grab removal",
+    "src/window.rs: logical transient ownership/group notifications and existing native migration error domain",
+    "src/gdk_window.rs: actual geometry and WM_TRANSIENT_FOR request/acceptance reports",
+    "src/window_group.rs: actual ordinary-grab membership and retirement",
+    "src/context.rs and src/x11_worker.rs: existing owned actor and caller-native scheduling authorities"
+  ],
+  "attribution": "GTK contributors; LGPL-2.0-or-later; repository COPYING",
+  "review": "MenuShell now owns a weak popup-parent field set by an actual opening and cleared by popdown/terminal retirement. The getter reads that stored popup state rather than deriving ancestry from attachment. Widget-anchored openings use the actual weak MenuItem body tag and qualify its current container parent; explicit rectangle opens have no parent MenuItem/Shell. A separately weak last popup-parent item supplies inherited submenu direction without conflating it with title/action attachment. Parent admission checks bounded acyclic live ancestry, retains traversal owners across commit and rejects obsolete callback output. Every logical opening advances the shell revision; show/transient callbacks cannot publish an older active-parent tail over a newer popup/popdown. Menu.popdown now commits inactive/ignore-enter/parent-clear state, clears local arrow hover, retains the selected item as the old-active cache before deselection, hides the actual popup owner, clears its logical Window transient relation, restores requested tearoff visibility or hides the ordinary Menu, releases its actual ordinary Widget grab and requests the existing native actor. It does not emit MenuShell deactivate. An operation epoch and menu/shell/binding witnesses guard callbacks and protected retirement. PopupMenuShellClass.deactivate separately captures the former parent, clears activation time, pops down and then deactivates that parent before the child signal tail. Generic shell deactivation also releases its ordinary Widget grab. The redundant native binding deactivate observer and its repeated visibility mutations were removed. Widget-anchored native opens now derive the actual containing Window; rectangle opens retain a weak reference to the original supplied binding parent so a later explicit open can reestablish transient state after popdown, refusing an expired parent. The popup actor records actual parent geometry and accepted/rejected WM_TRANSIENT_FOR writes. Parent Window/native identity is checked around awaits and capture retirement; display mismatch and a native root requiring screen migration are explicit failures. Visible observations apply the native transient relation before placement; hidden observations apply removal after ordinary unmapping, including tearoff restoration. Actual native writes and geometry survive subsequent stale/error/cancellation prefixes in MenuNativePopupReport. Source implementation/manual review only; no toolkit execution.",
+  "implementation_limits": "PARTIAL broad popup/popdown/deactivation contracts; zero newly completed existing contracts and zero testing credit. Stored popup-parent getter completion remains unchanged and distinct from incomplete producers. Complete pointer/keyboard/seat grab ownership/acquisition/release, transfer-window creation/destruction, generic keyboard-mode and mnemonic cleanup, timed arrow scrolling and navigation-region timeout behavior, full automatic display/screen/native construction/migration, pointer fallback, arbitrary native/offscreen/peer anchors, live anchor repositioning, every class/layout/rendering/image/indicator path and full platform lifecycle remain incomplete. Clearing local arrow hover is not credited as stopping unimplemented source timers. Logical popup state still precedes missing source grab admission; complete grab-failure rollback/parent clearing and GTK synchronous callback ordering are not established. Native Window policy/presentation work and other explicit native writers remain caller-serialized; local state, retained property acceptance or a completed observation does not certify mapping, grabs, display pixels or full terminal native destruction. Cross-display/screen refusal earns no completion for migration. Source widget/window/menu parent relations and explicit context/style/font/native authorities remain required. Existing hierarchy/callback/native observation/geometry/identity/revision/notification/worker/resource limits remain, with popup ancestry capped by MAX_MENU_DEPTH. The original supplied rectangle parent stays weak and its expiry refuses a later open. Source remains uncompiled and untested: manual pinned GTK3.24.52 and actual Rust type/API/callsite/parent/body-tag/weak-owner/ordering/retirement/epoch/capture/error/native-prefix review, whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tooling only. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks, shader/Naga or toolkit/parser/font/codec/event/callback/timer/clock/layout/render/native/locale/service/hardware execution. No dependency, unsafe, C/GTK/GLib implementation/bindings/fallback, module, Markdown, contract ID or denominator change. ARCHITECTURE TREE only; OVERVIEW and creation dates preserved. A cycle/capacity refusal in popup-parent admission now precedes changes to the remembered placement anchor and tearoff snapshot state. Synchronous Widget/class driving still requires an inherited active EventRuntime/MainLoop; missing authority retains the explicit async-detach requirement. Ordinary actor suspension/barrier receipts do not complete all terminal reentry, uncertain native-prefix recovery or physical presentation paths.",
+  "contract_decisions": {
+    "newly_completed": [],
+    "unchanged_complete": [
+      "Gtk.MenuShell.method.get_parent_shell"
+    ],
+    "partial": [
+      "Gtk.Menu.method.detach",
+      "Gtk.Menu.method.attach_to_widget",
+      "Gtk.Menu.property.attach-widget",
+      "Gtk.MenuItem.method.set_submenu",
+      "Gtk.MenuItem.property.submenu",
+      "Gtk.Menu.constructor.new",
+      "Gtk.Menu.constructor.new_from_model",
+      "Gtk.Menu.method.popup_at_rect",
+      "Gtk.Menu.method.popup_at_widget",
+      "Gtk.Menu.method.popdown",
+      "Gtk.Menu.method.set_tearoff_state",
+      "Gtk.Menu.property.tearoff-state",
+      "Gtk.MenuShell.method.deactivate",
+      "Gtk.MenuShell.virtual-method.deactivate",
+      "Gtk.MenuShell.signal.deactivate",
+      "Gtk.MenuShell.virtual-method.move_current",
+      "Gtk.MenuShell.signal.move-current",
+      "Gtk.MenuItem.virtual-method.deselect",
+      "Gtk.MenuItem.virtual-method.select",
+      "Gtk.MenuItem.virtual-method.activate_item"
+    ],
+    "net_complete_change": 0
+  }
+}

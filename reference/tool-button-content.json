@@ -1,0 +1,31 @@
+{
+  "purpose": "Pinned primary-source provenance for independent Rust ToolButton content ownership, layout and arrow-tooltip forwarding; reference metadata only, no C source retained.",
+  "version": "GTK3.24.52",
+  "license": "LGPL-2.0-or-later",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktoolbutton.c",
+      "sha256": "fc0a00e3b6b3903db4c31d8133adab31272e5ee9485deee573b93886be78c426"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktoolitem.c",
+      "sha256": "0e3c29f7f0fb251c7c34fe3ea99c3c4f8fd48d82851c7b99582cbccd5d896e9e"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktoolbar.c",
+      "sha256": "9c066cb1cd26d2e659a055160387a552c58ee4056443dabc628149f3f3829e26"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenutoolbutton.c",
+      "sha256": "897c07067ee08b8383c2eba2d9122d41f71e0ebf67c0c0d15b99a300084d1b5c"
+    }
+  ],
+  "validation": "Manual source review and Rust2024 rustfmt grammar parsing only; no compilation, tests, toolkit or native execution.",
+  "reference_scope": [
+    "real direct/packed Button bin ownership",
+    "canonical frozen class-first property notification",
+    "equal string assignments and actual Button accessible naming",
+    "source alignment/rotation/spacing/image-size policies",
+    "raw arrow-tooltip forwarding"
+  ]
+}

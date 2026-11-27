@@ -1,0 +1,394 @@
+{
+  "packages": [
+    {
+      "name": "ash",
+      "version": "0.37.3+1.3.251",
+      "native_sources": [],
+      "manifest_sha256": "647cc2f6d5950cd9107c10b0a3bd35787b3b34c6c6233c5dd6a2dca8004d1e2e",
+      "build_script_sha256": "b0109a1596448fb599af8ca0efdbaaf2dba09bbdded8f07f2b5bab885f9a0d42"
+    },
+    {
+      "name": "autocfg",
+      "version": "1.5.1",
+      "native_sources": [],
+      "manifest_sha256": "ed7c832b4250c3be736e040d68688c2b83a5b164a93ef533e61532cbe0d44e99",
+      "build_script_sha256": null
+    },
+    {
+      "name": "bit-set",
+      "version": "0.5.3",
+      "native_sources": [],
+      "manifest_sha256": "3a3b507bd85cb5b5586fb378c48aa6c8520a5060343e4a0b3beb04a721f34150",
+      "build_script_sha256": null
+    },
+    {
+      "name": "bit-vec",
+      "version": "0.6.3",
+      "native_sources": [],
+      "manifest_sha256": "368f427b0dce8de27c1bb78300b107066b96b6b4f5f843ace46cb25e45ab0f06",
+      "build_script_sha256": null
+    },
+    {
+      "name": "bitflags",
+      "version": "1.3.2",
+      "native_sources": [],
+      "manifest_sha256": "87aced7532a7974eb37ab5fe6037f0abafc36d6b2d74891ecd2bf2f14f50d11e",
+      "build_script_sha256": null
+    },
+    {
+      "name": "cfg-if",
+      "version": "1.0.5",
+      "native_sources": [],
+      "manifest_sha256": "d646663ec1bd4e8e795bd6a386cff9c374880d6237bbfa36bbac08b7f26ce65c",
+      "build_script_sha256": null
+    },
+    {
+      "name": "codespan-reporting",
+      "version": "0.11.1",
+      "native_sources": [],
+      "manifest_sha256": "e8a590d176da1a52d74f27019a351a5536c1530b7b39cbd03959e98bfebc72c1",
+      "build_script_sha256": null
+    },
+    {
+      "name": "hashbrown",
+      "version": "0.12.3",
+      "native_sources": [],
+      "manifest_sha256": "421b3a71d97faf0a7e52c3b2bfbe0f1c036b9dbf6232b4e5b41221bb54358f5a",
+      "build_script_sha256": null
+    },
+    {
+      "name": "hexf-parse",
+      "version": "0.2.1",
+      "native_sources": [],
+      "manifest_sha256": "dd7274968556f3f3309df5615d94437ec4e4823777cc440f91177b2170cbe2a7",
+      "build_script_sha256": null
+    },
+    {
+      "name": "indexmap",
+      "version": "1.9.3",
+      "native_sources": [],
+      "manifest_sha256": "1290d383adfdcd24f158a4619afb5547d633c83c0a1ab3b5c1ee0dabe4fb1f36",
+      "build_script_sha256": "558b4d0b9e9b3a44f7e1a2b69f7a7567ea721cd45cb54f4e458e850bf702f35c"
+    },
+    {
+      "name": "itoa",
+      "version": "1.0.18",
+      "native_sources": [],
+      "manifest_sha256": "894c215e4e7e973b556b0e9627bf9b6a719a043fac9b5af9838660816392a09f",
+      "build_script_sha256": null
+    },
+    {
+      "name": "libloading",
+      "version": "0.8.9",
+      "native_sources": [],
+      "manifest_sha256": "c70a979f3e8987bcf85b377d310b895b4bbeae29f6b0a28735cf48230087d5e2",
+      "build_script_sha256": null
+    },
+    {
+      "name": "log",
+      "version": "0.4.34",
+      "native_sources": [],
+      "manifest_sha256": "a6b553a374b237960e65d91de04e102a1755a7a20ff21f2c1ef6ba74b9d0ab76",
+      "build_script_sha256": null
+    },
+    {
+      "name": "memchr",
+      "version": "2.8.3",
+      "native_sources": [],
+      "manifest_sha256": "a14f68b8fa55f15fd03b15dced37bcf66a0a628f568eedc82817cdb7f9281951",
+      "build_script_sha256": null
+    },
+    {
+      "name": "naga",
+      "version": "0.12.3",
+      "native_sources": [],
+      "manifest_sha256": "106cddc0c06aeea96ae6ea7cdd9c34b5389aa6daa47488ba053006d3a1b2cdc1",
+      "build_script_sha256": null
+    },
+    {
+      "name": "num-traits",
+      "version": "0.2.19",
+      "native_sources": [],
+      "manifest_sha256": "dd701a0da6cce7e6e047cc944b2330f3c5e48cd64329e10942ea7d9299d435be",
+      "build_script_sha256": "d3969209fc1c9d201c66ed11820d0b328600d75b3971f8ceebeab04900bc0587"
+    },
+    {
+      "name": "proc-macro2",
+      "version": "1.0.107",
+      "native_sources": [],
+      "manifest_sha256": "6bdbe54a7f052e552dcfca90351764476e2767237ec3f954df8bd9f602861056",
+      "build_script_sha256": "baeb20b52f6b536be8657a566591a507bb2e34a45cf8baa42b135510a0c3c729"
+    },
+    {
+      "name": "quote",
+      "version": "1.0.47",
+      "native_sources": [],
+      "manifest_sha256": "13d8c50837f14aff48cd622349f98fb2c46350b7a0c08fd574cf7de4def27d06",
+      "build_script_sha256": "cd6808c02e476b09a520105e2c6f6d325cccb1ecd542cbbcc836a0ae6f6fb0f1"
+    },
+    {
+      "name": "rustc-hash",
+      "version": "1.1.0",
+      "native_sources": [],
+      "manifest_sha256": "647814b27b6fc4fbef1df70d796b53b723e776b68467372044e4182763007379",
+      "build_script_sha256": null
+    },
+    {
+      "name": "serde",
+      "version": "1.0.229",
+      "native_sources": [],
+      "manifest_sha256": "6883caefd46e86eb15d22d3a6d274ad304c5e7934ab70eb58d81b7c4a29ef9db",
+      "build_script_sha256": "e2ea6a7a82f5404c3e28cb055883c737ee7903367a10206fbb47b75c009f0eb3"
+    },
+    {
+      "name": "serde_core",
+      "version": "1.0.229",
+      "native_sources": [],
+      "manifest_sha256": "c6049e170e4f7c2b48749fefab59db583bfac4e466cde6d0c53e4f49bc5044f7",
+      "build_script_sha256": "7bc6b1eec8913ff4cd8e4b9b92cd04a82a4f38beb30a0b73a64c1e6e49f07b5f"
+    },
+    {
+      "name": "serde_derive",
+      "version": "1.0.229",
+      "native_sources": [],
+      "manifest_sha256": "d2581160ffa61baa386f882e08b0db20051dc3c782a82268d6473998b61c926e",
+      "build_script_sha256": null
+    },
+    {
+      "name": "serde_json",
+      "version": "1.0.151",
+      "native_sources": [],
+      "manifest_sha256": "00b920255c320a278bf25b962b491263a19d8c90e12e4a91c1d823db71eabb2f",
+      "build_script_sha256": "a681e754be844c7dbef957f5d2d00b01f37c5dca160ef1055a8d8f975697a881"
+    },
+    {
+      "name": "spirv",
+      "version": "0.2.0+1.5.4",
+      "native_sources": [],
+      "manifest_sha256": "965504451cd792223d66d76e77778f823e5274acf1a06371815c6fcdc39cb602",
+      "build_script_sha256": null
+    },
+    {
+      "name": "syn",
+      "version": "2.0.119",
+      "native_sources": [],
+      "manifest_sha256": "da8b83ac2c66a7b404dc55d88ae42592f70714823251f51b620ae349b246a18f",
+      "build_script_sha256": null
+    },
+    {
+      "name": "syn",
+      "version": "3.0.6",
+      "native_sources": [],
+      "manifest_sha256": "69b7b5a4f75d37bac9745ced65bf9b715ddc4ecb32308df7d796c55e9cbae40f",
+      "build_script_sha256": null
+    },
+    {
+      "name": "termcolor",
+      "version": "1.4.1",
+      "native_sources": [],
+      "manifest_sha256": "572fae34cf0bee9ca39a1398501c17fed5e98a2de908136cabbaba98cf97208e",
+      "build_script_sha256": null
+    },
+    {
+      "name": "thiserror",
+      "version": "1.0.69",
+      "native_sources": [],
+      "manifest_sha256": "d169d8e8b0ec46a191410fbaa6bac609204a411d770a22cb7afbaf71facef6a9",
+      "build_script_sha256": "275d0ddbb22d5f015fba360f51a48da10b6309410efe8c6ca678412b1e8c9288"
+    },
+    {
+      "name": "thiserror-impl",
+      "version": "1.0.69",
+      "native_sources": [],
+      "manifest_sha256": "bffd948b1f0555744e242e035597a6c706a4f795986e2650a4bb193df5bf840d",
+      "build_script_sha256": null
+    },
+    {
+      "name": "unicode-ident",
+      "version": "1.0.26",
+      "native_sources": [],
+      "manifest_sha256": "f70dabc0fe831788a202762e62cc76c19941680960e2e2710d1ee9e79877d9af",
+      "build_script_sha256": null
+    },
+    {
+      "name": "unicode-width",
+      "version": "0.1.14",
+      "native_sources": [],
+      "manifest_sha256": "c455912954b250b8b2c6ca5cf83c29b4d4fb515a923d7dc349f6c9e6dd18439b",
+      "build_script_sha256": null
+    },
+    {
+      "name": "unicode-xid",
+      "version": "0.2.6",
+      "native_sources": [],
+      "manifest_sha256": "030ed8e60fcd73b831f174ab2df10e0f913d5d1476909c92aee26849323370f3",
+      "build_script_sha256": null
+    },
+    {
+      "name": "winapi-util",
+      "version": "0.1.11",
+      "native_sources": [],
+      "manifest_sha256": "90ba2d06ba1317a8807c94508ecf576a2c10ebc6b2445f3d842ba734415a6a68",
+      "build_script_sha256": null
+    },
+    {
+      "name": "windows-link",
+      "version": "0.2.1",
+      "native_sources": [],
+      "manifest_sha256": "abf0b74b168ec7d7c600f44eb90502c47e44480a199b9adc9ec74ea990605707",
+      "build_script_sha256": null
+    },
+    {
+      "name": "windows-sys",
+      "version": "0.61.2",
+      "native_sources": [],
+      "manifest_sha256": "1adbc955d5460fa64dc16e6c8198b25672e8d4b97d45ecfb262eb2693ce08422",
+      "build_script_sha256": null
+    },
+    {
+      "name": "zmij",
+      "version": "1.0.23",
+      "native_sources": [],
+      "manifest_sha256": "b31420c7a806fae5b9ea2438dd4cbb99dcb3a22da67697fdf2776cc44a69527e",
+      "build_script_sha256": "ad320bc635887879bdbbf1b9322da4a157ec2c5a4243bd7c2cf9b6884a3b2a41"
+    }
+  ],
+  "policy": "Rust source dependencies only; system Vulkan/EGL/OpenGL drivers, Windows system/theme-color DLLs, independently queried locale/codepage runtime services and explicitly configured audio/desktop services are external runtime services. No bundled native implementation or native import library. Unsafe external dispatch is isolated in the private boundaries documented by STYLE_GUIDE.md. C-runtime replacement remains deferred; GNU Linux std still uses glibc and glibc-free execution is unverified.",
+  "external_gl_driver": {
+    "implementation": "src/gdk_gl.rs: private driver module",
+    "rust_dependency": "Existing audited libloading 0.8.9; no added crate or feature",
+    "loader_names": [
+      "libEGL.so.1",
+      "libOpenGL.so.0",
+      "libGL.so.1",
+      "libGLESv2.so.2"
+    ],
+    "bundled_native_implementation": false,
+    "abi": "Linux x86-64 LP64 only; independently declared Rust EGL/GL records and function signatures",
+    "ownership": "Explicit caller-thread sessions/context resources retain shared system libraries. The private synchronized weak display lease serializes initialize/terminate across final-drop races; no frontend or current-context globals.",
+    "limits": "Detached MESA surfaceless-platform pbuffers, not X11 visual-matching/attached painting, GLArea, arbitrary platforms or proof of hardware acceleration. No driver loaded or called during source review. Other native users must not terminate toolkit-owned EGL displays or invalidate resources through external unsafe calls.",
+    "primary_references": [
+      "https://registry.khronos.org/EGL/",
+      "https://raw.githubusercontent.com/KhronosGroup/EGL-Registry/main/extensions/MESA/EGL_MESA_platform_surfaceless.txt",
+      "https://raw.githubusercontent.com/KhronosGroup/EGL-Registry/main/extensions/KHR/EGL_KHR_create_context.txt"
+    ]
+  },
+  "text_unicode_policy": {
+    "script_and_cursor_source": "src/text_boundaries.rs",
+    "script_version": "16.0.0",
+    "script_alias_source": "Unicode16 PropertyValueAliases.txt",
+    "bidi_source": "src/text_bidi.rs",
+    "bidi_version": "16.0.0",
+    "shaper": "existing audited Rust HarfRust0.14.0+hex.1",
+    "shaper_internal_table_header_version": "18.0.0",
+    "new_dependencies": false,
+    "new_features": false,
+    "native_sources": [],
+    "unsafe_added": false,
+    "policy": "Script-run construction has one shared Unicode16 authority; glyph shaping keeps its existing internal data. No new vendor property API is required. Source/data/hash review only, uncompiled and untested; no cross-version or runtime conformance claim.",
+    "line_break_source": "src/text_boundaries.rs",
+    "line_break_version": "16.0.0",
+    "line_break_rules": "UAX14 revision53 default source implementation; GTK cursor boundaries restrict optional layout cuts. Dictionary/language tailoring and executed conformance are not claimed."
+  },
+  "external_win32_color_services": {
+    "implementation": "src/style_values.rs: private Windows-only win32 module",
+    "rust_dependency": "Existing audited libloading0.8.9; no new crate, feature, build script or import library",
+    "loader_names": [
+      "uxtheme.dll",
+      "user32.dll"
+    ],
+    "search_policy": "Fixed system names with libloading::os::windows::Library::load_with_flags and LOAD_LIBRARY_SEARCH_SYSTEM32. No current directory, PATH or environment DLL fallback.",
+    "native_sources": [],
+    "bundled_native_implementation": false,
+    "abi": "Independently declared Win32 extern system function pointers: BOOL/HRESULTi32, COLORREF/DWORDu32, HWND/HTHEME pointer and UTF16 class buffer",
+    "ownership": "Synchronous caller-thread query; optional uxtheme owner retains every dispatch. A unique scoped theme handle borrows that owner, closes once before its DLL drops, and never crosses threads or escapes. System-color dispatch remains borrowed from its live library. No frontend/process-global theme cache.",
+    "functions": [
+      "IsAppThemed",
+      "IsThemeActive",
+      "OpenThemeData",
+      "GetThemeSysColor",
+      "CloseThemeData",
+      "GetSysColor"
+    ],
+    "limits": "System DLL availability and support for System32-only loading required for the corresponding native query. Classic GetSysColor handles absent/inactive theme APIs. Undefined/unsupported color IDs preserve the actual OS result, including zero; no invented native color. No DLL load, theme read or native execution occurred during implementation; compilation/testing remains paused.",
+    "loader_reference": {
+      "path": "/home/x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libloading-0.8.9/src/os/windows/mod.rs",
+      "sha256": "bce75443921d24734fe6ebc38f4b0c5ffb6303db643c88dd54779c93014f2b38"
+    },
+    "primary_references": [
+      "https://learn.microsoft.com/en-us/windows/win32/api/uxtheme/nf-uxtheme-openthemedata",
+      "https://learn.microsoft.com/en-us/windows/win32/api/uxtheme/nf-uxtheme-getthemesyscolor",
+      "https://learn.microsoft.com/en-us/windows/win32/api/uxtheme/nf-uxtheme-closethemedata",
+      "https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getsyscolor"
+    ]
+  },
+  "external_runtime_charset": {
+    "implementation": "src/localization.rs private native_charset boundary; src/selection_data.rs shared runtime target authority; actual default TextBuffer consumers",
+    "rust_dependency": "Existing audited libloading0.8.9; no new package, feature, build script, native source or GTK/GLib binding",
+    "bundled_native_implementation": false,
+    "abi": "Independently declared POSIX uselocale/duplocale/nl_langinfo_l/freelocale, target-specific nl_item/CODESET; Windows extern system GetACP, GetThreadLocale and GetLocaleInfoW with bounded owned UTF16 buffers and character counts.",
+    "lookup": "Dynamic Unix uses only the current process image, no new library. crt-static calls the linked platform runtime directly. Windows fixed kernel32.dll from System32 only.",
+    "ownership": "Each Unix query owns a unique never-installed duplicate locale. Its charset bytes are copied before free; dispatch/process-image lease outlives free. No native pointer or handle escapes the caller. Windows dispatch remains in its live library scope. No process/thread locale or codepage mutation.",
+    "caches": "Explicit Arc/Mutex authority, up to4096 per-thread raw/CHARSET snapshots retained until authority retirement; one shared lazy alias table. Raw change re-evaluates CHARSET; CHARSET alone does not invalidate. No mutable global, GTK singleton or external GLib cache ownership.",
+    "aliases": "Ordered exact single-hop/wildcard table; default Unix /usr/lib/charset.alias, configurable file or owned table, Windows23 source codepage pairs. Bounded1MiB file and4096 pairs; unavailable file yields empty aliases. Overrides bypass aliases; UTF8 flag is case-sensitive UTF-8 substring. NonUTF8 names, excess bounds and missing native APIs produce typed errors.",
+    "scope": "External runtime metadata query only; C-runtime replacement remains deferred. Unknown Unix ABI or absent required exports is unavailable; no guessed UTF8 success. Windows system lookup requires System32-only loader support. Pure Rust policy/alias/cache ownership replaces foreign process-global identity. No codec conversion or full clipboard bootstrap credit.",
+    "review": "Source/manual ABI and loader review; direct rustfmt grammar parsing only. No tests, build/compiler/Cargo/rustc, locale/alias/runtime/library/toolkit/service/hardware execution. New source uncompiled/untested.",
+    "loader_references": [
+      {
+        "path": "/home/x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libloading-0.8.9/src/os/unix/mod.rs",
+        "sha256": "d080b693c0a235917d6fb462ff7ef39c344883b00d8f741b18dee184538e3530"
+      },
+      {
+        "path": "/home/x/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libloading-0.8.9/src/os/windows/mod.rs",
+        "sha256": "bce75443921d24734fe6ebc38f4b0c5ffb6303db643c88dd54779c93014f2b38"
+      }
+    ],
+    "primary_references": [
+      "https://raw.githubusercontent.com/GNOME/glib/2.84.4/glib/gcharset.c",
+      "https://raw.githubusercontent.com/GNOME/glib/2.84.4/glib/libcharset/localcharset.c",
+      "https://raw.githubusercontent.com/apple-oss-distributions/Libc/main/include/xlocale/_langinfo.h",
+      "https://raw.githubusercontent.com/aosp-mirror/platform_bionic/main/libc/include/langinfo.h",
+      "https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getacp"
+    ],
+    "message_language_windows": {
+      "callers": "RuntimeLanguages::current -> MessageLanguages/PrintLanguageNames, owning PrintSettings file operations, custom-paper reads and TranslationContext shared-runtime lookup",
+      "behavior": "Environment LANGUAGE/LC_ALL/LC_MESSAGES/LANG retains priority; an absent override queries the calling thread locale, ISO language/territory and GTK-compatible Azeri/Uzbek/Serbian script suffixes. Query failure returns the source C-language fallback; loader/invalid encoding/bounds failures remain typed diagnostics. No setting or locale is mutated.",
+      "references": [
+        "https://raw.githubusercontent.com/GNOME/glib/2.84.4/glib/gwin32.c",
+        "https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getthreadlocale",
+        "https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getlocaleinfow",
+        "https://raw.githubusercontent.com/microsoft/win32metadata/main/generation/WinSDK/RecompiledIdlHeaders/um/WinNls.h",
+        "https://raw.githubusercontent.com/microsoft/win32metadata/main/generation/WinSDK/RecompiledIdlHeaders/um/winnt.h"
+      ],
+      "execution": "Source-only review; no library loading, native queries, builds or tests executed."
+    },
+    "paper_metadata": {
+      "callers": "PaperDefaults::current/Default, PaperSize::new(None)/get_default_current and existing PageSetup defaults",
+      "platforms": "GNU Linux/Hurd: calling-thread paper dimensions then duplicated process LC_PAPER name; musl Linux: duplicated process LC_MESSAGES name through the supported nl_langinfo_l locale-name extension; Apple/FreeBSD/DragonFly: duplicated process LC_MESSAGES via querylocale; Windows: existing environment/thread-locale policy. Other Unix names remain explicitly unavailable.",
+      "abi": "GNU nl_item category7/index0 height/index1 width/index0xffff locale name, 16-bit category shift. Integer result copies the first native unsigned-word bytes of the returned pointer representation and never dereferences that value. Apple querylocale message mask1<<2 and int freelocale; FreeBSD/DragonFly mask1<<5 and void freelocale.",
+      "ownership": "All native handles are unique never-installed duplocale snapshots, including the documented LC_GLOBAL_LOCALE duplication. Locale names are bounded owned UTF8 copies completed before snapshot/free/library retirement. Pointer-valued numeric data and string-valued items use separate methods. No locale mutation.",
+      "default_policy": "Recognized A4/Letter dimensions precede locale territory fallback. Fallible current() exposes original metadata errors; Default supplies the GTK-style A4 fallback. Explicit paper names/supplied locale policy skip runtime discovery. No full cross-platform completion claim.",
+      "references": [
+        "https://man7.org/linux/man-pages/man3/duplocale.3.html",
+        "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkpapersize.c",
+        "https://raw.githubusercontent.com/apple-oss-distributions/Libc/main/include/_locale_posix2008.h",
+        "https://raw.githubusercontent.com/apple-oss-distributions/Libc/main/include/_xlocale.h",
+        "https://raw.githubusercontent.com/freebsd/freebsd-src/main/include/xlocale/_locale.h",
+        "https://raw.githubusercontent.com/DragonFlyBSD/DragonFlyBSD/master/include/xlocale/_locale.h",
+        "https://raw.githubusercontent.com/ifduyue/musl/master/src/locale/langinfo.c",
+        "https://raw.githubusercontent.com/ifduyue/musl/master/include/locale.h"
+      ],
+      "execution": "Source/ABI review only; no locale query, DLL loading, tests, builds, benchmarks or service/hardware execution.",
+      "musl_name_abi": "nl_item=(LC_MESSAGES5<<16)|0xffff; locale_t uses the documented -1 global sentinel only as duplocale input. Paper dimension words remain GNU-only. Both static and process-image dispatch reuse the existing owned locale boundary."
+    }
+  },
+  "message_language_authority": {
+    "implementation": "src/localization.rs RuntimeLanguages, LocaleAliases and MessageLanguages; src/print_settings.rs actual file loaders/owned settings authority",
+    "ownership": "Explicit cloneable Arc/Mutex authority owns once-loaded byte aliases and bounded per-thread request caches. Settings copies and explicitly bound TranslationContexts share it. No mutable global, GTK/GLib singleton or foreign pointer identity. Cache eviction preserves owned snapshots and recomputes from the same frozen aliases.",
+    "bytes": "Native request/alias bytes and all derived names are retained; names() is the valid UTF8 projection and names_bytes() retains every name. Exact case-sensitive alias lookup, first definition wins, 255-byte file chunks, 31 transition ceiling, source fallback order; printing membership is ASCII-insensitive on exact byte lengths.",
+    "limits": "Existing 1MiB alias, 64KiB request, 1KiB name and4096 name/memoized-thread caps. Capacity evicts another memoized thread instead of rejecting new threads. Aliases are lazily read once per authority; an empty explicit request need not load aliases. File I/O/unavailable regular aliases freeze the empty table; cap/allocation errors remain diagnostics.",
+    "integration": "PrintSettings retains and copies its authority across loads. Successful explicit rebind adopts the supplied shared authority; failure preserves settings. TranslationContext runtime selections reobserve requests while explicit selections stay fixed. Both custom-paper candidate files use the same authority. Serializers and settings equality exclude mutable cache state.",
+    "platform": "Windows uses the existing reviewed System32 locale boundary; Unix request bytes come from OsStr without UTF8 replacement. No new dependency, compiler invocation or runtime replacement. NonUTF8 catalog path loading and full native bootstrap remain outside this finite printing-file completion.",
+    "execution": "Source/primary-reference/ownership review and direct Rust2024 rustfmt grammar/finite formatting only. No tests, builds, benchmarks, environment/alias/parser/file/native/service/hardware execution."
+  }
+}

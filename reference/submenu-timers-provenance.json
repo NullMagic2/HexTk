@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "purpose": "Actual runtime-qualified submenu timers, cancellation and default-class native placement consumers",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenuitem.c",
+      "sha256": "78de29f5a5237f4d2906aecf3f634e81baa136aeab2a62ad7d552d09a06b978f",
+      "functions": [
+        "gtk_real_menu_item_select",
+        "gtk_real_menu_item_deselect",
+        "gtk_real_menu_item_activate_item",
+        "gtk_menu_item_popup_timeout",
+        "_gtk_menu_item_popup_submenu",
+        "_gtk_menu_item_popdown_submenu",
+        "gtk_menu_item_real_popup_submenu"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "gtk_menu_shell_select_submenu_first",
+        "gtk_real_menu_shell_activate_current",
+        "_gtk_menu_shell_get_popup_delay"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_class_init",
+        "gtk_menu_popup_at_widget",
+        "gtk_menu_position"
+      ]
+    }
+  ],
+  "attribution": "GTK contributors, LGPL-2.0-or-later; repository COPYING",
+  "review": "Partial default-class/source progress; zero newly completed existing contracts and zero testing credit. Existing select/deselect wrapper/signal rows are re-reviewed unchanged as thin RUN_FIRST dispatch contracts only. Complete default select/deselect/activate-item, shell activation/selection/navigation and native popup contracts stay partial: trigger-event retention and device/button/time/grab routing, exact-popup-time state and ignore-enter timing, inherited/stateful submenu-left/right direction and popped-up flip feedback, pointer fallback, full native popdown/grab/tearoff cleanup, MenuItem arrow gadgets and automatic native/font/theme/runtime bootstrap remain unfinished. Widget-anchor placement remains one transient-parent logical rectangle/direction snapshot and requires a real caller-owned native binding; arbitrary/offscreen/native anchors and automatic live-anchor repositioning are incomplete. Timer scheduling requires an inherited active shared MainLoop timing service; missing authority returns MissingPopupTiming, failed/stale/native/geometry/style prefixes remain explicit, and committed selection/request prefixes are not rolled back. All actual parent/submenu/currentness checks run outside storage borrows; protected retirement does not certify native acceptance. Per-item one-timer ownership shares existing MainLoop source caps; menu hierarchy/callback depth64, item4096, native observation64, geometry/identity/revision/notification/allocation caps remain. New MenuError variant may require downstream exhaustive-match changes. Manual pinned GTK3.24.52 MenuItem/MenuShell/Menu source and actual Rust type/API/callsite/runtime/source-token/cancel/drop/reentry/style/padding/offset/overflow/borrow/error/ownership review only. Whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tooling. Uncompiled and untested under the user pause: no tests authored/run, compiler/Cargo/rustc/check/build/examples/benchmarks or toolkit/timer/clock/menu/widget/event/callback/parser/layout/renderer/native/service/hardware execution. No dependencies, unsafe, C implementation/bindings/fallback, new modules/Markdown/contract IDs or denominator changes. TREE only; unrelated complete review anchors unchanged."
+}

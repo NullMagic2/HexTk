@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "sources": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/pango/1.56.3/pango/pango-layout.c",
+      "sha256": "273709ebcc6b1333b5e7126ffc4d510e95daaa0f42c7b3fe3007c1019a5c2836"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/pango/1.56.3/pango/break.c",
+      "sha256": "3b08d6764e18b63860e94d1cb0194eabfac3a9cfaa4e3da668bec38bffa5679c"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktextlayout.c",
+      "sha256": "a35554873f3c7881ec6f0b25be4598efa6c8af2b442bc46212117009b02013ea"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtklabel.c",
+      "sha256": "74b0e89e8b4de6068551341d76637c543e17bdad71a193c0b5a0c1becc9e0467"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktexttag.c",
+      "sha256": "356b19abc6c095da3156c3de6ce4f47ff84163786a9371edb09eb77ab4f4b762"
+    }
+  ],
+  "license": "GTK and Pango LGPL-2.0-or-later; independent safe Rust translation; no reference C implementation is bundled"
+}

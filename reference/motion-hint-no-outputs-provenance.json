@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "purpose": "Motion hint request with absent state outputs and qualified rearm",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gdk/gdkevents.c",
+      "sha256": "de3d774c19a12aa3b45160f5eeb87d73c1cefc47862df67584b3e2ee3406b009"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gdk/gdkdisplay.c",
+      "sha256": "a816ae1fcec94504f86a60fc17eacac875c38a8d398c96a718da4dc4d0b11017"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gdk/gdkdevice.c",
+      "sha256": "14dd7d86064d3a7c6b10e74b8bcc26e8594c7e20f5f2bedf5965b086d77fb9ad"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gdk/x11/gdkdevice-core-x11.c",
+      "sha256": "980dcbc37b7d41b38f9cd6302678d1381431482e3bb70d3b193dbb3bbc002c5e"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gdk/x11/gdkdevice-xi2.c",
+      "sha256": "79fdc4d67e8728738c0db6b3710e9dc1c85f21c6b385a5ab4965bdcd68014185"
+    }
+  ],
+  "review": "Manual primary-source and actual Rust no-output/class/core/XI2/native async/serial/lease/lifetime/error review; whole-file rustfmt and static metadata only. No compiler/tests or device/native execution. One existing named request completed; full Device.get_state stays partial."
+}

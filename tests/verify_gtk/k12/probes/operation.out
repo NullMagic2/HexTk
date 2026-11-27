@@ -1,0 +1,172 @@
+default|allow-async|0
+default|current-page|-1
+default|custom-tab-label|null
+default|default-page-setup|null
+default|embed-page-setup|0
+default|export-filename|null
+default|has-selection|0
+default|n-pages|-1
+default|n-pages-to-print|-1
+default|print-settings|null
+default|show-progress|0
+default|status|0
+default|status-string|
+default|support-selection|0
+default|track-print-status|0
+default|unit|0
+default|use-full-page|0
+setter|allow_async first|[notify:allow-async]
+setter|allow_async equal|[]
+setter|n_pages first|[notify:n-pages]
+setter|n_pages equal|[]
+setter|current_page first|[notify:current-page]
+setter|current_page equal|[]
+setter|custom_tab_label first|[notify:custom-tab-label]
+setter|custom_tab_label equal|[notify:custom-tab-label]
+setter|embed_page_setup first|[notify:embed-page-setup]
+setter|embed_page_setup equal|[]
+setter|export_filename first|[notify:export-filename]
+setter|export_filename equal|[notify:export-filename]
+setter|has_selection first|[notify:has-selection]
+setter|has_selection equal|[]
+setter|job_name first|[notify:job-name]
+setter|job_name equal|[]
+setter|show_progress first|[notify:show-progress]
+setter|show_progress equal|[]
+setter|support_selection first|[notify:support-selection]
+setter|support_selection equal|[]
+setter|track_print_status first|[notify:track-print-status]
+setter|track_print_status equal|[]
+setter|unit first|[notify:unit]
+setter|unit equal|[]
+setter|use_full_page first|[notify:use-full-page]
+setter|use_full_page equal|[]
+setter|default_page_setup first|[notify:default-page-setup]
+setter|default_page_setup equal|[]
+setter|default_page_setup equal copy|[notify:default-page-setup]
+setter|default_page_setup null|[notify:default-page-setup]
+setter|default_page_setup null again|[]
+setter|print_settings first|[notify:print-settings]
+setter|print_settings equal|[]
+setter|print_settings null|[notify:print-settings]
+setter|print_settings null again|[]
+setter|custom_tab_label null|[notify:custom-tab-label]|null
+setter|export_filename null|[notify:export-filename]|null
+gset|allow-async equal|[]
+gset|n-pages equal|[]
+gset|current-page equal|[]
+gset|unit equal|[]
+gset|use-full-page equal|[]
+gset|job-name equal|[notify:job-name]
+gset|two changes|[notify:track-print-status,notify:show-progress]
+gset|one equal one same|[]
+guard|n_pages 0|[]|5
+guard|n_pages -3|[]|5
+guard|n_pages below current|[]|5
+guard|current_page -1|[]|2
+guard|current_page = n_pages|[]|2
+guard|current_page last|[notify:current-page]|4
+guard|job_name null|[]|job
+unit|0|[notify:unit]|0
+unit|1|[notify:unit]|1
+unit|2|[notify:unit]|2
+unit|3|[notify:unit]|3
+run|plain|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,ctx-begin:559.275591/783.569764/72.000000/72.000000/hm=0/0/iso_a4,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,ctx-draw:559.275591/783.569764/72.000000/72.000000/hm=0/0/iso_a4,request-page-setup:1,draw-page:1:2,ctx-draw:559.275591/783.569764/72.000000/72.000000/hm=0/0/iso_a4,request-page-setup:2,draw-page:2:2,ctx-draw:559.275591/783.569764/72.000000/72.000000/hm=0/0/iso_a4,end-print:2,done:1:2:0]
+after|plain|[]|2|0|3|file
+error|plain|ok
+finished|job_name|[notify:job-name]|after
+finished|n_pages|[notify:n-pages]|7
+finished|unit|[notify:unit]|2
+finished|cancel|[]|2
+finished|context|559.275591/783.569764/72.000000/72.000000/hm=0/fontmap=1
+finished|allow_async|[notify:allow-async]|1
+finished|current_page|[notify:current-page]|1
+finished|custom_tab_label|[notify:custom-tab-label]|T2
+finished|default_page_setup|[notify:default-page-setup]|obj
+finished|embed_page_setup|[notify:embed-page-setup]|1
+finished|export_filename|[notify:export-filename]|b.pdf
+finished|has_selection|[notify:has-selection]|1
+finished|print_settings|[notify:print-settings]|obj
+finished|show_progress|[notify:show-progress]|1
+finished|support_selection|[notify:support-selection]|1
+finished|track_print_status|[notify:track-print-status]|1
+finished|use_full_page|[notify:use-full-page]|1
+finished|getters|1|1|1|1|1
+finished|run again|0|ok|[]
+run|mm full page|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,ctx-begin:210.000000/297.000000/72.000000/72.000000/hm=0/0/iso_a4,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,ctx-draw:210.000000/297.000000/72.000000/72.000000/hm=0/0/iso_a4,request-page-setup:1,draw-page:1:2,ctx-draw:210.000000/297.000000/72.000000/72.000000/hm=0/0/iso_a4,end-print:2,done:1:2:0]
+after|mm full page|[]|2|0|2|file
+error|mm full page|ok
+run|inch letter landscape|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,ctx-begin:10.190000/8.000000/72.000000/72.000000/hm=0/1/na_letter,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,ctx-draw:10.190000/8.000000/72.000000/72.000000/hm=0/1/na_letter,request-page-setup:1,draw-page:1:2,ctx-draw:10.190000/8.000000/72.000000/72.000000/hm=0/1/na_letter,end-print:2,done:1:2:0]
+after|inch letter landscape|[]|2|0|2|file
+error|inch letter landscape|ok
+run|settings resolution 600|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,ctx-begin:559.275591/783.569764/72.000000/72.000000/hm=0/0/iso_a4,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,ctx-draw:559.275591/783.569764/72.000000/72.000000/hm=0/0/iso_a4,request-page-setup:1,draw-page:1:2,ctx-draw:559.275591/783.569764/72.000000/72.000000/hm=0/0/iso_a4,end-print:2,done:1:2:0]
+after|settings resolution 600|[]|2|0|2|file
+error|settings resolution 600|ok
+run|ranges|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,request-page-setup:1,draw-page:1:2,request-page-setup:2,draw-page:2:2,request-page-setup:3,draw-page:3:2,end-print:2,done:1:2:0]
+after|ranges|[]|2|0|4|file
+error|ranges|ok
+run|ranges out of bounds|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,request-page-setup:1,draw-page:1:2,request-page-setup:2,draw-page:2:2,request-page-setup:3,draw-page:3:2,end-print:2,done:1:2:0]
+after|ranges out of bounds|[]|2|0|4|file
+error|ranges out of bounds|ok
+run|copies collate|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,request-page-setup:1,draw-page:1:2,request-page-setup:2,draw-page:2:2,request-page-setup:3,draw-page:3:2,end-print:2,done:1:2:0]
+after|copies collate|[]|2|0|4|file
+error|copies collate|ok
+run|copies uncollated|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,request-page-setup:1,draw-page:1:2,request-page-setup:2,draw-page:2:2,request-page-setup:3,draw-page:3:2,end-print:2,done:1:2:0]
+after|copies uncollated|[]|2|0|4|file
+error|copies uncollated|ok
+run|reverse|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,request-page-setup:1,draw-page:1:2,request-page-setup:2,draw-page:2:2,request-page-setup:3,draw-page:3:2,end-print:2,done:1:2:0]
+after|reverse|[]|2|0|4|file
+error|reverse|ok
+run|even|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,request-page-setup:1,draw-page:1:2,request-page-setup:2,draw-page:2:2,request-page-setup:3,draw-page:3:2,end-print:2,done:1:2:0]
+after|even|[]|2|0|4|file
+error|even|ok
+run|odd reverse|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,request-page-setup:1,draw-page:1:2,request-page-setup:2,draw-page:2:2,request-page-setup:3,draw-page:3:2,end-print:2,done:1:2:0]
+after|odd reverse|[]|2|0|4|file
+error|odd reverse|ok
+run|current|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,request-page-setup:1,draw-page:1:2,request-page-setup:2,draw-page:2:2,request-page-setup:3,draw-page:3:2,end-print:2,done:1:2:0]
+after|current|[]|2|0|4|file
+error|current|ok
+run|current unset|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,request-page-setup:1,draw-page:1:2,request-page-setup:2,draw-page:2:2,request-page-setup:3,draw-page:3:2,end-print:2,done:1:2:0]
+after|current unset|[]|2|0|4|file
+error|current unset|ok
+run|ranges empty|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,request-page-setup:1,draw-page:1:2,request-page-setup:2,draw-page:2:2,request-page-setup:3,draw-page:3:2,end-print:2,done:1:2:0]
+after|ranges empty|[]|2|0|4|file
+error|ranges empty|ok
+run|selection|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,request-page-setup:1,draw-page:1:2,request-page-setup:2,draw-page:2:2,request-page-setup:3,draw-page:3:2,end-print:2,done:1:2:0]
+after|selection|[]|2|0|4|file
+error|selection|ok
+run|pages set in begin-print|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:n-pages,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,request-page-setup:1,draw-page:1:2,end-print:2,done:1:2:0]
+after|pages set in begin-print|[]|2|0|2|file
+error|pages set in begin-print|ok
+run|paginate in steps|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,paginate:1,paginate:2,paginate:3,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,request-page-setup:1,draw-page:1:2,end-print:2,done:1:2:0]
+after|paginate in steps|[]|2|0|2|file
+error|paginate in steps|ok
+run|request-page-setup landscape|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,ctx-begin:559.275591/783.569764/72.000000/72.000000/hm=0/0/iso_a4,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,ctx-draw:559.275591/783.569764/72.000000/72.000000/hm=0/0/iso_a4,request-page-setup:1,draw-page:1:2,ctx-draw:783.569764/559.275591/72.000000/72.000000/hm=0/1/iso_a4,request-page-setup:2,draw-page:2:2,ctx-draw:559.275591/783.569764/72.000000/72.000000/hm=0/0/iso_a4,end-print:2,done:1:2:0]
+after|request-page-setup landscape|[]|2|0|3|file
+error|request-page-setup landscape|ok
+run|cancel in draw-page|2|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,request-page-setup:1,draw-page:1:2,cancel,notify:status,notify:status-string,status-changed:8:Finished with error,end-print:8,done:2:8:1]
+after|cancel in draw-page|[]|8|1|3|file
+error|cancel in draw-page|ok
+run|deferred drawing|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,draw-page-finish,request-page-setup:1,draw-page:1:2,draw-page-finish,end-print:2,done:1:2:0]
+after|deferred drawing|[]|2|0|2|file
+error|deferred drawing|ok
+run|draw handler disconnects itself|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,disconnect,request-page-setup:1,request-page-setup:2,end-print:2,done:1:2:0]
+after|draw handler disconnects itself|[]|2|0|3|file
+error|draw handler disconnects itself|ok
+run|unwritable target|0|gtk-print-error-quark:0|[notify:status,notify:status-string,status-changed:8:Finished with error,done:0:8:1]
+after|unwritable target|[]|8|1|-1|nofile
+error|unwritable target|gtk-print-error-quark:0
+run|allow async|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,request-page-setup:1,draw-page:1:2,end-print:2,done:1:2:0]
+after|allow async|[]|2|0|2|file
+error|allow async|ok
+run|n-pages unset|2|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:8:Finished with error,end-print:8,done:2:8:1]
+after|n-pages unset|[]|8|1|-1|file
+error|n-pages unset|ok
+run|writes in draw-page|1|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,ctx-begin:559.275591/783.569764/72.000000/72.000000/hm=0/0/iso_a4,notify:status,notify:status-string,status-changed:2:Generating data,request-page-setup:0,draw-page:0:2,ctx-draw:559.275591/783.569764/72.000000/72.000000/hm=0/0/iso_a4,notify:unit,notify:use-full-page,notify:n-pages,notify:job-name,request-page-setup:1,draw-page:1:2,ctx-draw:595.275591/841.889764/72.000000/72.000000/hm=0/0/iso_a4,end-print:2,done:1:2:0]
+after|writes in draw-page|[]|2|0|2|file
+error|writes in draw-page|ok
+before|n_pages_to_print|-1|0|
+before|cancel|[]|0
+run|cancelled before run|2|ok|[notify:status,notify:status-string,status-changed:1:Preparing to print,begin-print:1:-1,notify:status,notify:status-string,status-changed:8:Finished with error,end-print:8,done:2:8:1]
+after|cancelled before run|[]|8|1|-1|file
+error|cancelled before run|ok

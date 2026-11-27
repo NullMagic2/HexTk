@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "purpose": "Source-only current-state winning CSS definition query",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkstylecontext.c",
+      "sha256": "28c1fa178ce29f5c95bd695f9888e72da698f68142f322f922a38bccc2f0c66e"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssprovider.c",
+      "sha256": "649e431e024e92db1d7552824ca7c567cec782f77d5b302f50dcd5c85264d7e1"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcsslookup.c",
+      "sha256": "75ae1c87d18d9872c587cb4b0fe00d0bc7da7a8c97acaaa0b736213931ae7f50"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssstaticstyle.c",
+      "sha256": "7802315134040aa8308cd95d8cd3dae138d45a03f67e3500bede5fbd75d58227"
+    }
+  ],
+  "execution": "Manual source review and rustfmt only; no toolkit/parser/native execution."
+}

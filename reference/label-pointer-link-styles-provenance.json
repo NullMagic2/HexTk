@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "purpose": "Actual Label link CSS hover/pressed state and weak paint currentness",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtklabel.c",
+      "sha256": "74b0e89e8b4de6068551341d76637c543e17bdad71a193c0b5a0c1becc9e0467"
+    }
+  ],
+  "review": "Manual GTK3.24.52 update_link_state, initial link CSS-node state, visited activation and tracking setter, plus actual Rust pointer/paint/class/ownership/capacity paths. Full-file rustfmt grammar/format only; no tests, builds or toolkit/font/shaping/native execution. Broad markup and visited setter contracts remain partial."
+}

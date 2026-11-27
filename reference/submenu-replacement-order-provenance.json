@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "purpose": "Source-ordered MenuItem submenu replacement and canonical property notification",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenuitem.c",
+      "sha256": "78de29f5a5237f4d2906aecf3f634e81baa136aeab2a62ad7d552d09a06b978f",
+      "functions": [
+        "gtk_menu_item_set_submenu",
+        "gtk_menu_item_detacher",
+        "gtk_menu_item_set_property",
+        "gtk_menu_item_class_init"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_attach_to_widget",
+        "gtk_menu_detach"
+      ]
+    }
+  ],
+  "attribution": "GTK contributors, LGPL-2.0-or-later; repository COPYING",
+  "review": "Partial source progress only; zero new completed existing contracts or testing credit. Complete submenu setter/property contracts remain partial: actual source arrow gadget creation/removal and direction/order, corresponding CSS measurement/draw/allocation, complete attached-menu retention and native screen/toplevel/unrealize bootstrap remain unfinished. The existing compatibility MenuItemChange signal still has its separate detach notification behavior; this change does not claim GTK GObject ABI/order for that custom signal. Other menu popup/select/activation/native behavior is unchanged and stays separate. Rust typed cycle/already-attached/dead-owner/resource/reentry/currentness failures retain their explicit refusal domains; no claim of rollback after a committed external prefix. Existing finite menu/item/depth/callback/notification/identity limits apply. Manual pinned GTK3.24.52 set_submenu/detacher/property/attach/detach and actual Rust ownership/reentry/callsite/error/borrow/queue/freeze/source-retirement review only. Whole-file Rust2024 rustfmt grammar/format and static metadata/hash/report tools only. Uncompiled and untested under the user pause: no tests authored/run, compiler/Cargo/rustc/check/build/examples/benchmarks or toolkit/menu/widget/notification/callback/parser/layout/renderer/native/service/hardware execution. No dependencies, unsafe, C code/bindings/fallback, modules/Markdown, contract IDs or denominator changes. No unrelated completed review anchors advanced."
+}

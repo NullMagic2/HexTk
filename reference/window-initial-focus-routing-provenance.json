@@ -1,0 +1,158 @@
+{
+  "schema_version": 1,
+  "purpose": "Pinned public/internal Window focus routing, weak initial-focus lookup and Widget grab-focus integration review.",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_popup_internal",
+        "gtk_menu_popdown"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "_gtk_menu_shell_update_mnemonics",
+        "gtk_menu_shell_key_press",
+        "gtk_menu_shell_real_select_item",
+        "gtk_menu_shell_deselect",
+        "gtk_real_menu_shell_deactivate",
+        "gtk_real_menu_shell_move_current",
+        "gtk_menu_shell_activate",
+        "gtk_menu_shell_real_select_item",
+        "gtk_real_menu_shell_deactivate",
+        "gtk_menu_shell_button_press",
+        "_gtk_menu_shell_set_grab_device"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtklabel.c",
+      "sha256": "74b0e89e8b4de6068551341d76637c543e17bdad71a193c0b5a0c1becc9e0467",
+      "functions": [
+        "gtk_label_init",
+        "mnemonics_visible_apply",
+        "_gtk_label_mnemonics_visible_apply_recursively",
+        "connect_mnemonics_visible_notify"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkwindow.c",
+      "sha256": "46e2a04509ff32de9a53296ff45d17e7e7c815f6e74a79b5ffbaa9883e7b00d7",
+      "functions": [
+        "gtk_window_init",
+        "gtk_window_map",
+        "gtk_window_focus_in_event",
+        "gtk_window_focus_out_event",
+        "gtk_window_has_mnemonic_modifier_pressed",
+        "gtk_window_get_mnemonics_visible",
+        "gtk_window_set_mnemonics_visible",
+        "schedule_mnemonics_visible_cb",
+        "_gtk_window_schedule_mnemonics_visible",
+        "gtk_window_get_focus_visible",
+        "gtk_window_set_focus_visible",
+        "gtk_window_dispose",
+        "gtk_window_is_active",
+        "gtk_window_has_toplevel_focus",
+        "window_update_has_focus",
+        "_gtk_window_set_is_active",
+        "_gtk_window_set_has_toplevel_focus",
+        "do_focus_change",
+        "gtk_window_real_set_focus",
+        "gtk_window_set_focus",
+        "_gtk_window_internal_set_focus",
+        "gtk_window_get_focus",
+        "gtk_window_show"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenuitem.c",
+      "sha256": "78de29f5a5237f4d2906aecf3f634e81baa136aeab2a62ad7d552d09a06b978f",
+      "functions": [
+        "gtk_menu_item_init",
+        "_gtk_menu_item_set_placement",
+        "gtk_menu_item_position_menu"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkwidget.c",
+      "sha256": "5b490027b2271205e77b1a969e6b1690bfebde758c049d46a5b3982acc1be451",
+      "functions": [
+        "gtk_widget_grab_focus",
+        "gtk_widget_real_grab_focus",
+        "gtk_widget_is_focus",
+        "gtk_widget_set_can_focus"
+      ]
+    }
+  ],
+  "local_authorities": [
+    "src/window.rs: weak initial target, public validation/defer/grab delegation, internal conditional class signal and map tail",
+    "src/widget.rs: actual Widget grab-focus class, source-root retirement and weak summary conversion",
+    "src/window.rs, src/gdk_event.rs, src/gdk_device.rs, src/gdk_desktop.rs and src/gdk_window.rs: separate actual selected-target native focus event observations",
+    "src/context.rs and src/window_group.rs: unchanged explicitly supplied runtime/timing and original ordinary-grab authorities"
+  ],
+  "attribution": "GTK contributors; LGPL-2.0-or-later; repository COPYING",
+  "review": "Window public set_focus now validates the actual target can-focus flag and descendant path. A hidden Window retains a weak initial-focus binding with a checked nonreused identity, and the ordinary getter resolves that initial request before the selected focus record. Expired or reparented initial requests retire without inventing a replacement body. Visible positive requests delegate to the actual Widget grab-focus class path. Widget default grab-focus uses a separate internal Window entry point, avoiding public-setter recursion; the internal path clears initial focus and skips the set-focus signal only when GTK would skip it. Null requests clear the actual selected target ancestor chain, separately guard initial-request and selection identities, then use that internal signal/class path. A public/internal focus-request epoch rejects reentrant body-capture or hierarchy prefixes that would otherwise overwrite a newer request; hidden admission also supersedes an older actual root Widget focus operation. Successful native Window mapping, after startup/mnemonic/focus-visibility work, applies an eligible initial request or delegates tab-forward traversal when no focus selection exists. These map tails retain original committed native requests and check their own mapping generation. Native Window focus-event propagation uses the actual selected record, not a merely pending initial request. Destruction/final disposal retire weak initial bindings outside owner borrows. Request summaries explicitly distinguish a pending initial request and actual Widget grab-focus admission; existing weak WidgetStateFocusReport conversion preserves those fields without retaining requested bodies. Delegated summaries do not claim their discarded inner class/default receipts. Existing per-keyboard native FocusIn/Out state reports, direct active/focus getters, mnemonic one-shot lifecycle, Label propagation and original ordinary Menu grab/placement source remain reviewed unchanged.",
+  "implementation_limits": "Partial initial/programmatic focus source progress; zero newly completed contracts in this batch. Window get_focus and set-focus signal plumbing remain complete; public set_focus, default set_focus class, Widget grab_focus/class, focus properties and Window constructor remain partial. Crucially, the complete GTK real-set-focus clear-old-before-callback/install-new sequence and per-keyboard old-target FocusOut/new-target FocusIn during programmatic selection changes are still missing; local is-focus notices do not substitute for those effects. Native focus-event delivery is implemented separately and must not be mistaken for completion of the programmatic class phases. Actual body, parent, can-focus, initial identity, source epoch, frozen selection path and resource bounds qualify supported requests. Expired initial lookup may retire a cached weak record; no foreign target or owning copy is invented. Initial-focus application is currently integrated into successful native map tails; full GTK Window.show/embedded Plug/modal/native lifecycle remains incomplete. Complete embedding/XEmbed active-versus-focus messages, native/class/bootstrap/event routing and all required platform guarantees remain gaps. Caller-provided display/device manager/runtime/timing/native WindowGroup authorities are explicit. Callback panics, frozen notices, unsupported event dispatch and native errors remain original receipts, not proof of native acknowledgement or successful presentation. The two previously completed mnemonic setter/property rows stay complete. Menu scopes retain generic grab-device policy/consumer, durable mapped-ancestor native leases, acquisition-order, native/XI2 grab-loss/bootstrap/cross-root/offscreen/scale/migration, timed navigation/scrolling, pointer fallback, anchors and full class/model/rendering/platform gaps. Source/manual Rust2024 whole-file rustfmt and static JSON/hash/report tools only; uncompiled and untested under the user pause, zero testing credit. No tests authored/run, compiler/Cargo/rustc/check/build/examples/benchmarks, toolkit/parser/font/codec/event/callback/timer/clock/native/render/locale/service/hardware execution, new dependencies/unsafe/C/GTK/GLib implementation/binding/fallback, modules/Markdown/contract IDs or denominator changes. ARCHITECTURE TREE only; OVERVIEW and creation dates preserved.",
+  "contract_decisions": {
+    "newly_completed": [],
+    "unchanged_complete": [
+      "Gtk.Window.method.set_mnemonics_visible",
+      "Gtk.Window.property.mnemonics-visible",
+      "Gtk.Window.method.get_mnemonics_visible",
+      "Gtk.Window.method.get_focus_visible",
+      "Gtk.Window.method.set_focus_visible",
+      "Gtk.Window.property.focus-visible",
+      "Gtk.Window.method.is_active",
+      "Gtk.Window.method.has_toplevel_focus",
+      "Gtk.Window.method.get_focus",
+      "Gtk.Window.signal.set-focus"
+    ],
+    "partial": [
+      "Gtk.Menu.method.detach",
+      "Gtk.Menu.method.attach_to_widget",
+      "Gtk.Menu.property.attach-widget",
+      "Gtk.MenuItem.method.set_submenu",
+      "Gtk.MenuItem.property.submenu",
+      "Gtk.Menu.constructor.new",
+      "Gtk.Menu.constructor.new_from_model",
+      "Gtk.Menu.method.popup_at_rect",
+      "Gtk.Menu.method.popup_at_widget",
+      "Gtk.Menu.method.popdown",
+      "Gtk.Menu.method.set_tearoff_state",
+      "Gtk.Menu.property.tearoff-state",
+      "Gtk.MenuShell.method.deactivate",
+      "Gtk.MenuShell.virtual-method.deactivate",
+      "Gtk.MenuShell.signal.deactivate",
+      "Gtk.MenuShell.virtual-method.move_current",
+      "Gtk.MenuShell.signal.move-current",
+      "Gtk.MenuItem.virtual-method.deselect",
+      "Gtk.MenuItem.virtual-method.select",
+      "Gtk.MenuItem.virtual-method.activate_item",
+      "Gtk.MenuShell.method.select_item",
+      "Gtk.MenuShell.virtual-method.select_item",
+      "Gtk.MenuShell.method.deselect",
+      "Gtk.MenuShell.method.cancel",
+      "Gtk.MenuShell.virtual-method.cancel",
+      "Gtk.MenuShell.method.activate_item",
+      "Gtk.MenuShell.virtual-method.activate_current",
+      "Gtk.Window.constructor.new",
+      "Gtk.Window.property.is-active",
+      "Gtk.Window.property.has-toplevel-focus",
+      "Gtk.Window.method.set_focus",
+      "Gtk.Window.virtual-method.set_focus",
+      "Gtk.Widget.method.grab_focus",
+      "Gtk.Widget.virtual-method.grab_focus"
+    ]
+  },
+  "manual_review": [
+    "Pinned Window set_focus lines 2615-2651 require can-focus, hidden initial-focus storage and visible Widget grab-focus delegation; internal_set_focus lines 2655-2675 clear initial state and conditionally emit the class signal.",
+    "Pinned Window get_focus lines 3040-3051 prefers initial focus; show lines 6193-6234 applies initial focus or tab traversal after map when no actual selection exists.",
+    "Pinned Widget real_grab_focus uses the internal Window path, including its same-selected-but-not-actually-focused case; public Window routing must not recurse back into itself.",
+    "Initial records retain weak bodies/frozen paths. Snapshot, request epoch, checked IDs and root Widget focus-request retirement were reviewed against reentrant body capture, ancestor callbacks, stale weak aliases and disposal.",
+    "All WindowFocusReport constructors, its exhaustive weak WidgetStateFocusReport conversion and actual source call sites were reviewed; two new summary fields are preserved.",
+    "Programmatic class old/new focus delivery and clear/install phases are explicitly still partial, not credited as though native FocusIn/Out implemented them.",
+    "Whole-file Rust2024 rustfmt grammar/format and static metadata/hash/report tools only; no tests/builds/toolkit/native/timing execution."
+  ]
+}

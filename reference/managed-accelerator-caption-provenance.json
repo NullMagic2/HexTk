@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "purpose": "Actual managed menu accelerator-caption ownership across image updates and action synchronization",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenuitem.c",
+      "sha256": "78de29f5a5237f4d2906aecf3f634e81baa136aeab2a62ad7d552d09a06b978f"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkaccellabel.c",
+      "sha256": "b87bbc1d57ae7fe00b126c8ed9afae0c6b1c41ed81692d1f7f7c7b656c104211"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/deprecated/gtkimagemenuitem.c",
+      "sha256": "661cea5bfe5016869e5c99de4e14287cdbeaf30e779bf6859028e51bb36f4004"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/deprecated/gtkuimanager.c",
+      "sha256": "f25c54ac9c8b8700f08eb213d316e4886e0ba715448edf2aec9f87804b5f2685"
+    }
+  ],
+  "review": "Independent Rust implementation/manual review only. No retained upstream C implementation or runtime/testing evidence. Broader constructors and image/UIManager paths stay partial."
+}

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "purpose": "Actual Label class link-title tooltip routing and automatic has-tooltip policy",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtklabel.c",
+      "sha256": "74b0e89e8b4de6068551341d76637c543e17bdad71a193c0b5a0c1becc9e0467",
+      "functions": [
+        "gtk_label_query_tooltip",
+        "gtk_label_ensure_has_tooltip",
+        "gtk_label_set_markup_internal"
+      ]
+    }
+  ],
+  "review": "Manual primary-source and Rust type, lifecycle, callback, ownership, stale-result and fallback review; whole-file rustfmt grammar/format only. No compiler/tests or toolkit/native execution; broader Label rows remain partial."
+}

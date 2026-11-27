@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "purpose": "Real FontButton caption Label and masked CSS provider flag transitions, owned font cascade and DPI-qualified points",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkfontbutton.c",
+      "sha256": "195051bbbeb8f2ac4eff3a01f4fe89538484b31eb1f811fcc1b5b541cd29210e"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssstylepropertyimpl.c",
+      "sha256": "14c4a05cb8e707688c02cbfa405305654bbf1db451a363dfe1ce39c7baa493d2"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssenumvalue.c",
+      "sha256": "27620e48a930e93d4ce4e4db32d21056bbe0e0225246f0295d6a8539e9d73259"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssdimensionvalue.c",
+      "sha256": "ec53bed38242b81fa21759b7b4b6dcc7d03f5dc5e89ec8f1eb6240b1bf4c2c2c"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkstylecontext.c",
+      "sha256": "28c1fa178ce29f5c95bd695f9888e72da698f68142f322f922a38bccc2f0c66e"
+    }
+  ],
+  "execution": "Source/manual/interface/ownership review and rustfmt grammar/formatting only; no toolkit/CSS/font/native execution."
+}

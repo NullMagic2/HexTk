@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "purpose": "Source-only UIManager missing actions, placeholder boundaries, smart separators and incremental proxy ownership",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/deprecated/gtkuimanager.c",
+      "sha256": "f25c54ac9c8b8700f08eb213d316e4886e0ba715448edf2aec9f87804b5f2685"
+    }
+  ],
+  "execution": "Manual source review and full-file rustfmt only; no toolkit/parser/native execution."
+}

@@ -1,0 +1,48 @@
+{
+  "upstream": "GNOME GTK 3.24.52",
+  "kind": "Unmodified artwork data only; no C implementation or native decoder",
+  "license": "GTK project COPYING (GNU Library General Public License version 2 or later); see the included project COPYING",
+  "execution": "Not decoded or rendered for validation; testing remains paused",
+  "files": [
+    {
+      "path": "src/resources/gestures/gesture-pinch-symbolic.symbolic.png",
+      "source": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gesture/gesture-pinch-symbolic.symbolic.png",
+      "sha256": "1e82b589ef84f210dbbbdf8eeb05ebd13618058255c5c2fe7ee566b73c384d23",
+      "upstream_git_blob_sha1": "bcce9086d86fbb9224ce626538457ebdb1f9f0b4"
+    },
+    {
+      "path": "src/resources/gestures/gesture-stretch-symbolic.symbolic.png",
+      "source": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gesture/gesture-stretch-symbolic.symbolic.png",
+      "sha256": "24b9c6f547dc5c2be6e7bd30f2e5604c786dd184d81c7a5bb60fe7983daaa2a8",
+      "upstream_git_blob_sha1": "4505369762033f0007e87cd2765f0cbc0c77a230"
+    },
+    {
+      "path": "src/resources/gestures/gesture-rotate-clockwise-symbolic.symbolic.png",
+      "source": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gesture/gesture-rotate-clockwise-symbolic.symbolic.png",
+      "sha256": "977a4be94150befb6f8a48575e30661655291caba849e8de93165d48e89babec",
+      "upstream_git_blob_sha1": "fda51ac672f2693c82fa1905613d4ec63a887406"
+    },
+    {
+      "path": "src/resources/gestures/gesture-rotate-anticlockwise-symbolic.symbolic.png",
+      "source": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gesture/gesture-rotate-anticlockwise-symbolic.symbolic.png",
+      "sha256": "05072e48da960e2ccfd77b70e0b39a623c9aa3ff2f1d3fa126ab846bba1f54da",
+      "upstream_git_blob_sha1": "6d97665fd8122e2c985eeaf6ced06de99b998870"
+    },
+    {
+      "path": "src/resources/gestures/gesture-two-finger-swipe-left-symbolic.symbolic.png",
+      "source": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gesture/gesture-two-finger-swipe-left-symbolic.symbolic.png",
+      "sha256": "5a09db9b8df5dad6ae521100d5c31eef4a043a64c8576423191e436c6b46c529",
+      "upstream_git_blob_sha1": "067d0bfe4a8a870b27e6e230884a6cdcaf4e2e18"
+    },
+    {
+      "path": "src/resources/gestures/gesture-two-finger-swipe-right-symbolic.symbolic.png",
+      "source": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gesture/gesture-two-finger-swipe-right-symbolic.symbolic.png",
+      "sha256": "7fa4caefd91836b9757eed62770c2c4a31f7a97b80b6a01f7bd137b775ee9029",
+      "upstream_git_blob_sha1": "bf5737ab98ed890c6f75a45951b67ca2a4f0de2c"
+    }
+  ],
+  "schema_version": 1,
+  "module": "hex_toolkit.resources.gestures",
+  "created": "2026-10-28",
+  "attribution": "GNOME GTK contributors; unmodified artwork data from the pinned upstream release."
+}

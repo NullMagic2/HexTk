@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "purpose": "Remembered submenu direction, source parent inheritance and qualified native placement feedback",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenuitem.c",
+      "sha256": "78de29f5a5237f4d2906aecf3f634e81baa136aeab2a62ad7d552d09a06b978f",
+      "functions": [
+        "gtk_menu_item_init",
+        "popped_up_cb",
+        "gtk_menu_item_real_popup_submenu"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_popup_at_widget",
+        "gtk_menu_position",
+        "get_horizontally_flipped_anchor"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "gtk_menu_shell_select_submenu_first",
+        "gtk_real_menu_shell_activate_current"
+      ]
+    }
+  ],
+  "attribution": "GTK contributors, LGPL-2.0-or-later; repository COPYING",
+  "review": "Partial source progress only; zero newly completed existing contracts and zero testing credit. Remembered submenu direction, parent inheritance, left/right offset/anchor branches, weak source feedback leases and original in-flight generation filtering are implemented. Full default select/activate, submenu setter/property and popup/navigation contracts remain partial: source trigger/current-event retention and device/button/time/grab routing, exact-popup-time/ignore-enter policy, pointer fallback, complete MenuItem arrow gadgets, native popdown/grab/tearoff/attachment lifecycle and automatic native/font/theme/runtime bootstrap are unfinished. The parent-menu-item authority currently follows actual retained MenuItem attachment; broader arbitrary popup-parent routing and live widget-anchor repositioning remain incomplete. Initial direction uses actual supplied Widget policy; complete ambient/platform bootstrap is separate. Existing caller-owned native popup binding and event-runtime timing authorities, bounded finite scene/menu/item4096/depth64/observation64/callback/source/identity/revision/geometry/style/allocation domains and typed refusal behavior remain. A native request, local notification or completed helper does not prove native acceptance, mapping, grabs or presentation. Manual pinned GTK3.24.52 and actual Rust type/API/constructor/callsite/source/parent/inheritance/lease/disconnect/nested-emission/stop/reentry/generation/await/cancel/drop/weak-ownership/style/padding/offset/overflow/borrow/error review only. Whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tools; uncompiled and untested. No tests authored/run, compiler/Cargo/rustc/check/build/examples/benchmarks or toolkit/menu/notification/callback/timer/parser/geometry/layout/renderer/native/service/hardware execution. No dependencies, unsafe, C code/bindings/fallback, modules/Markdown/contract IDs or denominator changes. Existing popped-up signal re-reviewed unchanged as complete dispatch/producer contract only; unrelated complete anchors unchanged."
+}

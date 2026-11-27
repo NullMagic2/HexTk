@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "sources": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/pango/1.56.3/pango/pango-layout.c",
+      "sha256": "273709ebcc6b1333b5e7126ffc4d510e95daaa0f42c7b3fe3007c1019a5c2836"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/pango/1.56.3/pango/pango-glyph-item.c",
+      "sha256": "9fc42c00fedc97ae4f7da841fd1c83a5d8dfdff75d6fc3c47bc30bb877562612"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktextview.c",
+      "sha256": "e3f5df6948b2a38a60a20c6b755cc931f4a43e1207e29270cf97bfe93a8783cb"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktexttag.c",
+      "sha256": "356b19abc6c095da3156c3de6ce4f47ff84163786a9371edb09eb77ab4f4b762"
+    },
+    {
+      "url": "https://github.com/rust-lang/libc/blob/7b0ab5528dc7f361f3a0b4c06c2cad9971617f75/src/unix/linux_like/linux_l4re_shared.rs",
+      "sha256": "14b34f908d2cbd0a482c874ed3ed7fb7de0d5a31ab02bda509b7ff6afe061243",
+      "scope": "Read-only target RADIXCHAR constant reference; no libc dependency added"
+    },
+    {
+      "url": "https://github.com/rust-lang/libc/blob/7b0ab5528dc7f361f3a0b4c06c2cad9971617f75/src/unix/hurd/mod.rs",
+      "sha256": "9b0117cf48dd9c01e63666eb3744b278ed833a68359cdb99a8ba95bf870a97f5",
+      "scope": "Read-only target RADIXCHAR constant reference; no libc dependency added"
+    },
+    {
+      "url": "https://github.com/rust-lang/libc/blob/7b0ab5528dc7f361f3a0b4c06c2cad9971617f75/src/unix/bsd/apple/mod.rs",
+      "sha256": "bb4cf053d10bba3cae21616cdf8b80e53ec8b0bcd6f4a9ab257c2c4d2379b8da",
+      "scope": "Read-only target RADIXCHAR constant reference; no libc dependency added"
+    },
+    {
+      "url": "https://github.com/rust-lang/libc/blob/7b0ab5528dc7f361f3a0b4c06c2cad9971617f75/src/unix/bsd/freebsdlike/mod.rs",
+      "sha256": "1f81229921ef68609a7fdcf94eb3264cc6781a6bf7b12d1f10b6fe2f72fb31ef",
+      "scope": "Read-only target RADIXCHAR constant reference; no libc dependency added"
+    },
+    {
+      "url": "https://github.com/rust-lang/libc/blob/7b0ab5528dc7f361f3a0b4c06c2cad9971617f75/src/unix/bsd/netbsdlike/mod.rs",
+      "sha256": "ef7b5b544ab22cb579791ce0344c6d6da6d0f7a149ade236fa076b20b73b9b1e",
+      "scope": "Read-only target RADIXCHAR constant reference; no libc dependency added"
+    },
+    {
+      "url": "https://github.com/rust-lang/libc/blob/7b0ab5528dc7f361f3a0b4c06c2cad9971617f75/src/unix/aix/mod.rs",
+      "sha256": "f7602c5f85907e440f74341a8d4862835abc531d4ff07b15aa015c4c9e5bea73",
+      "scope": "Read-only target RADIXCHAR constant reference; no libc dependency added"
+    },
+    {
+      "url": "https://github.com/rust-lang/libc/blob/7b0ab5528dc7f361f3a0b4c06c2cad9971617f75/src/unix/solarish/mod.rs",
+      "sha256": "03655ad5014883a916896ecfb6b1fc9cf15d919ec5fd076bd9887584f137539b",
+      "scope": "Read-only target RADIXCHAR constant reference; no libc dependency added"
+    },
+    {
+      "url": "https://github.com/rust-lang/libc/blob/7b0ab5528dc7f361f3a0b4c06c2cad9971617f75/src/unix/nto/mod.rs",
+      "sha256": "eda4d6eda067dcf7fe58c67b0cba20c2eae451a282c2e5e45bfd160265b42b2a",
+      "scope": "Read-only target RADIXCHAR constant reference; no libc dependency added"
+    }
+  ],
+  "abi_documents": [
+    "https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/localeconv?view=msvc-170"
+  ],
+  "license": "GTK/Pango LGPL-2.0-or-later; Rust libc constant reference MIT/Apache-2.0; independently written safe Rust models and private runtime ABI declarations. No C implementation, GTK/GLib/Pango binding or new dependency is bundled.",
+  "review_scope": "Source-only review. Numeric runtime, font, shaper, widget, callback and rendering services were never executed as validation."
+}

@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "purpose": "Real Label WidgetClass motion/leave using retained positioned layout link regions",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtklabel.c",
+      "sha256": "74b0e89e8b4de6068551341d76637c543e17bdad71a193c0b5a0c1becc9e0467"
+    }
+  ],
+  "review": "Manual gtk_label_update_active_link, gtk_label_motion, gtk_label_leave_notify and input-window/source selection review, plus actual Rust event coordinate, positioned layout, source clip, capture/retirement/error/cache paths. Full-file rustfmt grammar/format only. No tests, builds or toolkit/font/parser/shape/geometry/native execution. No full contract completion inferred from a class bridge with incomplete lazy layout/native input behavior."
+}

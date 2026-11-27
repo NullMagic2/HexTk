@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "purpose": "Pinned source review of Window explicit mnemonic state, native modifier reads and owned one-shot cancellation.",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_popup_internal",
+        "gtk_menu_popdown"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "_gtk_menu_shell_update_mnemonics",
+        "gtk_menu_shell_key_press",
+        "gtk_menu_shell_real_select_item",
+        "gtk_menu_shell_deselect",
+        "gtk_real_menu_shell_deactivate",
+        "gtk_real_menu_shell_move_current"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtklabel.c",
+      "sha256": "74b0e89e8b4de6068551341d76637c543e17bdad71a193c0b5a0c1becc9e0467",
+      "functions": [
+        "gtk_label_init",
+        "mnemonics_visible_apply",
+        "_gtk_label_mnemonics_visible_apply_recursively",
+        "connect_mnemonics_visible_notify"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkwindow.c",
+      "sha256": "46e2a04509ff32de9a53296ff45d17e7e7c815f6e74a79b5ffbaa9883e7b00d7",
+      "functions": [
+        "gtk_window_init",
+        "gtk_window_map",
+        "gtk_window_focus_in_event",
+        "gtk_window_focus_out_event",
+        "gtk_window_has_mnemonic_modifier_pressed",
+        "gtk_window_get_mnemonics_visible",
+        "gtk_window_set_mnemonics_visible",
+        "schedule_mnemonics_visible_cb",
+        "_gtk_window_schedule_mnemonics_visible",
+        "gtk_window_get_focus_visible",
+        "gtk_window_set_focus_visible",
+        "gtk_window_dispose"
+      ]
+    }
+  ],
+  "local_authorities": [
+    "src/window.rs: explicit state, exact setter effects, weak native modifier reads, timer lease and map/focus/lifecycle integration",
+    "src/context.rs: actual runtime identity, original MainContext cancellation and explicitly supplied RuntimeTimingService",
+    "src/gdk_device.rs and src/gdk_desktop.rs: actual seat pointer/window reads without motion-hint rearm",
+    "src/widget.rs: class event dispatch, exact native generations and original Window native failure source",
+    "src/widget.rs, src/widget_paint.rs and src/menu.rs: canonical Label visibility and existing Menu mnemonic callers"
+  ],
+  "attribution": "GTK contributors; LGPL-2.0-or-later; repository COPYING",
+  "review": "Window now owns explicit mnemonic-setting state, a cancellable modifier-read task and a separate 300 ms one-shot timer lease. GTK's TRUE initial mnemonic/focus visibility defaults are preserved; successful map hides mnemonics only while not explicitly set and inherits focus visibility from the actual transient parent, otherwise FALSE. Map checks account for its own one native-generation increment and retain committed map requests on later failure. Setter notification occurs only on change, then cancellation and explicit-setting occur even on a repeated boolean or a returned observer/draw error. Both task/timer slots are detached before their destruction, and cancellation uses the original task context and owned RuntimeTimer rather than a guessed source ID. FocusIn on a visible actual Window resolves the actual inherited or explicitly bound runtime and native GdkWindow, snapshots actual display seats in order, reads each seat's actual pointer modifiers without motion-hint rearming, and compares with the supplied accelerator policy's default mask. Zero mnemonic modifier avoids native/timing work. An actual matching read admits the timer through that runtime's supplied timing service; a repeated FocusIn preserves an already admitted valid timer's deadline. Weak owner/runtime/timing captures, separate work/query identities, exact native identity/generation, context epoch/context identity and modifier-policy guards reject stale query tails. FocusOut hides mnemonics and cancels outstanding work; destruction and final state disposal cancel it too. The callback takes its exact timer slot before setting visibility TRUE, checks actual runtime/timing identity, and never keeps a strong Window across native reads or in its timer closure. Reports distinguish original seat observations/errors, a pending or abandoned read, read/admission completion, timer scheduling, firing and cancellation. The ordinary native error chain retains original Window setter errors after a committed map. Existing weak canonical Label notification, local Label visibility, menu propagation, bounds and source guards remain.",
+  "implementation_limits": "Source implementation and manual review only; uncompiled and untested under the user pause. Exactly the existing Window set_mnemonics_visible method and mnemonics-visible property regain full source implementation credit after their missing named setter effects were implemented. Window mnemonic getter and three existing focus-visible contracts remain complete. Full Window constructor/native/class/platform scope remains partial, including complete active/toplevel-focus event state and native focus acquisition/routing. Native input delivery, display/seat/bootstrap, runtime/timing service and actual native window must be supplied explicitly; no ambient clock, guessed modifiers or synthetic focus authority is installed. An abandoned unreturned read is uncertainty, never proof of a wire request or native mutation. Closing/replacing timing removes actual sources; reports expose scheduling/firing/cancellation separately, and stale Window-held leases retire on subsequent use/setter/disposal. Full Menu scopes remain partial: mapped-ancestor native acquisition still lacks durable original device-grab leases for shared MenuBar/ancestor Window targets, and initial acquisition ordering differs from GTK's before-setup ordering. Current-event/subclass/native/XI2 grab-loss reconciliation, bootstrap, peer/offscreen/cross-root/scale coordinates, screen migration, timed menu navigation/scrolling, pointer fallback, live anchors and full class/rendering/platform parity remain gaps. Bounded actual Label traversal and source/hierarchy/epoch guards preserve committed prefixes and canonical frozen notification behavior. No new tests, builds, Cargo/rustc/check/examples/benchmarks, shader/Naga or toolkit/font/parser/codec/event/callback/timer/clock/native/render/locale/service/hardware execution; zero testing credit. Only whole-file Rust2024 rustfmt and static JSON/hash/report tools were executed. No new dependency, unsafe, legacy C/GTK/GLib implementation/binding/fallback, module, Markdown, contract ID or denominator change. ARCHITECTURE TREE only; OVERVIEW and creation dates preserved.",
+  "contract_decisions": {
+    "newly_completed": [
+      "Gtk.Window.method.set_mnemonics_visible",
+      "Gtk.Window.property.mnemonics-visible"
+    ],
+    "unchanged_complete": [
+      "Gtk.Window.method.get_mnemonics_visible",
+      "Gtk.Window.method.get_focus_visible",
+      "Gtk.Window.method.set_focus_visible",
+      "Gtk.Window.property.focus-visible"
+    ],
+    "partial": [
+      "Gtk.Menu.method.detach",
+      "Gtk.Menu.method.attach_to_widget",
+      "Gtk.Menu.property.attach-widget",
+      "Gtk.MenuItem.method.set_submenu",
+      "Gtk.MenuItem.property.submenu",
+      "Gtk.Menu.constructor.new",
+      "Gtk.Menu.constructor.new_from_model",
+      "Gtk.Menu.method.popup_at_rect",
+      "Gtk.Menu.method.popup_at_widget",
+      "Gtk.Menu.method.popdown",
+      "Gtk.Menu.method.set_tearoff_state",
+      "Gtk.Menu.property.tearoff-state",
+      "Gtk.MenuShell.method.deactivate",
+      "Gtk.MenuShell.virtual-method.deactivate",
+      "Gtk.MenuShell.signal.deactivate",
+      "Gtk.MenuShell.virtual-method.move_current",
+      "Gtk.MenuShell.signal.move-current",
+      "Gtk.MenuItem.virtual-method.deselect",
+      "Gtk.MenuItem.virtual-method.select",
+      "Gtk.MenuItem.virtual-method.activate_item",
+      "Gtk.MenuShell.method.select_item",
+      "Gtk.MenuShell.virtual-method.select_item",
+      "Gtk.MenuShell.method.deselect",
+      "Gtk.MenuShell.method.cancel",
+      "Gtk.MenuShell.virtual-method.cancel",
+      "Gtk.MenuShell.method.activate_item",
+      "Gtk.MenuShell.virtual-method.activate_current",
+      "Gtk.Window.constructor.new"
+    ]
+  },
+  "manual_review": [
+    "Pinned GTK3.24.52 Window initialization lines 1727-1728 establish TRUE defaults; map lines 6396 onward distinguish unset mnemonic policy and transient focus inheritance.",
+    "Setter lines 12361-12385 and callback/scheduler lines 12388-12410 define notify/cancel/explicit order, repeated-value cancellation, 300 ms delay and take-before-set callback semantics.",
+    "Focus modifier query lines 8499-8525 walks actual display seats and uses the default accelerator mask; FocusIn/Out lines 8529-8565 define visible-window admission and hiding on loss.",
+    "Rust type/API/callsite/ownership review covered native-generation increments in Widget.map_window_default, task cancellation while currently polled, source disposal outside RefCell borrows, weak owner captures, service replacement, reentrant setters and original native query errors.",
+    "Whole-file rustfmt grammar/format and static metadata/hash/report tools only; no toolkit or timing authority execution and no new test evidence."
+  ]
+}

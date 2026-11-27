@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "purpose": "Pinned GTK source and source-only native ownership review for root Menu handoff and FIFO exact-window mapping retirement.",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "popup_grab_on_window",
+        "gtk_menu_popup_internal",
+        "menu_grab_transfer_window_get",
+        "menu_grab_transfer_window_destroy",
+        "gtk_menu_unrealize",
+        "gtk_menu_popdown"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "gtk_menu_shell_activate",
+        "_gtk_menu_shell_set_grab_device",
+        "gtk_real_menu_shell_deactivate"
+      ]
+    }
+  ],
+  "local_authorities": [
+    "src/menu.rs: stage-qualified reports, actual Menu-window handoff, published mapping authority, actor scopes, source/input/epoch/registration reuse and recovery-map receipts",
+    "src/gdk_device.rs: original weak seat/intent capture, exact original acquisition cancellation and common native master/worker verification",
+    "src/gdk_desktop.rs: stable exact-window snapshot invalidation while preserving pending replacement tokens",
+    "src/gdk_window.rs: non-destructive queued native mapping retirement",
+    "src/x11_worker.rs: shared bounded mandatory FIFO queue, explicit Destroy/Unmap cleanup kinds, non-cancelling detached receipts and failure closure",
+    "src/context.rs and src/event_controller.rs: actual native runtime registrations, original admission identity and descendant/sibling coordinate domains",
+    "src/widget.rs and src/window_group.rs: independent actual Widget mapping/class lifetimes and ordinary toolkit grab membership",
+    "src/lib.rs: compatible transfer report alias and new stage/cleanup kind exports",
+    "src/x11.rs, src/x11/input.rs and src/x11/drag_grab.rs: existing native grab status, XI2 leases and core/drag replacement behavior reviewed; no durable core lease inferred from logical request intent"
+  ],
+  "attribution": "GTK contributors; LGPL-2.0-or-later; repository COPYING",
+  "review": "The root-menu native path now hands its initial transfer-window grab onto the actual mapped Menu input window, not the caller-supplied popup Window. Both stages share one no-touch capability mask and a native-grab helper that publishes the original seat report before polling. A handoff mapping authority is installed before asynchronous registration/grab work; it owns only the actual Menu window mapping and its exact native runtime admission. Compatible existing registrations may be shared without stealing their cleanup authority. A successful role is retained by the binding, while actor scopes cover cancellation, early focus/transient/placement failures, native map/raise/grab failures and callback retirement. Reuse requires the same original input, grab epoch, actual Menu input window and runtime admission. Once handoff has succeeded, stale coordinate snapshots of the inactive transfer window do not cause another initial grab; the active Menu input-window registration qualifies reuse. Explicit input replacement, popdown, unmap, unrealize, detach, cancellation, observation exhaustion and binding drop consume the target authority synchronously, even when an older future still holds an Rc. Its idempotent retirement queues an exact-window UnmapWindow before any replacement map/grab can be admitted. The supplied popup Window is preserved, and later grabs on different windows are not released by this cleanup. Transfer-window destruction stays separate. X11Worker adds mapping retirement to its bounded mandatory FIFO queue, whose job identities serialize cleanup after older native prefixes and before replacement work. Cleanup reports distinguish Destroy and Unmap and retain the original write/error receipt; mandatory unmap failure or admission exhaustion closes the owned worker connection rather than leaving an unreachable grab target on an otherwise usable connection. GdkWindow.hide_queued reuses that path and invalidates only stable logical observations for that exact target; already pending replacement intents are preserved, and no native release is inferred from admission. GdkSeat grab reports retain a weak original seat/intent pair so resource owners can revoke only that acquisition continuation before retiring its target. This performs no native ungrab, does not revoke a newer seat operation and stops the old continuation/rollback tail after cancellation. Native viewability retirement does not invoke a Widget/custom unmap lifecycle from Drop or rewrite child mapping state; a later root synchronization retains an explicit native re-map receipt when the Widget still requests mapping. Stage-qualified MenuNativeGrabReport exposes transfer/handoff prefixes without retaining a window; MenuGrabTransferReport remains a compatible alias. The popup report exposes handoff and recovery-map receipts separately from selected-device metadata and ordinary toolkit grabs.",
+  "implementation_limits": "Partial source implementation and manual review only; zero newly completed existing contracts and zero testing credit. The root transfer-to-actual-Menu handoff is implemented at source level, while the viewable-ancestor native grab branch remains missing and keeps its prior logical/toolkit path. First acquisition still occurs after Rust allocation/realization rather than before all GTK popup setup. Native writer serialization remains an explicit binding contract. Successful native reports are historical acceptance, not perpetual ownership, presentation or server acknowledgement of later cleanup writes. Exact-window unmap uses core/XI2 automatic deactivation when the grab event window becomes non-viewable; queued work may remain uncertain until its original completion is observed. A blocked running socket operation can delay cleanup and shutdown. Stable target snapshots become unresolved on queued retirement; this is not a synthesized release observation, and automatic native grab-loss/XI2 event reconciliation remains incomplete. Resource Drop changes only native mapping authority and exact runtime registrations; it does not run asynchronous/custom Widget lifecycle code or claim that the full Widget/class pipeline completed. Recovery retains a native mapping prefix when Widget mapping intent survived cancellation. Ownership and original seat-intent identities protect replacement openings; reports themselves retain no GdkWindow. Missing/foreign runtime/display/seat/bootstrap, unregistered peer/offscreen/cross-root/scale coordinates, screen migration, touch-first selection, keyboard-mode/mnemonic propagation, timed scrolling/navigation, pointer fallback, live anchor repositioning and full class/rendering/platform parity remain explicit gaps. All existing hierarchy, callback, identity, revision, queue, observation and resource bounds remain. Source is uncompiled and untested under the user pause: pinned GTK3.24.52, official X.Org protocol documentation and actual Rust source/API/callsite/lifetime review, whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tooling only. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks, shader/Naga or toolkit/parser/font/codec/event/callback/timer/clock/layout/render/native/locale/service/hardware execution. No new dependency, unsafe, C/GTK/GLib implementation/bindings/fallback, source module, Markdown, contract ID or denominator change. ARCHITECTURE TREE only; OVERVIEW and creation dates preserved.",
+  "contract_decisions": {
+    "newly_completed": [],
+    "unchanged_complete": [],
+    "partial": [
+      "Gtk.Menu.method.detach",
+      "Gtk.Menu.method.attach_to_widget",
+      "Gtk.Menu.property.attach-widget",
+      "Gtk.MenuItem.method.set_submenu",
+      "Gtk.MenuItem.property.submenu",
+      "Gtk.Menu.constructor.new",
+      "Gtk.Menu.constructor.new_from_model",
+      "Gtk.Menu.method.popup_at_rect",
+      "Gtk.Menu.method.popup_at_widget",
+      "Gtk.Menu.method.popdown",
+      "Gtk.Menu.method.set_tearoff_state",
+      "Gtk.Menu.property.tearoff-state",
+      "Gtk.MenuShell.method.deactivate",
+      "Gtk.MenuShell.virtual-method.deactivate",
+      "Gtk.MenuShell.signal.deactivate",
+      "Gtk.MenuShell.virtual-method.move_current",
+      "Gtk.MenuShell.signal.move-current",
+      "Gtk.MenuItem.virtual-method.deselect",
+      "Gtk.MenuItem.virtual-method.select",
+      "Gtk.MenuItem.virtual-method.activate_item"
+    ],
+    "net_complete_change": 0
+  },
+  "manual_review": [
+    "The previous goal turn made authoritative source progress; no running process or toolkit validation was resumed.",
+    "All new cleanup targets the actual owned Menu input window or exclusively owned transfer window, never the supplied popup Window or the current seat globally.",
+    "A mapping authority is published before asynchronous handoff and consumed synchronously at invalidation. An old actor Rc cannot schedule a second unmap after a replacement opening.",
+    "Original seat intent cancellation prevents an old continuation or rollback from submitting a native tail after target retirement, while later seat operations retain their intent.",
+    "Root actor guards cover early transient/focus/placement errors as well as handoff and later map/raise/ordinary-grab callbacks. Mandatory cleanup uses original FIFO job IDs and detached, non-cancelling completion handles.",
+    "Native mapping retirement preserves the Widget/custom lifecycle boundary; recovery explicitly re-maps the actual Menu input window when the Widget still requests mapping.",
+    "Partial decisions only. Ancestor grabs, broader popup setup order, event integration and full named Menu behavior remain incomplete."
+  ],
+  "protocol_references": [
+    {
+      "url": "https://xorg.freedesktop.org/archive/X11R7.6/doc/xproto/x11protocol.html",
+      "sections": [
+        "UngrabPointer",
+        "UngrabKeyboard",
+        "UnmapWindow"
+      ],
+      "review": "Official core protocol text: grabs deactivate when their event window becomes non-viewable; UnmapWindow write submission is distinct from server processing."
+    },
+    {
+      "url": "https://xorg.freedesktop.org/archive/X11R7.5/doc/man/man3/XIGrabDevice.3.html",
+      "sections": [
+        "XIGrabDevice",
+        "XIUngrabDevice"
+      ],
+      "review": "Indexed official X.Org XI2 manual: the server automatically releases a device grab when its event window becomes non-viewable. No local downloaded-source hash is claimed."
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "purpose": "Source-ordered shell pointer press/release, exact popup clocks and weak MenuItem event identity",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenuitem.c",
+      "sha256": "78de29f5a5237f4d2906aecf3f634e81baa136aeab2a62ad7d552d09a06b978f",
+      "functions": [
+        "gtk_menu_item_real_popup_submenu",
+        "_gtk_menu_item_popdown_submenu",
+        "gtk_menu_item_enter_notify",
+        "gtk_menu_item_leave_notify"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "gtk_menu_shell_button_press",
+        "gtk_menu_shell_button_release",
+        "gtk_menu_shell_get_item",
+        "gtk_menu_shell_is_item",
+        "gtk_menu_shell_deactivate"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_popup_internal",
+        "gtk_menu_popup_at_widget",
+        "gtk_menu_popup_at_rect"
+      ]
+    }
+  ],
+  "attribution": "GTK contributors, LGPL-2.0-or-later; repository COPYING",
+  "review": "Partial source progress only; zero newly completed existing contracts and zero testing credit. Full native/widget/seat grabs, trigger-device selection, transfer windows, grab-broken recovery, complete parent/native event mediation, windowless/pointer popup fallback, source arrow gadgets, attachment/tearoff/popdown lifecycle, default native/font/theme/runtime bootstrap and all platform branches remain unfinished. Root press logical activation is not native grab acquisition. Unselectable mnemonic bookkeeping, navigation triangles/motion thresholds and hover-repeat/fast zones remain gaps. Crossing forwarding currently requires an actual parent MenuShell; general non-menu-parent forwarding is not completed. Existing negative/legacy/tearoff scroll domains remain separate move-scroll gaps. Runtime/coordinates/native popup bindings and fonts/style services are explicit caller authorities. Signed wall-clock differences preserve backwards movement; event-time subtraction wraps u32. Whole-file Rust2024 rustfmt grammar/format and manual pinned GTK3.24.52/Rust ownership, callback ordering, input mask, error, weak tag, source identity, timer and report retirement review only. Uncompiled and untested; no tests authored/run, Cargo/rustc/check/build/examples/benchmarks or toolkit/event/callback/timer/clock/parser/coordinates/layout/render/native/service/hardware execution. Existing bounded menu, ancestry, event-depth, allocation, revision and callback domains remain. No dependency, unsafe, C implementation/bindings/fallback, module, Markdown, contract-ID or denominator changes. Unrelated full anchors retain their earlier decisions."
+}

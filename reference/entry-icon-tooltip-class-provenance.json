@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "purpose": "Actual Entry allocated icon picking and Widget tooltip class dispatch",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkentry.c",
+      "sha256": "7b32d2169f8d8ed032a13be0395a98061af009ce82d2a5012ae5025549e16080"
+    }
+  ],
+  "review": "Independent Rust implementation and finite manual source review only. Tooltip assignment/property contracts remain partial; no native/runtime/testing evidence."
+}

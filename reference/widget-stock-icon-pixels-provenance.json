@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "purpose": "Actual Widget stock-icon pixel entrypoints and ignored GTK3 detail forwarding",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkwidget.c",
+      "sha256": "5b490027b2271205e77b1a969e6b1690bfebde758c049d46a5b3982acc1be451"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/deprecated/gtkstyle.c",
+      "sha256": "7dc55dcc09f677d7a27e8644ebbabfadcc918dd99ea9e496db699aafb6400e44"
+    }
+  ],
+  "review": "Manual source/type/caller/retirement review; whole-file rustfmt only. Both rows move pending to partial; native/default/IconSet breadth is not counted as completed."
+}

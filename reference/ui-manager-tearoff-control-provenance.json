@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "purpose": "Owned generated tearoff/empty controls, popup exclusion and policy-only UI updates",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/deprecated/gtkuimanager.c",
+      "sha256": "f25c54ac9c8b8700f08eb213d316e4886e0ba715448edf2aec9f87804b5f2685"
+    }
+  ],
+  "execution": "Manual source and Rust ownership/interface review, rustfmt grammar and static metadata only; no toolkit/menu/translation/native execution."
+}

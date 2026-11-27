@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "purpose": "Pinned GTK source and source-only review for touch opening selection, actual current source-device identity and replaced-input actor guards.",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_popup_internal",
+        "popup_grab_on_window",
+        "menu_grab_transfer_window_get",
+        "gtk_menu_popdown"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "gtk_menu_shell_activate",
+        "_gtk_menu_shell_set_grab_device",
+        "gtk_real_menu_shell_deactivate"
+      ]
+    }
+  ],
+  "local_authorities": [
+    "src/menu.rs: retained popup input/source device, protected report lifetime, once-per-opening touch selection and original-input identity guards",
+    "src/gdk_event.rs: actual get_source_device semantics and event-device fallback",
+    "src/context.rs and src/widget.rs: inherited actual current-event runtime and owning class/callback delivery",
+    "src/gdk_device.rs: physical Touchscreen source identity remains distinct from associated/master pointer selection",
+    "src/x11.rs, src/x11/input.rs, src/x11/drag_grab.rs and src/x11_worker.rs: existing raw core status, XI2 original-grant journal and mandatory cleanup boundaries reviewed as ancestor-grab prerequisites; no native core lease inferred from intent",
+    "src/window.rs and src/menu.rs: actual shared ancestor/MenuBar native Window ownership, not child-menu mapping ownership"
+  ],
+  "attribution": "GTK contributors; LGPL-2.0-or-later; repository COPYING",
+  "review": "Menu popup input now separately retains the actual current event source device, using GdkEvent.get_source_device and its real event-device fallback. The selected native-grab pointer, the supplied trigger device and this current-event source remain distinct; a retained trigger alone does not populate the source snapshot or impersonate a current event. Popup observations retain the original input Rc as their private source witness; candidate-device and current-source-device getters expose metadata without retaining any window. Before actor owner/Menu mapping, a shared once-per-opening touch-selection stage checks the original current source for Touchscreen and preserves an already selected item. Otherwise it invokes the actual MenuShell.select_first(true) class path, retaining the resulting selected item identity even if a callback leaves a failing prefix. The stage flag is committed on the opening input before select/class callbacks, so ordinary property resynchronization or reentrant observation cannot automatically select again after the same opening has been deselected. A new explicit popup owns a new input identity and stage flag. Reports distinguish whether this observation evaluated the stage from the item selected by that stage. The existing selected pointer getter is derived from the same retained input rather than a separate copied candidate field. Source devices and input reports retire through protected capture disposal. Visible actor work now checks original input identity as well as the existing native generation/visibility/binding/epoch guards after transient, focus, placement, geometry and allocation prefixes, before transfer acquisition and touch selection, through native map/handoff/raise/toolkit-grab work, and after transfer publication. This catches a replacement input admitted inside callbacks before its synchronous popup tail has requested a new actor generation. Root transfer/handoff cleanup and current-seat cancellation semantics remain independent, and no native-grant claim is made from touch/source metadata. The ancestor branch review confirmed that its last viewable shell may be a MenuBar using a shared parent Window, so root-only exact-window unmap cleanup cannot be applied there as if the child owned that mapping. Stale actor ingress is rejected by suspension, generation, requested visibility and original-input identity before capturing any handoff cleanup scope, so report-destructor reentry cannot cause an old observation to retire a newer role.",
+  "implementation_limits": "Partial source implementation and manual review only; zero newly completed existing contracts and zero testing credit. Touch-first selection now runs in the popup actor before its owner/Menu map calls and handoff, using the actual captured current-event source and existing selectable-item/class dispatch; this does not complete the full named popup contracts. Rust initial grab acquisition still occurs after allocation/realization rather than before all GTK setup. The mapped-ancestor native acquisition branch remains missing. It needs native device-grab leases for shared MenuBar/ancestor targets, not cleanup that hides or destroys somebody else's Window. The reviewed native core path currently lacks caller-retained original-grant ownership available before a pending reply; XI2 has a durable worker lease journal, but its lease is minted inside worker preparation. A logical request intent alone is not sufficient release authority after a failed or uncertain replacement. No shared ancestor Window is ungrabbed, hidden or destroyed by this touch-selection stage. Keyboard-mode/mnemonic propagation, complete current-event behavior of deferred subclass callbacks, automatic native/XI2 input routing and grab-loss reconciliation, missing runtime/display/seat/bootstrap, peer/offscreen/cross-root/scale coordinates, screen migration, timed scrolling/navigation, pointer fallback, live anchor repositioning and full class/rendering/platform parity remain explicit gaps. Source/class callbacks can commit selection before error or replacement; reports preserve that prefix rather than claiming successful mapping or presentation. Stage receipts expose this observation, not a replayable selection transaction; select-first result None can also reflect an empty menu or callbacks that removed selection. Native writer serialization and all existing callback/identity/revision/queue/observation/resource limits remain. Source is uncompiled and untested under the user pause: pinned GTK3.24.52 and actual Rust source/API/callsite/lifetime review, whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tooling only. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks, shader/Naga or toolkit/parser/font/codec/event/callback/timer/clock/layout/render/native/locale/service/hardware execution. No new dependency, unsafe, C/GTK/GLib implementation/bindings/fallback, source module, Markdown, contract ID or denominator change. ARCHITECTURE TREE only; OVERVIEW and creation dates preserved.",
+  "contract_decisions": {
+    "newly_completed": [],
+    "unchanged_complete": [],
+    "partial": [
+      "Gtk.Menu.method.detach",
+      "Gtk.Menu.method.attach_to_widget",
+      "Gtk.Menu.property.attach-widget",
+      "Gtk.MenuItem.method.set_submenu",
+      "Gtk.MenuItem.property.submenu",
+      "Gtk.Menu.constructor.new",
+      "Gtk.Menu.constructor.new_from_model",
+      "Gtk.Menu.method.popup_at_rect",
+      "Gtk.Menu.method.popup_at_widget",
+      "Gtk.Menu.method.popdown",
+      "Gtk.Menu.method.set_tearoff_state",
+      "Gtk.Menu.property.tearoff-state",
+      "Gtk.MenuShell.method.deactivate",
+      "Gtk.MenuShell.virtual-method.deactivate",
+      "Gtk.MenuShell.signal.deactivate",
+      "Gtk.MenuShell.virtual-method.move_current",
+      "Gtk.MenuShell.signal.move-current",
+      "Gtk.MenuItem.virtual-method.deselect",
+      "Gtk.MenuItem.virtual-method.select",
+      "Gtk.MenuItem.virtual-method.activate_item"
+    ],
+    "net_complete_change": 0
+  },
+  "manual_review": [
+    "The previous goal turn changed authoritative source and reports; this continuation rechecked its current 66 source fingerprints before continuing.",
+    "Pinned gtk_menu_popup_internal selects first only when no active item exists and the actual current-event source is a touchscreen, before mapping the popup toplevel.",
+    "The current source snapshot is captured from the actual installed current event, independently of a supplied trigger or normalized native pointer.",
+    "The opening input commits its one-time selection stage before callbacks and remains distinct from every replacement opening.",
+    "Input identity guards cover the synchronous replacement interval before a newer popup actor generation has been requested.",
+    "Native ancestor review identified shared Window targets and durable per-grant lease requirements. This review does not enable root-owned mapping cleanup on a MenuBar ancestor.",
+    "All catalog decisions remain partial and all current execution evidence remains zero.",
+    "A stale frame is refused before it can capture a cleanup guard from the binding's current handoff slot; the slot may already belong to a newer popup due to report-retirement callbacks."
+  ],
+  "protocol_references": [
+    {
+      "url": "https://xorg.freedesktop.org/archive/X11R7.6/doc/xproto/x11protocol.html",
+      "sections": [
+        "UngrabPointer",
+        "UngrabKeyboard",
+        "UnmapWindow"
+      ],
+      "review": "Official core protocol text: grabs deactivate when their event window becomes non-viewable; UnmapWindow write submission is distinct from server processing."
+    },
+    {
+      "url": "https://xorg.freedesktop.org/archive/X11R7.5/doc/man/man3/XIGrabDevice.3.html",
+      "sections": [
+        "XIGrabDevice",
+        "XIUngrabDevice"
+      ],
+      "review": "Indexed official X.Org XI2 manual: the server automatically releases a device grab when its event window becomes non-viewable. No local downloaded-source hash is claimed."
+    }
+  ]
+}

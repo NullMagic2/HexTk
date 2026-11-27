@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "sources": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/pango/1.56.3/pango/pango-layout.c",
+      "sha256": "273709ebcc6b1333b5e7126ffc4d510e95daaa0f42c7b3fe3007c1019a5c2836"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/pango/1.56.3/pango/pango-glyph-item.c",
+      "sha256": "9fc42c00fedc97ae4f7da841fd1c83a5d8dfdff75d6fc3c47bc30bb877562612"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktexttag.c",
+      "sha256": "356b19abc6c095da3156c3de6ce4f47ff84163786a9371edb09eb77ab4f4b762"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/pango/1.56.3/pango/glyphstring.c",
+      "sha256": "6129895e33087f02fd34bba9f010b0639d9c4fce0762b11ebce18a3914940aa2"
+    }
+  ],
+  "license": "GTK and Pango LGPL-2.0-or-later; independent safe Rust translation; reference C is not bundled"
+}

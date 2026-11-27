@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "purpose": "Static GTK icon transform grammar, owning scoped values, matrix conventions and actual arrow painting",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcsstransformvalue.c",
+      "sha256": "285dd20823057f11d66921de06248564707b2401f4945a841dd9ee096eec5f02",
+      "functions": [
+        "gtk_css_transform_parse",
+        "gtk_css_transform_compute",
+        "gtk_css_transform_apply",
+        "gtk_cairo_matrix_skew",
+        "_gtk_css_transform_value_get_matrix"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssdimensionvalue.c",
+      "sha256": "ec53bed38242b81fa21759b7b4b6dcc7d03f5dc5e89ec8f1eb6240b1bf4c2c2c",
+      "functions": [
+        "gtk_css_value_dimension_compute"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssparser.c",
+      "sha256": "5fe96632ad1a8b9a7bb82a834129d71c298e311cfd7684ab9171a7bca344b385",
+      "functions": [
+        "gtk_css_dimension_value_parse"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssstylepropertyimpl.c",
+      "sha256": "14c4a05cb8e707688c02cbfa405305654bbf1db451a363dfe1ce39c7baa493d2",
+      "functions": [
+        "_gtk_css_style_property_init_properties"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrendericon.c",
+      "sha256": "9beecdbc1e70a5ea8f7a69467dbc4b34734d1bef650b69ea0ee49960434aada5",
+      "functions": [
+        "gtk_css_style_render_icon"
+      ]
+    },
+    {
+      "url": "https://gitlab.freedesktop.org/cairo/cairo/-/blob/1.18.4/src/cairo-matrix.c",
+      "sha256": "185ec83f338830905268d6528966f2949872ca0950b09c9f6c7bb219aec64f2a",
+      "functions": [
+        "cairo_matrix_multiply",
+        "cairo_matrix_invert"
+      ]
+    }
+  ],
+  "attribution": {
+    "gtkcsstransformvalue.c": "Copyright 2011 Red Hat, Inc.; LGPL-2.0-or-later",
+    "gtkcssdimensionvalue.c": "Copyright 2011 Red Hat, Inc.; LGPL-2.0-or-later",
+    "cairo-matrix.c": "Existing reference/cairo-icon-effects-LICENSE.txt attribution and Cairo LGPL/MPL source license"
+  },
+  "review": "Partial source progress only, zero newly completed existing contracts and zero testing credit. The supported static transform grammar/cascade, matrix resolution, source sections/invalidation and actual arrow consumer are implemented. Full calc/native Win32 expression parsing, g_ascii_strtod hexadecimal/errno/underflow behavior, animated transform interpolation and complete transform-list equality remain unfinished; current redraw/clip comparison observes resolved matrices. Translation magnitudes retain shared 65,536 logical-unit bounds, 32-byte finite numeric spellings and 64 operations per list, with bounded source/rule/declaration/provider/path work. Nonfinite matrices suppress ink; later transformed path/raster budgets can still refuse finite unsupported geometry. Other icon/image/Widget painters do not yet consume this new property, and full CSS icon-source/image/theme/recolor/transform-shadow/extents/default bootstrap remains unfinished. General zero-dash contour support and Cairo/Pixman path/byte/filter/antialias pixel parity are incomplete. Broad provider/get/get_property/render_arrow/paint_arrow contracts stay partial; only the already-complete get_section leaf is re-reviewed for its directly changed supported property match, without new completion credit. Added CssComputedStyle field/type/constant may require external struct literal updates. Manual pinned GTK3.24.52 and Cairo1.18.4 source and Rust type/grammar/table/identity/scope/cascade/font/unit/matrix/order/error/ownership/borrow/currentness/retirement/work review only; whole-file Rust2024 rustfmt grammar/format plus static JSON/hash/report scripts. Source uncompiled and untested under the user pause: no tests authored/run, Cargo/rustc/compiler/check/build/examples/benchmarks or toolkit/parser/number/matrix/geometry/stroke/callback/renderer/native/service/hardware execution. No dependencies, unsafe, C implementation/bindings/fallback, modules/Markdown, contract IDs or denominator changes; unrelated full anchors unchanged. Architecture edits affect TREE only, with locked OVERVIEW preserved."
+}

@@ -1,0 +1,26 @@
+# Module: hex_toolkit.gitignore
+# Purpose: Keep builds, local installations and private workspace files out of source control.
+# Created: 2026-10-05
+# Architecture: Source, fixtures, provenance and reports remain versioned; local output is disposable.
+
+# Cargo output and local development/install scratch space.
+/target/
+/work/
+
+# Python bytecode and editor/OS temporary files.
+__pycache__/
+*.py[cod]
+*.rs.bk
+*~
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Local environment files and agent-specific workspace state.
+.env
+.env.*
+!.env.example
+!.env.sample
+/.agents/
+/.codex/

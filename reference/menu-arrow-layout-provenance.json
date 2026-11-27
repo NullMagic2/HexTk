@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "purpose": "Menu row arrow/caption CSS ownership and layout with a shared font-independent icon image painter",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenuitem.c",
+      "sha256": "78de29f5a5237f4d2906aecf3f634e81baa136aeab2a62ad7d552d09a06b978f",
+      "functions": [
+        "gtk_menu_item_measure",
+        "gtk_menu_item_real_get_width",
+        "gtk_menu_item_real_get_height",
+        "gtk_menu_item_allocate",
+        "gtk_menu_item_render",
+        "update_arrow_gadget",
+        "update_node_classes",
+        "gtk_menu_item_set_reserve_indicator"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "gtk_menu_shell_button_press",
+        "gtk_menu_shell_button_release",
+        "gtk_menu_shell_get_item",
+        "gtk_menu_shell_is_item",
+        "gtk_menu_shell_deactivate"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_popup_internal",
+        "gtk_menu_popup_at_widget",
+        "gtk_menu_popup_at_rect"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkbuiltinicon.c",
+      "sha256": "eacd5585d9c9966c50086866fe113ceace4afb4fad6115952b6efd64165e669d",
+      "functions": [
+        "gtk_builtin_icon_get_preferred_size",
+        "gtk_builtin_icon_allocate",
+        "gtk_builtin_icon_draw",
+        "gtk_builtin_icon_init",
+        "gtk_builtin_icon_new"
+      ]
+    }
+  ],
+  "attribution": "GTK contributors, LGPL-2.0-or-later; repository COPYING",
+  "review": "This remains partial source progress: zero newly completed existing contracts and zero testing credit. Persistent per-gadget allocation/lifetime history, full source arrow/child clip union, hidden/removed-child retained allocation, check/radio indicator sibling nodes, complete ImageMenuItem child structure and native event-window/class presentation remain incomplete. CSS image effects and resource namespaces are not automatically supplied by the new menu consumer; unsupported image/effect inputs preserve explicit failures. Complete Cairo filtering/operators/antialiasing, rounded/background-image gadgets, arbitrary legacy overlays, theme/icon discovery, fractional CSS geometry and original font/baseline/accelerator/native bootstrap remain separate source gaps. Full popup/device/grab/transfer/tearoff/navigation/mnemonic/platform lifecycle remains unfinished as documented in the pointer batch. Menu observations are bounded to two modeled CSS children and existing menu/style ancestry, identity, callback, allocation, revision and geometry domains; these bounds and typed refusals do not complete unsupported GTK guarantees. New public error variants can affect exhaustive downstream matches. Manual pinned GTK3.24.52 MenuItem/BuiltinIcon source and actual Rust trait/API/callsite/ownership/style/cache/sibling/layout/pack/overflow/callback/drop/error review only. Whole-file Rust2024 rustfmt grammar/format plus static JSON/hash/report tooling; source remains uncompiled and untested. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks, Naga/shader work, or toolkit/parser/font/codec/timer/clock/layout/paint/native/service/hardware execution. No dependencies, unsafe, legacy implementation/bindings/fallback, new module/Markdown/contract IDs or denominator changes. ARCHITECTURE TREE only; OVERVIEW and unrelated full decisions preserved."
+}

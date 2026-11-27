@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "purpose": "Source builtin chevrons, quantized direction and actual modern/legacy arrow routing",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssimagebuiltin.c",
+      "sha256": "1bddb993f8b4e9d90597abfe3ac89401a9f190d0135365a12502a5ad3b62f009",
+      "functions": [
+        "gtk_css_image_builtin_draw_arrow"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrender.c",
+      "sha256": "cf98f20578d7855787fa2c301a9446bb29c58bb8f84a7cce60fb86d1fbe2e422",
+      "functions": [
+        "gtk_do_render_arrow",
+        "gtk_render_arrow"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrendericon.c",
+      "sha256": "9beecdbc1e70a5ea8f7a69467dbc4b34734d1bef650b69ea0ee49960434aada5",
+      "functions": [
+        "gtk_css_style_render_icon"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/deprecated/gtkstyle.c",
+      "sha256": "7dc55dcc09f677d7a27e8644ebbabfadcc918dd99ea9e496db699aafb6400e44",
+      "functions": [
+        "gtk_default_draw_arrow"
+      ]
+    }
+  ],
+  "review": "Partial source improvement only, zero newly completed existing contracts and zero testing credit. The source builtin chevron, quarter-turn geometry and legacy/public/default/class routing are implemented, but complete CSS -gtk-icon-source/image/theme/recolor domain, -gtk-icon-transform, -gtk-icon-shadow and full icon style/default/bootstrap remain unfinished. General contour stroking still refuses zero dash intervals; bounded stroke coordinates/width/tolerance/arc/work policies and float-to-int refusals remain explicit. Circular tessellation, dash arithmetic, Cairo/Pixman path/byte/antialias pixel parity and full native painting are not established by source geometry. Fractional logical bounds are supported for angle arrows; the integer legacy API explicitly refuses them and supports signed legacy rectangles. Other generic primitives, actual Arrow widget styling and complete CSS image/renderer/default/platform contracts are outside this decision. Manual pinned-primary-source and Rust type/ownership/path/rounding/state/capture/reentry/retirement/drop/error/capacity review only; whole-file Rust2024 rustfmt grammar/format plus static JSON/hash/report scripts. Source uncompiled and untested under the user pause: no tests authored/run, Cargo/rustc/compiler/check/build/examples/benchmarks or toolkit/parser/geometry/stroke/callback/renderer/native/service/hardware execution. No dependencies, unsafe, C implementation/bindings/fallback, modules/Markdown, contract IDs or denominator changes; unrelated completed anchors unchanged. Added Stroke error variant can affect external exhaustive matches."
+}

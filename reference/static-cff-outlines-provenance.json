@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "purpose": "Source-only static OpenType CFF1 cubic outlines and bounded shaping extents",
+  "upstream": {
+    "name": "read-fonts",
+    "version": "0.45.0",
+    "archive": "https://static.crates.io/crates/read-fonts/read-fonts-0.45.0.crate",
+    "archive_sha256": "8a5b7bed3d16ab428d8fa533640ab805ff50e7ad8a4d00649de1259e70023282",
+    "vcs_revision": "0e939934004776b1982982428a7ce748e61b0310",
+    "license": "MIT OR Apache-2.0",
+    "reviewed_files": {
+      "Cargo.toml": "631de93833d085f804c987b41d282551e7b0a4161546b786708f615fecb5793b",
+      "Cargo.toml.orig": "9c34026b136a5cf19d1b585eb0c8cc8ead68799a678496f1bef67d512c584a40",
+      "src/lib.rs": "f9b775e87c3a86a4a4e95d89fc5e2e826abd1a7cd67c18bbf453619eec37fc85",
+      "src/ps/cff.rs": "20d684b168d26c8b79254706ef4676817199786ac29a2d5d6b11a8e92e57f75c",
+      "src/ps/cff/font.rs": "68d6bc5dd1539ebca9a3c2dc379b5363c8700c9af9ce6b625093fbbf90e04ab7",
+      "src/ps/cff/index.rs": "df648b668a9de2d21968c2771a2f58f2ad544796fa0f5183e64bfc7469146f49",
+      "src/ps/cff/dict.rs": "7c5b9e06b6ad3dfdb11d11f850e4c6536fac3bb9ca71cd72487431f4f72e9741",
+      "src/ps/cs.rs": "dd15966778d183f196a3999b05bb7a339459a5b58eb85c773b3e55cd1ae048af",
+      "src/ps/error.rs": "ba6d18d3e95f7f4b0fc130e7a0d970190d927a434eb349ffb7dae5147c93ee84",
+      "src/ps/transform.rs": "e01d1e99cb0d037069ad45ce40da1ceac692ca8e632f9290d8b92ba16715e29c",
+      "src/model/metrics/glyph.rs": "f59a4ea4bb20b91b08c0d718c033bc8c46011c0b591f99840040580d8158caec",
+      "LICENSE-MIT": "7b4c9a3946dfcea7967582760e963e27799e225dcf20565c8ef55324bb017427",
+      "LICENSE-APACHE": "eba684204073ed715c4abb48129acdfd2bff8ae48339e6a7da3b341d3027b7f0"
+    }
+  },
+  "dependency_audit": "Direct exact std-only use of the already locked package; no new graph package, build script, native implementation/binding/linker dependency or toolkit unsafe. Archive checksum matches Cargo.lock; no Cargo resolution/build/execution.",
+  "references": [
+    "https://static.crates.io/crates/read-fonts/read-fonts-0.45.0.crate",
+    "https://github.com/googlefonts/fontations/tree/0e939934004776b1982982428a7ce748e61b0310/read-fonts",
+    "https://learn.microsoft.com/en-us/typography/opentype/spec/cff",
+    "https://adobe-type-tools.github.io/font-tech-notes/pdfs/5177.Type2.pdf"
+  ],
+  "execution": "Manual source review and rustfmt grammar/formatting only; no font/parser/shaper/native execution."
+}

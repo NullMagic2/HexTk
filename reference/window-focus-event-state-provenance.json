@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "purpose": "Pinned Window event-maintained focus flags, canonical notifications and actual per-keyboard descendant dispatch review.",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_popup_internal",
+        "gtk_menu_popdown"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "_gtk_menu_shell_update_mnemonics",
+        "gtk_menu_shell_key_press",
+        "gtk_menu_shell_real_select_item",
+        "gtk_menu_shell_deselect",
+        "gtk_real_menu_shell_deactivate",
+        "gtk_real_menu_shell_move_current",
+        "gtk_menu_shell_activate",
+        "gtk_menu_shell_real_select_item",
+        "gtk_real_menu_shell_deactivate",
+        "gtk_menu_shell_button_press",
+        "_gtk_menu_shell_set_grab_device"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtklabel.c",
+      "sha256": "74b0e89e8b4de6068551341d76637c543e17bdad71a193c0b5a0c1becc9e0467",
+      "functions": [
+        "gtk_label_init",
+        "mnemonics_visible_apply",
+        "_gtk_label_mnemonics_visible_apply_recursively",
+        "connect_mnemonics_visible_notify"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkwindow.c",
+      "sha256": "46e2a04509ff32de9a53296ff45d17e7e7c815f6e74a79b5ffbaa9883e7b00d7",
+      "functions": [
+        "gtk_window_init",
+        "gtk_window_map",
+        "gtk_window_focus_in_event",
+        "gtk_window_focus_out_event",
+        "gtk_window_has_mnemonic_modifier_pressed",
+        "gtk_window_get_mnemonics_visible",
+        "gtk_window_set_mnemonics_visible",
+        "schedule_mnemonics_visible_cb",
+        "_gtk_window_schedule_mnemonics_visible",
+        "gtk_window_get_focus_visible",
+        "gtk_window_set_focus_visible",
+        "gtk_window_dispose",
+        "gtk_window_is_active",
+        "gtk_window_has_toplevel_focus",
+        "window_update_has_focus",
+        "_gtk_window_set_is_active",
+        "_gtk_window_set_has_toplevel_focus",
+        "do_focus_change",
+        "gtk_window_real_set_focus"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenuitem.c",
+      "sha256": "78de29f5a5237f4d2906aecf3f634e81baa136aeab2a62ad7d552d09a06b978f",
+      "functions": [
+        "gtk_menu_item_init",
+        "_gtk_menu_item_set_placement",
+        "gtk_menu_item_position_menu"
+      ]
+    }
+  ],
+  "local_authorities": [
+    "src/window.rs: direct state getters, canonical property flags, focus event ordering and original receipts",
+    "src/widget.rs: actual owning-body capture, selection binding, native generations and send_focus_change flags/class/callback/notifications",
+    "src/gdk_event.rs: shared actual native_focus event ownership and explicit typed NULL-window event construction",
+    "src/gdk_device.rs, src/gdk_desktop.rs and src/gdk_window.rs: actual manager/device order, bounded devices, cached window identity and device event masks",
+    "src/context.rs: explicit real runtime dispatch and native server focus observation kept separate"
+  ],
+  "attribution": "GTK contributors; LGPL-2.0-or-later; repository COPYING",
+  "review": "Window now owns separate initially FALSE is-active, has-toplevel-focus and combined descendant-focus flags. Synchronous Window getters and property reads use this event-maintained state; explicit WindowNative getters continue to return native server-query observations. Visible Window FocusIn updates top-level focus first, then active state, before mnemonic modifier scheduling. FocusOut updates those flags in the same order before hiding/cancelling mnemonics. Each flag notifies only on change, after combined-focus reconciliation. Combined-focus changes retain the actual selected owning body and use the actual bound display DeviceManager, snapshotting master, slave and floating devices in GTK order within the existing device cap. Only keyboards receive focus delivery; non-master devices with an actual target GdkWindow require a nonzero per-device event mask. Events use the actual target native window and actual device; an unrealized target keeps a NULL event-window equivalent rather than inventing an XID. Shared Widget.send_focus_change owns actual focus/CSS state and callback dispatch. Original event/controller/class/panic and canonical notification receipts remain available in a WindowFocusStateReport; completion marks the attempt end rather than claiming every callback succeeded or native focus was acknowledged. Weak report owner and exact event epoch, selected binding, actual target/Window native generations, destroyed native state, callback-depth and allocation guards reject stale event suffixes. Reentrant FocusIn/Out or target changes stop older keyboard/notification/mnemonic tails. Destruction invalidates the focus-state epoch before teardown callbacks. Source errors remain typed and original; there is no ambient display or synthesized server-focus evidence. Prior explicit Window mnemonic-setting/timer cancellation, TRUE visibility defaults and transient focus inheritance, local Label updates, and original Menu ordinary-grab/retained-placement source changes remain reviewed unchanged.",
+  "implementation_limits": "Partial focus-event source progress, zero newly completed contracts in this batch. Existing Window is_active and has_toplevel_focus getter contracts remain fully implemented by the new direct state readers. The two focus properties remain partial: complete embedding/XEmbed active-versus-focus message integration, native/class/bootstrap/event routing and all required platform behavior are not finished. Window set_focus method/class remains partial: existing weak ownership/default reconciliation/local selection notices do not yet implement the complete GTK real-set-focus per-device old/new focus-change phases, reentrant clear-then-install sequence, can-focus/grab-focus and initial native focus acquisition. Focus-state delivery requires the actual explicitly bound native display/device manager; no default manager or keyboard is guessed. Individual event/notification receipts may record callback panics, unsupported dispatch, frozen notices or original typed failures; complete is not a success or native-observation certificate. Replacing/disposing old report payloads is protected and done outside storage borrows. Menu partial scopes retain missing generic grab-device policy/consumers, durable mapped-ancestor native seat leases, GTK acquisition order, full input/XI2 grab-loss, bootstrap, cross-root/offscreen/scale, migration, timed scrolling/navigation, pointer fallback, live anchors and complete class/model/rendering/platform gaps. The two Window mnemonic setter/property contracts completed earlier remain complete; no broader constructor/class promotion. Source/manual Rust2024 whole-file rustfmt and static JSON/hash/report tools only; uncompiled and untested under the user pause. No tests authored/run, compiler/Cargo/rustc/check/build/examples/benchmarks, toolkit/parser/font/codec/event/callback/timer/clock/native/render/locale/service/hardware execution or testing credit. No new dependencies, unsafe, C/GTK/GLib implementation/binding/fallback, modules/Markdown/contract IDs or denominator change. ARCHITECTURE TREE only; OVERVIEW and creation dates preserved.",
+  "contract_decisions": {
+    "newly_completed": [],
+    "unchanged_complete": [
+      "Gtk.Window.method.set_mnemonics_visible",
+      "Gtk.Window.property.mnemonics-visible",
+      "Gtk.Window.method.get_mnemonics_visible",
+      "Gtk.Window.method.get_focus_visible",
+      "Gtk.Window.method.set_focus_visible",
+      "Gtk.Window.property.focus-visible",
+      "Gtk.Window.method.is_active",
+      "Gtk.Window.method.has_toplevel_focus"
+    ],
+    "partial": [
+      "Gtk.Menu.method.detach",
+      "Gtk.Menu.method.attach_to_widget",
+      "Gtk.Menu.property.attach-widget",
+      "Gtk.MenuItem.method.set_submenu",
+      "Gtk.MenuItem.property.submenu",
+      "Gtk.Menu.constructor.new",
+      "Gtk.Menu.constructor.new_from_model",
+      "Gtk.Menu.method.popup_at_rect",
+      "Gtk.Menu.method.popup_at_widget",
+      "Gtk.Menu.method.popdown",
+      "Gtk.Menu.method.set_tearoff_state",
+      "Gtk.Menu.property.tearoff-state",
+      "Gtk.MenuShell.method.deactivate",
+      "Gtk.MenuShell.virtual-method.deactivate",
+      "Gtk.MenuShell.signal.deactivate",
+      "Gtk.MenuShell.virtual-method.move_current",
+      "Gtk.MenuShell.signal.move-current",
+      "Gtk.MenuItem.virtual-method.deselect",
+      "Gtk.MenuItem.virtual-method.select",
+      "Gtk.MenuItem.virtual-method.activate_item",
+      "Gtk.MenuShell.method.select_item",
+      "Gtk.MenuShell.virtual-method.select_item",
+      "Gtk.MenuShell.method.deselect",
+      "Gtk.MenuShell.method.cancel",
+      "Gtk.MenuShell.virtual-method.cancel",
+      "Gtk.MenuShell.method.activate_item",
+      "Gtk.MenuShell.virtual-method.activate_current",
+      "Gtk.Window.constructor.new",
+      "Gtk.Window.property.is-active",
+      "Gtk.Window.property.has-toplevel-focus",
+      "Gtk.Window.method.set_focus",
+      "Gtk.Window.virtual-method.set_focus"
+    ]
+  },
+  "manual_review": [
+    "Pinned gtk_window_is_active/has_toplevel_focus read retained fields, not a fresh server query; their properties require canonical change-only notifications.",
+    "Pinned window_update_has_focus combines top-level and active flags and reconciles the selected descendant only when the combined value changes.",
+    "Pinned do_focus_change lists master/slave/floating devices, filters keyboards and non-master per-device event masks, and sends actual target-window/device focus events.",
+    "Manual source/API/callsite/ownership review covered report replacement/failure disposal, RefCell release before callbacks, real target body capture, ordered bounded snapshots, native identity/generation, stale focus selection/event epochs and destruction.",
+    "gtk_window_real_set_focus remains an explicit incomplete related contract; existing is-focus selection notices are not misreported as its full per-keyboard old/new focus dispatch.",
+    "Whole-file Rust2024 rustfmt grammar/format only plus static metadata/hash/report tools; all toolkit/build/test execution stays zero."
+  ]
+}

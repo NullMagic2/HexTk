@@ -1,0 +1,15 @@
+escape|0|\\s\\sspaced|  spaced
+escape|1|\\tlead tab|\tlead tab
+escape|2|a\tb|a\tb
+escape|3|\\n\\sx|\n x
+escape|4|\\r\\tz|\r\tz
+escape|5|a  b |a  b 
+escape|6|\\\\ x|\\ x
+escape|7|\\s\\\\| \\
+escape|8|x\\ny\\n|x\ny\n
+escape|9||
+escape|10|\\s| 
+escape|11|\\t|\t
+escape|12|semi;colon|semi;colon
+escape|13|a=b|a=b
+escape|14|#hash|#hash

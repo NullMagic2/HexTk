@@ -1,0 +1,7216 @@
+{
+  "schema_version": 2,
+  "generated": "2026-11-25T19:08:16-03:00",
+  "generator": "tools/refresh_progress.py",
+  "source_snapshot": "2026-11-25T19:08:16-03:00",
+  "source_fingerprint": "33b1844f3ca648d3737077cccabadafba046d19dd2b67c2cd3da640260fa2153",
+  "source_identity_files": 1270,
+  "source_files": 270,
+  "source_bytes": 34373231,
+  "source_identity_matched": true,
+  "catalog_matched": true,
+  "documentation_matched": true,
+  "missing_implementation_sources": [],
+  "overall": {
+    "complete": 8784,
+    "total": 8784,
+    "partial": 0,
+    "other": 0,
+    "percentage": 100.0
+  },
+  "upstream": {
+    "complete": 6771,
+    "total": 6771,
+    "partial": 0,
+    "other": 0,
+    "percentage": 100.0
+  },
+  "areas": {
+    "Gtk": {
+      "complete": 6103,
+      "total": 6103,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    "Gdk": {
+      "complete": 668,
+      "total": 668,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    "Hex Toolkit enhancements": {
+      "complete": 2013,
+      "total": 2013,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    }
+  },
+  "groups": [
+    {
+      "area": "Gdk",
+      "scope": "Gdk.AppLaunchContext",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.Atom",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.Color",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.Cursor",
+      "complete": 13,
+      "total": 13,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.Device",
+      "complete": 51,
+      "total": 51,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.DeviceManager",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.DevicePad",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.DeviceTool",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.Display",
+      "complete": 54,
+      "total": 54,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.DisplayManager",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.DragContext",
+      "complete": 16,
+      "total": 16,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.DrawingContext",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.Event",
+      "complete": 38,
+      "total": 38,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.FrameClock",
+      "complete": 16,
+      "total": 16,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.FrameTimings",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.GLContext",
+      "complete": 20,
+      "total": 20,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.Keymap",
+      "complete": 18,
+      "total": 18,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.Monitor",
+      "complete": 22,
+      "total": 22,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.RGBA",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.Rectangle",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.Screen",
+      "complete": 40,
+      "total": 40,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.Seat",
+      "complete": 12,
+      "total": 12,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.Visual",
+      "complete": 16,
+      "total": 16,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.Window",
+      "complete": 172,
+      "total": 172,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gdk",
+      "scope": "Gdk.function",
+      "complete": 115,
+      "total": 115,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.AboutDialog",
+      "complete": 49,
+      "total": 49,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.AccelGroup",
+      "complete": 18,
+      "total": 18,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.AccelLabel",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.AccelMap",
+      "complete": 15,
+      "total": 15,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Accessible",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Action",
+      "complete": 65,
+      "total": 65,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ActionBar",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ActionGroup",
+      "complete": 31,
+      "total": 31,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Actionable",
+      "complete": 12,
+      "total": 12,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Activatable",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Adjustment",
+      "complete": 28,
+      "total": 28,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Alignment",
+      "complete": 12,
+      "total": 12,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.AppChooser",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.AppChooserButton",
+      "complete": 15,
+      "total": 15,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.AppChooserDialog",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.AppChooserWidget",
+      "complete": 25,
+      "total": 25,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Application",
+      "complete": 31,
+      "total": 31,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ApplicationWindow",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Arrow",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.AspectFrame",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Assistant",
+      "complete": 38,
+      "total": 38,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Bin",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.BindingEntry",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.BindingSet",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Border",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Box",
+      "complete": 17,
+      "total": 17,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Buildable",
+      "complete": 20,
+      "total": 20,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Builder",
+      "complete": 28,
+      "total": 28,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Button",
+      "complete": 50,
+      "total": 50,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ButtonBox",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Calendar",
+      "complete": 39,
+      "total": 39,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellAccessible",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellAccessibleParent",
+      "complete": 24,
+      "total": 24,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellArea",
+      "complete": 70,
+      "total": 70,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellAreaBox",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellAreaClass",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellAreaContext",
+      "complete": 19,
+      "total": 19,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellEditable",
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellLayout",
+      "complete": 19,
+      "total": 19,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellRenderer",
+      "complete": 54,
+      "total": 54,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellRendererAccel",
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellRendererClass",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellRendererCombo",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellRendererPixbuf",
+      "complete": 11,
+      "total": 11,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellRendererProgress",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellRendererSpin",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellRendererSpinner",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellRendererText",
+      "complete": 52,
+      "total": 52,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellRendererToggle",
+      "complete": 14,
+      "total": 14,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CellView",
+      "complete": 25,
+      "total": 25,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CheckButton",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CheckMenuItem",
+      "complete": 16,
+      "total": 16,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Clipboard",
+      "complete": 31,
+      "total": 31,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ColorButton",
+      "complete": 21,
+      "total": 21,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ColorChooser",
+      "complete": 12,
+      "total": 12,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ColorChooserDialog",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ColorChooserWidget",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ColorSelection",
+      "complete": 28,
+      "total": 28,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ColorSelectionDialog",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ComboBox",
+      "complete": 64,
+      "total": 64,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ComboBoxText",
+      "complete": 11,
+      "total": 11,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Container",
+      "complete": 50,
+      "total": 50,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ContainerCellAccessible",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ContainerClass",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CssProvider",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.CssSection",
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Dialog",
+      "complete": 21,
+      "total": 21,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.DrawingArea",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Editable",
+      "complete": 26,
+      "total": 26,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Entry",
+      "complete": 156,
+      "total": 156,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.EntryBuffer",
+      "complete": 22,
+      "total": 22,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.EntryCompletion",
+      "complete": 46,
+      "total": 46,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.EventBox",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.EventController",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.EventControllerKey",
+      "complete": 11,
+      "total": 11,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.EventControllerMotion",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.EventControllerScroll",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Expander",
+      "complete": 28,
+      "total": 28,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.FileChooser",
+      "complete": 79,
+      "total": 79,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.FileChooserButton",
+      "complete": 13,
+      "total": 13,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.FileChooserDialog",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.FileChooserNative",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.FileChooserWidget",
+      "complete": 15,
+      "total": 15,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.FileFilter",
+      "complete": 11,
+      "total": 11,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Fixed",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.FlowBox",
+      "complete": 52,
+      "total": 52,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.FlowBoxChild",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.FontButton",
+      "complete": 22,
+      "total": 22,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.FontChooser",
+      "complete": 34,
+      "total": 34,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.FontChooserDialog",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.FontChooserWidget",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.FontSelection",
+      "complete": 15,
+      "total": 15,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.FontSelectionDialog",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Frame",
+      "complete": 15,
+      "total": 15,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.GLArea",
+      "complete": 31,
+      "total": 31,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Gesture",
+      "complete": 26,
+      "total": 26,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.GestureDrag",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.GestureLongPress",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.GestureMultiPress",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.GesturePan",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.GestureRotate",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.GestureSingle",
+      "complete": 11,
+      "total": 11,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.GestureStylus",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.GestureSwipe",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.GestureZoom",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Gradient",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Grid",
+      "complete": 26,
+      "total": 26,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.HBox",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.HButtonBox",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.HPaned",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.HSV",
+      "complete": 11,
+      "total": 11,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.HScale",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.HScrollbar",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.HSeparator",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.HandleBox",
+      "complete": 17,
+      "total": 17,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.HeaderBar",
+      "complete": 23,
+      "total": 23,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.IMContext",
+      "complete": 35,
+      "total": 35,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.IMContextSimple",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.IMMulticontext",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.IconFactory",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.IconInfo",
+      "complete": 23,
+      "total": 23,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.IconSet",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.IconSource",
+      "complete": 21,
+      "total": 21,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.IconTheme",
+      "complete": 28,
+      "total": 28,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.IconView",
+      "complete": 97,
+      "total": 97,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Image",
+      "complete": 42,
+      "total": 42,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ImageMenuItem",
+      "complete": 15,
+      "total": 15,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.InfoBar",
+      "complete": 23,
+      "total": 23,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Invisible",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Label",
+      "complete": 81,
+      "total": 81,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Layout",
+      "complete": 12,
+      "total": 12,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.LevelBar",
+      "complete": 22,
+      "total": 22,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.LinkButton",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ListBox",
+      "complete": 46,
+      "total": 46,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ListBoxRow",
+      "complete": 14,
+      "total": 14,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ListStore",
+      "complete": 21,
+      "total": 21,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.LockButton",
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Menu",
+      "complete": 45,
+      "total": 45,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.MenuBar",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.MenuButton",
+      "complete": 19,
+      "total": 19,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.MenuItem",
+      "complete": 39,
+      "total": 39,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.MenuShell",
+      "complete": 32,
+      "total": 32,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.MenuToolButton",
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.MessageDialog",
+      "complete": 16,
+      "total": 16,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Misc",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ModelButton",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.MountOperation",
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.NativeDialog",
+      "complete": 19,
+      "total": 19,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Notebook",
+      "complete": 73,
+      "total": 73,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.NotebookPageAccessible",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.NumerableIcon",
+      "complete": 17,
+      "total": 17,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.OffscreenWindow",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Orientable",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Overlay",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.PadController",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.PageSetup",
+      "complete": 27,
+      "total": 27,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Paned",
+      "complete": 29,
+      "total": 29,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.PaperSize",
+      "complete": 25,
+      "total": 25,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.PlacesSidebar",
+      "complete": 50,
+      "total": 50,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Plug",
+      "complete": 11,
+      "total": 11,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.PlugAccessible",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Popover",
+      "complete": 27,
+      "total": 27,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.PopoverMenu",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.PrintContext",
+      "complete": 11,
+      "total": 11,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.PrintOperation",
+      "complete": 70,
+      "total": 70,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.PrintOperationPreview",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.PrintSettings",
+      "complete": 76,
+      "total": 76,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ProgressBar",
+      "complete": 20,
+      "total": 20,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.RadioAction",
+      "complete": 11,
+      "total": 11,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.RadioButton",
+      "complete": 12,
+      "total": 12,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.RadioMenuItem",
+      "complete": 12,
+      "total": 12,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.RadioToolButton",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Range",
+      "complete": 46,
+      "total": 46,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.RcProperty",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.RcStyle",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.RecentAction",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.RecentChooser",
+      "complete": 57,
+      "total": 57,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.RecentChooserDialog",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.RecentChooserMenu",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.RecentChooserWidget",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.RecentFilter",
+      "complete": 12,
+      "total": 12,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.RecentInfo",
+      "complete": 25,
+      "total": 25,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.RecentManager",
+      "complete": 14,
+      "total": 14,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.RendererCellAccessible",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Requisition",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Revealer",
+      "complete": 12,
+      "total": 12,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Scale",
+      "complete": 22,
+      "total": 22,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ScaleButton",
+      "complete": 17,
+      "total": 17,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Scrollable",
+      "complete": 14,
+      "total": 14,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Scrollbar",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ScrolledWindow",
+      "complete": 54,
+      "total": 54,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.SearchBar",
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.SearchEntry",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.SelectionData",
+      "complete": 22,
+      "total": 22,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Separator",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.SeparatorMenuItem",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.SeparatorToolItem",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Settings",
+      "complete": 94,
+      "total": 94,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ShortcutLabel",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ShortcutsGroup",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ShortcutsSection",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ShortcutsShortcut",
+      "complete": 11,
+      "total": 11,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ShortcutsWindow",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.SizeGroup",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Socket",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.SocketAccessible",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.SpinButton",
+      "complete": 42,
+      "total": 42,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Spinner",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Stack",
+      "complete": 31,
+      "total": 31,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.StackSidebar",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.StackSwitcher",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.StatusIcon",
+      "complete": 63,
+      "total": 63,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Statusbar",
+      "complete": 11,
+      "total": 11,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.StockItem",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Style",
+      "complete": 43,
+      "total": 43,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.StyleContext",
+      "complete": 63,
+      "total": 63,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.StyleProperties",
+      "complete": 14,
+      "total": 14,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.StyleProvider",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Switch",
+      "complete": 11,
+      "total": 11,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.SymbolicColor",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Table",
+      "complete": 20,
+      "total": 20,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TargetEntry",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TargetList",
+      "complete": 11,
+      "total": 11,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TearoffMenuItem",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TextAttributes",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TextBuffer",
+      "complete": 106,
+      "total": 106,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TextChildAnchor",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TextIter",
+      "complete": 92,
+      "total": 92,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TextMark",
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TextTag",
+      "complete": 81,
+      "total": 81,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TextTagTable",
+      "complete": 12,
+      "total": 12,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TextView",
+      "complete": 124,
+      "total": 124,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ThemingEngine",
+      "complete": 42,
+      "total": 42,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ToggleAction",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ToggleButton",
+      "complete": 15,
+      "total": 15,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ToggleToolButton",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ToolButton",
+      "complete": 22,
+      "total": 22,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ToolItem",
+      "complete": 35,
+      "total": 35,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ToolItemGroup",
+      "complete": 22,
+      "total": 22,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ToolPalette",
+      "complete": 25,
+      "total": 25,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ToolShell",
+      "complete": 18,
+      "total": 18,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Toolbar",
+      "complete": 27,
+      "total": 27,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Tooltip",
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.ToplevelAccessible",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TreeDragDest",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TreeDragSource",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TreeIter",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TreeModel",
+      "complete": 53,
+      "total": 53,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TreeModelFilter",
+      "complete": 14,
+      "total": 14,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TreeModelSort",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TreePath",
+      "complete": 20,
+      "total": 20,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TreeRowReference",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TreeSelection",
+      "complete": 23,
+      "total": 23,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TreeSortable",
+      "complete": 13,
+      "total": 13,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TreeStore",
+      "complete": 23,
+      "total": 23,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TreeView",
+      "complete": 150,
+      "total": 150,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.TreeViewColumn",
+      "complete": 74,
+      "total": 74,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.UIManager",
+      "complete": 34,
+      "total": 34,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.VBox",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.VButtonBox",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.VPaned",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.VScale",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.VScrollbar",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.VSeparator",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Viewport",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.VolumeButton",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Widget",
+      "complete": 459,
+      "total": 459,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.WidgetClass",
+      "complete": 13,
+      "total": 13,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.WidgetPath",
+      "complete": 38,
+      "total": 38,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.Window",
+      "complete": 162,
+      "total": 162,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.WindowGroup",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Gtk",
+      "scope": "Gtk.function",
+      "complete": 204,
+      "total": 204,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.async_dma_buf",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.audio_current_map",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.audio_current_map_worker",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.audio_pcm_capabilities",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.audio_pcm_capability_worker",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.audio_pcm_delay",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.audio_pcm_pause",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.audio_pcm_timestamps",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.audio_pcm_timing",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.audio_pcm_worker_lifecycle",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.audio_route_executor",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.audio_route_plan",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.audio_route_run",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.audio_session",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.audio_session_pcm",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.automatic_shaping",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.box_center",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.buffer_lazy",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.buffer_replacement",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.buffer_signed_count",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.buffer_text_observers",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_box_center",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_callbacks",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_drawing_area",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_entry_display",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_entry_maximum_length",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_event_box",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_expander",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_fixed",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_header_bar",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_label",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_label_ellipsis",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_label_justification",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_label_width",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_level_bar",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_level_details",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_loading",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_no_show_all",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_notebook",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_overlay",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_radio",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_spinner",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_widgets",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_window",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.builder_window_title",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.button_alignment",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.button_alignment_paint",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.button_bound_css",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.button_caption_paint",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.button_captions",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.button_relief",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.button_relief_capture",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.button_relief_revision",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.calendar",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.calendar_builder",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.calendar_detail_provider",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.calendar_detail_size",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.calendar_keyboard",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.check_button",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.child_visibility",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.click_focus",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.combo_entry_ownership",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.control_event_report",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.control_pcm_discovery",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.core_selection_shortcut",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.css",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.css_implicit_stops",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.css_linear_background",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.css_repeat_stops",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.css_scoped",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.curve_transform",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.desktop_bus",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.desktop_notifications",
+      "complete": 12,
+      "total": 12,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.dialog_buttons",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.dialog_revisions",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.dialog_scheduling",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.dma_buf_icc",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.dma_retirement",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.drawing_area",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.drawing_area_paints",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.drawing_area_strokes",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.editable_buffer",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.editable_identity",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_caps_lock_policy",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_clipboard",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_containing_window",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_default",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_delayed_paste",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_delete_action",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_display",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_display_paint",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_input_policy",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_mask_policy",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_maximum_length",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_move_action",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_overwrite_action",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_paint_identity",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_progress",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_selection_offer",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.entry_selection_paint",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.event_box",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.expander",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.expander_paint",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.fixed",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.focused_entry_clipboard",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.focused_label_copy",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.focused_text_input",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.font",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.font_kerning",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.font_underline",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.font_variation",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.frame",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.frame_layout",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.gpu_dma_buf",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.gpu_icc_readback",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.gpu_icc_resource_cache",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.gpu_word_upload",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.handled_signal",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.header_bar",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.header_bar_decoration_builder",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.header_bar_decorations",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.header_bar_label_policy",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.header_bar_label_width",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.indicator_css",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.indicator_paint",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.keysym",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.keysym_case",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.kinetic",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_copy_future",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_ellipsis",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_justification",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_mnemonic_selection",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_mnemonics",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_policy_paint",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_selected_text",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_selection",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_selection_action",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_selection_capture",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_selection_foreground",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_selection_input",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_selection_offer",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_selection_paint",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_shaped_selection",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_single_line",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_single_line_paint",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.label_width",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.level_bar",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.level_bar_details",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.level_bar_paint",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.link_button",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.list_clear",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.list_navigation",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.list_reference",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.list_relative",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.managed_icc_cache",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.managed_icc_final",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.managed_icc_queue",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.mnemonic_underlines",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.native_gpu_timestamps",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.native_icc",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.native_icc_analytic",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.native_present_timing",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.native_profiles",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.native_selection_stages",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.native_vector",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.native_vector_bgra",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.native_vector_flights",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.native_vector_recording",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.native_vector_word_upload",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.native_vector_worker_pipeline",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.notebook",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.notification_image",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.numeric_color",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.overlay",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.paired_mixer_route_refusal",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.paired_native_mixer",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.paired_native_routes",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.paired_pcm_discovery",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.paired_route_events",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.paired_route_refusal",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.paired_writable_mixer",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_admission_closed",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_associated_map_tlv",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_bridge_processing",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_bridge_ramp",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_bridge_resample",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_capture_end",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_capture_ramp",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_channel_layout",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_channel_map_write",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_completion",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_continuous_bridge",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_control_events",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_control_session",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_event_session",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_frame_pool",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_map_session",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_mix_playback",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_mix_resampled",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_mixer_bridge",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_mixing",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_notified_mixing",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_notified_ring",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_observer_cleanup",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_packed24",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_packed24_bridge",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_padded24",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_padded24_normalization",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_paired_controls",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_paired_enumeration",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_paired_map_cache",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_paired_map_tlv",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_paired_session",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_paired_tlv",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_paired_worker",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_planar",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_planar_float",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_planar_full24",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_planar_owned",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_planar_s16",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_planar_s32",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_pointer_move",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_pointer_query",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_pooled_streaming",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_ramp",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_ramp_prefix",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_readiness_streaming",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_resample",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_reset",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_ring_mixing",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_ring_playback",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_s16_bridge",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_s16_capture",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_s16_resampling",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_s32_bridge",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_session_recovery",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_signed32",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_software_thresholds",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pcm_source_readiness",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.png_huffman",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.png_input",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.png_sample_layouts",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.png_selection",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.presentation",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.presentation_scheduling",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.presentation_worker",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.presentation_worker_output",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.progress_bar",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.progress_paint",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pulse_application",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pulse_endpoints",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pulse_events",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pulse_native",
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.pulse_worker",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.radio_button",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.revealer",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.revealer_layout",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.scale",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.scale_input",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.scale_paint",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.scroll_event",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.scroll_paint",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.scrollbar",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.scrolled_window",
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.search_bar",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.search_bar_builder",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.search_entry",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.selection_data",
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.separator",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.separator_paint",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.shaped_layout",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.shaped_text_output",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.spin_button",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.spin_input",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.spin_paint",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.spinner",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.spinner_paint",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.stack",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.style_context",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.switch",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.system_tray",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.target_advertisement",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.target_entry",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.target_groups",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.target_membership",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.target_table_copy",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_buffer",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_buffer_automatic_actions",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_buffer_interactive",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_buffer_names",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_buffer_queries",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_buffer_range_copy",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_buffer_tagged_insert",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_buffer_user_actions",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_char_find",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_ellipsis",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_iter_move",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_iter_position",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_iter_range",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_layout",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_run",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_run_kerning",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_run_position",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_tag_factory",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_tags",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_visible_lines",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.text_visible_position",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.tree_model",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.tree_model_filter",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.tree_model_sort",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.typed_renderer_factory",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_admission",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_affine",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_affine_path",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_automatic",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_candidate_tiles",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_clipping",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_cpu",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_icc",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_linear_gradients",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_linear_samples",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_parallel_recording",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_queue_fallback",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_radial_gradients",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_scene_capacity",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_scheduling",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_stroke",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_stroke_fill",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.vector_work_bounds",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.viewport",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.viewport_event_binding",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.viewport_fractional",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.widget_box",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.widget_box_contextual",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.widget_children",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.widget_clipping",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.widget_default_policy",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.widget_forall",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.widget_mixed_batch",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.widget_paint",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.widget_shaped_paint",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.widget_show_all",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.window_accept_focus",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.window_chrome",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.window_default",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.window_default_size",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.window_deletable",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.window_focus",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.window_generic_default",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.window_resizable",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.window_title",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.window_titlebar_controls",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.window_titlebar_sync",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_accept_focus",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_accept_focus_binding",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_clipboard_store",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_close_binding",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_close_button",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_core_text",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_core_text_routing",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_decoded_read",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_dri3_import",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_dri3_modifiers",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_dri3_preparation",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_entry_clipboard",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_entry_paste",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_focus",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_generic_events",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_gpu_cadence",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_gpu_capacity",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_gpu_native_capacity",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_gpu_output",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_gpu_present",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_gpu_query",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_gpu_setup",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_gpu_waiting",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_header_input",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_icc_change",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_icc_subscription",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_input_targets",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_keyboard_routing",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_label_copy_input",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_modifier_map",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_native_capacity",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_normal_size_hints",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_outputs",
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_peer_interest",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_prepared_icc",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_present_history_future",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_present_observations",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_present_pixmap",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_requestor_multiple",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_resizable_binding",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_screen_icc",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_selection",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_selection_multiple",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_selection_outgoing",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_selection_scheduling",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_selection_wire",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_text_input",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_unicode_column",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_wheel",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_window_binding",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_window_chrome",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_window_events",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_wm_input",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_worker_poll",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "HexToolkit.x11_worker_wakers",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.adjustment",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.audio",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.audio_channel_map",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.audio_channel_map_fetch",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.audio_channel_map_worker",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.audio_control",
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.audio_enumerated",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.audio_enumerated_worker",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.audio_pcm",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.audio_pcm_boundary",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.audio_pcm_control_worker",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.audio_pcm_controls",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.audio_pcm_worker",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.audio_process",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.audio_stream",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.audio_worker",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.box",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.button",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.color",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.combo_box",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.context",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.damage",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.dialog",
+      "complete": 14,
+      "total": 14,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.editable",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.entry",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.frame",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.frame_queue",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.geometry",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.grid",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.grid_layout",
+      "complete": 8,
+      "total": 8,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.grid_measure",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.input",
+      "complete": 10,
+      "total": 10,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.label",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.list_model",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.list_selection",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.native_mixer",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.native_routes",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.output",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.pacing",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.paned",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.paned_layout",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.paned_measure",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.pulse",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.range",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.renderer",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.scaling",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.signal",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.size_group",
+      "complete": 7,
+      "total": 7,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.surface",
+      "complete": 5,
+      "total": 5,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.toggle",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.tree_path",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.vector_path",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.vector_queue",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.vector_scene",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.vulkan",
+      "complete": 13,
+      "total": 13,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.vulkan_vector",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.widget",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.widget_layout",
+      "complete": 6,
+      "total": 6,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.widget_layout_state",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.widget_object",
+      "complete": 2,
+      "total": 2,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.widget_parent_epoch",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.widget_tree",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.widget_tree_object",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.x11",
+      "complete": 11,
+      "total": 11,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.x11_input",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.x11_input_mapping",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.x11_keyboard",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.x11_keyboard_freshness",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.x11_keyboard_query",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.x11_output",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.x11_pixel_worker",
+      "complete": 1,
+      "total": 1,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.x11_pixels",
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "area": "Hex Toolkit enhancements",
+      "scope": "Hexface.x11_worker",
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    }
+  ],
+  "recovered_feature_matrices": [
+    {
+      "scope": "X11 per-output ICC, toolkit scale policy and renderer bindings",
+      "inventory": "current_source_contracts",
+      "contract_ids": [
+        "HexToolkit.x11_outputs.discovery",
+        "HexToolkit.x11_outputs.profiles",
+        "HexToolkit.x11_outputs.scale_policy",
+        "HexToolkit.x11_outputs.scale_updates",
+        "HexToolkit.x11_outputs.watch",
+        "HexToolkit.x11_outputs.tracker",
+        "HexToolkit.x11_outputs.geometry",
+        "HexToolkit.x11_outputs.rendering",
+        "HexToolkit.x11_outputs.async"
+      ],
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "scope": "PulseAudio continuous system event delivery and cache hints",
+      "inventory": "current_source_contracts",
+      "contract_ids": [
+        "HexToolkit.pulse_events.delivery",
+        "HexToolkit.pulse_events.lifecycle",
+        "HexToolkit.pulse_events.invalidation"
+      ],
+      "complete": 3,
+      "total": 3,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "scope": "PulseAudio active application-stream discovery and routing",
+      "inventory": "current_source_contracts",
+      "contract_ids": [
+        "HexToolkit.pulse_application.discovery",
+        "HexToolkit.pulse_application.identity",
+        "HexToolkit.pulse_application.moves",
+        "HexToolkit.pulse_application.receipts"
+      ],
+      "complete": 4,
+      "total": 4,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "scope": "PulseAudio native Unix transport and PCM (protocol 16)",
+      "inventory": "current_source_contracts",
+      "contract_ids": [
+        "HexToolkit.pulse_native.authentication",
+        "HexToolkit.pulse_native.framing",
+        "HexToolkit.pulse_native.commands",
+        "HexToolkit.pulse_native.streams",
+        "HexToolkit.pulse_native.playback",
+        "HexToolkit.pulse_native.capture",
+        "HexToolkit.pulse_native.lifecycle",
+        "HexToolkit.pulse_native.subscriptions",
+        "HexToolkit.pulse_native.retirement"
+      ],
+      "complete": 9,
+      "total": 9,
+      "partial": 0,
+      "other": 0,
+      "percentage": 100.0
+    },
+    {
+      "scope": "Vulkan transfers, shaders, tiles and scratch reuse",
+      "complete": 16,
+      "total": 16,
+      "percentage": 100.0,
+      "inventory": "current_source_contracts",
+      "partial": 0,
+      "other": 0,
+      "contract_ids": [
+        "Hexface.vulkan.detect",
+        "Hexface.vulkan.parallel",
+        "Hexface.vulkan.readback",
+        "Hexface.renderer.default",
+        "Hexface.renderer.profile_scale",
+        "Hexface.vulkan.shaders",
+        "Hexface.vulkan.presentation",
+        "Hexface.vulkan.batch",
+        "Hexface.vulkan.pool",
+        "Hexface.vulkan.tickets",
+        "Hexface.vulkan.linear_blend",
+        "Hexface.vulkan.paint_limits",
+        "Hexface.vulkan.compute_cache",
+        "Hexface.renderer.compute_route",
+        "Hexface.vulkan.tiles",
+        "Hexface.vulkan.host_scratch"
+      ],
+      "limits": "Defined source contracts include staged/direct transfers, ordered tiles, cached shaders, reusable scratch, native window/display presentation, orientation/alpha conversion and default adaptive timing with reported FIFO fallback. HDR/high-precision output and full toolkit/platform parity remain separate unfinished scope. Builds, shader compilation and GPU testing remain paused."
+    },
+    {
+      "scope": "PulseAudio compatibility",
+      "complete": 16,
+      "total": 16,
+      "percentage": 100.0,
+      "inventory": "current_source_contracts",
+      "partial": 0,
+      "other": 0,
+      "contract_ids": [
+        "Hexface.audio.pulse",
+        "Hexface.pulse.selection",
+        "Hexface.pulse.volume",
+        "Hexface.pulse.channel_mute",
+        "Hexface.pulse.future",
+        "Hexface.pulse.failures",
+        "HexToolkit.pulse_worker.admission",
+        "HexToolkit.pulse_worker.execution",
+        "HexToolkit.pulse_worker.ownership",
+        "HexToolkit.pulse_worker.lifecycle",
+        "HexToolkit.pulse_worker.diagnostics",
+        "HexToolkit.pulse_endpoints.discovery",
+        "HexToolkit.pulse_endpoints.identity",
+        "HexToolkit.pulse_endpoints.routing",
+        "HexToolkit.pulse_endpoints.controls",
+        "HexToolkit.pulse_endpoints.history"
+      ]
+    }
+  ],
+  "uncredited_source_work": [
+    {
+      "behavior": "Expanded PNG sample formats and Adam7 decoding",
+      "status": "Current source includes packed/indexed and sixteen-bit samples, owned palette alpha and pass-local interlaced reconstruction. Review and catalog registration are incomplete; no additional implementation or testing credit."
+    }
+  ],
+  "inventory_denominator_change": 0,
+  "denominator_note": "The denominator remains 8,784 implementation contracts. Two additional catalog rows are execution-only qualification. Full GTK3/GDK and platform scope remains unfinished; source implementation grants no testing credit.",
+  "source_modified": true,
+  "planned_requirements": 26358,
+  "direct_audio": {
+    "complete": 29,
+    "total": 29,
+    "partial": 0,
+    "other": 0,
+    "percentage": 100.0
+  },
+  "builds_executed": 0,
+  "tests_executed": 0,
+  "benchmarks_executed": 0,
+  "current_source_verified_checks": 0,
+  "note": "Completion percentages count fully implemented catalog contracts, not work, code volume or runtime correctness.",
+  "updated": "2026-11-25T19:08:16-03:00",
+  "implementation_contracts": 8784,
+  "inventory_contracts": 8784,
+  "contract_subgoal": 8784
+}

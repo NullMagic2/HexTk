@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "purpose": "Original numbered contour-point attachments in owned unhinted TrueType outlines",
+  "references": [
+    {
+      "url": "https://learn.microsoft.com/en-us/typography/opentype/spec/glyf",
+      "sha256": "c5e07225710dcd7027bd63c5198476c218489afde289ab521835bb3c0dbb491d"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/freetype/freetype/VER-2-14-1/src/truetype/ttgload.c",
+      "sha256": "5463c2eb537bfe61fde5413cd2b423199765536ff501b82b8499c14cd15e8f8a"
+    }
+  ],
+  "review": "Independent Rust source implementation; no C implementation retained. Official OpenType defines unsigned point arguments, local component numbering, transformation before alignment, ignored offset/grid flags for point arguments and mandatory first XY component. Pinned FreeType confirms contour-index range checks and no ROUND_XY_TO_GRID application under FT_LOAD_NO_SCALE. No font/parser/outline execution; source and rustfmt only. Phantom attachment and size-specific hinted metrics remain unsupported."
+}

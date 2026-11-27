@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "purpose": "Actual offscreen/native effective ancestry and retained topology witnesses",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gdk/gdkwindow.c",
+      "sha256": "6c1a88d8d147c918bced8237b35d52931caa2fac729b35e2cc000e4b2d9f963f",
+      "functions": [
+        "gdk_window_get_effective_parent",
+        "gdk_window_get_effective_toplevel"
+      ]
+    }
+  ],
+  "review": "Partial source improvement, zero newly completed existing contracts and zero testing credit. Effective parent/toplevel remain partial for absent subsurface transient-parent representation, root/peer embedder construction, ordinary native children under offscreen windows and complete common window/native bootstrap. Native and offscreen models retain their distinct real ownership and resource representations; these APIs do not claim a unified arbitrary GdkWindow constructor or Wayland subsurface backend. Parent handles/registry remain weak under the explicit Rust lifetime policy; expired/ambiguous ancestry refuses rather than fabricating a value. Canonical root-parent results require the actual screen service, while ordinary effective toplevel root stopping does not. Manual pinned GTK3.24.52 get_effective_parent/get_effective_toplevel source and actual Rust type/identity/topology/cache/root/peer/window lifecycle/async/error/borrow/cycle/capacity/fallible storage/protected-retirement/currentness review only. Whole-file Rust2024 rustfmt grammar/format and static metadata/hash/report scripts only. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks or toolkit/callback/native/window-manager/embedding/raster/display/service/hardware execution. Source remains uncompiled and untested. GdkWindowError gains EffectiveTopology for preserved typed nested errors; external exhaustive matches may require updates. No dependencies, unsafe, C implementation/bindings/fallback, new modules/Markdown, catalog IDs or denominator changes; unrelated full anchors are not advanced."
+}

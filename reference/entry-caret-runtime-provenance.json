@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "purpose": "Source-only Entry caret timer and paint integration",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkentry.c",
+      "sha256": "7b32d2169f8d8ed032a13be0395a98061af009ce82d2a5012ae5025549e16080"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktextview.c",
+      "sha256": "e3f5df6948b2a38a60a20c6b755cc931f4a43e1207e29270cf97bfe93a8783cb"
+    }
+  ],
+  "execution": "Manual source/type/callback review, rustfmt and static metadata only; no runtime execution."
+}

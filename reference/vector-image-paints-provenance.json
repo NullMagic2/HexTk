@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "purpose": "Owned cropped image paints shared by CPU and Vulkan vector scenes",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrenderborder.c",
+      "sha256": "7f0da35307fcf3a1f9fd01531d827021c88e337e8f4446624eb518811f35c459",
+      "role": "Pinned GTK border-image surface-pattern extension and transform behavior motivates the required image paint primitive; CSS border-image integration remains incomplete."
+    }
+  ],
+  "packing": {
+    "image_flag": 32,
+    "inverse_words": 6,
+    "header_words": 12,
+    "texel_words": 4,
+    "maximum_scene_texels": 1048576,
+    "maximum_storage_words": 4523018,
+    "maximum_storage_bytes": 18092072
+  },
+  "review": "Manual Rust and WGSL text/type/layout/dataflow/numeric/resource/lifetime review; whole-file rustfmt and static metadata/capacity arithmetic only. No compilation/Naga/shader parsing/tests/sampler/renderer/native execution. No full contract promotions; affected frozen numeric capacity references are updated without execution credit."
+}

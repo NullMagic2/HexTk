@@ -1,0 +1,24 @@
+begin-print|run|1|self=1|all=1|late=0
+begin-print|after run|new=0
+request-page-setup|run|1|self=1|all=3|late=2
+request-page-setup|after run|new=0
+draw-page|run|1|self=1|all=3|late=2
+draw-page|after run|new=0
+end-print|run|1|self=1|all=1|late=0
+end-print|after run|new=0
+done|run|1|self=1|all=1|late=0
+done|after run|new=0
+status-changed|run|1|self=1|all=2|late=1
+status-changed|after run|new=0
+paginate|run|1|self=1|all=1|late=0
+paginate|after run|new=0
+create-custom-widget|run|1|self=0|all=0|late=0
+create-custom-widget|after run|new=0
+custom-widget-apply|run|1|self=0|all=0|late=0
+custom-widget-apply|after run|new=0
+update-custom-widget|run|1|self=0|all=0|late=0
+update-custom-widget|after run|new=0
+ready|run|1|self=1|all=1|late=0
+ready|after run|new=0
+got-page-size|run|1|self=1|all=3|late=2
+got-page-size|after run|new=0

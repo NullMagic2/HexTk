@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "purpose": "Shared owned nested-loop future driving, visible outer ready suffixes and synchronous source-prefix menu detach",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_detach",
+        "gtk_menu_attach_to_widget"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkdialog.c",
+      "sha256": "1b53eccd2194732e1437fb8935cd62e16a19991622f3d5e57335bfdcf2215eab",
+      "functions": [
+        "gtk_dialog_run"
+      ]
+    }
+  ],
+  "local_authorities": [
+    "src/context.rs: MainContext wake/poll/cancellation and MainLoop thread-lock/source/depth authority",
+    "src/context.rs: RuntimeTimingService lifecycle and weak wait leases",
+    "src/dialog.rs: exact DialogRunState pending-phase interruption and observer cleanup",
+    "src/menu.rs: MenuDetachReport epoch/binding admission and detach_async Widget class future",
+    "src/widget.rs: inherited current EventRuntime and real unrealize future",
+    "src/x11_worker.rs: synchronous worker waits exclude Widget/custom futures",
+    "src/window.rs: canonical Window property observer registration/disconnection and attached-to source generation"
+  ],
+  "attribution": "GTK contributors; LGPL-2.0-or-later; repository COPYING",
+  "review": "Shared context-owned nested future tasks now retain actual output alongside loop/lock/poll/drop failures, cancel only their exact task on interruption and use ordinary context wake IDs. Runtime timing authorities register bounded weak active-wait leases, interrupt them and notify the loop before timer removal on closure/replacement. Nested iteration makes an outer ready suffix available to inner turns and excludes currently polling task wakes from blocking readiness without discarding them. Widget/custom futures are pumped by the actual supplied MainLoop, never the restricted native-worker bridge. Synchronous Menu.detach admits the original source prefix before loop dispatch, retains its report through the wait, verifies exact report/epoch/binding before resuming, and rejects obsolete work rather than detaching a newer attachment. It uses inherited menu or original-anchor EventRuntime authority, verifies a bound popup context, and resumes the actual detach_async Widget.unrealize/title/action-parent/notification tail. Dialog phases reuse the same owned-task driver while keeping exact pending-phase interruption, observer ownership and cleanup behavior. Bound popup attachments now own an exact weak Window notify::attached-to lease installed after the source attachment write. The callback checks the original attachment identity and native binding, then invokes synchronous Menu.detach; original failures are retained in the shell class-error slot with protected retirement. Explicit detach disconnects this lease before clearing the Window relation or invoking the detacher. Hook retirement also covers replacement, stale registration, failed/final popup binding and final Menu/attachment destruction, outside storage borrows and without strong callback cycles. Late native-popup binding installs the same source observer.",
+  "implementation_limits": "Partial source implementation and manual review only; zero newly completed existing contracts and zero testing credit. Synchronous Menu.detach now removes/prepares the original attachment before dispatch and resumes the exact retained report through the inherited live EventRuntime timing service and its supplied matching MainLoop. Missing authority still requires explicit detach_async, preserving the already admitted prefix. This closes the prior unconditional realized-menu refusal but does not complete GTK detach/attach behavior. Source widget-owned attached-menu storage, strong retention/list/prepend ordering, automatic screen transfer, full anchor/final-drop lifecycle, automatic native bootstrap, native actor quiescence/uncertain-prefix recovery and remaining platform/cancellation paths are incomplete. Popup/device/grab/transfer/tearoff/navigation and broader MenuItem indicator/image/layout/CSS/renderer contracts retain their separately documented gaps. Completed local receipts do not prove native acceptance or presentation. Existing hierarchy/item/callback/native-observation/geometry/identity/revision/source/loop bounds remain. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks, shaders/Naga, or toolkit/parser/font/codec/timer/clock/callback/layout/render/native/locale/service/hardware execution. Whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tooling only; source remains uncompiled and untested. No dependency, unsafe, C implementation/bindings/fallback, module/Markdown/contract IDs or denominator change; ARCHITECTURE TREE only, OVERVIEW preserved.",
+  "contract_decisions": {
+    "newly_completed": [],
+    "unchanged_complete": [],
+    "partial": [
+      "Gtk.Menu.method.detach",
+      "Gtk.Menu.method.attach_to_widget",
+      "Gtk.Menu.property.attach-widget",
+      "Gtk.MenuItem.method.set_submenu",
+      "Gtk.MenuItem.property.submenu",
+      "Gtk.Menu.constructor.new",
+      "Gtk.Menu.constructor.new_from_model",
+      "Gtk.Menu.method.popup_at_rect",
+      "Gtk.Menu.method.popup_at_widget",
+      "Gtk.Dialog.method.run"
+    ],
+    "net_complete_change": 0
+  }
+}

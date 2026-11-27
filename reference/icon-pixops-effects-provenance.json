@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "purpose": "Pure Rust quantized pixops icon scaling and premultiplied GTK icon effects",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gdk-pixbuf/2.44.4/gdk-pixbuf/pixops/pixops.c",
+      "sha256": "b44b3c1684266ba57b6c09505c93fb066ff92e5b8e391f8b7aec1fd5d0f56f2b"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrender.c",
+      "sha256": "cf98f20578d7855787fa2c301a9446bb29c58bb8f84a7cce60fb86d1fbe2e422"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssenumvalue.c",
+      "sha256": "27620e48a930e93d4ce4e4db32d21056bbe0e0225246f0295d6a8539e9d73259"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/deprecated/gtkthemingengine.c",
+      "sha256": "36691b95f0dcfbad2399a33d6b0a31501ba99c72fa502c9a52490d8485a7f3ba"
+    },
+    {
+      "url": "https://cairographics.org/releases/pixman-0.44.2.tar.gz",
+      "sha256": "6349061ce1a338ab6952b92194d1b0377472244208d47ff25bef86fc71973466"
+    },
+    {
+      "url": "https://cairographics.org/releases/cairo-1.18.4.tar.xz",
+      "sha256": "445ed8208a6e4823de1226a74ca319d3600e83f6369f99b14265006599c32ccb"
+    }
+  ],
+  "extracted_reference_sha256": {
+    "hextk-pixman-0.44.2-combine-float.c": "38646f1df0e21bcb7c08a1c4a4593b34c3633eb48f4ba433daa5be3886cb5d75",
+    "hextk-pixman-0.44.2-utils.c": "23393e7428619df47105ee3b2042da550cf2f862266f1e6c9da6695e5f1ca5ef",
+    "hextk-pixman-0.44.2-solid-fill.c": "fc3c1f921b656b0c8ffa670975b803612463b175eadece53ee48a8318bc18155",
+    "hextk-cairo-1.18.4-color.c": "e5f534f95e984cbb1c8aaf3ccf620fd90bc1c9f2187ac411886f94e78bd2739f",
+    "hextk-cairo-1.18.4-image-source.c": "7ef78c296c1a70463f34550f497dec8473918eb5ca70e0e3b4a2c7f1934d1e6a",
+    "hextk-cairo-1.18.4-image-compositor.c": "076550e916db6835956c15aa216548f026ad6ced1534fa9afd9f62bfe0b812f5"
+  },
+  "review": "Manual pinned primary-source/Rust scalar and typed call/dataflow review only. No reference C implementation retained, linked or executed. Whole-file Rust2024 rustfmt grammar/format; static report/hash/JSON tools only; no compilation/tests/toolkit/parser/image/renderer/native execution. Explicit Rust default scalar/two-step/filter/effect policy replaces native module/SIMD/mediaLib/ambient floating-mode choices."
+}

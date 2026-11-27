@@ -1,0 +1,45 @@
+{
+  "purpose": "Source provenance for independent Rust Xcursor file, theme-search, scaling, color-reduction and native-policy behavior; reference metadata only, no C implementation retained.",
+  "version": "libXcursor1.2.3",
+  "archive": "https://www.x.org/archive/individual/lib/libXcursor-1.2.3.tar.xz",
+  "archive_sha256": "fde9402dd4cfe79da71e2d96bb980afc5e6ff4f8a7d74c159e1966afb2b2c2c0",
+  "reference_source_sha256": {
+    "src/file.c": "d098f8ba6ad57dbf9a6c3c3f4bb98ca8eaba097dfd7b46646ec7e7c5e6c83d56",
+    "include/X11/Xcursor/Xcursor.h": "6b307133f99c0867f657464ea1c4d968b5c110b8df5399ff5bc7f717487876e7",
+    "src/library.c": "1ad4dddf3507bdecd801bdc2702e12a377fbcd4b8794b67f27a097fb41e100b1",
+    "src/cursor.c": "7f50d8a63c78b6a61c4446344c97099cd33714026b2818529fa32a96fa64aff9",
+    "src/display.c": "d563841c599bdc7d57c6a4fcff9f5c8ff7edc326e62c260c74f971745061e873",
+    "src/xlib.c": "bea5a8d2b9e4d4d51480f860c57c3fd1b50ba344bf5e6ceee119d58298aa7569",
+    "configure.ac": "8998c215fd22865839061e0f543193d16c0504435c32b0b0870c750a6d27c002"
+  },
+  "license": "Xcursor-License.txt",
+  "validation": "Manual format/type/dataflow/ownership review and rustfmt grammar parsing only; no parser/native execution or tests.",
+  "reference_scope": [
+    "image format and nominal-size selection",
+    "nearest-pixel nominal resizing",
+    "ordered theme paths and inheritance",
+    "standard cursor names and glyphs",
+    "four core color-reduction policies",
+    "display environment and X-resource policy",
+    "display-owned immutable override cursor cache",
+    "XFixes2 reference replacement and retained per-scale alias groups",
+    "GTK Settings cursor theme update ordering"
+  ],
+  "additional_references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtksettings.c",
+      "sha256": "bd52c591ec530ba3bc39ad0079941ee0dacc9b7405eb9f1c2d6862bca32ecb43",
+      "scope": "Pinned GTK3.24.52 cursor setting consumer; no scale multiplication"
+    },
+    {
+      "url": "https://www.x.org/releases/X11R7.7/doc/fixesproto/fixesproto.txt",
+      "sha256": "c94c0b14fe6fdd4b90bd88e87b167a4575fbe54195714ec25f0371421451c437",
+      "scope": "XFixes version2 ChangeCursor semantics and wire layout"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/mirror/xserver/master/xfixes/cursor.c",
+      "sha256": "7044a0ba268a3af289da228069252892b50396bef257a884c86e25a7363d0227",
+      "scope": "Unpinned inspected server reference; RT_CURSOR alias replacement, not bundled implementation"
+    }
+  ]
+}

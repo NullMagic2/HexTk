@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "purpose": "Explicit destination scale for CSS arrow source groups and alpha shadow masks",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcairoblur.c",
+      "sha256": "d166aa3daaae974584405480a973df9b5db0870118202f2596a5ba19f9e7e664",
+      "functions": [
+        "blur_xspan",
+        "blur_rows",
+        "flip_buffer",
+        "_boxblur",
+        "_gtk_cairo_blur_surface",
+        "_gtk_cairo_blur_compute_pixels"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssshadowvalue.c",
+      "sha256": "86416fad7607e998bed630771adaa3ebce538329b5780f5bd52147a909315df2",
+      "functions": [
+        "_gtk_css_shadow_value_parse",
+        "gtk_css_shadow_value_start_drawing",
+        "gtk_css_shadow_value_finish_drawing",
+        "_gtk_css_shadow_value_paint_icon"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssshadowsvalue.c",
+      "sha256": "bbadd476f248e178f208c791c3c53c1985470dfef21ec92985a3ffd7532bc152",
+      "functions": [
+        "_gtk_css_shadows_value_parse",
+        "_gtk_css_shadows_value_paint_icon",
+        "_gtk_css_shadows_value_get_extents"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrendericon.c",
+      "sha256": "9beecdbc1e70a5ea8f7a69467dbc4b34734d1bef650b69ea0ee49960434aada5",
+      "functions": [
+        "gtk_css_style_render_icon"
+      ]
+    }
+  ],
+  "attribution": {
+    "gtkcairoblur.c": "Copyright 2014 Red Hat; Jasper St. Pierre and Owen Taylor; LGPL-2.0-or-later; reference/gtk-alpha-blur-LICENSE.txt",
+    "remaining_gtk_sources": "GTK contributors; LGPL-2.0-or-later"
+  },
+  "review": "Partial source progress only; zero newly completed existing contracts and zero testing credit. Explicit uniform rational destination scale now drives arrow source/shadow storage, blur kernels and returned logical image placement. This does not complete native Cairo target equivalence: arbitrary independent x/y device scales, inherited context antialias/operator/group state, exact native clip/surface bounds and integer allocation truncation, Cairo/Pixman coverage/tint rounding and GOOD/minification/two-stage image caching remain unfinished. The caller must supply the actual destination scale; generic target bootstrap is separate. Other icon/text/box painters do not yet consume this shadow path. Full icon image syntax/theme/resource/decoder/bootstrap, CSS calc/native values/animations and broad arrow/rendering contracts remain partial. Existing physical 1Mi aggregate image texel, 1024 fill, 16 shadow, 65536 physical blur-radius, alpha storage/work, CSS/scene/path/allocation caps can refuse work; returning an error publishes no partial CellPaint. Public StyleRenderRequest struct literals outside this repository require the new field. Manual pinned GTK3.24.52 and current Rust type/API/callsite/scale/inverse/geometry/clip/profile/order/blur-gate/rounding/overflow/error/ownership review only; whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report scripts. Source remains uncompiled and untested: no tests authored/run, Cargo/rustc/compiler/check/build/examples/benchmarks or toolkit/parser/blur/raster/renderer/widget/native/service/hardware execution. No dependencies, unsafe, C implementation/bindings/fallback, new module/Markdown/contract IDs or denominator changes. TREE annotation only; unrelated complete review anchors unchanged."
+}

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "purpose": "Legacy Style focus widget/context selection, saved detail transformations and source dispatch",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/deprecated/gtkstyle.c",
+      "sha256": "7dc55dcc09f677d7a27e8644ebbabfadcc918dd99ea9e496db699aafb6400e44"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkstylecontext.c",
+      "sha256": "28c1fa178ce29f5c95bd695f9888e72da698f68142f322f922a38bccc2f0c66e"
+    }
+  ],
+  "shared_css_outline_provenance": "reference/css-focus-outline-provenance.json",
+  "review": "Pinned GTK3.24.52 gtk_default_draw_focus, gtk_paint_focus and transform_detail_string, plus junction node metadata setter/getter. Independent Rust implementation and manual type/interface/ownership/state/frame/dispatch/error review only. Full-file rustfmt grammar/format; no tests, builds or toolkit/native execution. No C implementation retained."
+}

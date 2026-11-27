@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "purpose": "Source-only final foreground/currentColor dependency review through shared context queries",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkstylecontext.c",
+      "sha256": "28c1fa178ce29f5c95bd695f9888e72da698f68142f322f922a38bccc2f0c66e"
+    }
+  ],
+  "execution": "Manual source/type/ownership/dataflow review, Rustfmt and static metadata/report tools only; no CSS, palette, parser, color or rendering execution."
+}

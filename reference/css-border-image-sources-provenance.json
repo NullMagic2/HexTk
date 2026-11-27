@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "purpose": "CSS border-image source/shorthand cascade and automatic owned gradient raster input to frame paint",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssstylepropertyimpl.c",
+      "sha256": "14c4a05cb8e707688c02cbfa405305654bbf1db451a363dfe1ce39c7baa493d2"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssshorthandpropertyimpl.c",
+      "sha256": "648001609b6faea84daeb1bc83ca3fed16a632d0d367b393c126cca55840e9ef"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssbordervalue.c",
+      "sha256": "c17979f8008c0c388e7382e09349cc4e3e4cf5aa098c1f0d1bd4af798a67267d"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssimage.c",
+      "sha256": "8b86f9d1d49d87e817b04d2e0a9c9943e58aa5806714f3eb5db09952d522c2ae"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrenderborder.c",
+      "sha256": "7f0da35307fcf3a1f9fd01531d827021c88e337e8f4446624eb518811f35c459"
+    }
+  ],
+  "review": "Source progress only, with zero newly completed existing contracts and zero testing credit; each explicitly re-reviewed row retains its previous implementation status. Automatic URL/resource loading/decoding, other CSS image kinds and complete gradients/calc/auto numerical syntax remain incomplete. Generic linear-light vector gradient interpolation and source-encoded 2x2 bilinear image filtering do not establish Cairo encoded-gradient/byte-premultiply/subsurface/filter GOOD/BEST minification/antialias parity; zero repeat periods retain explicit refusal. Raster source dimensions below one logical pixel or outside shared dimensions/texel/scene/work budgets refuse explicitly. This does not complete named Gtk render_frame or the broad CSS provider/property-query contracts. Existing complete section and ordinary-border queries retain their named behavior; source rasterization and rendering are separate from those queries. Manual pinned GTK3.24.52 parse/default/shorthand/reset/query/concrete-size/surface/frame comparison and actual Rust type/provider/rank/lifetime/Copy/loop/progress/side/unit/inheritance/color/profile/geometry/crop/phase/error/allocation/capacity/currentness review only. Whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tools only. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks, toolkit/CSS/parser/gradient/image/geometry/sampler/CPU/Vulkan/shader/Naga/native/driver/service/hardware execution. New code is uncompiled and untested. Runtime CPU rasterization is implemented as source, not executed as validation. No dependency, unsafe, C implementation/bindings/fallback, module, Markdown, catalog ID or denominator changes. Public CssComputedStyle gains border_image_source and CssError/StylePaintError gain variants, so external literals/exhaustive matches may require updates. Unrelated complete source anchors are not advanced."
+}

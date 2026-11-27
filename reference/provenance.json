@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "gtk_version": "3.24.52",
+  "gtk_archive_sha256": "80931fa472a77b9a164f6740e3c0b444fac6770054632d35a7ff9d679e5e7b9f",
+  "documents": {
+    "ARCHITECTURE.md": {
+      "source": "/home/x/Documents/Codex/2026-10-04/i-h/outputs/Rust-PC98/ARCHITECTURE.md",
+      "sha256": "8dead9a6b219b752ff5e4f7dbce6bc15d54a65fb77b78672577d34ffc3e316bb"
+    },
+    "STYLE_GUIDE.md": {
+      "source": "/home/x/Documents/Codex/2026-10-04/i-h/outputs/Rust-PC98/STYLE_GUIDE.md",
+      "sha256": "e189b6ac569b7df7e1e8bba5042d07daa7402ec23d857d3ced2eb54952772b0b"
+    }
+  },
+  "policy": "No upstream C implementation is included in the deliverable."
+}

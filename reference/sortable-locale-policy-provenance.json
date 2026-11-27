@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "purpose": "Source-only TreeSortable policy and lazy locale admission comparison",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktreesortable.c",
+      "sha256": "3a69972f4e5dbce06859435046a29203074ebfad184dea0ce6c17e762cc805a3"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkliststore.c",
+      "sha256": "7ac2cca8f20581e73940a79e5d87f81ba470d219237215da3bcc269079170369"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktreestore.c",
+      "sha256": "a801bc50589ab308aad0d0c659c9b4876b6e6fe6e8afab076620c76b7ca38641"
+    }
+  ],
+  "execution": "No toolkit, native or locale execution. Only manual source review, Rustfmt and metadata/report tools."
+}

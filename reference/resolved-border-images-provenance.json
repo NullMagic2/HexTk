@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "purpose": "Owned resolved nine-slice border-image composition through the actual frame painter",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrenderborder.c",
+      "sha256": "7f0da35307fcf3a1f9fd01531d827021c88e337e8f4446624eb518811f35c459",
+      "functions": [
+        "gtk_border_image_compute_slice_size",
+        "gtk_border_image_compute_border_size",
+        "gtk_border_image_render_slice",
+        "gtk_border_image_render"
+      ]
+    }
+  ],
+  "review": "Manual pinned-primary-source and Rust units/geometry/scale/translation/extension/ordering/error/lifetime/capacity review; whole-file rustfmt and static metadata only. No compiler/tests/shader/sampler/renderer execution. Two frame rows remain partial for automatic CSS/resource/rasterization and other recorded image parity gaps."
+}

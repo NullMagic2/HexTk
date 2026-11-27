@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "purpose": "CSS frame side fills and shared rounded geometry",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrender.c",
+      "sha256": "cf98f20578d7855787fa2c301a9446bb29c58bb8f84a7cce60fb86d1fbe2e422"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrenderborder.c",
+      "sha256": "7f0da35307fcf3a1f9fd01531d827021c88e337e8f4446624eb518811f35c459"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkroundedbox.c",
+      "sha256": "e1628b768224f1733525f55b6d3011f295da235ba52581e0e2aa98cedbeb9d4f"
+    }
+  ],
+  "review": "Manual primary-source and Rust geometry/type/caller/grouping/source/retirement review and whole-file rustfmt only. No compiler/tests/renderer execution. Frame rows remain partial; only affected already-complete focus rows are re-reviewed."
+}

@@ -1,0 +1,1042 @@
+<!--
+Module: comet.documentation.architecture
+Purpose: Summarize Comet's architecture and the responsibility of each folder and file.
+Created: 2026-10-05
+Architecture: Connects the compiler entry points, target definitions, runtime
+boundary, build evidence and progress report. STYLE_GUIDE.md owns coding style.
+-->
+
+## OVERVIEW
+
+Comet targets Rust 2021 and Rust 2024 on real NEC PC-98 systems, with distinct
+CPU8086 16-bit and i386 32-bit ABIs. The x64 Linux cross-compiler reuses the pinned
+upstream frontend and borrow checker. Its installable per-user bundle contains
+host drivers, runtime sources, target libraries, NASM and a checked installer;
+matching Rust/Cargo sources, Python and GNU binutils remain host dependencies.
+Native compiler hosting is unfinished.
+
+The bounded 32-bit loader places applications at ring 3, separates privileged
+runtime memory, checks DOS/BIOS gateways and uses private fault stacks. Native
+PC-98 IRQ forwarding, transition NMI handling and emergency TSS recovery preserve
+the conventional PIC mapping. DOS, BIOS and real-mode drivers remain trusted.
+Safe runtime wrappers provide file IO, seeking, console and native keyboard/
+calendar services. A checked process-record gateway copies validated DOS command
+tails and environment records; borrowed support parsers interpret the copies.
+Private supervisor-only page tables and an absent application stack page work
+with compiler page probes. DOS paragraph alignment determines actual guard
+placement; the linker reserves its worst-case gap below the minimum usable
+stack. Checked gateways reject guard intersections. Paging and protection are
+disabled together on native DOS transitions, with original CR3 restored before
+terminal table cleanup. CPU schema geometry and paging allocation policy feed
+the same Rust/NASM definitions. Hardware/transition testing remains deferred.
+Larger memory models, DPMI, custom PIC mappings and auto-EOI remain outside the
+current implementation.
+
+The 16-bit backend checks source using an actual x86 16-bit metadata layout and
+lowers bounded MIR to CPU8086 NASM and DOS COM images. It supports scalar arrays,
+checked stack-only near references/slices, explicit repr(C) struct fields,
+fieldless unsigned enums, unit results and selected generic/core methods. Far
+memory uses checked opaque handles rather than far Rust references. Its bulk
+fill/copy operations validate full ranges, permit overlapping copies, and keep
+segment registers inside assembly. In-place DOS resize preserves logical
+capacity on refusal and initializes every newly accessible byte on success. Calls and
+stack frames retain a separate word-based ABI with capacity checks. Terminal
+16-bit panic restores the full owned stack before DOS cleanup. u32/i32
+values occupy two words with word alignment; pair arithmetic, software multiply/
+divide, checked storage and mixed-width calls preserve both halves. The wide
+emitter owns those operations, and the shared scalar/layout contracts own widths
+and alignment. Frontend metadata provenance fingerprints its compiler, adapter,
+source closure and artifacts. Signed i8 uses packed byte storage and canonical
+signed frame words. The slice adapter preserves paired payloads through checked
+bulk operations; layout16 shares size/alignment queries between runtime and
+constant lowering, without admitting unspecified Rust layouts. The driver can
+expand genuine pinned upstream core metadata MIR, record both passes and lower
+the expanded body through the same bounded emitter. Precise integer intrinsics,
+internal scalar/bool tuple calls/constants and exact repr(i8) core Ordering/Cmp
+are implemented. Full upstream
+core machine code, u64/i64 and floats, general dependency MIR, broader aggregate
+layouts, drop glue and unrestricted FFI remain incomplete.
+
+The bounded no_std support crate owns IO traits, formatting and caller-owned
+UTF-8 strings. The separate 32-bit heap builds genuine upstream alloc and keeps
+allocation bookkeeping in application memory. A fallible owning byte-buffer
+API borrows its heap, exposes only
+initialized borrowed slices and releases allocations on drop. Growth preserves
+the old buffer on failure and zeroes its new tail. Ordinary no_std main support lives
+in a separate trusted language-item crate. Offline Cargo builds retain the host
+target for build scripts and procedural macros. std_pc98 and its staging/build
+tools adapt genuine upstream standard-library sources and host ordinary main
+in both editions, including offline Cargo. The optional bounded std profile owns
+its small System heap and whole-program size optimization. Native arguments and
+read-only environment snapshots, console streams and basic owned files are
+implemented; broader filesystem services, clocks, process spawning, threads and
+sockets remain incomplete. A mandatory core adaptation serializes atomic APIs
+with a typed global XCHG lock and replaces PAUSE with a compiler barrier. These
+operations are not lock-free or IRQ/signal/reentrant safe. Core and std consumers
+require compiler/source/target/artifact provenance; installed upstream source is
+never patched. No new runtime tests have run.
+
+Runtime CPU, memory, service, protection and environment schemas own reusable
+constants; host generators share those contracts with Rust and assembly. Modules,
+data types and constants must be reusable, readable and documented. Follow
+[STYLE_GUIDE.md](STYLE_GUIDE.md) for module comments and API safety contracts.
+Unsafe operations must remain behind explicit bounds, ownership and ABI checks.
+Guest code must use real hardware instructions and native PC-98 services, without
+emulator-only ABI hooks or IBM AT assumptions.
+
+The roadmap owns behavior definitions. Implementation percentages exclude pure
+execution tests, physical validation and measurements; the static report lists
+these requirements and historical evidence separately. New tests are deferred
+and described with TODO(test) comments. Build completion is recorded independently
+from execution results, and source changes can make historical evidence stale.
+Physical PC-98 compatibility remains a target awaiting validation.
+
+**Keep this document limited to exactly two sections: OVERVIEW and TREE. Do not
+add other sections or subsections, or annotations unrelated to the overview or
+tree entries.** Usage belongs in README.md, coding rules in STYLE_GUIDE.md and
+progress in the static report. Keep the annotated tree current; identify generated
+outputs, copied upstream workspaces and empty placeholders explicitly.
+
+## TREE
+
+```text
+├── ARCHITECTURE.md                                                Overview, boundaries and annotated file tree
+├── README.md                                                      Scope, commands, executable ABI and real-hardware limitations
+├── STYLE_GUIDE.md                                                 Reusable modules/types, formatting and module comments
+├── build/                                                         Generated programs, libraries, test fixtures and evidence
+│   ├── CARGO21.EXE                                                Generated bounded DOS executable for guest integration checks
+│   ├── CARGO21.cargo.json                                         Saved selected Cargo target, features and actual build command
+│   ├── CARGO21.elf                                                Resolved ELF32 image used to package the DOS executable
+│   ├── CARGO24.EXE                                                Generated bounded DOS executable for guest integration checks
+│   ├── CARGO24.cargo.json                                         Saved selected Cargo target, features and actual build command
+│   ├── CARGO24.elf                                                Resolved ELF32 image used to package the DOS executable
+│   ├── CBONUS.EXE                                                 Generated bounded DOS executable for guest integration checks
+│   ├── CBONUS.cargo.json                                          Saved selected Cargo target, features and actual build command
+│   ├── CBONUS.elf                                                 Resolved ELF32 image used to package the DOS executable
+│   ├── CNODEF.EXE                                                 Generated bounded DOS executable for guest integration checks
+│   ├── CNODEF.cargo.json                                          Saved selected Cargo target, features and actual build command
+│   ├── CNODEF.elf                                                 Resolved ELF32 image used to package the DOS executable
+│   ├── CSTD21.EXE                                                 Generated bounded DOS executable; compilation is separate from execution
+│   ├── CSTD21.cargo.json                                          Generated configuration, source provenance or build-only evidence
+│   ├── CSTD21.elf                                                 Generated resolved ELF32 application image
+│   ├── CSTD21.map                                                 Generated linker memory map and bounded layout assertions
+│   ├── CSTD24.EXE                                                 Generated bounded DOS executable; compilation is separate from execution
+│   ├── CSTD24.cargo.json                                          Generated configuration, source provenance or build-only evidence
+│   ├── CSTD24.elf                                                 Generated resolved ELF32 application image
+│   ├── CSTD24.map                                                 Generated linker memory map and bounded layout assertions
+│   ├── CVENDOR.EXE                                                Generated bounded DOS executable for guest integration checks
+│   ├── CVENDOR.cargo.json                                         Saved selected Cargo target, features and actual build command
+│   ├── CVENDOR.elf                                                Resolved ELF32 image used to package the DOS executable
+│   ├── ENV21.EXE                                                  Generated bounded DOS application; build is distinct from execution
+│   ├── ENV21.elf                                                  Generated resolved ELF32 link image
+│   ├── ENV24.EXE                                                  Generated bounded DOS application; build is distinct from execution
+│   ├── ENV24.elf                                                  Generated resolved ELF32 link image
+│   ├── FBUF21.COM                                                 Generated bounded DOS executable; compilation is separate from execution
+│   ├── FBUF21.asm                                                 Generated compilation artifact
+│   ├── FBUF21.core-mir.json                                       Generated configuration, source provenance or build-only evidence
+│   ├── FBUF21.input.rs                                            Generated compilation artifact
+│   ├── FBUF21.mir                                                 Generated compilation artifact
+│   ├── FBUF24.COM                                                 Generated bounded DOS executable; compilation is separate from execution
+│   ├── FBUF24.asm                                                 Generated compilation artifact
+│   ├── FBUF24.core-mir.json                                       Generated configuration, source provenance or build-only evidence
+│   ├── FBUF24.input.rs                                            Generated compilation artifact
+│   ├── FBUF24.mir                                                 Generated compilation artifact
+│   ├── HELLO21.EXE                                                Generated bounded 32-bit DOS HELLO21 program
+│   ├── HELLO21.elf                                                Resolved ELF link image for HELLO21
+│   ├── HELLO24.EXE                                                Generated bounded 32-bit DOS HELLO24 program
+│   ├── HELLO24.elf                                                Resolved ELF link image for HELLO24
+│   ├── ISHELLO.EXE                                                Generated bounded DOS application; build is distinct from execution
+│   ├── ISHELLO.elf                                                Generated resolved ELF32 link image
+│   ├── LIB21.EXE                                                  Generated bounded DOS executable for guest integration checks
+│   ├── LIB21.elf                                                  Resolved ELF32 image used to package the DOS executable
+│   ├── LIB24.EXE                                                  Generated bounded DOS executable for guest integration checks
+│   ├── LIB24.elf                                                  Resolved ELF32 image used to package the DOS executable
+│   ├── MAIN24.EXE                                                 Generated bounded DOS executable; compilation is separate from execution
+│   ├── MAIN24.elf                                                 Generated resolved ELF32 application image
+│   ├── OBUF21.EXE                                                 Generated bounded DOS executable; compilation is separate from execution
+│   ├── OBUF21.elf                                                 Generated resolved ELF32 application image
+│   ├── OBUF21.map                                                 Generated linker memory map and bounded layout assertions
+│   ├── OBUF24.EXE                                                 Generated bounded DOS executable; compilation is separate from execution
+│   ├── OBUF24.elf                                                 Generated resolved ELF32 application image
+│   ├── OBUF24.map                                                 Generated linker memory map and bounded layout assertions
+│   ├── PANIC24.EXE                                                Generated bounded 32-bit DOS PANIC24 program
+│   ├── PANIC24.elf                                                Resolved ELF link image for PANIC24
+│   ├── PROBE32.EXE                                                Generated bounded 32-bit DOS PROBE32 program
+│   ├── PROBE32.elf                                                Resolved ELF link image for PROBE32
+│   ├── SBYTE21.COM                                                Generated compiler or packaging output; not execution evidence
+│   ├── SBYTE21.asm                                                Generated compiler or packaging output; not execution evidence
+│   ├── SBYTE21.input.rs                                           Generated compiler or packaging output; not execution evidence
+│   ├── SBYTE21.mir                                                Generated compiler or packaging output; not execution evidence
+│   ├── SBYTE24.COM                                                Generated compiler or packaging output; not execution evidence
+│   ├── SBYTE24.asm                                                Generated compiler or packaging output; not execution evidence
+│   ├── SBYTE24.input.rs                                           Generated compiler or packaging output; not execution evidence
+│   ├── SBYTE24.mir                                                Generated compiler or packaging output; not execution evidence
+│   ├── STACK21-disassembly.txt                                    Generated compilation artifact
+│   ├── STACK21.EXE                                                Generated bounded DOS executable; compilation is separate from execution
+│   ├── STACK21.elf                                                Generated resolved ELF32 application image
+│   ├── STACK24-disassembly.txt                                    Generated compilation artifact
+│   ├── STACK24.EXE                                                Generated bounded DOS executable; compilation is separate from execution
+│   ├── STACK24.elf                                                Generated resolved ELF32 application image
+│   ├── STD21.EXE                                                  Generated bounded DOS executable; compilation is separate from execution
+│   ├── STD21.elf                                                  Generated resolved ELF32 application image
+│   ├── STD21.map                                                  Generated linker memory map and bounded layout assertions
+│   ├── STD24.EXE                                                  Generated bounded DOS executable; compilation is separate from execution
+│   ├── STD24.elf                                                  Generated resolved ELF32 application image
+│   ├── STD24.map                                                  Generated linker memory map and bounded layout assertions
+│   ├── SVC21.EXE                                                  Generated bounded DOS executable for guest integration checks
+│   ├── SVC21.elf                                                  Resolved ELF32 image used to package the DOS executable
+│   ├── SVC24.EXE                                                  Generated bounded DOS executable for guest integration checks
+│   ├── SVC24.elf                                                  Resolved ELF32 image used to package the DOS executable
+│   ├── TCAR21.COM                                                 Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCAR21.asm                                                 Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCAR21.baseline.mir                                        Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCAR21.core-mir.json                                       Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCAR21.expanded.input.rs                                   Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCAR21.expanded.mir                                        Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCAR21.input.rs                                            Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCAR21.mir                                                 Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCONST21.COM                                               Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCONST21.asm                                               Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCONST21.core-mir.json                                     Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCONST21.input.rs                                          Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCONST21.mir                                               Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCONST24.COM                                               Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCONST24.asm                                               Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCONST24.core-mir.json                                     Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCONST24.input.rs                                          Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TCONST24.mir                                               Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TUPLE21.COM                                                Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TUPLE21.asm                                                Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TUPLE21.input.rs                                           Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TUPLE21.mir                                                Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TUPLE24.COM                                                Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TUPLE24.asm                                                Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TUPLE24.input.rs                                           Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── TUPLE24.mir                                                Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── WABI21.COM                                                 Generated compiler or packaging output; not execution evidence
+│   ├── WABI21.asm                                                 Generated compiler or packaging output; not execution evidence
+│   ├── WABI21.input.rs                                            Generated compiler or packaging output; not execution evidence
+│   ├── WABI21.mir                                                 Generated compiler or packaging output; not execution evidence
+│   ├── WABI24.COM                                                 Generated compiler or packaging output; not execution evidence
+│   ├── WABI24.asm                                                 Generated compiler or packaging output; not execution evidence
+│   ├── WABI24.input.rs                                            Generated compiler or packaging output; not execution evidence
+│   ├── WABI24.mir                                                 Generated compiler or packaging output; not execution evidence
+│   ├── WSTOR21.COM                                                Generated compiler or packaging output; not execution evidence
+│   ├── WSTOR21.asm                                                Generated compiler or packaging output; not execution evidence
+│   ├── WSTOR21.input.rs                                           Generated compiler or packaging output; not execution evidence
+│   ├── WSTOR21.mir                                                Generated compiler or packaging output; not execution evidence
+│   ├── WSTOR24.COM                                                Generated compiler or packaging output; not execution evidence
+│   ├── WSTOR24.asm                                                Generated compiler or packaging output; not execution evidence
+│   ├── WSTOR24.input.rs                                           Generated compiler or packaging output; not execution evidence
+│   ├── WSTOR24.mir                                                Generated compiler or packaging output; not execution evidence
+│   ├── allocation/                                                Generated genuine upstream alloc and application-heap libraries
+│   │   ├── ALLOC21.EXE                                            Generated bounded DOS application; build is distinct from execution
+│   │   ├── ALLOC21.elf                                            Generated resolved ELF32 link image
+│   │   ├── heap_config.rs                                         Generated compiler/linker intermediate or scenario fixture
+│   │   ├── liballoc.rlib                                          Generated target library or compiler metadata
+│   │   └── libcomet_heap.rlib                                     Generated target library or compiler metadata
+│   ├── atomic-i386/                                               Compile-only baseline atomic experiment; generated sources and inspection artifacts
+│   ├── atomic386-build.json                                       Typed atomic operation compilation and serializer disassembly; no execution tests
+│   ├── atomic386-source/                                          Private helper compilation workspace; generated adapted core and assembly evidence
+│   ├── builtins.log                                               Saved compiler-intrinsic build diagnostics
+│   ├── cargo/                                                     Generated Cargo fixtures, isolated cache and relocated bundle checks
+│   │   ├── RELOCATE.EXE                                           Generated bounded DOS executable for guest integration checks
+│   │   ├── RELOCATE.elf                                           Resolved ELF32 image used to package the DOS executable
+│   │   ├── empty-cargo-home/                                      Generated build/test directory
+│   │   │   ├── .global-cache                                      Generated compiler/library verification fixture
+│   │   │   ├── .package-cache                                     Generated compiler/library verification fixture
+│   │   │   └── .package-cache-mutate                              Generated compiler/library verification fixture
+│   │   ├── host-audit/                                            Generated build, test or packaging directory
+│   │   │   ├── .rustc_info.json                                   Generated compiler, test or packaging output
+│   │   │   ├── CACHEDIR.TAG                                       Generated compiler, test or packaging output
+│   │   │   └── debug/                                             Generated build, test or packaging directory
+│   │   │       ├── .cargo-lock                                    Generated compiler, test or packaging output
+│   │   │       ├── .fingerprint/                                  Generated build, test or packaging directory
+│   │   │       │   ├── answer-macro-461d947218b72658/             Generated build, test or packaging directory
+│   │   │       │   │   ├── dep-lib-answer_macro                   Generated compiler, test or packaging output
+│   │   │       │   │   ├── invoked.timestamp                      Generated compiler, test or packaging output
+│   │   │       │   │   ├── lib-answer_macro                       Generated compiler, test or packaging output
+│   │   │       │   │   └── lib-answer_macro.json                  Generated compiler, test or packaging output
+│   │   │       │   └── base-number-9d56b304c669b1cd/              Generated build, test or packaging directory
+│   │   │       │       ├── dep-lib-base_number                    Generated compiler, test or packaging output
+│   │   │       │       ├── invoked.timestamp                      Generated compiler, test or packaging output
+│   │   │       │       ├── lib-base_number                        Generated compiler, test or packaging output
+│   │   │       │       └── lib-base_number.json                   Generated compiler, test or packaging output
+│   │   │       ├── build/                                         Generated build, test or packaging directory
+│   │   │       ├── deps/                                          Generated build, test or packaging directory
+│   │   │       │   ├── answer_macro-461d947218b72658.d            Generated compiler, test or packaging output
+│   │   │       │   ├── base_number-9d56b304c669b1cd.d             Generated compiler, test or packaging output
+│   │   │       │   ├── libanswer_macro-461d947218b72658.rmeta     Generated compiler, test or packaging output
+│   │   │       │   └── libbase_number-9d56b304c669b1cd.rmeta      Generated compiler, test or packaging output
+│   │   │       ├── examples/                                      Generated build, test or packaging directory
+│   │   │       └── incremental/                                   Generated build, test or packaging directory
+│   │   │           ├── answer_macro-3i3sqzb37gxdk/                Generated build, test or packaging directory
+│   │   │           │   ├── s-hmxjl6f8hr-1qwyesc-clqivwcto3k3nh99lq45eyuo3/ Generated build workspace
+│   │   │           │   │   ├── dep-graph.bin                      Generated compilation artifact
+│   │   │           │   │   ├── metadata.rmeta                     Generated compilation artifact
+│   │   │           │   │   ├── query-cache.bin                    Generated compilation artifact
+│   │   │           │   │   └── work-products.bin                  Generated compilation artifact
+│   │   │           │   └── s-hmxjl6f8hr-1qwyesc.lock              Generated compiler, test or packaging output
+│   │   │           └── base_number-2yjwsuzbcm3do/                 Generated build, test or packaging directory
+│   │   │               ├── s-hmxjl6elbl-0dhlirl-bi9fltxnsjwjd8o4zbvexjvqf/ Generated build workspace
+│   │   │               │   ├── dep-graph.bin                      Generated compilation artifact
+│   │   │               │   ├── metadata.rmeta                     Generated compilation artifact
+│   │   │               │   ├── query-cache.bin                    Generated compilation artifact
+│   │   │               │   └── work-products.bin                  Generated compilation artifact
+│   │   │               └── s-hmxjl6elbl-0dhlirl.lock              Generated compiler, test or packaging output
+│   │   ├── library-repeat.tar.gz                                  Generated compiler/library verification fixture
+│   │   ├── offline-vendor/                                        Generated build/test directory
+│   │   │   ├── .cargo/                                            Generated build/test directory
+│   │   │   │   └── config.toml                                    Generated compiler/library verification fixture
+│   │   │   ├── Cargo.lock                                         Pinned Cargo dependency or vendored-source integrity metadata
+│   │   │   ├── Cargo.toml                                         Generated compiler/library verification fixture
+│   │   │   ├── lib.rs                                             Generated compiler/library verification fixture
+│   │   │   └── vendor/                                            Generated build/test directory
+│   │   │       └── portable-answer/                               Generated build/test directory
+│   │   │           ├── .cargo-checksum.json                       Pinned Cargo dependency or vendored-source integrity metadata
+│   │   │           ├── Cargo.toml                                 Generated compiler/library verification fixture
+│   │   │           └── src/                                       Generated build/test directory
+│   │   │               └── lib.rs                                 Generated compiler/library verification fixture
+│   │   ├── relocated/                                             Generated build/test directory
+│   │   │   └── comet-library-i386-pc98/                           Extracted standalone bundle file used for relocation verification
+│   │   │       ├── README.md                                      Extracted standalone bundle file used for relocation verification
+│   │   │       ├── build/                                         Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── libcompiler_builtins.rlib                  Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── libcore.rlib                               Extracted standalone bundle file used for relocation verification
+│   │   │       │   └── runtime/                                   Extracted standalone bundle file used for relocation verification
+│   │   │       │       ├── application.a                          Extracted standalone bundle file used for relocation verification
+│   │   │       │       ├── boot.o                                 Extracted standalone bundle file used for relocation verification
+│   │   │       │       ├── layout.inc                             Extracted standalone bundle file used for relocation verification
+│   │   │       │       ├── layout.rs                              Extracted standalone bundle file used for relocation verification
+│   │   │       │       ├── libcomet_runtime.rlib                  Extracted standalone bundle file used for relocation verification
+│   │   │       │       ├── libcomet_support.rlib                  Extracted standalone bundle file used for relocation verification
+│   │   │       │       └── registers.rs                           Extracted standalone bundle file used for relocation verification
+│   │   │       ├── comet                                          Extracted standalone bundle file used for relocation verification
+│   │   │       ├── library/                                       Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── dos.rs                                     Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── io.rs                                      Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── lib.rs                                     Extracted standalone bundle file used for relocation verification
+│   │   │       │   └── string.rs                                  Extracted standalone bundle file used for relocation verification
+│   │   │       ├── library-manifest.json                          Extracted standalone bundle file used for relocation verification
+│   │   │       ├── licenses/                                      Generated build, test or packaging directory
+│   │   │       │   ├── BUILTINS-MANIFEST.toml                     Generated compiler, test or packaging output
+│   │   │       │   ├── LICENSE-APACHE                             Generated compiler, test or packaging output
+│   │   │       │   ├── LICENSE-MIT                                Generated compiler, test or packaging output
+│   │   │       │   ├── LLVM-exception.txt                         Generated compiler, test or packaging output
+│   │   │       │   ├── RUST-COPYRIGHT.txt                         Generated compiler, test or packaging output
+│   │   │       │   ├── SOURCE-NOTICES.txt                         Generated compiler, test or packaging output
+│   │   │       │   ├── Unicode-3.0.txt                            Generated compiler, test or packaging output
+│   │   │       │   └── metadata.json                              Generated compiler, test or packaging output
+│   │   │       ├── runtime/                                       Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── abi.json                                   Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── boot.asm                                   Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── cpu.json                                   Generated provenance/results
+│   │   │       │   ├── cpu.rs                                     Generated compiler/linker intermediate or scenario fixture
+│   │   │       │   ├── dos.rs                                     Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── interrupt.rs                               Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── isolation/                                 Extracted standalone bundle file used for relocation verification
+│   │   │       │   │   └── mod.rs                                 Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── layout.json                                Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── lib.rs                                     Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── link.ld                                    Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── memory.rs                                  Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── pc98.rs                                    Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── protected/                                 Extracted standalone bundle file used for relocation verification
+│   │   │       │   │   ├── probe.asm                              Extracted standalone bundle file used for relocation verification
+│   │   │       │   │   ├── probes.json                            Generated provenance/results
+│   │   │       │   │   └── tables.rs                              Extracted standalone bundle file used for relocation verification
+│   │   │       │   ├── registers.json                             Extracted standalone bundle file used for relocation verification
+│   │   │       │   └── services.json                              Generated provenance/results
+│   │   │       ├── targets/                                       Extracted standalone bundle file used for relocation verification
+│   │   │       │   └── i386-pc98-freedos.json                     Extracted standalone bundle file used for relocation verification
+│   │   │       └── tools/                                         Extracted standalone bundle file used for relocation verification
+│   │   │           ├── cargo_build.py                             Extracted standalone bundle file used for relocation verification
+│   │   │           ├── comet.py                                   Extracted standalone bundle file used for relocation verification
+│   │   │           ├── dos_link.py                                Extracted standalone bundle file used for relocation verification
+│   │   │           ├── package_library.py                         Extracted standalone bundle file used for relocation verification
+│   │   │           ├── project_constants.py                       Share host paths, compiler versions and binary-format units
+│   │   │           └── support_library.py                         Extracted standalone bundle file used for relocation verification
+│   │   └── std-required/                                          Generated build/test directory
+│   │       ├── Cargo.lock                                         Pinned Cargo dependency or vendored-source integrity metadata
+│   │       ├── Cargo.toml                                         Generated compiler/library verification fixture
+│   │       └── lib.rs                                             Generated compiler/library verification fixture
+│   ├── cargo-verification-log.json                                Saved reproducible verification commands and diagnostics
+│   ├── cargo-verification.json                                    Saved check results, scope and current source/artifact fingerprints
+│   ├── checksum-2021.o                                            Generated edition-specific Intel 80386 object probe
+│   ├── checksum-2024.o                                            Generated edition-specific Intel 80386 object probe
+│   ├── code16/                                                    Generated 8086 programs, MIR, assembly and isolated guest evidence
+│   │   ├── ADD16.COM                                              Generated compiler, test or packaging output
+│   │   ├── ADD16.asm                                              Generated compiler, test or packaging output
+│   │   ├── ADD16.mir                                              Generated compiler, test or packaging output
+│   │   ├── ADD16.rs                                               Generated compiler, test or packaging output
+│   │   ├── ADD8.COM                                               Generated compiler, test or packaging output
+│   │   ├── ADD8.asm                                               Generated compiler, test or packaging output
+│   │   ├── ADD8.mir                                               Generated compiler, test or packaging output
+│   │   ├── ADD8.rs                                                Generated compiler, test or packaging output
+│   │   ├── CARITH21.COM                                           Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CARITH21.asm                                           Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CARITH21.baseline.mir                                  Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CARITH21.core-mir.json                                 Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CARITH21.expanded.input.rs                             Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CARITH21.expanded.mir                                  Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CARITH21.input.rs                                      Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CARITH21.mir                                           Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CARITH24.COM                                           Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CARITH24.asm                                           Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CARITH24.baseline.mir                                  Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CARITH24.core-mir.json                                 Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CARITH24.expanded.input.rs                             Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CARITH24.expanded.mir                                  Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CARITH24.input.rs                                      Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CARITH24.mir                                           Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE21.COM                                          Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE21.asm                                          Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE21.baseline.mir                                 Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE21.core-mir.json                                Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE21.expanded.input.rs                            Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE21.expanded.mir                                 Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE21.input.rs                                     Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE21.mir                                          Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE24.COM                                          Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE24.asm                                          Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE24.baseline.mir                                 Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE24.core-mir.json                                Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE24.expanded.input.rs                            Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE24.expanded.mir                                 Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE24.input.rs                                     Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CINLINE24.mir                                          Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CORE21.COM                                             Generated bounded DOS application; build is distinct from execution
+│   │   ├── CORE21.asm                                             Generated compiler/linker intermediate or scenario fixture
+│   │   ├── CORE21.input.rs                                        Exercise selected unsigned core methods lowered directly to8086
+│   │   ├── CORE21.mir                                             Generated compiler, packaging or verification output
+│   │   ├── CSIGN21.COM                                            Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CSIGN21.asm                                            Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CSIGN21.baseline.mir                                   Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CSIGN21.core-mir.json                                  Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CSIGN21.expanded.input.rs                              Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CSIGN21.expanded.mir                                   Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CSIGN21.input.rs                                       Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CSIGN21.mir                                            Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CSIGN24.COM                                            Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CSIGN24.asm                                            Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CSIGN24.baseline.mir                                   Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CSIGN24.core-mir.json                                  Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CSIGN24.expanded.input.rs                              Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CSIGN24.expanded.mir                                   Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CSIGN24.input.rs                                       Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── CSIGN24.mir                                            Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── DIV0.COM                                               Generated compiler, test or packaging output
+│   │   ├── DIV0.asm                                               Generated compiler, test or packaging output
+│   │   ├── DIV0.mir                                               Generated compiler, test or packaging output
+│   │   ├── DIV0.rs                                                Generated compiler, test or packaging output
+│   │   ├── DRIVER21.COM                                           Generated bounded DOS application; build is distinct from execution
+│   │   ├── DRIVER21.asm                                           Generated compiler/linker intermediate or scenario fixture
+│   │   ├── DRIVER21.input.rs                                      Exercise scalar Rust code generated as real 8086 DOS instructions
+│   │   ├── DRIVER21.mir                                           Generated compiler, packaging or verification output
+│   │   ├── GENERIC21.COM                                          Generated bounded DOS application; build is distinct from execution
+│   │   ├── GENERIC21.asm                                          Generated compiler/linker intermediate or scenario fixture
+│   │   ├── GENERIC21.input.rs                                     Demonstrate reuse through scalar generic functions on the near16 ABI
+│   │   ├── GENERIC21.mir                                          Generated compiler, packaging or verification output
+│   │   ├── GENERIC24.COM                                          Generated bounded DOS application; build is distinct from execution
+│   │   ├── GENERIC24.asm                                          Generated compiler/linker intermediate or scenario fixture
+│   │   ├── GENERIC24.input.rs                                     Demonstrate reuse through scalar generic functions on the near16 ABI
+│   │   ├── GENERIC24.mir                                          Generated compiler, packaging or verification output
+│   │   ├── LAYOUT21.COM                                           Generated compiler, test or packaging output
+│   │   ├── LAYOUT21.asm                                           Generated compiler, test or packaging output
+│   │   ├── LAYOUT21.input.rs                                      Generated compiler or packaging output; not execution evidence
+│   │   ├── LAYOUT21.mir                                           Generated compiler, test or packaging output
+│   │   ├── LAYOUT24.COM                                           Generated compiler, test or packaging output
+│   │   ├── LAYOUT24.asm                                           Generated compiler, test or packaging output
+│   │   ├── LAYOUT24.input.rs                                      Generated compiler or packaging output; not execution evidence
+│   │   ├── LAYOUT24.mir                                           Generated compiler, test or packaging output
+│   │   ├── MEMORY24.COM                                           Generated bounded DOS application; build is distinct from execution
+│   │   ├── MEMORY24.asm                                           Generated compiler/linker intermediate or scenario fixture
+│   │   ├── MEMORY24.input.rs                                      Show safe scalar replacement, swapping and taking on near16
+│   │   ├── MEMORY24.mir                                           Generated compiler, packaging or verification output
+│   │   ├── MUL16.COM                                              Generated compiler, test or packaging output
+│   │   ├── MUL16.asm                                              Generated compiler, test or packaging output
+│   │   ├── MUL16.mir                                              Generated compiler, test or packaging output
+│   │   ├── MUL16.rs                                               Generated compiler, test or packaging output
+│   │   ├── MUL8.COM                                               Generated compiler, test or packaging output
+│   │   ├── MUL8.asm                                               Generated compiler, test or packaging output
+│   │   ├── MUL8.mir                                               Generated compiler, test or packaging output
+│   │   ├── MUL8.rs                                                Generated compiler, test or packaging output
+│   │   ├── SCALAR21.COM                                           Generated compiler, test or packaging output
+│   │   ├── SCALAR21.asm                                           Generated compiler, test or packaging output
+│   │   ├── SCALAR21.mir                                           Generated compiler, test or packaging output
+│   │   ├── SCALAR24.COM                                           Generated compiler, test or packaging output
+│   │   ├── SCALAR24.asm                                           Generated compiler, test or packaging output
+│   │   ├── SCALAR24.mir                                           Generated compiler, test or packaging output
+│   │   ├── SGCORE21.COM                                           Generated bounded DOS application; build is distinct from execution
+│   │   ├── SGCORE21.asm                                           Generated compiler/linker intermediate or scenario fixture
+│   │   ├── SGCORE21.input.rs                                      Show bounded signed core arithmetic on the native 8086 ABI
+│   │   ├── SGCORE21.mir                                           Generated compiler, packaging or verification output
+│   │   ├── SHIFT.COM                                              Generated compiler, test or packaging output
+│   │   ├── SHIFT.asm                                              Generated compiler, test or packaging output
+│   │   ├── SHIFT.mir                                              Generated compiler, test or packaging output
+│   │   ├── SHIFT.rs                                               Generated compiler, test or packaging output
+│   │   ├── SHIFT8.COM                                             Generated compiler, test or packaging output
+│   │   ├── SHIFT8.asm                                             Generated compiler, test or packaging output
+│   │   ├── SHIFT8.mir                                             Generated compiler, test or packaging output
+│   │   ├── SHIFT8.rs                                              Generated compiler, test or packaging output
+│   │   ├── SIGNED21.COM                                           Generated bounded DOS application; build is distinct from execution
+│   │   ├── SIGNED21.asm                                           Generated compiler/linker intermediate or scenario fixture
+│   │   ├── SIGNED21.input.rs                                      Demonstrate signed word arithmetic under the true16-bit near ABI
+│   │   ├── SIGNED21.mir                                           Generated compiler, packaging or verification output
+│   │   ├── SLICE24.COM                                            Generated bounded DOS application; build is distinct from execution
+│   │   ├── SLICE24.asm                                            Generated compiler/linker intermediate or scenario fixture
+│   │   ├── SLICE24.input.rs                                       Demonstrate safe bulk slice methods with exact8086 scalar layouts
+│   │   ├── SLICE24.mir                                            Generated compiler, packaging or verification output
+│   │   ├── STACK.COM                                              Generated compiler, test or packaging output
+│   │   ├── STACK.asm                                              Generated compiler, test or packaging output
+│   │   ├── STACK.mir                                              Generated compiler, test or packaging output
+│   │   ├── STACK.rs                                               Generated compiler, test or packaging output
+│   │   ├── STRUCT21.COM                                           Generated bounded DOS application; build is distinct from execution
+│   │   ├── STRUCT21.asm                                           Generated compiler/linker intermediate or scenario fixture
+│   │   ├── STRUCT21.input.rs                                      Demonstrate explicit near16 struct fields and borrowed mutation
+│   │   ├── STRUCT21.mir                                           Generated compiler, packaging or verification output
+│   │   ├── STRUCT24.COM                                           Generated bounded DOS application; build is distinct from execution
+│   │   ├── STRUCT24.asm                                           Generated compiler/linker intermediate or scenario fixture
+│   │   ├── STRUCT24.input.rs                                      Demonstrate explicit near16 struct fields and borrowed mutation
+│   │   ├── STRUCT24.mir                                           Generated compiler, packaging or verification output
+│   │   ├── SUB16.COM                                              Generated compiler, test or packaging output
+│   │   ├── SUB16.asm                                              Generated compiler, test or packaging output
+│   │   ├── SUB16.mir                                              Generated compiler, test or packaging output
+│   │   ├── SUB16.rs                                               Generated compiler, test or packaging output
+│   │   ├── TESTCUSTOM.COM                                         Generated bounded DOS application; build is distinct from execution
+│   │   ├── TESTCUSTOM.asm                                         Generated compiler/linker intermediate or scenario fixture
+│   │   ├── TESTCUSTOM.mir                                         Generated compiler, packaging or verification output
+│   │   ├── USIZE.COM                                              Generated compiler, test or packaging output
+│   │   ├── USIZE.asm                                              Generated compiler, test or packaging output
+│   │   ├── USIZE.mir                                              Generated compiler, test or packaging output
+│   │   ├── USIZE.rs                                               Generated compiler, test or packaging output
+│   │   ├── WIDE21.COM                                             Generated compiler or packaging output; not execution evidence
+│   │   ├── WIDE21.asm                                             Generated compiler or packaging output; not execution evidence
+│   │   ├── WIDE21.input.rs                                        Generated compiler or packaging output; not execution evidence
+│   │   ├── WIDE21.mir                                             Generated compiler or packaging output; not execution evidence
+│   │   ├── WIDE24.COM                                             Generated compiler or packaging output; not execution evidence
+│   │   ├── WIDE24.asm                                             Generated compiler or packaging output; not execution evidence
+│   │   ├── WIDE24.input.rs                                        Generated compiler or packaging output; not execution evidence
+│   │   ├── WIDE24.mir                                             Generated compiler or packaging output; not execution evidence
+│   │   ├── WSLICE21.COM                                           Generated compiler or packaging output; not execution evidence
+│   │   ├── WSLICE21.asm                                           Generated compiler or packaging output; not execution evidence
+│   │   ├── WSLICE21.input.rs                                      Generated compiler or packaging output; not execution evidence
+│   │   ├── WSLICE21.mir                                           Generated compiler or packaging output; not execution evidence
+│   │   ├── WSLICE24.COM                                           Generated compiler or packaging output; not execution evidence
+│   │   ├── WSLICE24.asm                                           Generated compiler or packaging output; not execution evidence
+│   │   ├── WSLICE24.input.rs                                      Generated compiler or packaging output; not execution evidence
+│   │   ├── WSLICE24.mir                                           Generated compiler or packaging output; not execution evidence
+│   │   ├── buffers/                                               Generated checked far-buffer examples and compilation provenance
+│   │   │   ├── FBUF21.COM                                         Generated compilation artifact or saved evidence; inspect its owning record
+│   │   │   ├── FBUF21.asm                                         Generated compilation artifact or saved evidence; inspect its owning record
+│   │   │   ├── FBUF21.core-mir.json                               Generated compilation artifact or saved evidence; inspect its owning record
+│   │   │   ├── FBUF21.input.rs                                    Generated compilation artifact or saved evidence; inspect its owning record
+│   │   │   ├── FBUF21.mir                                         Generated compilation artifact or saved evidence; inspect its owning record
+│   │   │   ├── FBUF24.COM                                         Generated compilation artifact or saved evidence; inspect its owning record
+│   │   │   ├── FBUF24.asm                                         Generated compilation artifact or saved evidence; inspect its owning record
+│   │   │   ├── FBUF24.core-mir.json                               Generated compilation artifact or saved evidence; inspect its owning record
+│   │   │   ├── FBUF24.input.rs                                    Generated compilation artifact or saved evidence; inspect its owning record
+│   │   │   ├── FBUF24.mir                                         Generated compilation artifact or saved evidence; inspect its owning record
+│   │   │   └── far.inc                                            Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── core-inline-probe.mir                                  Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── core-inline-probe.rs                                   Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── core-inline-wide-threshold.mir                         Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── emulator/                                              Generated build, test or packaging directory
+│   │   │   ├── AUTOEXEC.BAT                                       Generated compiler, test or packaging output
+│   │   │   ├── memory.bin                                         Generated compiler, test or packaging output
+│   │   │   ├── run.log                                            Generated compiler, test or packaging output
+│   │   │   ├── screen.png                                         Generated compiler, test or packaging output
+│   │   │   ├── system/                                            Generated build, test or packaging directory
+│   │   │   │   └── np2kai/                                        Generated build, test or packaging directory
+│   │   │   │       └── np2kai.cfg                                 Generated compiler, test or packaging output
+│   │   │   └── test.img                                           Generated compiler, test or packaging output
+│   │   ├── far/                                                   Generated build inputs and outputs
+│   │   │   ├── baseline.asm                                       Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── baseline.bin                                       Generated compiler, packaging or verification output
+│   │   │   ├── constants.mir                                      Generated compiler, packaging or verification output
+│   │   │   ├── constants.rs                                       Generated compiler/linker intermediate or scenario fixture
+│   │   │   └── far.inc                                            Generated compiler, packaging or verification output
+│   │   ├── far.inc                                                Generated compiler, packaging or verification output
+│   │   ├── frontend-library/                                      Generated build inputs and outputs
+│   │   ├── frontend-provenance.json                               Generated provenance/results
+│   │   ├── frontend.lock                                          Generated compiler, packaging or verification output
+│   │   ├── layout-2021.rs                                         Generated compiler, test or packaging output
+│   │   ├── layout-2024.rs                                         Generated compiler, test or packaging output
+│   │   ├── libcompiler_builtins.rmeta                             Generated compiler, test or packaging output
+│   │   ├── libcore.rmeta                                          Generated compiler, test or packaging output
+│   │   ├── near/                                                  Generated build inputs and outputs
+│   │   │   ├── NEAR21.COM                                         Generated bounded DOS application; build is distinct from execution
+│   │   │   ├── NEAR21.asm                                         Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── NEAR21.mir                                         Generated compiler, packaging or verification output
+│   │   │   ├── NEAR24.COM                                         Generated bounded DOS application; build is distinct from execution
+│   │   │   ├── NEAR24.asm                                         Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── NEAR24.mir                                         Generated compiler, packaging or verification output
+│   │   │   ├── NEARCODE.COM                                       Generated bounded DOS application; build is distinct from execution
+│   │   │   ├── NEARCODE.asm                                       Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── NEAREND.COM                                        Generated bounded DOS application; build is distinct from execution
+│   │   │   ├── NEAREND.asm                                        Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── NEARODD.COM                                        Generated bounded DOS application; build is distinct from execution
+│   │   │   ├── NEARODD.asm                                        Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── NEAROOB.COM                                        Generated bounded DOS application; build is distinct from execution
+│   │   │   ├── NEAROOB.asm                                        Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── NEAROOB.mir                                        Generated compiler, packaging or verification output
+│   │   │   ├── NEAROOB.rs                                         Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── NEARWR.COM                                         Generated bounded DOS application; build is distinct from execution
+│   │   │   ├── NEARWR.asm                                         Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── NEARWR.mir                                         Generated compiler, packaging or verification output
+│   │   │   ├── NEARWR.rs                                          Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── address-defense.COM                                Generated bounded DOS application; build is distinct from execution
+│   │   │   ├── address-defense.asm                                Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── address-defense.mir                                Generated compiler, packaging or verification output
+│   │   │   ├── address-defense.rs                                 Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── emulator/                                          Generated build inputs and outputs
+│   │   │   │   ├── AUTOEXEC.BAT                                   Generated compiler, packaging or verification output
+│   │   │   │   ├── memory.bin                                     Generated compiler, packaging or verification output
+│   │   │   │   ├── run.log                                        Saved diagnostics or copied upstream notice
+│   │   │   │   ├── screen.png                                     Generated compiler, packaging or verification output
+│   │   │   │   ├── system/                                        Generated build inputs and outputs
+│   │   │   │   │   └── np2kai/                                    Generated build inputs and outputs
+│   │   │   │   │       └── np2kai.cfg                             Generated compiler, packaging or verification output
+│   │   │   │   └── test.img                                       Generated compiler, packaging or verification output
+│   │   │   ├── layout-2021.COM                                    Generated bounded DOS application; build is distinct from execution
+│   │   │   ├── layout-2021.asm                                    Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── layout-2021.mir                                    Generated compiler, packaging or verification output
+│   │   │   ├── layout-2021.rs                                     Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── layout-2024.COM                                    Generated bounded DOS application; build is distinct from execution
+│   │   │   ├── layout-2024.asm                                    Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── layout-2024.mir                                    Generated compiler, packaging or verification output
+│   │   │   ├── layout-2024.rs                                     Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── reject-alias-2021.rs                               Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── reject-alias-2024.rs                               Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── reject-escape-2021.rs                              Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── reject-escape-2024.rs                              Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── reject-immutable-2021.rs                           Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── reject-immutable-2024.rs                           Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── reject-nested-2021.mir                             Generated compiler, packaging or verification output
+│   │   │   ├── reject-nested-2021.rs                              Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── reject-nested-2024.mir                             Generated compiler, packaging or verification output
+│   │   │   ├── reject-nested-2024.rs                              Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── reject-raw-2021.mir                                Generated compiler, packaging or verification output
+│   │   │   ├── reject-raw-2021.rs                                 Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── reject-raw-2024.mir                                Generated compiler, packaging or verification output
+│   │   │   ├── reject-raw-2024.rs                                 Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── reject-struct-2021.mir                             Generated compiler, packaging or verification output
+│   │   │   ├── reject-struct-2021.rs                              Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── reject-struct-2024.mir                             Generated compiler, packaging or verification output
+│   │   │   ├── reject-struct-2024.rs                              Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── reject-tuple-2021.mir                              Generated compiler, packaging or verification output
+│   │   │   ├── reject-tuple-2021.rs                               Generated compiler/linker intermediate or scenario fixture
+│   │   │   ├── reject-tuple-2024.mir                              Generated compiler, packaging or verification output
+│   │   │   └── reject-tuple-2024.rs                               Generated compiler/linker intermediate or scenario fixture
+│   │   ├── operations.mir                                         Generated compiler, test or packaging output
+│   │   ├── operations.rs                                          Generated compiler, test or packaging output
+│   │   ├── probe.mir                                              Generated compiler, test or packaging output
+│   │   ├── probe.rs                                               Generated compiler, test or packaging output
+│   │   ├── reject-386.asm                                         Generated compiler, test or packaging output
+│   │   ├── reject-alias-2021.rs                                   Generated compiler, test or packaging output
+│   │   ├── reject-alias-2024.rs                                   Generated compiler, test or packaging output
+│   │   ├── reject-architecture-2021.rs                            Generated compiler, test or packaging output
+│   │   ├── reject-architecture-2024.rs                            Generated compiler, test or packaging output
+│   │   ├── reject-borrow-2021.rs                                  Generated compiler, test or packaging output
+│   │   ├── reject-borrow-2024.rs                                  Generated compiler, test or packaging output
+│   │   ├── reject-cfg-comment-2021.rs                             Generated compiler, test or packaging output
+│   │   ├── reject-cfg-comment-2024.rs                             Generated compiler, test or packaging output
+│   │   ├── reject-ffi-2021.rs                                     Generated compiler, test or packaging output
+│   │   ├── reject-ffi-2024.rs                                     Generated compiler, test or packaging output
+│   │   ├── reject-include-2021.rs                                 Generated compiler, test or packaging output
+│   │   ├── reject-include-2024.rs                                 Generated compiler, test or packaging output
+│   │   ├── reject-macro-alias-2021.rs                             Generated compiler, test or packaging output
+│   │   ├── reject-macro-alias-2024.rs                             Generated compiler, test or packaging output
+│   │   ├── reject-pointer-2021.mir                                Generated compiler, test or packaging output
+│   │   ├── reject-pointer-2021.rs                                 Generated compiler, test or packaging output
+│   │   ├── reject-pointer-2024.mir                                Generated compiler, test or packaging output
+│   │   ├── reject-pointer-2024.rs                                 Generated compiler, test or packaging output
+│   │   ├── reject-usize-2021.mir                                  Generated compiler, test or packaging output
+│   │   ├── reject-usize-2021.rs                                   Generated compiler, test or packaging output
+│   │   ├── reject-usize-2024.mir                                  Generated compiler, test or packaging output
+│   │   ├── reject-usize-2024.rs                                   Generated compiler, test or packaging output
+│   │   ├── reject-wide-2021.mir                                   Generated compiler, test or packaging output
+│   │   ├── reject-wide-2021.rs                                    Generated compiler, test or packaging output
+│   │   ├── reject-wide-2024.mir                                   Generated compiler, test or packaging output
+│   │   └── reject-wide-2024.rs                                    Generated compiler, test or packaging output
+│   ├── code16-aggregate-build.json                                Build-only explicit-layout source/artifact fingerprints; no execution tests
+│   ├── code16-near-verification-log.json                          Generated provenance/results
+│   ├── code16-near-verification.json                              Generated provenance/results
+│   ├── code16-verification-log.json                               Generated compiler, test or packaging output
+│   ├── code16-verification.json                                   Saved bounded 8086 layout, diagnostics and execution checks
+│   ├── comet-host-x64.tar.gz                                      Generated installable x64 compiler archive; execution/installation tests deferred
+│   ├── comet-library-i386-pc98.tar.gz                             Standalone pinned target libraries, runtime/support sources and host drivers
+│   ├── core-inline-build.json                                     Build-only genuine upstream core MIR expansion evidence for both editions
+│   ├── core-source/                                               Generated pinned core/stdarch/portable-simd closure with 386 software-atomic provenance
+│   ├── core32-provenance.json                                     Mandatory compiler/source/target/adapter and artifact identities for genuine 386 core
+│   ├── dos-verification-log.json                                  DOS build and disk-copy command diagnostics
+│   ├── dos-verification.json                                      MZ, guest execution, redirection and panic check results
+│   ├── edition-keyword.o                                          Rust 2021 control object accepting gen as an identifier
+│   ├── emulator/                                                  Isolated NP2 test images, configurations and captures
+│   │   ├── cargo/                                                 Generated build/test directory
+│   │   │   ├── AUTOEXEC.BAT                                       Generated guest checks and DOS exit-status assertions
+│   │   │   ├── CARGO21.TXT                                        Extracted or generated byte-exact DOS integration fixture
+│   │   │   ├── CARGO24.TXT                                        Extracted or generated byte-exact DOS integration fixture
+│   │   │   ├── CBONUS.TXT                                         Extracted or generated byte-exact DOS integration fixture
+│   │   │   ├── CNODEF.TXT                                         Extracted or generated byte-exact DOS integration fixture
+│   │   │   ├── CVENDOR.TXT                                        Generated compiler, test or packaging output
+│   │   │   ├── memory.bin                                         Captured guest memory for debugging
+│   │   │   ├── run.log                                            Saved guest execution and console transcript
+│   │   │   ├── screen.png                                         Captured final PC-98 guest display
+│   │   │   ├── system/                                            Generated build/test directory
+│   │   │   │   └── np2kai/                                        Generated build/test directory
+│   │   │   │       └── np2kai.cfg                                 Generated compiler/library verification fixture
+│   │   │   └── test.img                                           Private disposable FreeDOS test disk; delivery disks remain unchanged
+│   │   ├── hello24/                                               Initial Rust 2024 execution evidence
+│   │   │   ├── memory.bin                                         Captured guest memory for debugging
+│   │   │   ├── run.log                                            Guest console and CPU execution transcript
+│   │   │   ├── screen.png                                         Captured final PC-98 guest display
+│   │   │   ├── system/                                            Private emulator system/configuration copy
+│   │   │   │   └── np2kai/                                        Private NP2 machine settings
+│   │   │   │       └── np2kai.cfg                                 Isolated NP2 machine configuration
+│   │   │   └── test.img                                           Disposable FreeDOS test floppy; delivery image is unchanged
+│   │   └── runtime/                                               Both-edition runtime integration evidence
+│   │       ├── AUTOEXEC.BAT                                       Generated guest runtime checks and exit-status assertions
+│   │       ├── ED21.TXT                                           Extracted redirected output for byte-for-byte comparison
+│   │       ├── ED24.TXT                                           Extracted redirected output for byte-for-byte comparison
+│   │       ├── INPUT.TXT                                          Extracted or generated byte-exact DOS integration fixture
+│   │       ├── SVC21.TXT                                          Extracted or generated byte-exact DOS integration fixture
+│   │       ├── SVC24.TXT                                          Extracted or generated byte-exact DOS integration fixture
+│   │       ├── memory.bin                                         Captured guest memory for debugging
+│   │       ├── run.log                                            Guest console and CPU execution transcript
+│   │       ├── screen.png                                         Captured final PC-98 guest display
+│   │       ├── system/                                            Private emulator system/configuration copy
+│   │       │   └── np2kai/                                        Private NP2 machine settings
+│   │       │       └── np2kai.cfg                                 Isolated NP2 machine configuration
+│   │       └── test.img                                           Disposable FreeDOS test floppy; delivery image is unchanged
+│   ├── entry/                                                     Generated ordinary-main entry library and captured link objects
+│   │   ├── MAIN21.EXE                                             Generated bounded DOS application; build is distinct from execution
+│   │   ├── MAIN21.elf                                             Generated resolved ELF32 link image
+│   │   ├── application.a                                          Generated relocatable object or object archive
+│   │   ├── application.o                                          Generated relocatable object or object archive
+│   │   ├── libcomet_entry.rlib                                    Generated target library or compiler metadata
+│   │   └── standard-application.a                                 Generated compilation artifact
+│   ├── far.inc                                                    Generated compiler or packaging output; not execution evidence
+│   ├── fixtures/                                                  Generated compiler positive/negative source probes
+│   │   ├── aliasing-mutable-references.rs                         Generated source expected to fail mutable-borrow checking
+│   │   ├── dangling-reference.rs                                  Generated source expected to fail lifetime checking
+│   │   └── edition-keyword.rs                                     Generated source distinguishing gen between editions
+│   ├── isolation/                                                 Generated host model test binary and target foundation objects
+│   │   ├── isolation-2021.o                                       Generated i386 object or compiler probe
+│   │   ├── isolation-2024.o                                       Generated i386 object or compiler probe
+│   │   ├── target.rs                                              Generated compiler/library verification fixture
+│   │   ├── tests-2021                                             Generated compiler/library verification fixture
+│   │   └── tests-2024                                             Generated compiler/library verification fixture
+│   ├── isolation-build.json                                       Build-only production isolation source/artifact fingerprints; no execution tests
+│   ├── isolation-verification-log.json                            Saved reproducible verification commands and diagnostics
+│   ├── isolation-verification.json                                Saved check results, scope and current source/artifact fingerprints
+│   ├── layout16-build-final-0.log                                 Generated compiler or packaging output; not execution evidence
+│   ├── layout16-build-final-1.log                                 Generated compiler or packaging output; not execution evidence
+│   ├── layout16-build.json                                        Build-only declared layout-query evidence; execution deferred
+│   ├── libcompiler_builtins.rlib                                  Target compiler intrinsics and software arithmetic
+│   ├── libcore.rlib                                               Upstream core built for the custom i386 target
+│   ├── library/                                                   Generated support test binaries and target rlibs
+│   │   ├── libcomet_support-2021.rlib                             Generated target Rust library with pinned compiler metadata
+│   │   ├── libcomet_support-2024.rlib                             Generated target Rust library with pinned compiler metadata
+│   │   ├── libcomet_support.rlib                                  Generated target Rust library with pinned compiler metadata
+│   │   ├── std-probe.rs                                           Generated compiler/library verification fixture
+│   │   ├── tests-2021                                             Generated compiler/library verification fixture
+│   │   └── tests-2024                                             Generated compiler/library verification fixture
+│   ├── library-verification-log.json                              Saved reproducible verification commands and diagnostics
+│   ├── library-verification.json                                  Saved check results, scope and current source/artifact fingerprints
+│   ├── memory/                                                    Host memory test executables and compile-fail sources
+│   │   ├── OBUF21.EXE                                             Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── OBUF21.elf                                             Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── OBUF24.EXE                                             Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── OBUF24.elf                                             Generated compilation artifact or saved evidence; inspect its owning record
+│   │   ├── memory-tests-2021                                      Host near-memory test executable for Rust 2021
+│   │   ├── memory-tests-2024                                      Host near-memory test executable for Rust 2024
+│   │   ├── reallocate-borrowed.rs                                 Generated compile-fail probe for allocation during a live loan
+│   │   └── reset-borrowed.rs                                      Generated compile-fail probe for reset during a live loan
+│   ├── memory-tests                                               Initial host near-memory unit-test executable
+│   ├── memory-verification-log.json                               Host memory test and compile-fail diagnostics
+│   ├── memory-verification.json                                   Portable near-memory and borrowing check results
+│   ├── process-build.json                                         Build-only native process snapshot fingerprints; no execution tests
+│   ├── protected/                                                 Generated protection tables, executable, private disk and guest capture evidence
+│   │   ├── ISOLATE.EXE                                            Generated bounded DOS executable for guest integration checks
+│   │   ├── emulator/                                              Generated build/test directory
+│   │   │   ├── AUTOEXEC.BAT                                       Generated guest checks and DOS exit-status assertions
+│   │   │   ├── ISOLATE.TXT                                        Extracted or generated byte-exact DOS integration fixture
+│   │   │   ├── memory.bin                                         Captured guest memory for debugging
+│   │   │   ├── run.log                                            Saved guest execution and console transcript
+│   │   │   ├── screen.png                                         Captured final PC-98 guest display
+│   │   │   ├── system/                                            Generated build/test directory
+│   │   │   │   └── np2kai/                                        Generated build/test directory
+│   │   │   │       └── np2kai.cfg                                 Generated compiler/library verification fixture
+│   │   │   └── test.img                                           Private disposable FreeDOS test disk; delivery disks remain unchanged
+│   │   ├── probe.bin                                              Generated compiler/library verification fixture
+│   │   ├── probe.lst                                              Generated compiler/library verification fixture
+│   │   ├── probe_catalog.inc                                      Generated compiler, test or packaging output
+│   │   ├── tables                                                 Generated compiler/library verification fixture
+│   │   └── tables.inc                                             Generated prototype protection descriptors and shared layout constants
+│   ├── protected-verification-log.json                            Saved reproducible verification commands and diagnostics
+│   ├── protected-verification.json                                Saved check results, scope and current source/artifact fingerprints
+│   ├── runtime/                                                   Generated loader objects, constants and link intermediates
+│   │   ├── application.a                                          Temporary application archive and Rust dependencies
+│   │   ├── application.bin                                        Temporary linked load image before MZ packaging
+│   │   ├── boot-ring0-baseline.asm                                Enter 386 protected mode, bridge DOS/BIOS calls and return to DOS
+│   │   ├── boot.o                                                 Generated ELF32 loader object
+│   │   ├── layout.inc                                             Generated assembly memory and ABI constants
+│   │   ├── layout.rs                                              Generated Rust memory and ABI constants
+│   │   ├── libcomet_isolation.rlib                                Generated target library or compiler metadata
+│   │   ├── libcomet_runtime.rlib                                  Compiled target console and near-memory library
+│   │   ├── libcomet_support.rlib                                  Reusable pinned i386 bounded IO/UTF-8 support library
+│   │   ├── protection-tables                                      Generated compiler, packaging or verification output
+│   │   ├── protection.inc                                         Generated compiler, packaging or verification output
+│   │   └── registers.rs                                           Generated Rust compile-time ABI size and field-offset assertions
+│   ├── safe-memory-build.json                                     Build-only far/owning buffer evidence and source/artifact fingerprints
+│   ├── signed-byte-build-final-0.log                              Generated compiler or packaging output; not execution evidence
+│   ├── signed-byte-build-final-1.log                              Generated compiler or packaging output; not execution evidence
+│   ├── signed-byte-build.json                                     Build-only signed-byte arithmetic/storage evidence; execution deferred
+│   ├── signed-byte21.log                                          Generated compiler or packaging output; not execution evidence
+│   ├── signed-byte24.log                                          Generated compiler or packaging output; not execution evidence
+│   ├── stack-build.json                                           Generated configuration, source provenance or build-only evidence
+│   ├── std-application-build.json                                 Successful std and offline Cargo compilation records; no tests or execution
+│   ├── std-application.log                                        Generated compilation artifact
+│   ├── std-libraries/                                             Generated genuine std prerequisite libraries and build-only provenance
+│   │   ├── compile-diagnostics.jsonl                              Generated compilation artifact
+│   │   ├── libcfg_if.rlib                                         Generated target library or compiler metadata
+│   │   ├── libcomet_runtime.rlib                                  Generated target library or compiler metadata
+│   │   ├── libcomet_std_entry.rlib                                Generated genuine target library archive
+│   │   ├── libcomet_support.rlib                                  Generated target library or compiler metadata
+│   │   ├── libhashbrown.rlib                                      Generated target library or compiler metadata
+│   │   ├── liblibc.rlib                                           Generated target library or compiler metadata
+│   │   ├── libpanic_abort.rlib                                    Generated target library or compiler metadata
+│   │   ├── librustc_demangle.rlib                                 Generated target library or compiler metadata
+│   │   ├── librustc_std_workspace_alloc.rlib                      Generated target library or compiler metadata
+│   │   ├── librustc_std_workspace_core.rlib                       Generated target library or compiler metadata
+│   │   ├── libstd.rlib                                            Generated genuine target library archive
+│   │   ├── libstd_detect.rlib                                     Generated target library or compiler metadata
+│   │   ├── libunwind.rlib                                         Generated target library or compiler metadata
+│   │   ├── prerequisites.json                                     Build-only genuine std prerequisite provenance; std readiness remains false
+│   │   ├── std-build.json                                         Genuine std failed-build provenance; no libstd.rlib or execution tests
+│   │   └── std-provenance.json                                    Current input and output identities for genuine bounded std libraries
+│   ├── std-source/                                                Generated pinned upstream source staging and vendor workspace; std_stage owns contents
+│   ├── tuple-abi-build.json                                       Build-only scalar/bool tuple ABI evidence for both editions
+│   ├── tuple-abi21.log                                            Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── tuple-abi24.log                                            Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── tuple-constant-build.json                                  Build-only immutable tuple constant and projection evidence
+│   ├── tuple-constant21.log                                       Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── tuple-constant24.log                                       Generated compilation artifact or saved evidence; inspect its owning record
+│   ├── verification-log.json                                      Compiler verification commands and diagnostics
+│   ├── verification.json                                          Compiler check results, identity and artifact hashes
+│   ├── wide-abi21.log                                             Generated compiler or packaging output; not execution evidence
+│   ├── wide-abi24.log                                             Generated compiler or packaging output; not execution evidence
+│   ├── wide-arithmetic-build-final-0.log                          Generated compiler or packaging output; not execution evidence
+│   ├── wide-arithmetic-build-final-1.log                          Generated compiler or packaging output; not execution evidence
+│   ├── wide-arithmetic-build.json                                 Build-only wide arithmetic evidence; execution deferred
+│   ├── wide-slice-build.json                                      Build-only wide slice compilation evidence; execution deferred
+│   ├── wide-storage-build-final-0.log                             Generated compiler or packaging output; not execution evidence
+│   ├── wide-storage-build-final-1.log                             Generated compiler or packaging output; not execution evidence
+│   ├── wide-storage-build-final-2.log                             Generated compiler or packaging output; not execution evidence
+│   ├── wide-storage-build-final-3.log                             Generated compiler or packaging output; not execution evidence
+│   ├── wide-storage-build.json                                    Build-only wide storage and mixed-call evidence; execution deferred
+│   ├── wide-storage21.log                                         Generated compiler or packaging output; not execution evidence
+│   └── wide-storage24.log                                         Generated compiler or packaging output; not execution evidence
+├── comet                                                          Executable command delegating to tools/comet.py
+├── core_pc98/                                                     Private genuine-core target adapters; copied only into owned upstream stages
+│   └── atomic.rs                                                  Serialize supported atomic values with an actual 80386 instruction
+├── entry/                                                         Trusted no_std ordinary-main language items and termination adapter
+│   └── lib.rs                                                     Enter an ordinary no_std main function through the DOS loader
+├── examples/                                                      Small Rust object and DOS executable programs
+│   ├── allocation.rs                                              Demonstrate genuine upstream alloc with an application-owned heap
+│   ├── atomic386.rs                                               Demonstrate typed atomic facade operations on the physical 80386 ABI
+│   ├── cargo/                                                     Offline Cargo workspace exercising target dependencies and native host helpers
+│   │   ├── Cargo.lock                                             Pinned Cargo dependency or vendored-source integrity metadata
+│   │   ├── Cargo.toml                                             Exercise multi-crate Cargo builds for both supported Rust editions
+│   │   ├── answer-macro/                                          Source modules or fixture configuration
+│   │   │   ├── Cargo.toml                                         Declare an ordinary host procedural macro dependency
+│   │   │   └── src/                                               Source modules or fixture configuration
+│   │   │       └── lib.rs                                         Exercise Cargo's host procedural macro compilation and loading
+│   │   ├── app2021/                                               Source modules or fixture configuration
+│   │   │   └── Cargo.toml                                         Declare the Rust 2021 staticlib application and dependency features
+│   │   ├── app2024/                                               Source modules or fixture configuration
+│   │   │   └── Cargo.toml                                         Declare the Rust 2024 staticlib application and dependency features
+│   │   ├── base-number/                                           Source modules or fixture configuration
+│   │   │   ├── Cargo.toml                                         Declare the second-level no_std target dependency
+│   │   │   └── src/                                               Source modules or fixture configuration
+│   │   │       └── lib.rs                                         Supply a shared constant from a transitive Rust 2024 dependency
+│   │   ├── build.rs                                               Prove that Cargo build scripts execute on the ordinary host target
+│   │   ├── entry.rs                                               Run Cargo feature-selected dependencies and support-library IO
+│   │   └── math-kit/                                              Source modules or fixture configuration
+│   │       ├── Cargo.toml                                         Declare a no_std path dependency with feature-selected arithmetic
+│   │       └── src/                                               Source modules or fixture configuration
+│   │           └── lib.rs                                         Exercise a reusable target dependency and Cargo feature propagation
+│   ├── cargo-std/                                                 Offline ordinary-main std workspace for both Rust editions; no execution tests
+│   │   ├── Cargo.lock                                             Generated exact offline Cargo lockfile
+│   │   ├── Cargo.toml                                             Build genuine std applications offline in both Rust editions
+│   │   ├── app2021/                                               Reusable project modules and inputs
+│   │   │   └── Cargo.toml                                         Build genuine std applications offline in both Rust editions
+│   │   └── app2024/                                               Reusable project modules and inputs
+│   │       └── Cargo.toml                                         Build genuine std applications offline in both Rust editions
+│   ├── checksum.rs                                                no_std checksum and checked-indexing object probe
+│   ├── code16.rs                                                  Portable scalar functions and checked arithmetic for 8086 execution
+│   ├── code16_core.rs                                             Exercise selected unsigned core methods lowered directly to 8086
+│   ├── code16_core_arithmetic.rs                                  Build broader upstream integer core methods through bounded MIR expansion
+│   ├── code16_core_inline.rs                                      Demonstrate genuine upstream metadata-MIR expansion for integer methods
+│   ├── code16_core_signed.rs                                      Demonstrate signed core methods and exact core Ordering comparisons
+│   ├── code16_far.rs                                              Exercise checked segmented handles without exposing far pointers
+│   ├── code16_far_buffers.rs                                      Demonstrate checked far fill, overlap-safe copy and zeroed DOS resize
+│   ├── code16_generics.rs                                         Demonstrate reuse through scalar generic functions on the near16 ABI
+│   ├── code16_layout.rs                                           Demonstrate runtime/constant layouts, C padding, references and query-derived lengths
+│   ├── code16_memory.rs                                           Show safe scalar replacement, swapping and taking on near16
+│   ├── code16_near.rs                                             Verify packed arrays and safe near references/slices on an 8086
+│   ├── code16_services.rs                                         Demonstrate the main near16 driver's bounded DOS and PC-98 APIs
+│   ├── code16_signed.rs                                           Demonstrate signed word arithmetic under the true16-bit near ABI
+│   ├── code16_signed_byte.rs                                      Demonstrate signed byte arithmetic, packed storage and sign-preserving casts
+│   ├── code16_signed_core.rs                                      Show bounded signed core arithmetic on the native 8086 ABI
+│   ├── code16_slices.rs                                           Demonstrate safe bulk slice methods with exact8086 scalar layouts
+│   ├── code16_structs.rs                                          Demonstrate explicit near16 struct fields and borrowed mutation
+│   ├── code16_tuple_abi.rs                                        Demonstrate bounded scalar/bool tuple arguments and returns
+│   ├── code16_tuple_constants.rs                                  Demonstrate immutable typed tuple constants and scalar projections
+│   ├── code16_wide.rs                                             Demonstrate paired arithmetic, bit operations and checked wide core methods
+│   ├── code16_wide_abi.rs                                         Demonstrate mixed near-call arguments and DX:AX wide returns
+│   ├── code16_wide_slices.rs                                      Demonstrate checked bulk operations on paired scalar slice elements
+│   ├── code16_wide_storage.rs                                     Demonstrate checked wide arrays, fields and named constant initializers
+│   ├── environment.rs                                             Demonstrate native command-tail and environment snapshots
+│   ├── fixtures/                                                  Shared fixture groups imported only by actual consumers
+│   │   ├── abi.rs                                                 Shared invalid-gateway result fixture
+│   │   ├── arithmetic.rs                                          Shared bounded arithmetic fixtures
+│   │   └── buffers.rs                                             Shared buffer and fill-byte fixtures
+│   ├── hello.rs                                                   DOS console output and normal-exit sample for both editions
+│   ├── ordinary_main.rs                                           Demonstrate an ordinary Rust main function in a bounded no_std app
+│   ├── owned_buffer.rs                                            Demonstrate fallible zeroed owning buffers without a global allocator
+│   ├── panic.rs                                                   Bounds-panic sample proving clean DOS termination
+│   ├── runtime_probe.rs                                           Near-arena, raw ABI refusal and arithmetic guest checks
+│   ├── services.rs                                                Both-edition DOS/BIOS, wide integer, software float and register-boundary guest checks
+│   ├── stack_guard.rs                                             Retain a compiler-visible large frame for stack-probe inspection
+│   ├── standard_main.rs                                           Build ordinary Rust main against genuine PC-98 upstream std
+│   └── support.rs                                                 Both-edition formatted UTF-8 file roundtrips through the support crate
+├── heap/                                                          Opt-in bounded application-owned allocator and shared capacity policy
+│   ├── book.rs                                                    Track sorted live allocations without allocating bookkeeping memory
+│   ├── buffer.rs                                                  Own fallible zeroed heap bytes with borrowed slices and Drop release
+│   ├── config.json                                                Shared heap storage and allocation-book capacity policy
+│   ├── lib.rs                                                     Supply an opt-in bounded GlobalAlloc over application-owned BSS
+│   └── lock.rs                                                    Serialize heap metadata with an 80386-compatible byte exchange
+├── library/                                                       Bounded no_std support APIs; not upstream std or a global allocator
+│   ├── dos.rs                                                     Runtime-backed file/stdin/stdout adapters for support IO traits
+│   ├── environment.rs                                             Borrow validated DOS command-tail and environment byte snapshots
+│   ├── environment_constants.rs                                   Project configuration, source or upstream license notice
+│   ├── io.rs                                                      Read/Write/Seek traits, checked exact transfers and formatting
+│   ├── lib.rs                                                     Support crate entry exposing portable IO and fixed-capacity UTF-8 values
+│   └── string.rs                                                  Fixed-capacity UTF-8 strings with validated boundaries and atomic capacity errors
+├── licenses/                                                      Reusable project modules and associated inputs
+│   ├── BUILTINS-MANIFEST.toml                                     Project source or declarative contract; see module comment
+│   ├── LICENSE-APACHE                                             Project source or declarative contract; see module comment
+│   ├── LICENSE-MIT                                                Project source or declarative contract; see module comment
+│   ├── LLVM-exception.txt                                         Project source or declarative contract; see module comment
+│   ├── RUST-COPYRIGHT.txt                                         Project source or declarative contract; see module comment
+│   ├── SOURCE-NOTICES.txt                                         Project source or declarative contract; see module comment
+│   ├── Unicode-3.0.txt                                            Project source or declarative contract; see module comment
+│   └── metadata.json                                              Project source or declarative contract; see module comment
+├── progress.html                                                  Generated standalone behavior and verification report
+├── roadmap.json                                                   Shared milestones and edition/target matrix references
+├── runtime/                                                       Bounded DOS runtime and portable near-memory safety layer
+│   ├── abi.json                                                   Shared DOS error and termination status constants
+│   ├── boot.asm                                                   386 loader, descriptor tables, DOS gateway and real-mode restoration
+│   ├── cpu.json                                                   Single CPU layout, descriptor, flag and instruction-width contract
+│   ├── cpu.rs                                                     Generated reusable Rust CPU definitions from the CPU schema
+│   ├── dos.rs                                                     Owned DOS files, 32-bit seeking, redirected input and carry/AX errors
+│   ├── environment.json                                           Shared PSP, environment MCB, snapshot and parser bounds/encoding constants
+│   ├── interrupt.rs                                               Unsafe synchronous register ABI and shared segment-range validation
+│   ├── isolation/                                                 Checked reusable descriptor, page, TSS and caller-buffer construction
+│   │   ├── mod.rs                                                 Protection-table and memory-policy models; host and target foundation tests
+│   │   └── tables.rs                                              Generate production GDT, TSS and privilege-gateway definitions
+│   ├── layout.json                                                Shared segment capacity, stack bounds and selector constants
+│   ├── lib.rs                                                     Safe console API, DOS errors, exit and panic handling
+│   ├── link.ld                                                    Image sections, entry and stack-reservation link assertion
+│   ├── memory.rs                                                  Checked near spans and borrowing fixed-capacity arena
+│   ├── paging.json                                                Conventional-memory paging allocation policy; hardware geometry stays in cpu.json
+│   ├── paging.rs                                                  Project source or configuration
+│   ├── pc98.rs                                                    Native INT 18h keyboard and INT 1Ch validated calendar APIs
+│   ├── pc98_irq.json                                              Shared native PC-98 PIC vectors, registers and interrupt forwarding contract
+│   ├── protected/                                                 Separate runnable ring-3 experiment; production Rust loader remains ring 0
+│   │   ├── probe.asm                                              Hostile application probes, privilege gateways and trusted fault recovery
+│   │   ├── probes.json                                            Single protection-test vector, label and result catalog
+│   │   └── tables.rs                                              Build prototype GDT/IDT/TSS using shared isolation models
+│   ├── protection.json                                            Shared privileged/user region, TSS and emergency-stack geometry
+│   ├── real16/                                                    Reusable project sources and configuration
+│   │   ├── constants.rs                                           Generated reusable 16-bit DOS/BIOS constants; services16 owns source definitions
+│   │   ├── far.asm                                                Manage checked conventional-memory handles through native DOS calls
+│   │   ├── far.json                                               Shared declarative configuration
+│   │   ├── far.rs                                                 Expose checked segmented byte storage through opaque handle IDs
+│   │   ├── services.asm                                           Implement scalar DOS and PC-98 BIOS calls with owned near buffers
+│   │   ├── services.json                                          Shared declarative configuration
+│   │   └── services.rs                                            Expose bounded console and native PC-98 BIOS services to near16 Rust
+│   ├── registers.json                                             Ordered shared real-mode register schema; owns assembly offsets and Rust layout assertions
+│   └── services.json                                              Shared DOS and native PC-98 BIOS service and error definitions
+├── std_pc98/                                                      Incomplete genuine upstream std PAL source adaptations for PC-98
+│   ├── alloc.rs                                                   Provide upstream std::alloc::System with a bounded user-BSS heap
+│   ├── args.rs                                                    Supply owned DOS command-tail arguments to genuine upstream std
+│   ├── common.rs                                                  Own DOS error conversion, abort and platform initialization hooks
+│   ├── config.json                                                PAL staging scope, shared buffer policy and remaining platform requirements
+│   ├── detect.rs                                                  Keep runtime feature detection within the physical 80386 baseline
+│   ├── entry.rs                                                   Enter genuine upstream std startup through the protected DOS loader
+│   ├── env.rs                                                     Supply owned native DOS environment enumeration and byte lookup
+│   ├── fs.rs                                                      Adapt genuine upstream std files to owned, checked DOS handles
+│   ├── os.rs                                                      Supply DOS exit and path-list behavior to genuine upstream std
+│   ├── path.rs                                                    Parse DOS drive prefixes and separators without Windows NT semantics
+│   ├── records.rs                                                 Own checked DOS snapshots while decoding reusable argument/env views
+│   └── stdio.rs                                                   Adapt genuine upstream std IO traits to checked DOS standard handles
+├── targets/                                                       Compiler target definitions; no guest platform services
+│   ├── 8086-near.json                                             Experimental near-call ABI, frontend layout and instruction baseline
+│   ├── i386-pc98-freedos.json                                     i386 ABI, instruction baseline and code-generation settings
+│   └── i8086-pc98-freedos.json                                    Shared declarative configuration
+└── tools/                                                         Host driver, link orchestration and verification/report scripts
+    ├── aggregate16.py                                             Describe explicit near16 aggregate layouts from checked source tokens
+    ├── allocation_library.py                                      Build genuine upstream alloc and the separate bounded application heap
+    ├── archive_format.py                                          Share deterministic archive encoding and distribution integrity rules
+    ├── cargo_build.py                                             Offline Cargo dependency compilation and shared MZ archive linking
+    ├── code16_test_support.py                                     Run bounded 8086 COM probes on a disposable FreeDOS PC-98 floppy
+    ├── codegen16.py                                               Experimental borrow-checked scalar MIR to actual 8086 COM backend
+    ├── comet.py                                                   Compiler flags, pinned rustc and library/object build orchestration
+    ├── core16.py                                                  Lower bounded scalar core methods, traits and memory operations to8086
+    ├── core_atomic32.py                                           Stage pinned genuine core with a typed 80386 software atomic backend
+    ├── core_inline16.py                                           Expand genuine upstream core MIR with stable input and artifact provenance
+    ├── core_library32.py                                          Build and require provenance-checked, real-386 genuine core libraries
+    ├── dos16.py                                                   Integrate the genuine 8086 near16 backend with Comet's main driver
+    ├── dos_link.py                                                Runtime constants, assembly, static linking and checked MZ packaging
+    ├── entry_library.py                                           Link ordinary no_std main functions using genuine Rust entry objects
+    ├── entry_link.py                                              Capture rustc's complete binary link objects into a bounded archive
+    ├── environment_schema.py                                      Generate reusable DOS environment/command-tail layout definitions
+    ├── far16.py                                                   Share segmented-handle signatures and generate their 8086 ABI constants
+    ├── frontend16.py                                              Build pinned PC-98 near16 frontend metadata without LLVM machine output
+    ├── install_host.py                                            Install a versioned x64 Comet payload with a configured command launcher
+    ├── intrinsics16.py                                            Lower precise integer intrinsic contracts to existing 8086 emitters
+    ├── layout16.py                                                Share core size/alignment queries between runtime and bounded constant lowering
+    ├── mir16_constants.py                                         Resolve a bounded, checked scalar/array subset of upstream MIR constants
+    ├── mir16_syntax.py                                            Split shared MIR operands without backend dependencies
+    ├── monomorphize16.py                                          Specialize bounded scalar generic MIR functions before 8086 ABI lowering
+    ├── near16.py                                                  Model packed scalar arrays and checked near-reference MIR lowering
+    ├── ordering16.py                                              Lower exact upstream repr(i8) Ordering and bounded scalar Cmp
+    ├── package_host.py                                            Package an installable x64 Comet cross-compiler and target runtime
+    ├── package_library.py                                         Deterministic standalone library archive and integrity manifest
+    ├── paging32.py                                                Validate shared 386 paging geometry and reserve the application guard
+    ├── project_constants.py                                       Shared host target, CPU, executable-format and policy constants
+    ├── rust98.py                                                  Compatibility entry point delegating to the Comet driver
+    ├── scalars16.py                                               Share scalar bit limits for the checked8086 MIR and constant readers
+    ├── services16.py                                              Lower compiler-owned safe near16 DOS and PC-98 service calls
+    ├── signed16.py                                                Emit checked signed byte/word arithmetic and canonical near ABI values
+    ├── slice16.py                                                 Lower scalar bulk-slice operations with complete ranges and paired wide payloads
+    ├── std_application.py                                         Bind genuine upstream std and ordinary main to bounded PC-98 binaries
+    ├── std_libraries.py                                           Build genuine offline std prerequisites and expose real std build gaps
+    ├── std_stage.py                                               Reproducibly adapt genuine pinned upstream std sources for PC-98 DOS
+    ├── support_library.py                                         Shared reusable support rlib compiler invocation
+    ├── verification_support.py                                    Shared command capture, checks, source/artifact hashing and JSON evidence
+    ├── verify.py                                                  Edition, borrowing, bounds and object-format compiler checks
+    ├── verify16.py                                                Both-edition 16-bit layout, rejection and DOS execution evidence
+    ├── verify16_near.py                                           Verify packed arrays, borrow safety and checked 8086 near references
+    ├── verify_cargo.py                                            Cargo features, offline sources, host helpers, DOS output and relocation checks
+    ├── verify_dos.py                                              Isolated NP2 DOS execution and output-redirection checks
+    ├── verify_isolation.py                                        Host protection-model checks and both-edition i386 object builds
+    ├── verify_library.py                                          Portable support checks, DOS adapter builds and explicit upstream std gap
+    ├── verify_memory.py                                           Host near-memory and arena borrow-rejection checks
+    ├── verify_protected.py                                        Build and execute isolated hardware protection probes on NP2
+    ├── wide16.py                                                  Paired u32/i32 arithmetic and selected core methods using8086 instructions
+    └── write_progress_report.py                                   Roadmap validation and standalone evidence/report rendering
+```

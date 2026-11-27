@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "purpose": "Owned delayed submenu triggers and actual pointer-entry/crossing/scroll controller consumers",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenuitem.c",
+      "sha256": "78de29f5a5237f4d2906aecf3f634e81baa136aeab2a62ad7d552d09a06b978f",
+      "functions": [
+        "_gtk_menu_item_popup_submenu",
+        "gtk_menu_item_popup_timeout",
+        "_gtk_menu_item_popup_info_destroy"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "gtk_menu_shell_enter_notify",
+        "gtk_menu_shell_leave_notify",
+        "gtk_menu_shell_get_item"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_popup_internal",
+        "gtk_menu_popdown",
+        "gtk_menu_motion_notify",
+        "gtk_menu_real_move_scroll"
+      ]
+    }
+  ],
+  "attribution": "GTK contributors, LGPL-2.0-or-later; repository COPYING",
+  "review": "Partial source progress only; zero newly completed existing contracts and zero testing credit. Captured trigger events currently feed delayed entry policy; full trigger device/button/time/seat-grab routing, exact-popup-time and button press/release state machines, unselectable-item mnemonic bookkeeping, navigation triangles/motion thresholds, hover-repeat/fast zones, complete grabbed parent-menu mediation and native window/event/bootstrap remain unfinished. Pointer lookup requires a genuine inherited EventRuntime and coordinate authority and may return MissingPopupEventRuntime or original coordinate failures; arbitrary foreign/windowless/offscreen/native routing is not certified. Source negative/legacy/tearoff overscroll and all original visible-size/child-at geometry domains remain separate move-scroll gaps; that complete signal/default contract stays partial. Actual caller-owned native popup binding, fonts/theme/CSS/widget services and explicit runtime loop remain required; complete source arrow gadgets, image/effect/rounded presentation, attachment/popdown/grab/tearoff lifecycle, screen/monitor/platform and native cancellation/recovery remain incomplete. Entry policy/private epochs and source records are implementation state, not evidence of received mouse input, successful grabs, mapping or presentation. Menu row lookup and nested report inspection charge existing MAX_MENU_GRAPH_NODES work, Widget ancestry and event depth64; report overflow/unsupported/failure is refused with the owning prefix. Existing menu/item4096, callback/source/identity/revision/geometry/allocation limits remain. New MenuError variant may require downstream exhaustive-match changes. Manual pinned GTK3.24.52 MenuItem/MenuShell/Menu and actual Rust type/API/callsite/event/window/device/metadata/capture/runtime/coordinate/ownership/drop/reentry/epoch/mask/signal/order/error/overflow/source-retirement review only. Whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tooling. Source remains uncompiled and untested: no tests authored/run, compiler/Cargo/rustc/check/build/examples/benchmarks or toolkit/event/parser/callback/timer/clock/coordinates/layout/renderer/native/service/hardware execution. No dependencies, unsafe, C implementation/bindings/fallback, new modules/Markdown/contract IDs or denominator changes. TREE only; unrelated complete anchors unchanged."
+}

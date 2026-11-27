@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "source_url": "https://raw.githubusercontent.com/GNOME/pango/1.56.4/pango/pango-color-table.h",
+  "source_sha256": "b27ad07f44e4287fe7582d43a2d4348298633c3e85f3765b71660d0407153e05",
+  "source_version": "Pango1.56.4",
+  "source_palette_entries": 666,
+  "source_authors": "Pango contributors and X Consortium rgb.txt data",
+  "source_license": "Pango LGPL-2.0-or-later; X Consortium palette data attribution retained",
+  "retained": "Only normalized names and numeric RGB palette data; no native C implementation",
+  "generated_at": "2026-10-28T02:32:27.959631+00:00"
+}

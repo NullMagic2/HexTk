@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "purpose": "Resource URI byte/path semantics and bounded GdkPixdata resource decoding",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkcssimageurl.c",
+      "sha256": "ecad918473baac74da78a46ee2c63541d11b78b635ae1a2f18359a7e838dfe40"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/glib/2.84.4/gio/gresourcefile.c",
+      "sha256": "22770ba8986cf97969b70c43bd23b24225099dcb12d83db1749ee093ea2b090f"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gdk-pixbuf/2.44.4/gdk-pixbuf/gdk-pixdata.c",
+      "sha256": "d65c376e302bfacdc5cc155995e9ef238f27ec0e54385616396f16d316482f63"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gdk-pixbuf/2.44.4/gdk-pixbuf/gdk-pixdata.h",
+      "sha256": "08310abd52245668234facbb9a97d2b5ea102011430b5c406857428220c7638d"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gdk-pixbuf/2.44.4/gdk-pixbuf/gdk-pixbuf-io.c",
+      "sha256": "4c5429c224a613015f56a6fe82108667e6420781ebedef3c012161b53d4ea587"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gdk-pixbuf/2.44.4/gdk-pixbuf/gdk-pixbuf-data.c",
+      "sha256": "593bf1f0c8a898f1658a1df7dbd8c2470b230eeca73cd9c26f2c12cac8bd9ee6"
+    }
+  ],
+  "license_notice": "reference/gdk-pixdata-LICENSE.txt",
+  "review": "Partial source improvement only; zero newly completed existing contracts and zero testing credit. Resource URL percent paths and raw/RLE GdkPixdata resource decoding are now connected. Full runtime decoder registry/other formats including SVG/GIF/JPEG, no-document relative/CWD source acquisition, deprecated CSS URL grammar, CSS-compute/provider parsing-error diagnostic delivery and immediate first-error empty-image fallback remain incomplete. Loading still occurs at paint preparation; the first load failure returns its typed error and later identical cached failures draw no ink. Resource namespaces remain explicit; URI byte caps, UTF8 resource names, finite cache entry/pixel/pending limits and scene/work bounds may refuse outside admitted domains. The decoder rejects malformed declared lengths/overreads and undefined repeated-zero RLE loops rather than reproducing memory corruption; valid input retains the pinned unsigned raw-length comparison and literal-zero input progress. GdkPixdata integer rowstride/length and initialized Rust storage are source behavior, not a foreign pixbuf ABI or zero-copy resource mapping. Explicit profile identity is required by standalone decode; only CSS request construction selects the legacy sRGB default. Image resource property/default broken-image/animation/theme/native/bootstrap and full Pango/widget rendering remain partial. Cairo/pixman image filter/byte/projection/AA parity remains incomplete. Existing complete source-section/file getter decisions retain their named behavior and receive re-review only; no new full promotion follows from the shared URI producer change. Manual pinned GTK3.24.52/GdkPixbuf2.44.4/GLib2.84.4 primary-source and actual Rust header/type/flag/row/padding/RLE/progress/length/roundtrip/namespace/escape/UTF8/profile/dispatch/error/ownership/generation/budget/cache/capture review only; whole-file Rust2024 rustfmt grammar/format and static metadata/hash/report scripts only. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks or toolkit/URI/parser/Pixdata/RLE/PNG/resource/file/callback/image/cache/renderer/native/shader/service/hardware execution as validation. Source uncompiled and untested. No dependencies, unsafe, C implementation/bindings/fallback, new Markdown, catalog IDs or denominator changes. A dedicated format codec module is added; unrelated full anchors are not advanced."
+}

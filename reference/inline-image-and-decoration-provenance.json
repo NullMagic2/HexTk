@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "purpose": "Manual source-only inline image geometry/paint and signed decoration review",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktextlayout.c",
+      "sha256": "a35554873f3c7881ec6f0b25be4598efa6c8af2b442bc46212117009b02013ea"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtktextdisplay.c",
+      "sha256": "3df5b30f0cf873f1c7d1983d48662868f89591d4463f3631b57c6d8161f03e27"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/pango/1.56.4/pango/pango-renderer.c"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/pango/1.56.4/pango/pangocairo-render.c",
+      "sha256": "424ee67acd70681fc1f0d844afdf2351df09e7715f54ba8fb6100539b3673d81"
+    }
+  ],
+  "execution": "Rustfmt grammar/formatting and metadata only; no toolkit, native, algorithm or rendering execution."
+}

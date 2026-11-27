@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "purpose": "Curved per-side CSS pattern clipping through shared bounded fill intersection",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkrenderborder.c",
+      "sha256": "7f0da35307fcf3a1f9fd01531d827021c88e337e8f4446624eb518811f35c459"
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkroundedbox.c",
+      "sha256": "e1628b768224f1733525f55b6d3011f295da235ba52581e0e2aa98cedbeb9d4f"
+    }
+  ],
+  "geometry": "Original safe Rust horizontal arrangement over independently flattened fill rules, using the existing exact binary64 orientation authority and explicit binary64 intersection/precision policy. No external geometry library or retained C implementation.",
+  "review": "Manual primary-source/type/math/dataflow/ownership/error/capacity review and whole-file rustfmt only; no compiler/tests or geometry/native execution. Frame rows stay partial for border images; affected full focus rows are re-reviewed."
+}

@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "purpose": "Pinned GTK source and source-only review of Menu keyboard/mnemonic propagation, actual local Label visibility and corrected Window setter/property completion decisions.",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_popup_internal",
+        "gtk_menu_popdown"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "_gtk_menu_shell_update_mnemonics",
+        "gtk_menu_shell_key_press",
+        "gtk_menu_shell_real_select_item",
+        "gtk_menu_shell_deselect",
+        "gtk_real_menu_shell_deactivate",
+        "gtk_real_menu_shell_move_current"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtklabel.c",
+      "sha256": "74b0e89e8b4de6068551341d76637c543e17bdad71a193c0b5a0c1becc9e0467",
+      "functions": [
+        "gtk_label_init",
+        "mnemonics_visible_apply",
+        "_gtk_label_mnemonics_visible_apply_recursively",
+        "connect_mnemonics_visible_notify"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkwindow.c",
+      "sha256": "46e2a04509ff32de9a53296ff45d17e7e7c815f6e74a79b5ffbaa9883e7b00d7",
+      "functions": [
+        "gtk_window_get_mnemonics_visible",
+        "gtk_window_set_mnemonics_visible",
+        "_gtk_window_schedule_mnemonics_visible"
+      ]
+    }
+  ],
+  "local_authorities": [
+    "src/menu.rs: mode/unselectable state, selected ancestry, actual key forwarding, popup initialization/reporting and bounded correction",
+    "src/widget.rs: actual Label visibility, weak Window setup, parent-qualified mnemonic registration and guarded owning-body recursion",
+    "src/window.rs: canonical weak visibility observer, notification epochs and typed error retention; explicit-setting/timeout-cancellation gaps identified",
+    "src/widget_paint.rs: Label-local mnemonic value with actual sensitivity and shared settings",
+    "src/context.rs and src/widget.rs: actual inherited runtime scopes over forwarded real events, without retained-event impersonation"
+  ],
+  "attribution": "GTK contributors; LGPL-2.0-or-later; repository COPYING",
+  "review": "Menu shells now retain keyboard mode, unselectable-item navigation state and qualified mnemonic update identities. Popup completion inherits the actual parent shell keyboard mode, or enables keyboard mode for a root zero-button opening, after ordinary toolkit-grab admission. This initialization is committed once on the opening input before callbacks, so later native observations preserve a mode changed by real key navigation. Popup reports retain the observed keyboard-mode tail. Real key presses enter keyboard mode and forward through the actual owning parent shell when the current shell has neither selection nor unselectable-item state, before ordinary key binding processing. Forwarding scopes only the actual inherited event runtime over the parent root and never installs a retained event as current. Pointer and key forwarding share guarded owning Widget event dispatch and bounded error inspection. Mnemonic updates walk the stored popup ancestry, propagate keyboard mode upward, and expose underlines only in the effective nearest selected/unselectable shell or a grabbed root context menu. Menubars hide the containing Window's general mnemonics and apply a local underline value to their actual Label descendants. Other bound shells update their actual containing Window. Selection/deselection, unselectable crossing and move-current state, and generic shell deactivation follow the pinned update/reset points; generic deactivation avoids an extra intermediate mnemonic pass, then clears keyboard mode after ordinary grab removal. Bounded hierarchy, source/revision/parent/operation/state guards stop callbacks from publishing an older visibility tail. A superseded popup mnemonic pass requests correction through the existing bounded actor without reinitializing the same input's keyboard mode. Label now owns GTK's initial mnemonic visibility value and a weak actual Window association. Caption/key changes in the same Window preserve menubar-local visibility; hierarchy changes initialize from the new actual Window. Window installs one weak canonical notify::mnemonics-visible observer on first Label admission, preserving notification freeze/thaw and observer registration order. Shared bounded owning-body traversal updates actual Labels with source/hierarchy checks. Visibility changes invalidate Label render generation and queue layout/paint without altering caption text. Label paint captures its local value independently of the Window flag, while retaining mnemonic settings and actual source/target sensitivity gates. Window observer and hierarchy failures retain epoch-qualified typed errors; setters can report a failure from their own notification epoch without confusing a newer reentrant value. No report or observer introduces strong Window/Label ownership cycles or ambient services. Generic deactivation also rechecks shell revision, active state and mnemonic-state identity after ordinary-grab callbacks before clearing keyboard mode, preserving a reentrant newer navigation intent.",
+  "implementation_limits": "Partial source implementation and manual review only; zero newly completed existing contracts and zero testing credit. Keyboard/mnemonic propagation and local Label rendering state are implemented at source level, not executed UI evidence. Full named Menu behavior remains incomplete: mapped-ancestor native acquisition still needs durable device-grab ownership for shared MenuBar/ancestor Window targets, and initial Rust acquisition ordering still differs from GTK before-all-setup ordering. Deferred current-event/subclass behavior, automatic native/XI2 input and grab-loss reconciliation, missing runtime/display/seat/bootstrap, unregistered peer/offscreen/cross-root/scale coordinates, screen migration, timed scrolling/navigation, pointer fallback, live anchor repositioning and full class/rendering/platform parity remain gaps. Unbound popup shells have no actual Window on which to propagate a Window mnemonic property; no ambient owner is invented. Label recursion uses bounded actual owning bodies and stops on stale hierarchy/source policy, allocation or queue failures after retaining committed prefixes. Canonical frozen Window notifications may defer recursive Label updates; later failures remain available through the Window error getter. Root context-menu keyboard mode follows the source popup/popdown rules rather than being reset as if every popup used the generic MenuShell deactivation class. The Window setter/property audit found two previously completed rows missing required named setter effects: GTK cancels any pending mnemonic-display timeout and marks mnemonics_visible_set even when the boolean does not change. Neither explicit-setting state nor that owned timeout cancellation exists yet, so those rows are downgraded to partial rather than excluding those effects as an inherited scope exception. The simple Window getter is unchanged complete. Existing native mapping/input/source cancellation receipts and all callback/identity/revision/queue/resource/observation bounds remain. Source stays uncompiled and untested under the user pause: pinned GTK3.24.52 and actual Rust source/API/callsite/lifetime review, whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tooling only. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks, shader/Naga or toolkit/parser/font/codec/event/callback/timer/clock/layout/render/native/locale/service/hardware execution. No new dependency, unsafe, C/GTK/GLib implementation/bindings/fallback, module, Markdown, contract ID or denominator change. ARCHITECTURE TREE only; OVERVIEW and creation dates preserved.",
+  "contract_decisions": {
+    "newly_completed": [],
+    "unchanged_complete": [
+      "Gtk.Window.method.get_mnemonics_visible"
+    ],
+    "partial": [
+      "Gtk.Menu.method.detach",
+      "Gtk.Menu.method.attach_to_widget",
+      "Gtk.Menu.property.attach-widget",
+      "Gtk.MenuItem.method.set_submenu",
+      "Gtk.MenuItem.property.submenu",
+      "Gtk.Menu.constructor.new",
+      "Gtk.Menu.constructor.new_from_model",
+      "Gtk.Menu.method.popup_at_rect",
+      "Gtk.Menu.method.popup_at_widget",
+      "Gtk.Menu.method.popdown",
+      "Gtk.Menu.method.set_tearoff_state",
+      "Gtk.Menu.property.tearoff-state",
+      "Gtk.MenuShell.method.deactivate",
+      "Gtk.MenuShell.virtual-method.deactivate",
+      "Gtk.MenuShell.signal.deactivate",
+      "Gtk.MenuShell.virtual-method.move_current",
+      "Gtk.MenuShell.signal.move-current",
+      "Gtk.MenuItem.virtual-method.deselect",
+      "Gtk.MenuItem.virtual-method.select",
+      "Gtk.MenuItem.virtual-method.activate_item",
+      "Gtk.MenuShell.method.select_item",
+      "Gtk.MenuShell.virtual-method.select_item",
+      "Gtk.MenuShell.method.deselect",
+      "Gtk.MenuShell.method.cancel",
+      "Gtk.MenuShell.virtual-method.cancel",
+      "Gtk.MenuShell.method.activate_item",
+      "Gtk.MenuShell.virtual-method.activate_current",
+      "Gtk.Window.method.set_mnemonics_visible",
+      "Gtk.Window.property.mnemonics-visible"
+    ],
+    "downgraded": [
+      "Gtk.Window.method.set_mnemonics_visible",
+      "Gtk.Window.property.mnemonics-visible"
+    ],
+    "net_complete_change": -2
+  },
+  "manual_review": [
+    "Previous turn changed authoritative source; the prior 66 source fingerprints and 7,628 count were rechecked before this work.",
+    "Pinned GTK Label init uses mnemonic visibility TRUE; hierarchy setup initializes from the actual Window, and the first Label installs one canonical Window notification observer.",
+    "Pinned menu propagation spreads keyboard mode up stored popup ancestry, hides general Window mnemonics for a MenuBar and applies actual Label recursion locally.",
+    "Selection/default deactivation update order, unselectable-item state, parent key forwarding and post-grab popup initialization were reviewed at actual call sites.",
+    "GTK Window setter lines 12378-12384 require timeout cancellation and explicit-setting state even for repeated boolean values. These missing effects invalidate the old two full completion claims; the getter remains fully implemented.",
+    "Whole-file grammar/format and static reporting are the only executed checks; all toolkit/build/test evidence remains zero.",
+    "Ordinary-grab callbacks can reenter generic shell deactivation; the old mode-reset tail now refuses a changed revision, active state or mnemonic-state identity."
+  ]
+}

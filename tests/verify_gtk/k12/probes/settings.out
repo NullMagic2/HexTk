@@ -1,0 +1,326 @@
+default|printer|null
+default|orientation|0
+default|paper_width_mm|0.000000
+default|paper_height_mm|0.000000
+default|use_color|1
+default|collate|1
+default|reverse|0
+default|duplex|0
+default|quality|1
+default|n_copies|1
+default|number_up|1
+default|number_up_layout|0
+default|resolution|300
+default|resolution_x|300
+default|resolution_y|300
+default|printer_lpi|150.000000
+default|scale|100.000000
+default|print_pages|0
+default|page_set|0
+default|default_source|null
+default|media_type|null
+default|dither|null
+default|finishings|null
+default|output_bin|null
+default|paper_size|null
+default|page_ranges|0:
+default_has|printer|0
+default_has|orientation|0
+default_has|paper-format|0
+default_has|paper-width|0
+default_has|paper-height|0
+default_has|use-color|0
+default_has|collate|0
+default_has|reverse|0
+default_has|duplex|0
+default_has|quality|0
+default_has|n-copies|0
+default_has|number-up|0
+default_has|number-up-layout|0
+default_has|resolution|0
+default_has|resolution-x|0
+default_has|resolution-y|0
+default_has|printer-lpi|0
+default_has|scale|0
+default_has|print-pages|0
+default_has|page-ranges|0
+default_has|page-set|0
+default_has|default-source|0
+default_has|media-type|0
+default_has|dither|0
+default_has|finishings|0
+default_has|output-bin|0
+default_dump|all|0:
+typed|printer|1:printer=Print to File|Print to File
+typed|printer_null|0:|null
+typed|orientation_portrait|1:orientation=portrait|0
+typed|orientation_landscape|1:orientation=landscape|1
+typed|orientation_rportrait|1:orientation=reverse_portrait|2
+typed|orientation_rlandscape|1:orientation=reverse_landscape|3
+typed|paper_width_in|1:paper-width=215.89999999999998|215.900000
+typed|paper_height_pt|1:paper-height=25.399999999999999|25.400000
+typed|use_color_false|1:use-color=false|0
+typed|use_color_true|1:use-color=true|1
+typed|collate_false|1:collate=false|0
+typed|reverse_true|1:reverse=true|1
+typed|duplex_simplex|1:duplex=simplex|0
+typed|duplex_horizontal|1:duplex=horizontal|1
+typed|duplex_vertical|1:duplex=vertical|2
+typed|quality_low|1:quality=low|0
+typed|quality_normal|1:quality=normal|1
+typed|quality_high|1:quality=high|2
+typed|quality_draft|1:quality=draft|3
+typed|n_copies|1:n-copies=3|3
+typed|n_copies_zero|1:n-copies=0|0
+typed|n_copies_negative|1:n-copies=-2|-2
+typed|number_up|1:number-up=4|4
+typed|number_up_layout_0|1:number-up-layout=lrtb|0
+typed|number_up_layout_1|1:number-up-layout=lrbt|1
+typed|number_up_layout_2|1:number-up-layout=rltb|2
+typed|number_up_layout_3|1:number-up-layout=rlbt|3
+typed|number_up_layout_4|1:number-up-layout=tblr|4
+typed|number_up_layout_5|1:number-up-layout=tbrl|5
+typed|number_up_layout_6|1:number-up-layout=btlr|6
+typed|number_up_layout_7|1:number-up-layout=btrl|7
+typed|resolution|3:resolution-x=600;resolution-y=600;resolution=600|600
+typed|resolution_xy|3:resolution-x=300;resolution-y=1200;resolution=300|300
+typed|resolution_xy_x|3:resolution-x=300;resolution-y=1200;resolution=300|300
+typed|resolution_xy_y|3:resolution-x=300;resolution-y=1200;resolution=300|1200
+typed|resolution_zero|3:resolution-x=0;resolution-y=0;resolution=0|0
+typed|printer_lpi|1:printer-lpi=133.5|133.500000
+typed|scale|1:scale=50|50.000000
+typed|scale_negative|1:scale=-25.5|-25.500000
+typed|print_pages_all|1:print-pages=all|0
+typed|print_pages_current|1:print-pages=current|1
+typed|print_pages_ranges|1:print-pages=ranges|2
+typed|print_pages_selection|1:print-pages=selection|3
+typed|page_set_all|1:page-set=all|0
+typed|page_set_even|1:page-set=even|1
+typed|page_set_odd|1:page-set=odd|2
+typed|default_source|1:default-source=tray-1|tray-1
+typed|media_type|1:media-type=stationery|stationery
+typed|dither|1:dither=fine|fine
+typed|finishings|1:finishings=staple|staple
+typed|output_bin|1:output-bin=top|top
+typed|output_bin_empty|1:output-bin=|
+typed|page_ranges_single|1:page-ranges=0|1:0..0
+typed|page_ranges_three|1:page-ranges=1-3,5,7-9|3:1..3,5..5,7..9
+typed|page_ranges_none|1:page-ranges=|0:
+typed|page_ranges_odd|1:page-ranges=-1-2,4-2|2:-1..2,4..2
+typed|paper_size_a4|1:paper-format=iso_a4|iso_a4/A4/210.000000/297.000000/custom=0
+typed|paper_size_letter|1:paper-format=na_letter|na_letter/US Letter/215.899994/279.399994/custom=0
+typed|paper_size_custom|3:paper-format=custom-card;paper-height=55;paper-width=85|card/card/85.000000/55.000000/custom=1
+typed|paper_size_ppd|3:paper-format=custom-ppd_Odd;paper-height=126.99999999999999;paper-width=76.199999999999989|ppd_Odd/ppd_Odd/76.200000/127.000000/custom=1
+typed|paper_size_null|0:|null
+typed|paper_size_custom_then_a4|3:paper-format=iso_a4;paper-height=55;paper-width=85|iso_a4/A4/210.000000/297.000000/custom=0
+typed|length_in|1:my-len=50.799999999999997|null
+typed|double_tenth|1:d=0.10000000000000001|null
+typed|double_big|1:d=1e+20|null
+typed|double_small|1:d=1.0000000000000001e-05|null
+typed|double_mixed|1:d=123456789.125|null
+typed|double_negzero|1:d=-0|null
+typed|double_margin|1:d=6.3499999999999996|null
+typed|double_inf|1:d=inf|null
+typed|int_min|1:i=-2147483648|null
+typed|bool_true|1:b=true|null
+typed|bool_false|1:b=false|null
+typed|set_empty_value|1:k=|null
+typed|set_null_unsets|0:|null
+typed|unset|0:|null
+typed|unset_absent|0:|null
+typed|replace|1:k=w|null
+get_bool|true|1
+get_bool|TRUE|0
+get_bool|True|0
+get_bool|false|0
+get_bool|FALSE|0
+get_bool|1|0
+get_bool|yes|0
+get_bool||0
+get_bool| true|0
+use_color|true|1
+use_color|TRUE|1
+use_color|True|1
+use_color|false|0
+use_color|FALSE|1
+use_color|1|1
+use_color|yes|1
+use_color||1
+use_color| true|1
+collate|true|1
+collate|TRUE|1
+collate|True|1
+collate|false|0
+collate|FALSE|1
+collate|1|1
+collate|yes|1
+collate||1
+collate| true|1
+reverse|true|1
+reverse|TRUE|0
+reverse|True|0
+reverse|false|0
+reverse|FALSE|0
+reverse|1|0
+reverse|yes|0
+reverse||0
+reverse| true|0
+get_int|12|12|12
+get_int| 12|12|12
+get_int|12abc|12|12
+get_int|abc|0|0
+get_int|-5|-5|-5
+get_int|+7|7|7
+get_int|99999999999|1215752191|1215752191
+get_int|-99999999999|-1215752191|-1215752191
+get_int|2147483648|-2147483648|-2147483648
+get_int|0x10|0|0
+get_int||0|0
+get_int|1.9|1|1
+n_copies|12|12
+n_copies| 12|12
+n_copies|12abc|12
+n_copies|abc|0
+n_copies|-5|-5
+n_copies|+7|7
+n_copies|99999999999|1215752191
+n_copies|-99999999999|-1215752191
+n_copies|2147483648|-2147483648
+n_copies|0x10|0
+n_copies||0
+n_copies|1.9|1
+resolution|12|12
+resolution| 12|12
+resolution|12abc|12
+resolution|abc|0
+resolution|-5|-5
+resolution|+7|7
+resolution|99999999999|1215752191
+resolution|-99999999999|-1215752191
+resolution|2147483648|-2147483648
+resolution|0x10|0
+resolution||0
+resolution|1.9|1
+get_double|1.5|1.500000|1.500000|0.059055
+get_double|1,5|1.000000|1.000000|0.039370
+get_double|abc|0.000000|0.000000|0.000000
+get_double|1e3|1000.000000|1000.000000|39.370079
+get_double| 2.5|2.500000|2.500000|0.098425
+get_double|inf|inf|inf|inf
+get_double|nan|nan|nan|nan
+get_double|-0|0.000000|0.000000|0.000000
+get_double|0x1p3|8.000000|8.000000|0.314961
+get_double||0.000000|0.000000|0.000000
+get_double|7.25mm|7.250000|7.250000|0.285433
+scale|1.5|1.500000
+scale|1,5|1.000000
+scale|abc|0.000000
+scale|1e3|1000.000000
+scale| 2.5|2.500000
+scale|inf|inf
+scale|nan|nan
+scale|-0|0.000000
+scale|0x1p3|8.000000
+scale||0.000000
+scale|7.25mm|7.250000
+printer_lpi|1.5|1.500000
+printer_lpi|1,5|1.000000
+printer_lpi|abc|0.000000
+printer_lpi|1e3|1000.000000
+printer_lpi| 2.5|2.500000
+printer_lpi|inf|inf
+printer_lpi|nan|nan
+printer_lpi|-0|0.000000
+printer_lpi|0x1p3|8.000000
+printer_lpi||0.000000
+printer_lpi|7.25mm|7.250000
+orientation|portrait|0
+orientation|landscape|1
+orientation|reverse_portrait|2
+orientation|reverse_landscape|3
+orientation|reverse-portrait|0
+orientation|LANDSCAPE|0
+orientation||0
+orientation|bogus|0
+duplex|simplex|0
+duplex|horizontal|1
+duplex|vertical|2
+duplex|Horizontal|0
+duplex||0
+quality|low|0
+quality|normal|1
+quality|high|2
+quality|draft|3
+quality|HIGH|1
+quality|best|1
+print_pages|all|0
+print_pages|selection|3
+print_pages|current|1
+print_pages|ranges|2
+print_pages|Ranges|0
+print_pages|some|0
+page_set|all|0
+page_set|even|1
+page_set|odd|2
+page_set|EVEN|0
+page_set|none|0
+number_up_layout|lrtb|0
+number_up_layout|lrbt|1
+number_up_layout|rltb|2
+number_up_layout|rlbt|3
+number_up_layout|tblr|4
+number_up_layout|tbrl|5
+number_up_layout|btlr|6
+number_up_layout|btrl|7
+number_up_layout|left-to-right-top-to-bottom|0
+number_up_layout|LRTB|0
+number_up_layout||0
+page_ranges|1-3,5,7-|3:1..3,5..5,7..0
+page_ranges||0:
+page_ranges|,|2:0..0,0..0
+page_ranges|4|1:4..4
+page_ranges| 2 - 4|1:2..2
+page_ranges|-3|1:-3..-3
+page_ranges|a-b|1:0..0
+page_ranges|3-1|1:3..1
+page_ranges|1-3,,5|3:1..3,0..0,5..5
+page_ranges|99999999999-1|1:1215752191..1
+page_ranges|2-x|1:2..0
+page_ranges|5,|2:5..5,0..0
+paper_format|iso_a4|iso_a4/A4/210.000000/297.000000/custom=0
+paper_format|na_letter|na_letter/US Letter/215.899994/279.399994/custom=0
+paper_format|custom-card|card/card/85.000000/55.000000/custom=1
+paper_format|custom-|//85.000000/55.000000/custom=1
+paper_format|foo_bar_baz|foo_bar_baz/foo_bar_baz/210.000000/297.000000/custom=0
+paper_format|unknown|unknown/unknown/210.000000/297.000000/custom=0
+paper_format|custom-card no size|card/card/0.000000/0.000000/custom=1
+length|mm->in|1.000000
+length|mm->pt|72.000000
+length|pt raw|50.799999999999997
+length|pt->mm|50.800000
+length|absent|0.000000
+length|paper_width in|3.937008
+length|paper_width pt|283.464567
+copy|source after change|3:a=changed;b=added;n-copies=2
+copy|copy after source change|2:a=1;n-copies=2
+copy|copy after source freed|2:a=1;n-copies=2|2
+copy|copy writable|3:a=1;c=3;n-copies=2
+keyfile|to default group|Print Settings|lead=\s\sspaced;multi=a\nb	c\\d;printer=Print to File;scale=75
+keyfile|to named group|Print Settings;Other|lead=\s\sspaced;multi=a\nb	c\\d;printer=Print to File;scale=75
+keyfile|round trip|ok|4:lead=  spaced;multi=a\nb\tc\\d;printer=Print to File;scale=75
+keyfile|missing group|g-key-file-error-quark:4|null
+keyfile|load merges|1|ok|5:kept=yes;lead=  spaced;multi=a\nb\tc\\d;printer=Print to File;scale=75
+keyfile|load missing group|0|g-key-file-error-quark:4|5:kept=yes;lead=  spaced;multi=a\nb\tc\\d;printer=Print to File;scale=75
+keyfile|escapes|ok|2:escaped= one\ttwo;plain=pad 
+file|to_file|1|ok
+file|written groups|Print Settings|lead=\s\sspaced;multi=a\nb	c\\d;printer=Print to File;scale=75
+file|new_from_file|ok|4:lead=  spaced;multi=a\nb\tc\\d;printer=Print to File;scale=75
+file|missing file|g-file-error-quark:4|null
+file|load without group|0|g-key-file-error-quark:4|1:x=1
+file|load malformed|0|g-key-file-error-quark:1|1:x=1
+file|to_file bad dir|0|g-file-error-quark:4
+gvariant|to|a{sv}|{'lead': <'  spaced'>, 'scale': <'75'>, 'multi': <'a\nb\tc\\d'>, 'printer': <'Print to File'>}
+gvariant|round trip|4:lead=  spaced;multi=a\nb\tc\\d;printer=Print to File;scale=75
+gvariant|mixed types|1:text=s
+gvariant|empty|0:
+gvariant|to empty|0

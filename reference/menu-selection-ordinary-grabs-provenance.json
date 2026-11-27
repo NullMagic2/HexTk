@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "purpose": "Pinned MenuShell ordinary activation/token retirement and retained MenuItem placement review.",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "gtk_menu_popup_internal",
+        "gtk_menu_popdown"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "_gtk_menu_shell_update_mnemonics",
+        "gtk_menu_shell_key_press",
+        "gtk_menu_shell_real_select_item",
+        "gtk_menu_shell_deselect",
+        "gtk_real_menu_shell_deactivate",
+        "gtk_real_menu_shell_move_current",
+        "gtk_menu_shell_activate",
+        "gtk_menu_shell_real_select_item",
+        "gtk_real_menu_shell_deactivate",
+        "gtk_menu_shell_button_press",
+        "_gtk_menu_shell_set_grab_device"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtklabel.c",
+      "sha256": "74b0e89e8b4de6068551341d76637c543e17bdad71a193c0b5a0c1becc9e0467",
+      "functions": [
+        "gtk_label_init",
+        "mnemonics_visible_apply",
+        "_gtk_label_mnemonics_visible_apply_recursively",
+        "connect_mnemonics_visible_notify"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkwindow.c",
+      "sha256": "46e2a04509ff32de9a53296ff45d17e7e7c815f6e74a79b5ffbaa9883e7b00d7",
+      "functions": [
+        "gtk_window_init",
+        "gtk_window_map",
+        "gtk_window_focus_in_event",
+        "gtk_window_focus_out_event",
+        "gtk_window_has_mnemonic_modifier_pressed",
+        "gtk_window_get_mnemonics_visible",
+        "gtk_window_set_mnemonics_visible",
+        "schedule_mnemonics_visible_cb",
+        "_gtk_window_schedule_mnemonics_visible",
+        "gtk_window_get_focus_visible",
+        "gtk_window_set_focus_visible",
+        "gtk_window_dispose"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenuitem.c",
+      "sha256": "78de29f5a5237f4d2906aecf3f634e81baa136aeab2a62ad7d552d09a06b978f",
+      "functions": [
+        "gtk_menu_item_init",
+        "_gtk_menu_item_set_placement",
+        "gtk_menu_item_position_menu"
+      ]
+    }
+  ],
+  "local_authorities": [
+    "src/menu.rs: shared ordinary admission/retirement and exact activation/source guards, pack-aware stored MenuItem placement",
+    "src/window_group.rs: original add_owned_grab token, exact remove_owned_grab and callback admission",
+    "src/widget.rs: actual group, ordinary token, inherited owning-body and native source identity",
+    "src/window.rs and src/context.rs: unchanged reviewed Window mnemonic/focus policy and explicit runtime/timing authorities"
+  ],
+  "attribution": "GTK contributors; LGPL-2.0-or-later; repository COPYING",
+  "review": "Generic MenuShell selection and the root button-press activation path now acquire the actual owning body through the current WindowGroup original-token grab authority before setting active. Generic activation and native popup ordinary-grab admission share one helper. It captures preexisting identity before callbacks, retains the original returned token/group rather than reading a potentially replaced post-callback Widget flag, and qualifies callback suffixes by activation identity, shell revision/source and actual group. A newer reentrant activation can adopt the same token without an older transition removing it. Failed/stale original admissions retire only their own token unless a newer stored scope adopted it. Token absence or loss refuses the remaining activation suffix. Replacing an older group/token explicitly retires that original scope; the shell retains a weak group, so the group-owned grab body introduces no strong reverse cycle. Generic deactivation invalidates activation and checks reactivation before removing the original ordinary grab, then checks revision/mnemonic state after grab callbacks before clearing keyboard mode. Popup admission/popdown and destruction invalidate older generic work; popdown and final teardown share original-token retirement. Selected MenuItems now store GTK submenu placement before select callbacks. Vertical TTB/BTT menubars assign left/right placement; horizontal menubars and popup shells use their class placement. Later submenu popup uses that stored placement rather than guessing from the current parent shell class. Existing Window explicit mnemonic state, seat-ordered read/timer policy, TRUE defaults, canonical Label notifications and typed committed native map errors remain reviewed unchanged.",
+  "implementation_limits": "Partial Menu source progress only; no newly completed existing contracts in this batch. The previously completed Window mnemonic/focus getter/setter/property rows remain complete. Full named MenuItem/MenuShell/Menu popup behavior remains partial: generic shell grab-device assignment/current-device policy still needs complete retained state and consumers; mapped-ancestor native seat grants require durable original leases for shared MenuBar/ancestor targets; initial native acquisition order still differs from GTK before-all-setup order. Native input/bootstrap, XI2 grab-loss, unregistered peer/offscreen/cross-root/scale coordinates, screen migration, complete timed scrolling/navigation, pointer fallback, live anchors, full class/custom-action/model/rendering/platform behavior remain gaps. Explicit actual WindowGroup/event/native/timing services are required; no ambient group or native authority is invented. Failure preserves committed prefixes and releases only qualified original ordinary-grab tokens. Group notification/cleanup reports and native receipts remain distinct from observed presentation. Window native active/toplevel-focus event state and full constructor scope remain partial. Source/manual whole-file Rust2024 rustfmt only, uncompiled and untested under the user pause. Static metadata/hash/report execution grants no test credit. No tests authored/run, compiler/Cargo/rustc/check/build/examples/benchmarks, toolkit/parser/codec/font/callback/event/clock/timer/native/render/locale/service/hardware execution, dependencies, unsafe, C/GTK/GLib implementation/binding/fallback, new modules/Markdown/contract IDs or denominator changes. ARCHITECTURE TREE only; OVERVIEW and creation dates preserved.",
+  "contract_decisions": {
+    "newly_completed": [],
+    "unchanged_complete": [
+      "Gtk.Window.method.set_mnemonics_visible",
+      "Gtk.Window.property.mnemonics-visible",
+      "Gtk.Window.method.get_mnemonics_visible",
+      "Gtk.Window.method.get_focus_visible",
+      "Gtk.Window.method.set_focus_visible",
+      "Gtk.Window.property.focus-visible"
+    ],
+    "partial": [
+      "Gtk.Menu.method.detach",
+      "Gtk.Menu.method.attach_to_widget",
+      "Gtk.Menu.property.attach-widget",
+      "Gtk.MenuItem.method.set_submenu",
+      "Gtk.MenuItem.property.submenu",
+      "Gtk.Menu.constructor.new",
+      "Gtk.Menu.constructor.new_from_model",
+      "Gtk.Menu.method.popup_at_rect",
+      "Gtk.Menu.method.popup_at_widget",
+      "Gtk.Menu.method.popdown",
+      "Gtk.Menu.method.set_tearoff_state",
+      "Gtk.Menu.property.tearoff-state",
+      "Gtk.MenuShell.method.deactivate",
+      "Gtk.MenuShell.virtual-method.deactivate",
+      "Gtk.MenuShell.signal.deactivate",
+      "Gtk.MenuShell.virtual-method.move_current",
+      "Gtk.MenuShell.signal.move-current",
+      "Gtk.MenuItem.virtual-method.deselect",
+      "Gtk.MenuItem.virtual-method.select",
+      "Gtk.MenuItem.virtual-method.activate_item",
+      "Gtk.MenuShell.method.select_item",
+      "Gtk.MenuShell.virtual-method.select_item",
+      "Gtk.MenuShell.method.deselect",
+      "Gtk.MenuShell.method.cancel",
+      "Gtk.MenuShell.virtual-method.cancel",
+      "Gtk.MenuShell.method.activate_item",
+      "Gtk.MenuShell.virtual-method.activate_current",
+      "Gtk.Window.constructor.new"
+    ]
+  },
+  "manual_review": [
+    "Pinned gtkmenushell.c activation lines 621-637, selection lines 1263-1298 and deactivation lines 1160-1193 establish grab-before-active, pack-aware item placement and reset ordering.",
+    "Root button press calls activation before its selection tail; forwarded parent-release directly setting active is deliberately unchanged because that is a different pinned source branch.",
+    "Native popup ordinary admission uses the same original-token authority, avoiding stale stored generic ownership suppressing cleanup of a newer popup grab.",
+    "Manual source/API/ownership/data-flow review covered same-token adoption, remove/readd identity changes, reparent/group changes, destruction, original admission rollback and reactivation from deselection/grab callbacks.",
+    "Whole-file rustfmt grammar/format and static reporting only; no toolkit/native execution or tests/builds."
+  ]
+}

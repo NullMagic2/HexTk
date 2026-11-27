@@ -1,0 +1,1417 @@
+{
+  "scope": "Source-only admitted dependency audit; no Cargo resolution/build/tests/package or runtime execution",
+  "root": "harfrust path=vendor/harfrust version requirement=0.14.0 default-features=false features=[std]; local0.14.0+hex.1",
+  "version_basis": "Canonical exact non-yanked registry records and source-reviewed selected manifest graph; actual lock additions manually inferred. No Cargo resolution or Rust1.85 compilation proof.",
+  "packages": [
+    {
+      "name": "harfrust",
+      "version": "0.14.0",
+      "checksum": "86aa776d6d32b072119e1f1650f4db843ff4382a4aaa6a2c9c4e35703cd377cb",
+      "yanked": false,
+      "license": "MIT",
+      "rust_version": "1.85",
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "3fbac46c3943bffb7519e38fa1eabe963a6579c7"
+        },
+        "path_in_vcs": "harfrust"
+      },
+      "selected_features": [
+        "std"
+      ],
+      "role": "runtime",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "3a7c3f0b887abb7c638faf022d29257418458614c6724b120ceeffb279f9c7d2"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "read-fonts",
+      "version": "0.45.0",
+      "checksum": "8a5b7bed3d16ab428d8fa533640ab805ff50e7ad8a4d00649de1259e70023282",
+      "yanked": false,
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.85",
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "0e939934004776b1982982428a7ce748e61b0310"
+        },
+        "path_in_vcs": "read-fonts"
+      },
+      "selected_features": [
+        "std"
+      ],
+      "role": "runtime",
+      "license_files": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "eba684204073ed715c4abb48129acdfd2bff8ae48339e6a7da3b341d3027b7f0"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "7b4c9a3946dfcea7967582760e963e27799e225dcf20565c8ef55324bb017427"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "font-types",
+      "version": "0.12.6",
+      "checksum": "6c92d9081c7ab3bd83ef1eecdfad090f3d966e3ce74106779664114cfe1a6274",
+      "yanked": false,
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.85",
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "0e939934004776b1982982428a7ce748e61b0310"
+        },
+        "path_in_vcs": "font-types"
+      },
+      "selected_features": [
+        "bytemuck",
+        "std"
+      ],
+      "role": "runtime",
+      "license_files": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "eba684204073ed715c4abb48129acdfd2bff8ae48339e6a7da3b341d3027b7f0"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "7b4c9a3946dfcea7967582760e963e27799e225dcf20565c8ef55324bb017427"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "bytemuck",
+      "version": "1.25.0",
+      "checksum": "c8efb64bd706a16a1bdde310ae86b351e4d21550d98d056f22f8a7f7a2183fec",
+      "yanked": false,
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "rust_version": null,
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "164cedda0eae131bc6cb67902599f4ec253642ca"
+        },
+        "path_in_vcs": ""
+      },
+      "selected_features": [
+        "derive",
+        "extern_crate_alloc",
+        "min_const_generics"
+      ],
+      "role": "runtime",
+      "license_files": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "e3ba223bb1423f0aad8c3dfce0fe3148db48926d41e6fbc3afbbf5ff9e1c89cb"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "9df9ba60a11af705f2e451b53762686e615d86f76b169cf075c3237730dbd7e2"
+        },
+        {
+          "path": "LICENSE-ZLIB",
+          "sha256": "84b34dd7608f7fb9b17bd588a6bf392bf7de504e2716f024a77d89f1b145a151"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "bitflags",
+      "version": "2.13.0",
+      "checksum": "b4388bee8683e3d04af747c73422af53102d2bd24d9eadb6cbc100baef4b43f8",
+      "yanked": false,
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.56.0",
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "9253889ee93921055309908c46272bd6c5c6ad99"
+        },
+        "path_in_vcs": ""
+      },
+      "selected_features": [],
+      "role": "runtime",
+      "license_files": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "smallvec",
+      "version": "1.15.2",
+      "checksum": "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90",
+      "yanked": false,
+      "license": "MIT OR Apache-2.0",
+      "rust_version": null,
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "c469051a1ba05ef1a03dd69e14b4a5aa329e6f10"
+        },
+        "path_in_vcs": ""
+      },
+      "selected_features": [],
+      "role": "runtime",
+      "license_files": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "0b28172679e0009b655da42797c03fd163a3379d5cfa67ba1f1655e974a2a1a9"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "bytemuck_derive",
+      "version": "1.10.2",
+      "checksum": "f9abbd1bc6865053c427f7198e6af43bfdedc55ab791faed4fbd361d789575ff",
+      "yanked": false,
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "rust_version": "1.61",
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "abbebe597e02ac0828bb987c73a3f037cd8d62b5"
+        },
+        "path_in_vcs": "derive"
+      },
+      "selected_features": [],
+      "role": "host-proc-macro-support",
+      "license_files": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "e3ba223bb1423f0aad8c3dfce0fe3148db48926d41e6fbc3afbbf5ff9e1c89cb"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "9df9ba60a11af705f2e451b53762686e615d86f76b169cf075c3237730dbd7e2"
+        },
+        {
+          "path": "LICENSE-ZLIB",
+          "sha256": "84b34dd7608f7fb9b17bd588a6bf392bf7de504e2716f024a77d89f1b145a151"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "proc-macro2",
+      "version": "1.0.106",
+      "checksum": "8fd00f0bb2e90d81d1044c2b32617f68fcb9fa3bb7640c23e9c748e53fb30934",
+      "yanked": false,
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.68",
+      "build": "build.rs",
+      "vcs": {
+        "git": {
+          "sha1": "58ab776b95a4c2865554badbb6629c50971a9118"
+        },
+        "path_in_vcs": ""
+      },
+      "selected_features": [
+        "proc-macro"
+      ],
+      "role": "host-proc-macro-support",
+      "license_files": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "quote",
+      "version": "1.0.45",
+      "checksum": "41f2619966050689382d2b44f664f4bc593e129785a36d6ee376ddf37259b924",
+      "yanked": false,
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.71",
+      "build": "build.rs",
+      "vcs": {
+        "git": {
+          "sha1": "842ffde933fdd76cd1681a288bed136d8b95a97a"
+        },
+        "path_in_vcs": ""
+      },
+      "selected_features": [
+        "proc-macro"
+      ],
+      "role": "host-proc-macro-support",
+      "license_files": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "syn",
+      "version": "2.0.117",
+      "checksum": "e665b8803e7b1d2a727f4023456bbbbe74da67099c585258af0ad9c5013b9b99",
+      "yanked": false,
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.71",
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "7bcb37cdb3399977658c8b52d2441d37e42e48f2"
+        },
+        "path_in_vcs": ""
+      },
+      "selected_features": [
+        "derive",
+        "parsing",
+        "printing",
+        "clone-impls",
+        "proc-macro",
+        "fold",
+        "visit",
+        "extra-traits"
+      ],
+      "role": "host-proc-macro-support",
+      "license_files": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "unicode-ident",
+      "version": "1.0.24",
+      "checksum": "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75",
+      "yanked": false,
+      "license": "(MIT OR Apache-2.0) AND Unicode-3.0",
+      "rust_version": "1.71",
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "5b54a632702b5744a1c40ea01c127c0ac0498172"
+        },
+        "path_in_vcs": ""
+      },
+      "selected_features": [],
+      "role": "host-proc-macro-support",
+      "license_files": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        },
+        {
+          "path": "LICENSE-UNICODE",
+          "sha256": "f7db81051789b729fea528a63ec4c938fdcb93d9d61d97dc8cc2e9df6d47f2a1"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "once_cell",
+      "version": "1.21.4",
+      "checksum": "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50",
+      "yanked": false,
+      "license": "MIT OR Apache-2.0",
+      "rust_version": "1.65",
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "80fe900b21f6d76c1a2ed74d3343e8a3a88c46d0"
+        },
+        "path_in_vcs": ""
+      },
+      "selected_features": [
+        "alloc",
+        "race"
+      ],
+      "role": "runtime",
+      "license_files": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "stable_deref_trait",
+      "version": "1.2.1",
+      "checksum": "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596",
+      "yanked": false,
+      "license": "MIT OR Apache-2.0",
+      "rust_version": null,
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "30002b4228f7cdee309217b6bf6eee099dda0b00"
+        },
+        "path_in_vcs": ""
+      },
+      "selected_features": [
+        "alloc"
+      ],
+      "role": "runtime",
+      "license_files": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "5e05b024f653a5ce199e77cbbbd42fb5553562ec714b819421ed0c3e552a75d7"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "synstructure",
+      "version": "0.13.2",
+      "checksum": "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2",
+      "yanked": false,
+      "license": "MIT",
+      "rust_version": null,
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "91ead072fa43c55f35880bd7f75a2b0eab72a04e"
+        },
+        "path_in_vcs": ""
+      },
+      "selected_features": [
+        "proc-macro"
+      ],
+      "role": "host-proc-macro-support",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "219920e865eee70b7dcfc948a86b099e7f4fe2de01bcca2ca9a20c0a033f2b59"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "yoke",
+      "version": "0.8.3",
+      "checksum": "709fe23a0424b6a435d82152b1bd3fdfb0833487d5fa90d05d42762a9891fef5",
+      "yanked": false,
+      "license": "Unicode-3.0",
+      "rust_version": "1.82",
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "a954ec29392c0225453404cb1f6a77f0ded27089"
+        },
+        "path_in_vcs": "utils/yoke"
+      },
+      "selected_features": [
+        "alloc",
+        "zerofrom",
+        "derive"
+      ],
+      "role": "runtime",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "f367c1b8e1aa262435251e442901da4607b4650e0e63a026f5044473ecfb90f2"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "yoke-derive",
+      "version": "0.8.2",
+      "checksum": "de844c262c8848816172cef550288e7dc6c7b7814b4ee56b3e1553f275f1858e",
+      "yanked": false,
+      "license": "Unicode-3.0",
+      "rust_version": null,
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "c9fac4e625ccb2c6a7aa35079fff9709db4385ac"
+        },
+        "path_in_vcs": "utils/yoke/derive"
+      },
+      "selected_features": [],
+      "role": "host-proc-macro-support",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "f367c1b8e1aa262435251e442901da4607b4650e0e63a026f5044473ecfb90f2"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "zerofrom",
+      "version": "0.1.8",
+      "checksum": "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272",
+      "yanked": false,
+      "license": "Unicode-3.0",
+      "rust_version": "1.71.1",
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "e9575f7e4b5aeddfeeb87ada5d3e715950e8233e"
+        },
+        "path_in_vcs": "utils/zerofrom"
+      },
+      "selected_features": [
+        "alloc",
+        "derive"
+      ],
+      "role": "runtime",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "f367c1b8e1aa262435251e442901da4607b4650e0e63a026f5044473ecfb90f2"
+        }
+      ],
+      "native_artifacts": []
+    },
+    {
+      "name": "zerofrom-derive",
+      "version": "0.1.7",
+      "checksum": "11532158c46691caf0f2593ea8358fed6bbf68a0315e80aae9bd41fbade684a1",
+      "yanked": false,
+      "license": "Unicode-3.0",
+      "rust_version": "1.71.1",
+      "build": false,
+      "vcs": {
+        "git": {
+          "sha1": "c9fac4e625ccb2c6a7aa35079fff9709db4385ac"
+        },
+        "path_in_vcs": "utils/zerofrom/derive"
+      },
+      "selected_features": [],
+      "role": "host-proc-macro-support",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "f367c1b8e1aa262435251e442901da4607b4650e0e63a026f5044473ecfb90f2"
+        }
+      ],
+      "native_artifacts": []
+    }
+  ],
+  "canonical_source_verification": {
+    "revision": "3fbac46c3943bffb7519e38fa1eabe963a6579c7",
+    "path": "harfrust",
+    "checks": [
+      "archive checksum equals canonical registry",
+      "buffer.rs and shape.rs exactly equal raw GitHub revision",
+      "Cargo.toml.orig exactly equals pinned harfrust/Cargo.toml",
+      "pinned workspace declares0.14.0/MSRV1.85"
+    ]
+  },
+  "purity": {
+    "finding": "Selected runtime/host sources are Rust implementations; no native C/assembly artifacts, native compiler invocation or linking found. HarfRust/read-fonts library forbid unsafe, but transitive containers/casts/lifetime-erasure/atomic initialization and derive-generated implementations contain unsafe Rust. Not a zero-unsafe graph.",
+    "build_scripts": [
+      "proc-macro2 build.rs performs Rust compiler-version and Rust metadata probes only",
+      "quote build.rs queries rustc --version only"
+    ],
+    "inactive": [
+      "harfrust icu and libm/spin",
+      "read-fonts core_maths and serde",
+      "once_cell parking_lot/portable-atomic/critical-section",
+      "harfrust_capi workspace member",
+      "original dev harfbuzz_rs/CoreText/criterion/test/benchmark graphs"
+    ],
+    "configuration": "bytemuck .cargo/config.toml only defines nightly_docs alias; no native toolchain settings. Ragel .rl files are reference/generator inputs beside pre-generated Rust machines; no package build script invokes Ragel."
+  },
+  "failure_limits": [
+    {
+      "location": "harfrust/src/buffer.rs:652,662,1888",
+      "finding": "Public reserve/allocation_successful expose a boolean but ordinary Vec.resize is infallible allocation: OOM may abort; no try_reserve in HarfRust or read-fonts source. Buffer operation/nesting/length failure is coarse and not an OOM guarantee."
+    },
+    {
+      "location": "harfrust/src/buffer.rs:993-1001,1994-2014",
+      "finding": "Private budgets at enter: max_len=max(input_items*256,65536), max_ops=max(input_items*4096,65536), with checked-product fallback to defaults; leave resets both. No public budget setter/getter; already-large retained info storage can bypass enlarge max_len check."
+    },
+    {
+      "location": "harfrust/src/ot/apply.rs:574",
+      "finding": "apply_lookup_records breaks when max_ops<=0 without setting successful false; incomplete requested work can retain shape Ok/allocation_successful true."
+    },
+    {
+      "location": "harfrust/src/aat/morx.rs:640,1092,1135; aat/kern.rs:442; aat/kerx.rs:535",
+      "finding": "AAT budget exhaustion can force progress or skip insertion without failure flag. Public coarse flag is not complete-shaping proof."
+    },
+    {
+      "location": "harfrust/src/shape.rs:10-34,55-99; src/error.rs",
+      "finding": "ShapeError represents API misuse direction/script/already-shaped; partial internal limit failures do not become ShapeError. Buffer mutates in place and marked Glyphs even after internal work failure. Caller must reject coarse failure before extracting outputs and cannot currently identify every truncation."
+    },
+    {
+      "location": "harfrust/src/shaper_font.rs:592-616; src/aat/mod.rs; src/aat/common.rs:323; src/ot/lookup.rs:106-119",
+      "finding": "Font caches/lookup preparation, table walks, Vec/Box/SmallVec growth and OnceLock initializers are outside a caller-defined global work/allocation budget. max_ops is not wall-clock/preparation bound; no cooperative caller cancellation."
+    }
+  ],
+  "licenses_note": "MIT root; optional MIT-or-Apache packages can retain chosen license notices; bytemuck allowsZlib/Apache/MIT. Yoke/ZeroFrom packages requireUnicode3.0, unicode-ident additionally requiresUnicode3.0. HarfRust generated Unicode18 emoji header containsUnicode terms notice; preserve it and applicable Unicode data notice. Adobe glyphlist notice exists in read-fonts archive; agl feature disabled in chosen graph, retain source notices when redistributing archive.",
+  "msrv_note": "Root/read-fonts/font-types declare1.85; all other explicit rust-version declarations <=1.85. Some packages omit rust-version and bytemuck expressly disclaims fixed MSRV for enabled features; Rust1.85 compatibility remains declared/source-inspected, not compiled/proven.",
+  "recommendation": "Admitted minimal Rust runtime, exact-font adapter and manually inferred manifest/lock graph received independent source review with no remaining concrete scoped fault found. Canonical licenses/notices, tracked-failure remedy and removal of embedded tests are preserved. Future Cargo resolution, compilation and behavior qualification remain paused; source review gives no testing or full GTK/Pango parity credit. Global preparation/heap/time and ancillary lookup validity remain outside the tracked policy.",
+  "schema_version": 1,
+  "admission_status": "source_reviewed_admitted_uncompiled_manual_lock_graph",
+  "toolkit_dependency_added": true,
+  "execution_credit": 0,
+  "canonical_failure_findings_apply_to": "unmodified canonical harfrust 0.14.0 archive",
+  "temporary_patch": {
+    "source_root": "/tmp/hex-toolkit-shaper-audit/harfrust-0.14.0",
+    "source_hashes": {
+      "src/aat/kern.rs": "61f368e5ed737dfbf9dcc49759a2d2d0c1523c1a28b6f32efa3453d681765cae",
+      "src/aat/kerx.rs": "1ff11f12eeaa24e7977971e03d095b2028dc3cd5cae72f6d634b67f1d8560280",
+      "src/aat/morx.rs": "d6a51378ed4edabc099f9dd278f2808d3c4ca4cf10d112a026e7f931bca651f6",
+      "src/buffer.rs": "5a957d6dd6a949a5afd22b948d9ab52018176c01428c17d95bc97e6a732105ed",
+      "src/error.rs": "757d686bf794bc97c73225987c3e2e0ff23d1e4d110003bb21b12e5de78ac2f3",
+      "src/lib.rs": "376ccd2226c55029937f86461c722515b8875d2ba98277b3fc75a185c9e4e46a",
+      "src/normalize.rs": "e8e0244a248902d12122c7b5f65ea1788a00b7214a7f72841af56835e08993d9",
+      "src/ot/apply.rs": "8e9931f778896232d0bf4875908fd9058c448a19772b8291ef857f8d378d7354",
+      "src/ot/shaper/hangul.rs": "85943dc9cc3908c68163c69606fc7e4b45b704a3e9d00664fdef97b1e778351a",
+      "src/ot/shaper/syllabic.rs": "15023add764a819617e655fcf6399f64107718398078ef7e0e39c364b0d63b73",
+      "src/ot/shaper/thai.rs": "34dbd60d4d2670f825719d886462f040a92367ac9e6f763b012d8428a5e4df8a",
+      "src/ot/shaper/vowel_constraints.rs": "850b56d3d364eff2e5a15d13e0aba3507155f2b8de82fe9dae15acf226a0a773",
+      "src/shape.rs": "469a742abd8ac57e28dd9fdcc4cbcf5a3a47de218056f84c4e82907201945124"
+    },
+    "fingerprint": "882ff3edaea991b9cdbc50bfeb98e1beaa0501307876b1fc34f4869df958113d",
+    "source_review": "independent focused review complete; no remaining concrete scoped fault found",
+    "public_api": [
+      "BufferLimits",
+      "BufferLimitsError",
+      "BufferFailure",
+      "ShapeError::BufferFailure"
+    ],
+    "scope": "Validated caller input/intermediate/operation ceilings, fallible info/position buffer growth, retained-capacity admission, sticky first failure captured before leave, saturating tracked charges and fail-closed dependent preprocessing loops/output accesses.",
+    "limitations": "Not a global preparation, heap, wall-clock, cooperative cancellation or arbitrary font-table validity guarantee. Untracked scans/caches/containers and finite cleanup can continue.",
+    "toolkit_admitted": false,
+    "compiled": false,
+    "execution_credit": 0
+  },
+  "current_graph_delta_source_audit": {
+    "scope": "Source-only prospective toolkit-plus-HarfRust graph delta; no Cargo resolution/build/test/dependency admission",
+    "verified_packages": [
+      {
+        "name": "proc-macro2",
+        "version": "1.0.107",
+        "canonical_exists": true,
+        "checksum": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9",
+        "yanked": false,
+        "license": null,
+        "rust_version": "1.71",
+        "features": {
+          "default": [
+            "proc-macro"
+          ],
+          "nightly": [],
+          "proc-macro": [],
+          "span-locations": []
+        },
+        "features2": null,
+        "dependencies": [
+          {
+            "name": "flate2",
+            "req": "^1.0",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "quote",
+            "req": "^1.0",
+            "features": [],
+            "optional": false,
+            "default_features": false,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "rayon",
+            "req": "^1.0",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "rustversion",
+            "req": "^1",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "tar",
+            "req": "^0.4",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "unicode-ident",
+            "req": "^1.0",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "normal"
+          }
+        ],
+        "vcs": {
+          "git": {
+            "sha1": "ed8a5497669cd63db33bf24646f261b012bbbc4a"
+          },
+          "path_in_vcs": ""
+        },
+        "source_build": "build.rs",
+        "selected_features": [
+          "proc-macro"
+        ],
+        "license_files": [
+          {
+            "path": "LICENSE-MIT",
+            "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+          },
+          {
+            "path": "LICENSE-APACHE",
+            "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+          }
+        ],
+        "native_artifacts": []
+      },
+      {
+        "name": "quote",
+        "version": "1.0.47",
+        "canonical_exists": true,
+        "checksum": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001",
+        "yanked": false,
+        "license": null,
+        "rust_version": "1.71",
+        "features": {
+          "default": [
+            "proc-macro"
+          ],
+          "proc-macro": [
+            "proc-macro2/proc-macro"
+          ]
+        },
+        "features2": null,
+        "dependencies": [
+          {
+            "name": "proc-macro2",
+            "req": "^1.0.80",
+            "features": [],
+            "optional": false,
+            "default_features": false,
+            "target": null,
+            "kind": "normal"
+          },
+          {
+            "name": "rustversion",
+            "req": "^1.0",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "trybuild",
+            "req": "^1.0.108",
+            "features": [
+              "diff"
+            ],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          }
+        ],
+        "vcs": {
+          "git": {
+            "sha1": "723dcb47d3f0ddc896e17287c8a8d3f2ea2317d5"
+          },
+          "path_in_vcs": ""
+        },
+        "source_build": "build.rs",
+        "selected_features": [
+          "proc-macro"
+        ],
+        "license_files": [
+          {
+            "path": "LICENSE-MIT",
+            "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+          },
+          {
+            "path": "LICENSE-APACHE",
+            "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+          }
+        ],
+        "native_artifacts": []
+      },
+      {
+        "name": "syn",
+        "version": "2.0.119",
+        "canonical_exists": true,
+        "checksum": "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297",
+        "yanked": false,
+        "license": null,
+        "rust_version": "1.71",
+        "features": {
+          "clone-impls": [],
+          "derive": [],
+          "extra-traits": [],
+          "fold": [],
+          "full": [],
+          "parsing": [],
+          "test": [
+            "syn-test-suite/all-features"
+          ],
+          "visit": [],
+          "visit-mut": []
+        },
+        "features2": {
+          "default": [
+            "derive",
+            "parsing",
+            "printing",
+            "clone-impls",
+            "proc-macro"
+          ],
+          "printing": [
+            "dep:quote"
+          ],
+          "proc-macro": [
+            "proc-macro2/proc-macro",
+            "quote?/proc-macro"
+          ]
+        },
+        "dependencies": [
+          {
+            "name": "anyhow",
+            "req": "^1",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "automod",
+            "req": "^1",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "flate2",
+            "req": "^1",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": "cfg(not(miri))",
+            "kind": "dev"
+          },
+          {
+            "name": "insta",
+            "req": "^1",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "proc-macro2",
+            "req": "^1.0.91",
+            "features": [],
+            "optional": false,
+            "default_features": false,
+            "target": null,
+            "kind": "normal"
+          },
+          {
+            "name": "quote",
+            "req": "^1.0.35",
+            "features": [],
+            "optional": true,
+            "default_features": false,
+            "target": null,
+            "kind": "normal"
+          },
+          {
+            "name": "rayon",
+            "req": "^1",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": "cfg(not(miri))",
+            "kind": "dev"
+          },
+          {
+            "name": "ref-cast",
+            "req": "^1",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "reqwest",
+            "req": "^0.13",
+            "features": [
+              "blocking"
+            ],
+            "optional": false,
+            "default_features": true,
+            "target": "cfg(not(miri))",
+            "kind": "dev"
+          },
+          {
+            "name": "rustversion",
+            "req": "^1",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "syn-test-suite",
+            "req": "^0",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "tar",
+            "req": "^0.4.16",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": "cfg(not(miri))",
+            "kind": "dev"
+          },
+          {
+            "name": "termcolor",
+            "req": "^1",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "unicode-ident",
+            "req": "^1",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "normal"
+          },
+          {
+            "name": "walkdir",
+            "req": "^2.3.2",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": "cfg(not(miri))",
+            "kind": "dev"
+          }
+        ],
+        "vcs": {
+          "git": {
+            "sha1": "3295f9e9841785ac88a5e558c884854d5fb7d67f"
+          },
+          "path_in_vcs": ""
+        },
+        "source_build": false,
+        "selected_features": [
+          "derive",
+          "parsing",
+          "printing",
+          "clone-impls",
+          "proc-macro",
+          "fold",
+          "visit",
+          "extra-traits"
+        ],
+        "license_files": [
+          {
+            "path": "LICENSE-MIT",
+            "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+          },
+          {
+            "path": "LICENSE-APACHE",
+            "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+          }
+        ],
+        "native_artifacts": []
+      },
+      {
+        "name": "unicode-ident",
+        "version": "1.0.26",
+        "canonical_exists": true,
+        "checksum": "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954",
+        "yanked": false,
+        "license": null,
+        "rust_version": "1.71",
+        "features": {},
+        "features2": null,
+        "dependencies": [
+          {
+            "name": "criterion",
+            "req": "^0.8",
+            "features": [],
+            "optional": false,
+            "default_features": false,
+            "target": "cfg(not(miri))",
+            "kind": "dev"
+          },
+          {
+            "name": "fst",
+            "req": "^0.4",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "rand",
+            "req": "^0.10",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "roaring",
+            "req": "^0.11",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "ucd-trie",
+            "req": "^0.1",
+            "features": [],
+            "optional": false,
+            "default_features": false,
+            "target": null,
+            "kind": "dev"
+          },
+          {
+            "name": "unicode-xid",
+            "req": "^0.2.6",
+            "features": [],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "dev"
+          }
+        ],
+        "vcs": {
+          "git": {
+            "sha1": "48771a67a73f7e14ce802aaeee16770ba661035b"
+          },
+          "path_in_vcs": ""
+        },
+        "source_build": false,
+        "selected_features": [],
+        "license_files": [
+          {
+            "path": "LICENSE-UNICODE",
+            "sha256": "f7db81051789b729fea528a63ec4c938fdcb93d9d61d97dc8cc2e9df6d47f2a1"
+          },
+          {
+            "path": "LICENSE-MIT",
+            "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+          },
+          {
+            "path": "LICENSE-APACHE",
+            "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+          }
+        ],
+        "native_artifacts": []
+      }
+    ],
+    "recommended_graph": "Reuse current canonical proc-macro2 1.0.107, quote1.0.47, syn2.0.119, unicode-ident1.0.26 and prior verified 14 candidate packages; retain exact candidate features otherwise. Existing bitflags1.3.2 and candidate2.13.0 remain distinct incompatible versions.",
+    "feature_union": "Candidate syn2 adds fold,visit,extra-traits to existing thiserror-impl default derive/parsing/printing/clone-impls/proc-macro; no full,visit-mut,test. proc-macro2 and quote only proc-macro; unicode-ident none. No extra runtime shared features found.",
+    "inactive_lock_entries": "serde_json target cfg(any()) serde and serde_core target cfg(any()) serde_derive are false on all actual targets; syn3.0.6/serde_derive lock presence does not establish active host compilation. No serde derive feature enabled by current toolkit/HarfRust std graph.",
+    "alternative": "Deliberate coherent downgrade of all four compatible support versions to prior audited candidate versions is semver-manifest-compatible with inspected consumers, but changes existing toolkit lock and needs explicit source/current-evidence reconciliation and actual later Cargo resolver verification; do not fabricate parallel exact compatible registry copies.",
+    "purity": "Four verified archives contain no native implementation/binary paths or native compiler/link directives. proc-macro2 uses existing Rust compiler-version/metadata build probes, quote rustc version query; build scripts identical to previously audited versions and were not run. Syn and unicode-ident have private unsafe Rust cursor/table code; not a zero-unsafe graph. Unicode-ident data notices must be preserved.",
+    "msrv": "All four current versions declare1.71, within toolkit1.85; source declarations are not executed compatibility evidence.",
+    "remaining": "Full future selected lock/target/cfg/feature graph remains unverified by Cargo; admission depends separately on local HarfRust patch+adapter review and documented ordinary allocation/global preparation limits.",
+    "resolver_source": "https://doc.rust-lang.org/cargo/reference/resolver.html"
+  },
+  "admitted_vendor": {
+    "path": "vendor/harfrust",
+    "version": "0.14.0+hex.1",
+    "runtime_files": 73,
+    "runtime_tree_sha256": "2991c783fda0d59f2de50b3b1ee655551c4776fba7647cd6c4dc740e7d0a13df",
+    "manifest_sha256": "883d5e72f99f522025adf726f9dd4cea251334fa4ce16b780f44f4ff63be54a1",
+    "provenance": "vendor/harfrust/provenance.json",
+    "source_review": "Independent font, vendor transformation, exact adapter and manifest/lock source reviews complete; no concrete scoped fault found",
+    "inline_tests_included": false
+  },
+  "selected_admitted_graph": {
+    "scope": "Actual admitted manually inferred lock graph, independently compared with source manifests; not Cargo resolution proof",
+    "path_root": "harfrust0.14.0+hex.1, frozen minimal vendor manifest std only; source/checksum omitted in path package lock",
+    "packages": [
+      {
+        "name": "bitflags",
+        "version": "2.13.0",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "b4388bee8683e3d04af747c73422af53102d2bd24d9eadb6cbc100baef4b43f8",
+        "canonical_archive_checksum": "b4388bee8683e3d04af747c73422af53102d2bd24d9eadb6cbc100baef4b43f8",
+        "canonical_yanked": false,
+        "lock_dependencies": [],
+        "selected_features": [],
+        "reuse_existing": false
+      },
+      {
+        "name": "bytemuck",
+        "version": "1.25.0",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "c8efb64bd706a16a1bdde310ae86b351e4d21550d98d056f22f8a7f7a2183fec",
+        "canonical_archive_checksum": "c8efb64bd706a16a1bdde310ae86b351e4d21550d98d056f22f8a7f7a2183fec",
+        "canonical_yanked": false,
+        "lock_dependencies": [
+          "bytemuck_derive"
+        ],
+        "selected_features": [
+          "derive",
+          "extern_crate_alloc",
+          "min_const_generics"
+        ],
+        "reuse_existing": false
+      },
+      {
+        "name": "bytemuck_derive",
+        "version": "1.10.2",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "f9abbd1bc6865053c427f7198e6af43bfdedc55ab791faed4fbd361d789575ff",
+        "canonical_archive_checksum": "f9abbd1bc6865053c427f7198e6af43bfdedc55ab791faed4fbd361d789575ff",
+        "canonical_yanked": false,
+        "lock_dependencies": [
+          "proc-macro2",
+          "quote",
+          "syn 2.0.119"
+        ],
+        "selected_features": [],
+        "reuse_existing": false
+      },
+      {
+        "name": "font-types",
+        "version": "0.12.6",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "6c92d9081c7ab3bd83ef1eecdfad090f3d966e3ce74106779664114cfe1a6274",
+        "canonical_archive_checksum": "6c92d9081c7ab3bd83ef1eecdfad090f3d966e3ce74106779664114cfe1a6274",
+        "canonical_yanked": false,
+        "lock_dependencies": [
+          "bytemuck"
+        ],
+        "selected_features": [
+          "bytemuck",
+          "std"
+        ],
+        "reuse_existing": false
+      },
+      {
+        "name": "harfrust",
+        "version": "0.14.0+hex.1",
+        "source": null,
+        "lock_checksum": null,
+        "canonical_archive_checksum": "86aa776d6d32b072119e1f1650f4db843ff4382a4aaa6a2c9c4e35703cd377cb",
+        "canonical_yanked": false,
+        "lock_dependencies": [
+          "bitflags 2.13.0",
+          "bytemuck",
+          "read-fonts",
+          "smallvec"
+        ],
+        "selected_features": [
+          "std"
+        ],
+        "reuse_existing": false,
+        "canonical_archive_version": "0.14.0"
+      },
+      {
+        "name": "once_cell",
+        "version": "1.21.4",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50",
+        "canonical_archive_checksum": "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50",
+        "canonical_yanked": false,
+        "lock_dependencies": [],
+        "selected_features": [
+          "alloc",
+          "race"
+        ],
+        "reuse_existing": false
+      },
+      {
+        "name": "proc-macro2",
+        "version": "1.0.107",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9",
+        "canonical_archive_checksum": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9",
+        "canonical_yanked": false,
+        "lock_dependencies": [
+          "unicode-ident"
+        ],
+        "selected_features": [
+          "proc-macro"
+        ],
+        "reuse_existing": true
+      },
+      {
+        "name": "quote",
+        "version": "1.0.47",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001",
+        "canonical_archive_checksum": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001",
+        "canonical_yanked": false,
+        "lock_dependencies": [
+          "proc-macro2"
+        ],
+        "selected_features": [
+          "proc-macro"
+        ],
+        "reuse_existing": true
+      },
+      {
+        "name": "read-fonts",
+        "version": "0.45.0",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "8a5b7bed3d16ab428d8fa533640ab805ff50e7ad8a4d00649de1259e70023282",
+        "canonical_archive_checksum": "8a5b7bed3d16ab428d8fa533640ab805ff50e7ad8a4d00649de1259e70023282",
+        "canonical_yanked": false,
+        "lock_dependencies": [
+          "bytemuck",
+          "font-types",
+          "once_cell",
+          "yoke"
+        ],
+        "selected_features": [
+          "std"
+        ],
+        "reuse_existing": false
+      },
+      {
+        "name": "smallvec",
+        "version": "1.15.2",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90",
+        "canonical_archive_checksum": "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90",
+        "canonical_yanked": false,
+        "lock_dependencies": [],
+        "selected_features": [],
+        "reuse_existing": false
+      },
+      {
+        "name": "stable_deref_trait",
+        "version": "1.2.1",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596",
+        "canonical_archive_checksum": "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596",
+        "canonical_yanked": false,
+        "lock_dependencies": [],
+        "selected_features": [
+          "alloc"
+        ],
+        "reuse_existing": false
+      },
+      {
+        "name": "syn",
+        "version": "2.0.119",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297",
+        "canonical_archive_checksum": "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297",
+        "canonical_yanked": false,
+        "lock_dependencies": [
+          "proc-macro2",
+          "quote",
+          "unicode-ident"
+        ],
+        "selected_features": [
+          "derive",
+          "parsing",
+          "printing",
+          "clone-impls",
+          "proc-macro",
+          "fold",
+          "visit",
+          "extra-traits"
+        ],
+        "reuse_existing": true
+      },
+      {
+        "name": "synstructure",
+        "version": "0.13.2",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2",
+        "canonical_archive_checksum": "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2",
+        "canonical_yanked": false,
+        "lock_dependencies": [
+          "proc-macro2",
+          "quote",
+          "syn 2.0.119"
+        ],
+        "selected_features": [
+          "proc-macro"
+        ],
+        "reuse_existing": false
+      },
+      {
+        "name": "unicode-ident",
+        "version": "1.0.26",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954",
+        "canonical_archive_checksum": "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954",
+        "canonical_yanked": false,
+        "lock_dependencies": [],
+        "selected_features": [],
+        "reuse_existing": true
+      },
+      {
+        "name": "yoke",
+        "version": "0.8.3",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "709fe23a0424b6a435d82152b1bd3fdfb0833487d5fa90d05d42762a9891fef5",
+        "canonical_archive_checksum": "709fe23a0424b6a435d82152b1bd3fdfb0833487d5fa90d05d42762a9891fef5",
+        "canonical_yanked": false,
+        "lock_dependencies": [
+          "stable_deref_trait",
+          "yoke-derive",
+          "zerofrom"
+        ],
+        "selected_features": [
+          "alloc",
+          "zerofrom",
+          "derive"
+        ],
+        "reuse_existing": false
+      },
+      {
+        "name": "yoke-derive",
+        "version": "0.8.2",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "de844c262c8848816172cef550288e7dc6c7b7814b4ee56b3e1553f275f1858e",
+        "canonical_archive_checksum": "de844c262c8848816172cef550288e7dc6c7b7814b4ee56b3e1553f275f1858e",
+        "canonical_yanked": false,
+        "lock_dependencies": [
+          "proc-macro2",
+          "quote",
+          "syn 2.0.119",
+          "synstructure"
+        ],
+        "selected_features": [],
+        "reuse_existing": false
+      },
+      {
+        "name": "zerofrom",
+        "version": "0.1.8",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272",
+        "canonical_archive_checksum": "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272",
+        "canonical_yanked": false,
+        "lock_dependencies": [
+          "zerofrom-derive"
+        ],
+        "selected_features": [
+          "alloc",
+          "derive"
+        ],
+        "reuse_existing": false
+      },
+      {
+        "name": "zerofrom-derive",
+        "version": "0.1.7",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "lock_checksum": "11532158c46691caf0f2593ea8358fed6bbf68a0315e80aae9bd41fbade684a1",
+        "canonical_archive_checksum": "11532158c46691caf0f2593ea8358fed6bbf68a0315e80aae9bd41fbade684a1",
+        "canonical_yanked": false,
+        "lock_dependencies": [
+          "proc-macro2",
+          "quote",
+          "syn 2.0.119",
+          "synstructure"
+        ],
+        "selected_features": [],
+        "reuse_existing": false
+      }
+    ],
+    "existing_edge_changes": {
+      "hex-toolkit": "add harfrust",
+      "naga": "bitflags -> bitflags 1.3.2",
+      "spirv": "bitflags -> bitflags 1.3.2"
+    },
+    "preserve_existing": "Other current lock packages/edges remain unchanged, including inactive serde_derive/syn3 entries",
+    "features_note": "Feature lists exclude inert default marker; read-fonts default=false+std, font-types bytemuck+std, bytemuck derive+extern_crate_alloc+min_const_generics, once_cell alloc+race without std, yoke alloc+derive+zerofrom, stable_deref_trait alloc only, zerofrom alloc+derive; host syn2 derive/parsing/printing/clone-impls/proc-macro/fold/visit/extra-traits. No ICU,libm,spin,serde/agl/experimental shaping features or native bindings selected.",
+    "proof_limits": "Canonical registry archives match all18 cached checksum records. Path crate patched bytes need own source manifest/hash and review. Compatible feature/lock graph is source inference, not actual Cargo resolution or compilation proof."
+  },
+  "current_source_hashes": {
+    "Cargo.toml": "75a8d5a240523a989055136a592b6ecc95d03889190161293db3b81c274641d7",
+    "Cargo.lock": "fb7e3cb68f4b7f4ecf4509d441ef1b735f7f5cc8b39010a69efa3ccaa72fc09c",
+    "src/font.rs": "ce245a0486c2f40dd0841a6374a6ae09acc7a34a8488ed009172b19f2d34410e",
+    "src/text_run.rs": "138369e19178a630e86cca9c69c55327129933ec8e7658c063cb8e712e75c164",
+    "src/lib.rs": "2f940d4fe1d2e2cd5a1eeade4e4f8081ae3c408e01630a1a14f66a9cd2878f5b",
+    "vendor/harfrust/Cargo.toml": "883d5e72f99f522025adf726f9dd4cea251334fa4ce16b780f44f4ff63be54a1",
+    "vendor/harfrust/LICENSE": "3a7c3f0b887abb7c638faf022d29257418458614c6724b120ceeffb279f9c7d2",
+    "vendor/harfrust/provenance.json": "2c6a4dbed4a2ba8878458780ca19cfa4c8e3a3b6ff2db395fad4d50adb6c9bcd"
+  }
+}

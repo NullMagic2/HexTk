@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "purpose": "Manual source-only public/child visibility recompute review",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkwidget.c",
+      "sha256": "5b490027b2271205e77b1a969e6b1690bfebde758c049d46a5b3982acc1be451"
+    }
+  ],
+  "execution": "Source review, rustfmt and static metadata only."
+}

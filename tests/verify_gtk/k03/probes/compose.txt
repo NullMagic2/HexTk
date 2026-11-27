@@ -1,0 +1,2 @@
+# gtk-k03 compose file: <a> <c> composes Z.
+<a> <c> : "Z"

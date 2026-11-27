@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "purpose": "Actual popup pointer selection, retained input metadata and ordinary shared WindowGroup grabs",
+  "references": [
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenu.c",
+      "sha256": "f4dda889ae55de347cb34abb8eb189d40855479059bdaafb229a422fd031a421",
+      "functions": [
+        "get_device_for_event",
+        "gtk_menu_popup_internal",
+        "popup_grab_on_window",
+        "gtk_menu_popdown"
+      ]
+    },
+    {
+      "url": "https://raw.githubusercontent.com/GNOME/gtk/3.24.52/gtk/gtkmenushell.c",
+      "sha256": "0bd7a9fa18d05c6dde921919c67967e98c6742286a3e9e9c1413b08207a808ea",
+      "functions": [
+        "gtk_menu_shell_activate",
+        "_gtk_menu_shell_set_grab_device",
+        "gtk_real_menu_shell_deactivate"
+      ]
+    }
+  ],
+  "local_authorities": [
+    "src/menu.rs: retained MenuPopupInput resolution, binding/report capture, mapped-stage toolkit admission and native unmap removal",
+    "src/gdk_event.rs and src/context.rs: actual event device/seat/screen and installed current-event data",
+    "src/gdk_desktop.rs: bound display native/default-seat authority and device intent ledger",
+    "src/gdk_device.rs: real device association/seat masters and existing GdkSeat grab/ungrab report semantics; native ownership-qualified release remains missing for Menu",
+    "src/widget.rs and src/window_group.rs: actual owning-body ordinary grab membership, shadowing and removal"
+  ],
+  "attribution": "GTK contributors; LGPL-2.0-or-later; repository COPYING",
+  "review": "Popup input now retains the actual trigger/event device and keeps it distinct from the currently installed event kind, button and activation timestamp. Device lookup follows the event device, explicit event seat pointer, event screen default seat and current-event fallback stages; where GTK would consult ambient default-display authority the Rust path uses the actual bound popup display. A foreign candidate is discarded for that bound display default pointer, and keyboard devices resolve through their actual associated pointer. Missing required pointer authority is an explicit MissingPopupDevice failure before logical popup admission. No process-global device/display or synthetic input is invented. The resolved input is retained by the native binding and retired outside storage borrows; revision checks stop a replaced input from publishing an older popup tail. Ordinary actor observations retain the selected candidate device in MenuNativePopupReport as metadata, not a native-grant claim. After actual owner/menu mapping and raising, the popup invokes the existing Widget.grab_add/WindowGroup path and records whether an ordinary toolkit grab was added. It rechecks the original actor source after callback delivery. Menu native unmap releases that same ordinary Widget grab after its outer window is hidden, with native/shell guards before and after; existing popdown and generic shell deactivation also retain their ordinary removal path. This reuses real owning widget bodies, existing group membership, shadowing and notification machinery rather than adding a menu-specific grab ledger. Public report getters expose device selection and ordinary admission separately. Actual server seat grabs remain absent; the reviewed GdkSeat.ungrab API releases current device intents, so it cannot yet serve as ownership-qualified cleanup for a menu acquisition. No server grab was enabled without its missing ownership/cancellation/final-drop cleanup.",
+  "implementation_limits": "Partial source implementation and manual review only; zero newly completed existing contracts and zero testing credit. An actual ordinary WindowGroup admission and chosen pointer metadata do not implement or prove a server pointer/keyboard/seat grab. Full native no-touch grab acquisition, ancestor/transfer-window handoff, qualified original-grant release, transfer-window retirement and cancellation/uncertain/final-drop settlement remain missing. Keyboard-mode/mnemonic propagation, touch-first selection ordering, timed scrolling/navigation, full automatic native display/screen/bootstrap/migration, pointer fallback, arbitrary offscreen/peer anchors, live anchor repositioning, native/class/rendering/platform parity remain separately incomplete. Device/current-event stages stay distinct; no retained trigger impersonates the actual current event. Bound display default-seat authority is explicit, and missing authority/refusal receives no native-grab completion credit. Ordinary grab callbacks can leave a committed prefix before a stale/failing suffix; the report records admission, not a perpetual current ownership or native acceptance guarantee. Existing popup actor suspension, worker barriers and all hierarchy/callback/observation/identity/revision/queue/resource bounds remain. The new public MenuError variant can require exhaustive-match changes downstream. Source remains uncompiled and untested: manual pinned GTK3.24.52 and actual Rust device/seat/associated-pointer/weak-native-display/group/body/identity/drop/reentry/receipt/callsite review, whole-file Rust2024 rustfmt grammar/format and static JSON/hash/report tooling only. No tests authored/run, Cargo/rustc/check/build/examples/benchmarks, shader/Naga or toolkit/parser/font/codec/event/callback/timer/clock/layout/render/native/locale/service/hardware execution. No new dependency, unsafe, C/GTK/GLib implementation/bindings/fallback, module, Markdown, contract ID or denominator change; ARCHITECTURE TREE only and OVERVIEW/creation dates preserved.",
+  "contract_decisions": {
+    "newly_completed": [],
+    "unchanged_complete": [],
+    "partial": [
+      "Gtk.Menu.method.detach",
+      "Gtk.Menu.method.attach_to_widget",
+      "Gtk.Menu.property.attach-widget",
+      "Gtk.MenuItem.method.set_submenu",
+      "Gtk.MenuItem.property.submenu",
+      "Gtk.Menu.constructor.new",
+      "Gtk.Menu.constructor.new_from_model",
+      "Gtk.Menu.method.popup_at_rect",
+      "Gtk.Menu.method.popup_at_widget",
+      "Gtk.Menu.method.popdown",
+      "Gtk.Menu.method.set_tearoff_state",
+      "Gtk.Menu.property.tearoff-state",
+      "Gtk.MenuShell.method.deactivate",
+      "Gtk.MenuShell.virtual-method.deactivate",
+      "Gtk.MenuShell.signal.deactivate",
+      "Gtk.MenuShell.virtual-method.move_current",
+      "Gtk.MenuShell.signal.move-current",
+      "Gtk.MenuItem.virtual-method.deselect",
+      "Gtk.MenuItem.virtual-method.select",
+      "Gtk.MenuItem.virtual-method.activate_item"
+    ],
+    "net_complete_change": 0
+  }
+}
