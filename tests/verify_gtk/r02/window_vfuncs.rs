@@ -230,7 +230,6 @@ fn window_set_focus_keys_changed_and_enable_debugging_class_handlers_answer_like
 }
 
 #[test]
-#[ignore = "open: GTK emits keys-changed for a mnemonic added to an unrealized window; HexTk queues keys-changed only once the window is bound to a main loop (window.rs, the other job's file)"]
 fn unrealized_window_emits_keys_changed_for_a_new_mnemonic_like_gtk() {
     sweep_cases_open("unrealized keys-changed", &["keys-changed mnemonic"], true);
 }

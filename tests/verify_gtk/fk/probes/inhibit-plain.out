@@ -1,0 +1,27 @@
+startup register-session|0
+initial screensaver-active|0 notifies=0
+is_inhibited all fresh|0
+inhibit no window logout|101
+is_inhibited logout|1
+is_inhibited idle|0
+is_inhibited none|0
+inhibit unrealized window idle|102
+window xid|2097156
+inhibit mapped window idle|suspend|103
+is_inhibited suspend|1
+inhibit hidden window switch|104
+inhibit zero flags empty reason|105
+inhibit null reason|106
+uninhibit first|done
+is_inhibited logout after uninhibit|0
+uninhibit first again|done
+uninhibit unknown|done
+uninhibit zero|done
+inhibit destroyed window|107
+is_inhibited all live|1
+screensaver true|notifies=0 active=0
+screensaver true again|notifies=0 active=0
+screensaver false|notifies=0 active=0
+run|0
+after shutdown screensaver-active|0
+after shutdown screensaver-active|0

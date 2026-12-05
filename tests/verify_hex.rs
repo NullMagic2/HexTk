@@ -640,3 +640,246 @@ mod hex_b3_paired_native;
 
 #[path = "verify_hex/b3/device_worker.rs"]
 mod hex_b3_device_worker;
+
+#[path = "verify_hex/a4/support.rs"]
+mod hex_a4_support;
+
+#[path = "verify_hex/a4/gpu_capacity.rs"]
+mod hex_a4_gpu_capacity;
+
+#[path = "verify_hex/a4/gpu_waiting.rs"]
+mod hex_a4_gpu_waiting;
+
+#[path = "verify_hex/a4/gpu_cadence.rs"]
+mod hex_a4_gpu_cadence;
+
+#[path = "verify_hex/a4/gpu_poll.rs"]
+mod hex_a4_gpu_poll;
+
+#[path = "verify_hex/a4/window_bounds.rs"]
+mod hex_a4_window_bounds;
+
+#[path = "verify_hex/a4/prepared.rs"]
+mod hex_a4_prepared;
+
+#[path = "verify_hex/a4/scale_life.rs"]
+mod hex_a4_scale_life;
+
+#[path = "verify_hex/a4/window_offers.rs"]
+mod hex_a4_window_offers;
+
+#[path = "verify_hex/a4/audio.rs"]
+mod hex_a4_audio;
+
+#[path = "verify_hex/a4/vector.rs"]
+mod hex_a4_vector;
+
+#[path = "verify_hex/a4/gpu_icc.rs"]
+mod hex_a4_gpu_icc;
+
+#[path = "verify_hex/a4/focus_order.rs"]
+mod hex_a4_focus_order;
+
+#[path = "verify_hex/b4/grid.rs"]
+mod hex_b4_grid;
+
+#[path = "verify_hex/b4/paned.rs"]
+mod hex_b4_paned;
+
+#[path = "verify_hex/b4/groups.rs"]
+mod hex_b4_groups;
+
+#[path = "verify_hex/b4/boxes.rs"]
+mod hex_b4_boxes;
+
+#[path = "verify_hex/b4/scrolled.rs"]
+mod hex_b4_scrolled;
+
+#[path = "verify_hex/b4/scales.rs"]
+mod hex_b4_scales;
+
+#[path = "verify_hex/b4/containers.rs"]
+mod hex_b4_containers;
+
+#[path = "verify_hex/b4/text.rs"]
+mod hex_b4_text;
+
+#[path = "verify_hex/b4/editing.rs"]
+mod hex_b4_editing;
+
+#[path = "verify_hex/b4/widgets.rs"]
+mod hex_b4_widgets;
+
+#[path = "verify_hex/b4/viewports.rs"]
+mod hex_b4_viewports;
+
+#[path = "verify_hex/b4/notebooks.rs"]
+mod hex_b4_notebooks;
+
+#[path = "verify_hex/b4/misc.rs"]
+mod hex_b4_misc;
+
+#[path = "verify_hex/c4/builder_life.rs"]
+mod hex_c4_builder_life;
+
+#[path = "verify_hex/c4/windows.rs"]
+mod hex_c4_windows;
+
+#[path = "verify_hex/c4/headerbars.rs"]
+mod hex_c4_headerbars;
+
+#[path = "verify_hex/c4/drawing.rs"]
+mod hex_c4_drawing;
+
+#[path = "verify_hex/c4/styles.rs"]
+mod hex_c4_styles;
+
+#[path = "verify_hex/c4/widgets.rs"]
+mod hex_c4_widgets;
+
+#[path = "verify_hex/c4/paint_bounds.rs"]
+mod hex_c4_paint_bounds;
+
+#[path = "verify_hex/c4/paint_life.rs"]
+mod hex_c4_paint_life;
+
+#[path = "verify_hex/c4/css.rs"]
+mod hex_c4_css;
+
+#[path = "verify_hex/c4/desktop.rs"]
+mod hex_c4_desktop;
+
+#[path = "verify_hex/c4/paint_more.rs"]
+mod hex_c4_paint_more;
+
+#[path = "verify_hex/clip/support.rs"]
+mod hex_clip_support;
+
+#[path = "verify_hex/clip/multiple.rs"]
+mod hex_clip_multiple;
+
+#[path = "verify_hex/clip/decoded.rs"]
+mod hex_clip_decoded;
+
+#[path = "verify_hex/clip/label.rs"]
+mod hex_clip_label;
+
+#[path = "verify_hex/clip/entry.rs"]
+mod hex_clip_entry;
+
+#[path = "verify_hex/clip/scheduling.rs"]
+mod hex_clip_scheduling;
+
+#[path = "verify_hex/clip/outgoing.rs"]
+mod hex_clip_outgoing;
+
+#[path = "verify_hex/clip/serve.rs"]
+mod hex_clip_serve;
+
+#[path = "verify_hex/clip/cycle.rs"]
+mod hex_clip_cycle;
+
+#[path = "verify_hex/fa/scrollbar.rs"]
+mod hex_fa_scrollbar;
+
+#[path = "verify_hex/fa/scrolled.rs"]
+mod hex_fa_scrolled;
+
+#[path = "verify_hex/fa/text.rs"]
+mod hex_fa_text;
+
+#[path = "verify_hex/fa/fonts.rs"]
+mod hex_fa_fonts;
+
+#[path = "verify_hex/fa/containers.rs"]
+mod hex_fa_containers;
+
+#[path = "verify_hex/fa/inputs.rs"]
+mod hex_fa_inputs;
+
+#[path = "verify_hex/fa/windows.rs"]
+mod hex_fa_windows;
+
+#[path = "verify_hex/fa/gpu.rs"]
+mod hex_fa_gpu;
+
+#[path = "verify_hex/fa/desktop.rs"]
+mod hex_fa_desktop;
+
+#[path = "verify_hex/fb/editable.rs"]
+mod hex_fb_editable;
+
+#[path = "verify_hex/fb/entry.rs"]
+mod hex_fb_entry;
+
+#[path = "verify_hex/fb/text_buffer.rs"]
+mod hex_fb_text_buffer;
+
+#[path = "verify_hex/fb/label.rs"]
+mod hex_fb_label;
+
+#[path = "verify_hex/fb/paint.rs"]
+mod hex_fb_paint;
+
+#[path = "verify_hex/fb/measure.rs"]
+mod hex_fb_measure;
+
+#[path = "verify_hex/fb/calendar.rs"]
+mod hex_fb_calendar;
+
+#[path = "verify_hex/fb/guards.rs"]
+mod hex_fb_guards;
+
+#[path = "verify_hex/fb/scheduling.rs"]
+mod hex_fb_scheduling;
+
+#[path = "verify_hex/fb/scrolled.rs"]
+mod hex_fb_scrolled;
+
+#[path = "verify_hex/fb/deviations.rs"]
+mod hex_fb_deviations;
+
+#[path = "verify_hex/fb/ellipsis.rs"]
+mod hex_fb_ellipsis;
+
+#[path = "verify_hex/fc/bounds.rs"]
+mod hex_fc_bounds;
+
+#[path = "verify_hex/fc/workers.rs"]
+mod hex_fc_workers;
+
+#[path = "verify_hex/fc/input.rs"]
+mod hex_fc_input;
+
+#[path = "verify_hex/fc/window.rs"]
+mod hex_fc_window;
+
+#[path = "verify_hex/fc/media.rs"]
+mod hex_fc_media;
+
+#[path = "verify_hex/fc/gpu_output.rs"]
+mod hex_fc_gpu_output;
+
+#[path = "verify_hex/fc/gpu_icc.rs"]
+mod hex_fc_gpu_icc;
+
+#[path = "verify_hex/fl/x11_reports.rs"]
+mod hex_fl_x11_reports;
+
+#[path = "verify_hex/fl/x11_epochs.rs"]
+mod hex_fl_x11_epochs;
+
+#[path = "verify_hex/fl/x11_gpu.rs"]
+mod hex_fl_x11_gpu;
+
+#[path = "verify_hex/fl/windows.rs"]
+mod hex_fl_windows;
+
+#[path = "verify_hex/fl/widgets.rs"]
+mod hex_fl_widgets;
+
+#[path = "verify_hex/aa/mod.rs"]
+mod hex_aa;
+
+#[path = "verify_hex/ab/mod.rs"]
+mod hex_ab;

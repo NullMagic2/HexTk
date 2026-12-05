@@ -14,10 +14,14 @@ use crate::cell_renderer::{
     CellRendererPixbuf, CellRendererText, CellRequestMode, CellRequisition,
 };
 use crate::color::{GdkRgba, ProfiledColor, RgbProfile};
-use crate::column_store::{ColumnIter, ColumnModel, ColumnSignalKind, ColumnStoreError};
+use crate::column_store::{
+    ColumnEnumType, ColumnIter, ColumnModel, ColumnSignalKind, ColumnStoreError, ColumnType,
+    ColumnValue,
+};
 use crate::gdk_event::{GdkEvent, GdkEventType};
 use crate::gdk_values::GdkColor;
 use crate::geometry::PixelRect;
+use crate::identity::OwnerId;
 use crate::layout::{RequestedSize, distribute_natural_allocation};
 use crate::signal::{HandlerId, Signal};
 use crate::tree_path::TreePath;
@@ -41,6 +45,10 @@ pub enum CellAreaError {
     ForeignContext,
     DuplicateAttribute,
     UnknownProperty,
+    /// The class or one of its ancestors already has a cell property of that name.
+    DuplicateProperty,
+    NotWritable,
+    NotReadable,
     EditorNotAdopted,
     ModelMissing,
     Unsupported(&'static str),
@@ -228,6 +236,347 @@ impl Default for CellAreaPacking {
     }
 }
 
+/// GtkCellAreaBox's cell property IDs and names, in its install order.
+const BOX_CELL_PROPERTIES: [(u32, &str, CellPackingProperty); 4] = [
+    (1, "expand", CellPackingProperty::Expand),
+    (2, "align", CellPackingProperty::Align),
+    (3, "fixed-size", CellPackingProperty::FixedSize),
+    (4, "pack-type", CellPackingProperty::PackType),
+];
+const PACK_TYPE_ENUM: &str = "GtkPackType";
+const PACK_START_VALUE: i32 = 0;
+const PACK_END_VALUE: i32 = 1;
+
+/// GParamSpec flags of a cell property.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CellPropertyFlags {
+    pub readable: bool,
+    pub writable: bool,
+    pub construct: bool,
+    pub construct_only: bool,
+}
+
+impl CellPropertyFlags {
+    pub const READ_WRITE: Self = Self {
+        readable: true,
+        writable: true,
+        construct: false,
+        construct_only: false,
+    };
+    pub const READ_ONLY: Self = Self {
+        writable: false,
+        ..Self::READ_WRITE
+    };
+    pub const WRITE_ONLY: Self = Self {
+        readable: false,
+        ..Self::READ_WRITE
+    };
+}
+
+struct CellPropertySpecInner {
+    name: String,
+    value_type: ColumnType,
+    default_value: ColumnValue,
+    flags: CellPropertyFlags,
+    installation: Cell<Option<(OwnerId, u32)>>,
+}
+
+/// A cell property description (GParamSpec). One installation claims it; it then keeps that
+/// owner class and nonzero ID.
+#[derive(Clone)]
+pub struct CellPropertySpec(Rc<CellPropertySpecInner>);
+
+/// GParamSpec naming: an ASCII letter, then letters, digits, '-' or '_' (canonical '-').
+fn cell_property_name(name: &str) -> Option<String> {
+    let mut bytes = name.bytes();
+    let valid = bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    valid.then(|| name.replace('_', "-"))
+}
+
+impl fmt::Debug for CellPropertySpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CellPropertySpec")
+            .field("name", &self.0.name)
+            .field("flags", &self.0.flags)
+            .field("id", &self.property_id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CellPropertySpec {
+    pub fn new(
+        name: &str,
+        value_type: ColumnType,
+        default_value: ColumnValue,
+        flags: CellPropertyFlags,
+    ) -> Result<Self, CellAreaError> {
+        let name = cell_property_name(name).ok_or(CellAreaError::InvalidValue)?;
+        if !value_type.accepts(&default_value) {
+            return Err(CellAreaError::InvalidValue);
+        }
+        Ok(Self(Rc::new(CellPropertySpecInner {
+            name,
+            value_type,
+            default_value,
+            flags,
+            installation: Cell::new(None),
+        })))
+    }
+
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    pub fn value_type(&self) -> &ColumnType {
+        &self.0.value_type
+    }
+
+    pub fn default_value(&self) -> ColumnValue {
+        self.0.default_value.clone()
+    }
+
+    pub fn flags(&self) -> CellPropertyFlags {
+        self.0.flags
+    }
+
+    /// The ID it was installed with; None before installation.
+    pub fn property_id(&self) -> Option<u32> {
+        self.0.installation.get().map(|(_, id)| id)
+    }
+}
+
+/// A class's get_cell_property: area, renderer, the installed ID and the specification.
+pub type CellPropertyGetter = Rc<
+    dyn Fn(&CellArea, &CellRenderer, u32, &CellPropertySpec) -> Result<ColumnValue, CellAreaError>,
+>;
+/// A class's set_cell_property; the value already has the specification's type.
+pub type CellPropertySetter = Rc<
+    dyn Fn(
+        &CellArea,
+        &CellRenderer,
+        u32,
+        &CellPropertySpec,
+        &ColumnValue,
+    ) -> Result<(), CellAreaError>,
+>;
+
+struct CellAreaClassInner {
+    identity: OwnerId,
+    parent: Option<CellAreaClass>,
+    box_area: bool,
+    getter: Option<CellPropertyGetter>,
+    setter: Option<CellPropertySetter>,
+    properties: RefCell<Vec<CellPropertySpec>>,
+}
+
+/// An explicit GtkCellAreaClass cell-property registry: install order is kept per class and a
+/// lookup walks the parents, as GTK's cell property pool does. Equality is identity.
+#[derive(Clone)]
+pub struct CellAreaClass(Rc<CellAreaClassInner>);
+
+impl PartialEq for CellAreaClass {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CellAreaClass {}
+
+impl fmt::Debug for CellAreaClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CellAreaClass")
+            .field("properties", &self.0.properties.borrow().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CellAreaClass {
+    fn with_parts(
+        parent: Option<&Self>,
+        box_area: bool,
+        getter: Option<CellPropertyGetter>,
+        setter: Option<CellPropertySetter>,
+    ) -> Self {
+        Self(Rc::new(CellAreaClassInner {
+            identity: OwnerId::new(),
+            parent: parent.cloned(),
+            box_area: box_area || parent.is_some_and(Self::is_box),
+            getter: getter.or_else(|| parent.and_then(|parent| parent.0.getter.clone())),
+            setter: setter.or_else(|| parent.and_then(|parent| parent.0.setter.clone())),
+            properties: RefCell::new(Vec::new()),
+        }))
+    }
+
+    /// GtkCellArea's class: no cell property handlers and no cell properties.
+    pub fn new_base() -> Self {
+        Self::with_parts(None, false, None, None)
+    }
+
+    /// GtkCellAreaBox's class over a new base class: its handlers serve expand, align,
+    /// fixed-size and pack-type (IDs 1 to 4) and refuse every other ID.
+    pub fn new_box() -> Self {
+        let getter: CellPropertyGetter = Rc::new(|area, renderer, id, spec| {
+            let (_, _, property) = box_cell_property(id)?;
+            Ok(match area.cell_get_property(renderer, property)? {
+                CellPackingValue::Bool(value) => ColumnValue::Bool(value),
+                CellPackingValue::PackType(pack) => ColumnValue::Enumeration {
+                    type_: pack_type_enum(spec)?,
+                    value: match pack {
+                        CellPackType::Start => PACK_START_VALUE,
+                        CellPackType::End => PACK_END_VALUE,
+                    },
+                },
+            })
+        });
+        let setter: CellPropertySetter = Rc::new(|area, renderer, id, _spec, value| {
+            let (_, _, property) = box_cell_property(id)?;
+            let value = match value {
+                ColumnValue::Bool(value) => CellPackingValue::Bool(*value),
+                ColumnValue::Enumeration {
+                    value: PACK_START_VALUE,
+                    ..
+                } => CellPackingValue::PackType(CellPackType::Start),
+                ColumnValue::Enumeration {
+                    value: PACK_END_VALUE,
+                    ..
+                } => CellPackingValue::PackType(CellPackType::End),
+                _ => return Err(CellAreaError::InvalidValue),
+            };
+            area.cell_set_property(renderer, property, value)
+        });
+        let class = Self::with_parts(Some(&Self::new_base()), true, Some(getter), Some(setter));
+        let pack_type = ColumnEnumType::new(
+            PACK_TYPE_ENUM,
+            &[
+                (PACK_START_VALUE, "GTK_PACK_START"),
+                (PACK_END_VALUE, "GTK_PACK_END"),
+            ],
+        )
+        .expect("fixed pack type names");
+        let defaults = CellAreaPacking::default();
+        for (id, name, property) in BOX_CELL_PROPERTIES {
+            let (value_type, default) = match property {
+                CellPackingProperty::Expand => {
+                    (ColumnType::Bool, ColumnValue::Bool(defaults.expand))
+                }
+                CellPackingProperty::Align => (ColumnType::Bool, ColumnValue::Bool(defaults.align)),
+                CellPackingProperty::FixedSize => {
+                    (ColumnType::Bool, ColumnValue::Bool(defaults.fixed_size))
+                }
+                CellPackingProperty::PackType => (
+                    ColumnType::Enumeration(pack_type.clone()),
+                    ColumnValue::Enumeration {
+                        type_: pack_type.clone(),
+                        value: PACK_START_VALUE,
+                    },
+                ),
+            };
+            let spec =
+                CellPropertySpec::new(name, value_type, default, CellPropertyFlags::READ_WRITE)
+                    .expect("fixed box cell property");
+            class
+                .install_cell_property(id, &spec)
+                .expect("fresh box class");
+        }
+        class
+    }
+
+    /// A subclass; a missing handler is inherited, as a GObject class starts from a copy of its
+    /// parent's.
+    pub fn new_subclass(
+        parent: &Self,
+        getter: Option<CellPropertyGetter>,
+        setter: Option<CellPropertySetter>,
+    ) -> Self {
+        Self::with_parts(Some(parent), false, getter, setter)
+    }
+
+    pub fn parent(&self) -> Option<Self> {
+        self.0.parent.clone()
+    }
+
+    /// Whether this is a GtkCellAreaBox class or one of its subclasses.
+    pub fn is_box(&self) -> bool {
+        self.0.box_area
+    }
+
+    fn ancestry(&self) -> impl Iterator<Item = Self> {
+        std::iter::successors(Some(self.clone()), |class| class.0.parent.clone())
+    }
+
+    /// gtk_cell_area_class_install_cell_property: refuses ID 0, construct flags, a claimed
+    /// specification, a missing handler for its access, and a name the class already finds.
+    pub fn install_cell_property(
+        &self,
+        id: u32,
+        spec: &CellPropertySpec,
+    ) -> Result<(), CellAreaError> {
+        let flags = spec.flags();
+        if flags.writable && self.0.setter.is_none()
+            || flags.readable && self.0.getter.is_none()
+            || id == 0
+            || spec.0.installation.get().is_some()
+            || flags.construct
+            || flags.construct_only
+        {
+            return Err(CellAreaError::InvalidValue);
+        }
+        if self.find_cell_property(spec.name()).is_some() {
+            return Err(CellAreaError::DuplicateProperty);
+        }
+        spec.0.installation.set(Some((self.0.identity, id)));
+        self.0.properties.borrow_mut().push(spec.clone());
+        Ok(())
+    }
+
+    /// The nearest class's property of that name ('_' and '-' are the same).
+    pub fn find_cell_property(&self, name: &str) -> Option<CellPropertySpec> {
+        let name = cell_property_name(name)?;
+        self.ancestry().find_map(|class| {
+            class
+                .0
+                .properties
+                .borrow()
+                .iter()
+                .find(|spec| spec.name() == name)
+                .cloned()
+        })
+    }
+
+    /// Every property the class finds: the root class's first, each class in install order.
+    pub fn list_cell_properties(&self) -> Vec<CellPropertySpec> {
+        let classes: Vec<Self> = self.ancestry().collect();
+        classes
+            .iter()
+            .rev()
+            .flat_map(|class| class.0.properties.borrow().clone())
+            .collect()
+    }
+
+    // The installing class (it holds the handlers that serve the property) and the ID.
+    fn owner_of(&self, spec: &CellPropertySpec) -> Option<(Self, u32)> {
+        let (owner, id) = spec.0.installation.get()?;
+        self.ancestry()
+            .find(|class| class.0.identity == owner)
+            .map(|class| (class, id))
+    }
+}
+
+fn box_cell_property(id: u32) -> Result<(u32, &'static str, CellPackingProperty), CellAreaError> {
+    BOX_CELL_PROPERTIES
+        .into_iter()
+        .find(|(candidate, _, _)| *candidate == id)
+        .ok_or(CellAreaError::UnknownProperty)
+}
+
+fn pack_type_enum(spec: &CellPropertySpec) -> Result<ColumnEnumType, CellAreaError> {
+    match spec.value_type() {
+        ColumnType::Enumeration(type_) => Ok(type_.clone()),
+        _ => Err(CellAreaError::InvalidValue),
+    }
+}
+
 #[derive(Clone)]
 pub struct CellAreaAllocation {
     pub renderer: CellRenderer,
@@ -338,6 +687,9 @@ struct AreaState {
     editing: Option<AreaEdit>,
     edited_cell: Option<CellRenderer>,
     contexts: Vec<Weak<ContextInner>>,
+    /// GtkCellAreaBox's per-group visible flags: set by apply_attributes from the renderers'
+    /// visibility, cleared when the groups are rebuilt (keyed by each group's renderers).
+    group_flags: Vec<(Vec<CellRendererId>, bool)>,
 }
 
 struct AreaInner {
@@ -353,6 +705,8 @@ struct AreaInner {
     add_editable_emissions: RefCell<Vec<Rc<Cell<bool>>>>,
     remove_editable: Signal<CellAreaEditableChange>,
     rtl: Cell<bool>,
+    /// Created on first use (a box class of its own) unless the area was made with one.
+    class: RefCell<Option<CellAreaClass>>,
 }
 
 impl Drop for AreaInner {
@@ -409,6 +763,7 @@ impl CellArea {
                 editing: None,
                 edited_cell: None,
                 contexts: Vec::new(),
+                group_flags: Vec::new(),
             }),
             changed: Signal::new(),
             notify: crate::signal::NotifySignal::new(),
@@ -420,6 +775,7 @@ impl CellArea {
             add_editable_emissions: RefCell::new(Vec::new()),
             remove_editable: Signal::new(),
             rtl: Cell::new(false),
+            class: RefCell::new(None),
         }));
         area.0.layout.bind_area(area.downgrade())?;
         Ok(area)
@@ -656,6 +1012,68 @@ impl CellArea {
             .map(|attribute| attribute.column))
     }
 
+    /// The area's cell-property class (GTK_CELL_AREA_GET_CLASS).
+    pub fn get_class(&self) -> CellAreaClass {
+        self.0
+            .class
+            .borrow_mut()
+            .get_or_insert_with(CellAreaClass::new_box)
+            .clone()
+    }
+
+    // The specification the area's class finds and the handlers of the class that installed it.
+    fn class_property(
+        &self,
+        name: &str,
+    ) -> Result<(CellPropertySpec, CellAreaClass, u32), CellAreaError> {
+        let class = self.get_class();
+        let spec = class
+            .find_cell_property(name)
+            .ok_or(CellAreaError::UnknownProperty)?;
+        let (owner, id) = class
+            .owner_of(&spec)
+            .ok_or(CellAreaError::UnknownProperty)?;
+        Ok((spec, owner, id))
+    }
+
+    /// gtk_cell_area_cell_get_property through the area's class registry; the installing
+    /// class's getter answers, whether or not the area holds the renderer.
+    pub fn cell_get_property_value(
+        &self,
+        renderer: &CellRenderer,
+        name: &str,
+    ) -> Result<ColumnValue, CellAreaError> {
+        let (spec, owner, id) = self.class_property(name)?;
+        let getter = owner.0.getter.as_ref();
+        let getter = getter
+            .filter(|_| spec.flags().readable)
+            .ok_or(CellAreaError::NotReadable)?;
+        let value = getter(self, renderer, id, &spec)?;
+        if !spec.value_type().accepts(&value) {
+            return Err(CellAreaError::InvalidValue);
+        }
+        Ok(value)
+    }
+
+    /// gtk_cell_area_cell_set_property through the area's class registry: a value of another
+    /// type is refused before the installing class's setter runs.
+    pub fn cell_set_property_value(
+        &self,
+        renderer: &CellRenderer,
+        name: &str,
+        value: &ColumnValue,
+    ) -> Result<(), CellAreaError> {
+        let (spec, owner, id) = self.class_property(name)?;
+        let setter = owner.0.setter.as_ref();
+        let setter = setter
+            .filter(|_| spec.flags().writable)
+            .ok_or(CellAreaError::NotWritable)?;
+        if !spec.value_type().accepts(value) {
+            return Err(CellAreaError::InvalidValue);
+        }
+        setter(self, renderer, id, &spec, value)
+    }
+
     pub fn cell_get_property_named(
         &self,
         renderer: &CellRenderer,
@@ -792,6 +1210,7 @@ impl CellArea {
             .apply_attributes(model, iter, is_expander, is_expanded);
         if result.is_ok() {
             self.0.state.borrow_mut().current_path = Some(request.path.clone());
+            self.flag_visible_groups()?;
         }
         for (signal, ids) in [(&self.0.apply, ordinary), (&self.0.apply_after, after)] {
             if !request.stopped.get() {
@@ -1308,11 +1727,21 @@ struct BoxCellGroup {
     cells: Vec<(CellRenderer, CellAreaPacking)>,
     aligned: bool,
     expand_cells: usize,
+    /// GTK's group->visible: what the last apply_attributes saw, false for new groups.
+    flagged: bool,
 }
 
 impl BoxCellGroup {
     fn visible(&self) -> bool {
+        self.flagged
+    }
+
+    fn renderers_visible(&self) -> bool {
         self.cells.iter().any(|(cell, _)| cell.get_visible())
+    }
+
+    fn signature(&self) -> Vec<CellRendererId> {
+        self.cells.iter().map(|(cell, _)| cell.id()).collect()
     }
 }
 
@@ -1598,6 +2027,16 @@ impl CellAreaBox {
         Ok(Self(CellArea::with_layout(layout)?))
     }
 
+    /// A box area of an explicit class shared with other areas; the class must be a box class.
+    pub fn new_with_class(class: &CellAreaClass) -> Result<Self, CellAreaError> {
+        if !class.is_box() {
+            return Err(CellAreaError::InvalidValue);
+        }
+        let area = Self::new()?;
+        area.0.0.class.replace(Some(class.clone()));
+        Ok(area)
+    }
+
     pub fn area(&self) -> CellArea {
         self.0.clone()
     }
@@ -1690,6 +2129,7 @@ impl CellArea {
                         cells: Vec::new(),
                         aligned: false,
                         expand_cells: 0,
+                        flagged: false,
                     });
                     groups.last_mut().expect("group just pushed")
                 }
@@ -1699,7 +2139,34 @@ impl CellArea {
             group.cells.push((renderer, packing));
             previous_fixed = packing.fixed_size;
         }
+        let mut state = self.0.state.borrow_mut();
+        let same = state.group_flags.len() == groups.len()
+            && state
+                .group_flags
+                .iter()
+                .zip(&groups)
+                .all(|((ids, _), group)| *ids == group.signature());
+        if same {
+            for (group, (_, flagged)) in groups.iter_mut().zip(&state.group_flags) {
+                group.flagged = *flagged;
+            }
+        } else {
+            state.group_flags = groups
+                .iter()
+                .map(|group| (group.signature(), false))
+                .collect();
+        }
         Ok(groups)
+    }
+
+    /// gtk_cell_area_box_apply_attributes: each group's visible flag follows its renderers.
+    fn flag_visible_groups(&self) -> Result<(), CellAreaError> {
+        let groups = self.cell_groups()?;
+        self.0.state.borrow_mut().group_flags = groups
+            .iter()
+            .map(|group| (group.signature(), group.renderers_visible()))
+            .collect();
+        Ok(())
     }
 
     /// Main-axis requests of the visible cells.
@@ -2005,9 +2472,8 @@ impl CellArea {
         renderer: &CellRenderer,
         bounds: PixelRect,
     ) -> Result<Option<PixelRect>, CellAreaError> {
-        if !self.has_renderer(renderer) {
-            return Err(CellAreaError::ForeignRenderer);
-        }
+        // GTK answers an empty allocation for a renderer the area does not hold, without a
+        // warning: no allocation is found.
         let mut found = None;
         self.foreach_alloc(context, host, bounds, bounds, |cell| {
             if cell.renderer.id() == renderer.id() {

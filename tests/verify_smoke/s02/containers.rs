@@ -409,9 +409,11 @@ fn css_section_positions_and_parents() {
         1,
         "zero-based line of the declaration"
     );
-    assert_eq!(section.get_end_line(), 1);
-    assert!(section.get_start_position() < section.get_end_position());
-    assert_ne!(section.get_section_type(), CssSectionType::Document);
+    // Read after the load, GTK's value section has closed where recovery resumed: past the
+    // semicolon and newline, at the start of the next line (gtk2-r06 probe css.c, data 0).
+    assert_eq!(section.get_end_line(), 2);
+    assert_eq!(section.get_end_position(), 0);
+    assert_eq!(section.get_section_type(), CssSectionType::Value);
     let mut root = section.clone();
     while let Some(parent) = root.get_parent() {
         root = parent;
@@ -420,7 +422,7 @@ fn css_section_positions_and_parents() {
     let held = section.retain();
     assert_eq!(held.get_start_line(), section.get_start_line());
     held.release();
-    assert_eq!(section.get_end_line(), 1, "the original survives a release");
+    assert_eq!(section.get_end_line(), 2, "the original survives a release");
 }
 
 #[test]

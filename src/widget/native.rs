@@ -187,6 +187,8 @@ struct WidgetShapes {
 #[derive(Debug)]
 pub enum WidgetShapeError {
     OwnWindowRequired,
+    /// Terminal destroy: a destroyed widget takes no new shape.
+    Destroyed,
     Native(Box<GdkWindowError>),
 }
 
@@ -200,7 +202,7 @@ impl std::error::Error for WidgetShapeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Native(error) => Some(error.as_ref()),
-            Self::OwnWindowRequired => None,
+            Self::OwnWindowRequired | Self::Destroyed => None,
         }
     }
 }
@@ -210,6 +212,7 @@ impl WidgetState {
         &self,
         region: Option<&GdkWindowRegion>,
     ) -> Result<(), WidgetShapeError> {
+        self.live_shape_target()?;
         self.replace_widget_shape(WidgetShapeLayer::Bounding, region)
     }
 
@@ -217,7 +220,15 @@ impl WidgetState {
         &self,
         region: Option<&GdkWindowRegion>,
     ) -> Result<(), WidgetShapeError> {
+        self.live_shape_target()?;
         self.replace_widget_shape(WidgetShapeLayer::Input, region)
+    }
+
+    fn live_shape_target(&self) -> Result<(), WidgetShapeError> {
+        if self.is_destroyed() {
+            return Err(WidgetShapeError::Destroyed);
+        }
+        Ok(())
     }
 
     pub fn set_decoration_input_region(
@@ -301,10 +312,9 @@ impl WidgetState {
         Ok(())
     }
 
+    // GTK 3.24 leaves a bounding shape stored before realize off the new window (probe gtk3-s01
+    // native3: bounding 0 when realized and realized again); the input shape follows it.
     fn realize_widget_shapes(&self) -> Result<(), WidgetShapeError> {
-        if self.inner.native.borrow().shapes.bounding.is_some() {
-            self.apply_widget_shape(WidgetShapeKind::Bounding)?;
-        }
         self.apply_widget_shape(WidgetShapeKind::Input)
     }
 
@@ -317,10 +327,10 @@ impl WidgetState {
             )
         };
         if bounding {
-            self.shape_combine_region(None)?;
+            self.replace_widget_shape(WidgetShapeLayer::Bounding, None)?;
         }
         if input {
-            self.input_shape_combine_region(None)?;
+            self.replace_widget_shape(WidgetShapeLayer::Input, None)?;
         }
         Ok(())
     }
@@ -526,11 +536,9 @@ impl WidgetState {
         if window.as_ref().is_some_and(|window| window.is_destroyed()) {
             return Err(WidgetNativeError::WrongWindow);
         }
+        // GTK stores the parent window also on a realized widget; it applies at the next realize.
         let old = {
             let mut native = self.inner.native.borrow_mut();
-            if native.realized {
-                return Err(WidgetNativeError::AlreadyRealized);
-            }
             std::mem::replace(&mut native.parent_window, window)
         };
         drop(old);

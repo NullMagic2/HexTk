@@ -1,0 +1,22 @@
+mode|none GTK_USE_PORTAL=0 GIO_USE_PORTALS=-
+show_uri_on_window no parent|0 Operation not supported
+show_uri_on_window unrealized parent|1 -
+parent xid|200004
+show_uri_on_window mapped parent|1 -
+show_uri_on_window hidden parent|1 -
+show_uri_on_window empty uri|0 Operation not supported
+show_uri_on_window no scheme|0 Operation not supported
+show_uri_on_window portal refuses|0 Operation not supported
+show_uri_on_window portal cancelled|0 Operation not supported
+show_uri_on_window destroyed parent|1 -
+show_uri screen|0 Operation not supported
+show_uri screen empty uri|0 Operation not supported
+show_uri screen no scheme|0 Operation not supported
+handler activate-link hextk-probe://unrealized
+about unrealized activate-link|1 toplevels=0
+about xid|20000f
+handler activate-link hextk-probe://mapped
+about mapped activate-link|1 toplevels=0
+handler activate-link 
+about empty uri activate-link|1 toplevels=0
+about destroyed activate-link|1 toplevels=0

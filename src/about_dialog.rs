@@ -626,8 +626,8 @@ impl AboutDialog {
         true
     }
 
-    /// GTK3.24.52 class handler: launch through the desktop portal for this window on its work
-    /// context; a refused or failed launch presents the link error dialog.
+    /// GTK3.24.52 class handler: only a launch refused at the call presents the link error
+    /// dialog; GTK's call starts asynchronously once exported, so later failures show nothing.
     pub fn activate_link_default(&self, uri: &str) {
         use crate::uri_launcher::show_uri_on_window;
         let current = crate::gdk_desktop::GDK_CURRENT_TIME;
@@ -635,16 +635,17 @@ impl AboutDialog {
             Ok(launch) => launch,
             Err(error) => return self.show_link_error(&AboutLinkError::Launch(error)),
         };
-        let Some(context) = self.inner.window.widget_work_context() else {
+        // An unrealized dialog has no work context yet: the environment's event context runs it.
+        let window = &self.inner.window;
+        let context = window.widget_work_context().or_else(|| {
+            let services = window.environment().native_services();
+            services.map(|services| services.events.context())
+        });
+        let Some(context) = context else {
             return self.show_link_error(&AboutLinkError::MissingContext);
         };
-        let weak = self.downgrade();
         context.spawn_local(async move {
-            if let Err(error) = launch.await {
-                if let Some(about) = weak.upgrade() {
-                    about.show_link_error(&AboutLinkError::Launch(error));
-                }
-            }
+            let _ = launch.await;
         });
     }
 

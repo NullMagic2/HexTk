@@ -855,6 +855,20 @@ impl StylePropertyRegistry {
             .map(|property| property.specification)
     }
 
+    /// The specification installed on this registry itself (not a parent), with its parser:
+    /// GTK names a CSS style property after the class that installed it.
+    pub(crate) fn local_property_with_parser(
+        &self,
+        name: &str,
+    ) -> Option<(StylePropertySpec, Option<StylePropertyParser>)> {
+        let name = canonical_style_property_name(name);
+        self.0
+            .local
+            .borrow()
+            .get(&name)
+            .map(|property| (property.specification.clone(), property.parser.clone()))
+    }
+
     pub fn lookup_property_with_parser(
         &self,
         name: &str,
@@ -2445,6 +2459,74 @@ pub fn rc_property_parse_color(
         return Err(StyleValueError::InvalidName);
     }
     Ok(color)
+}
+
+/// The value of a widget style property declared in CSS (-GtkWidget-focus-line-width: 3),
+/// parsed as GTK's CSS provider does for the property's type: the class parser when one is
+/// installed, otherwise numbers, true/false, quoted strings and colors (a GdkColor rounds
+/// each channel as rgba * 65535 + 0.5). None when the text does not parse, so the lookup falls
+/// through to the next source as GTK's provider does.
+pub(crate) fn parse_css_style_property(
+    text: &str,
+    default: &StyleValue,
+    parser: Option<&StylePropertyParser>,
+) -> Option<StyleValue> {
+    let text = text.trim();
+    if let Some(parser) = parser {
+        return parser
+            .parse(text)
+            .ok()
+            .filter(|value| value.kind() == default.kind());
+    }
+    match default {
+        StyleValue::Number(_) => text
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .map(StyleValue::Number),
+        StyleValue::Bool(_) => match text {
+            "true" => Some(StyleValue::Bool(true)),
+            "false" => Some(StyleValue::Bool(false)),
+            _ => None,
+        },
+        StyleValue::Text(_) => css_quoted_string(text).map(StyleValue::Text),
+        StyleValue::Color(_) => GdkRgba::parse(text)
+            .ok()
+            .map(|color| StyleValue::Color(SymbolicColor::new_literal(color))),
+        StyleValue::Object(object)
+            if object
+                .as_any()
+                .downcast_ref::<Option<crate::gdk_values::GdkColor>>()
+                .is_some() =>
+        {
+            let color = GdkRgba::parse(text).ok()?;
+            let channel = |value: f64| (value * f64::from(u16::MAX) + 0.5) as u16;
+            Some(StyleValue::Object(StyleObject::new(Some(
+                crate::gdk_values::GdkColor {
+                    pixel: 0,
+                    red: channel(color.red),
+                    green: channel(color.green),
+                    blue: channel(color.blue),
+                },
+            ))))
+        }
+        _ => None,
+    }
+}
+
+// A CSS string token: single or double quotes, backslash escaping the next character.
+fn css_quoted_string(text: &str) -> Option<String> {
+    let quote = text.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let mut result = String::new();
+    let mut chars = text[1..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => result.push(chars.next()?),
+            c if c == quote => return chars.next().is_none().then_some(result),
+            c => result.push(c),
+        }
+    }
+    None
 }
 
 #[cfg(windows)]

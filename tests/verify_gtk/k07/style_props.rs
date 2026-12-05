@@ -63,7 +63,6 @@ fn sweep_step(rows: &mut Rows, context: &StyleContext, table: &ProbeTable, step:
 }
 
 #[test]
-#[ignore = "open bug: GtkWidget's own style properties (focus-line-width, interior-focus, text handles and 14 more) are not installed on HexTk's base widget class, and CSS -GtkWidget-* declarations are parsed but never resolved into style property values"]
 fn widget_style_properties_default_and_override_like_gtk() {
     let table = ProbeTable::parse(TABLE, KEY_FIELDS);
     let scene = Scene::open();

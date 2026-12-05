@@ -1722,6 +1722,15 @@ impl FontChooser {
 
     pub fn set_font_map_default(&self, map: Option<FontMap>) -> Result<(), FontChooserError> {
         self.live()?;
+        // gtk_font_chooser_widget_set_font_map returns at once for the map it already uses.
+        let unchanged = match (&self.0.state.borrow().custom_map, &map) {
+            (None, None) => true,
+            (Some(current), Some(next)) => current.same_map(next),
+            _ => false,
+        };
+        if unchanged {
+            return Ok(());
+        }
         let effective = map.as_ref().unwrap_or(&self.0.default_map);
         let description = self.0.state.borrow().description.clone();
         let font_iter = effective.find_chooser_font(&description)?;
@@ -3334,6 +3343,8 @@ struct FontButtonInner {
     dialog: RefCell<Option<FontChooserDialog>>,
     font_set: Signal<FontButton>,
     source_error: RefCell<Option<FontChooserError>>,
+    /// Set while a dialog result is applied: its notifies follow GTK's response order instead.
+    accepting: Cell<bool>,
 }
 
 #[derive(Clone)]
@@ -3453,6 +3464,7 @@ impl FontButton {
             dialog: RefCell::new(None),
             font_set: Signal::new(),
             source_error: RefCell::new(None),
+            accepting: Cell::new(false),
         }));
         let weak = owner.downgrade();
         owner.0.button.connect_clicked(move |_| {
@@ -3474,7 +3486,9 @@ impl FontButton {
                 match owner.synchronize() {
                     // GtkFontButton notifies font-name, font-desc and font (the interface
                     // properties) for one font change, in that order.
-                    Ok(()) if *property == FontChooserProperty::Font => {
+                    Ok(())
+                        if *property == FontChooserProperty::Font && !owner.0.accepting.get() =>
+                    {
                         let widget = owner.widget();
                         let _freeze = widget.freeze_notify();
                         widget.notify_property("font");
@@ -3498,6 +3512,8 @@ impl FontButton {
         owner.widget().connect_changed(move |change| {
             if matches!(change, WidgetChange::Destroyed) {
                 if let Some(owner) = weak.upgrade() {
+                    // As GObject's dispose: font-set handlers go, also those pending.
+                    owner.0.font_set.disconnect_all();
                     owner.0.chooser.widget().destroy();
                     let dialog = owner.0.dialog.borrow().clone();
                     if let Some(dialog) = dialog {
@@ -3821,8 +3837,16 @@ impl FontButton {
             &description.fields().collect::<Vec<_>>(),
         )?;
         self.widget().ensure_live()?;
-        self.0.chooser.apply_description(description, true, false)?;
+        self.0.accepting.set(true);
+        let applied = self.0.chooser.apply_description(description, true, false);
+        self.0.accepting.set(false);
+        applied?;
         self.synchronize()?;
+        // GTK's response notifies font, font-desc and font-name, changed or not, unfrozen.
+        let widget = self.widget();
+        widget.notify_property("font");
+        widget.notify_property("font-desc");
+        self.notify_property(FontButtonProperty::FontName);
         self.0.class.font_set(self)?;
         self.0.font_set.emit(self);
         Ok(())
@@ -3873,6 +3897,11 @@ struct FontSelectionInner {
     lists_dirty: Cell<bool>,
     syncing_lists: Cell<bool>,
     setting_font_name: Cell<bool>,
+    /// GTK's selection has no face until a screen loads its lists (screen-changed reloads and
+    /// selects the current font, "Sans 10" by default); until then it names DEFAULT_FONT_NAME.
+    loaded: Cell<bool>,
+    /// A toplevel dialog always has GTK's default screen, even before it is shown.
+    toplevel_screen: Cell<bool>,
     font_name_changed: Signal<FontSelection>,
     error: RefCell<Option<FontChooserError>>,
 }
@@ -4080,6 +4109,8 @@ impl FontSelection {
             lists_dirty: Cell::new(true),
             syncing_lists: Cell::new(false),
             setting_font_name: Cell::new(false),
+            loaded: Cell::new(false),
+            toplevel_screen: Cell::new(false),
             font_name_changed: Signal::new(),
             error: RefCell::new(None),
         }));
@@ -4353,15 +4384,63 @@ impl FontSelection {
     }
 
     pub fn family(&self) -> Option<FontFamily> {
-        self.0.chooser.font_family()
+        self.load_on_screen();
+        self.face_selected().then(|| self.0.chooser.font_family())?
     }
 
     pub fn face(&self) -> Option<FontFace> {
-        self.0.chooser.font_face()
+        self.load_on_screen();
+        self.face_selected().then(|| self.0.chooser.font_face())?
+    }
+
+    fn has_screen(&self) -> bool {
+        self.widget().has_screen() || self.0.toplevel_screen.get()
+    }
+
+    // GTK's priv->face: set once a screen loaded the lists, cleared by dispose.
+    fn face_selected(&self) -> bool {
+        self.0.loaded.get() && !self.widget().is_destroyed()
+    }
+
+    /// gtk_font_selection_reload_fonts on the first screen: the lists load and the current
+    /// font (the default name before any face) is selected, size included, without notify.
+    fn load_on_screen(&self) {
+        if self.0.loaded.get() || self.widget().is_destroyed() || !self.has_screen() {
+            return;
+        }
+        self.0.loaded.set(true);
+        let result = TextFontDescriptionValue::from_string(DEFAULT_FONT_CHOOSER_NAME)
+            .map_err(FontChooserError::from)
+            .and_then(|requested| self.select_font_desc(&requested.description).map(drop));
+        self.record(result);
+    }
+
+    /// gtk_font_selection_select_font_desc: the requested style within the family, else its
+    /// first face, at the requested size; false when the family is not listed.
+    fn select_font_desc(&self, requested: &TextFontDescription) -> Result<bool, FontChooserError> {
+        let faces = requested
+            .family
+            .as_deref()
+            .map(|family| self.family_faces(family))
+            .unwrap_or_default();
+        let selected = faces
+            .iter()
+            .find(|face| legacy_same_style(&face.description, requested))
+            .or_else(|| faces.first());
+        let Some(face) = selected else {
+            return Ok(false);
+        };
+        // Freeze the legacy property's own notification while the concrete chooser updates
+        // its rows, size entry and preview synchronously.
+        let was_setting = self.0.setting_font_name.replace(true);
+        let result = self.select_face(face, requested.size);
+        self.0.setting_font_name.set(was_setting);
+        result.map(|()| true)
     }
 
     pub fn size(&self) -> Result<i32, FontChooserError> {
         self.widget().ensure_live()?;
+        self.load_on_screen();
         Ok(self.0.chooser.font_desc().size)
     }
 
@@ -4381,14 +4460,24 @@ impl FontSelection {
         self.0.preview_buffer.text()
     }
 
+    /// The preview entry's change notifies preview-text, so an equal text is silent.
     pub fn set_preview_text(&self, text: &str) -> Result<(), FontChooserError> {
         valid_text(text)?;
         self.widget().ensure_live()?;
-        self.0.preview_entry.set_text(text).map_err(body_error)
+        let changed = self.preview_text() != text;
+        self.0.preview_entry.set_text(text).map_err(body_error)?;
+        if changed {
+            self.widget().notify_property("preview-text");
+        }
+        Ok(())
     }
 
     pub fn font_name(&self) -> String {
-        let value = match self.0.chooser.retained_face_default() {
+        self.load_on_screen();
+        let face = self
+            .face_selected()
+            .then(|| self.0.chooser.retained_face_default());
+        let value = match face.flatten() {
             Some(face) => {
                 let mut description = face.description_value().expect("validated admitted face");
                 let size = TextFontDescriptionValue::new(
@@ -4412,31 +4501,16 @@ impl FontSelection {
     /// false without a screen, as gtk_font_selection_set_font_name does.
     pub fn set_font_name(&self, font: &str) -> Result<bool, FontChooserError> {
         self.widget().ensure_live()?;
-        if !self.widget().has_screen() {
+        if !self.has_screen() {
             return Ok(false);
         }
+        self.load_on_screen();
         valid_text(font)?;
         let requested = TextFontDescriptionValue::from_string(font)?;
-        let requested_font = &requested.description;
-        let faces = requested_font
-            .family
-            .as_deref()
-            .map(|family| self.family_faces(family))
-            .unwrap_or_default();
-        let selected = faces
-            .iter()
-            .find(|face| legacy_same_style(&face.description, requested_font))
-            .or_else(|| faces.first());
-        if let Some(face) = selected {
-            // Freeze the legacy property's own notification while the concrete
-            // chooser updates its rows, size entry and preview synchronously.
-            let was_setting = self.0.setting_font_name.replace(true);
-            let result = self.select_face(face, requested_font.size);
-            self.0.setting_font_name.set(was_setting);
-            result?;
-        }
+        self.select_font_desc(&requested.description)?;
         self.widget().ensure_live()?;
         self.0.font_name_changed.emit(self);
+        self.widget().notify_property("font-name");
         Ok(true)
     }
 
@@ -4453,11 +4527,28 @@ impl FontSelection {
         name: &str,
         value: FontChooserValue,
     ) -> Result<(), FontChooserError> {
-        match (name, value) {
-            ("font-name", FontChooserValue::Text(font)) => self.set_font_name(&font).map(drop),
-            ("preview-text", FontChooserValue::Text(text)) => self.set_preview_text(&text),
-            _ => Err(FontChooserError::Unsupported),
-        }
+        // g_object_set notifies the written property once, even when the setter changed nothing
+        // or (font-name without a screen) refused it; the setter's own notify is folded in.
+        self.widget().ensure_live()?;
+        let notified = match (name, value) {
+            ("font-name", FontChooserValue::Text(font)) => {
+                if self.set_font_name(&font)? {
+                    return Ok(());
+                }
+                "font-name"
+            }
+            ("preview-text", FontChooserValue::Text(text)) => {
+                let changed = self.preview_text() != text;
+                self.set_preview_text(&text)?;
+                if changed {
+                    return Ok(());
+                }
+                "preview-text"
+            }
+            _ => return Err(FontChooserError::Unsupported),
+        };
+        self.widget().notify_property(notified);
+        Ok(())
     }
 
     pub fn connect_font_name_changed(
@@ -4683,6 +4774,9 @@ impl FontSelectionDialog {
             [2 * border, 2 * border, border, 2 * border],
         )?;
         let selection = FontSelection::new(map)?;
+        // GTK's toplevel dialog has the default screen from construction, so its selection
+        // loads its lists at once.
+        selection.0.toplevel_screen.set(true);
         set_margins(&selection.widget(), [border; 4])?;
         selection.widget().set_visible(true)?;
         content

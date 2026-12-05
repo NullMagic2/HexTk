@@ -396,9 +396,12 @@ impl GdkDisplay {
             .retain(|record| record.token != token);
     }
 
+    /// The local source of this drag, as GTK finds each drag's own IPC window; a drag without
+    /// a record of its own answers the newest source on its source window.
     pub(crate) fn local_drag_source(
         &self,
         window: &crate::gdk_window::GdkWindow,
+        context: &crate::gdk_drag::GdkDragContext,
     ) -> Option<crate::widget_object::OwnedWidget> {
         if window.get_display() != *self {
             return None;
@@ -408,7 +411,13 @@ impl GdkDisplay {
         let source = records
             .iter()
             .rev()
-            .find(|record| record.window.shares_state_with(&window))?;
+            .find(|record| record.context.same_context(context))
+            .or_else(|| {
+                records
+                    .iter()
+                    .rev()
+                    .find(|record| record.window.shares_state_with(&window))
+            })?;
         if !source.visible.get() {
             return None;
         }
@@ -1502,7 +1511,7 @@ impl GdkCursorThemeSearch {
         Self::from_environment_with_resources(None, None)
     }
 
-    fn with_theme(&self, theme: &str) -> Result<Self, GdkCursorThemeError> {
+    pub fn with_theme(&self, theme: &str) -> Result<Self, GdkCursorThemeError> {
         if !cursor_theme_name_valid(theme.as_bytes()) {
             return Err(GdkCursorThemeError::InvalidName);
         }
@@ -3399,20 +3408,20 @@ struct ScreenMonitorObservation {
     composited: bool,
 }
 
-fn subpixel_layout(order: u8) -> Result<GdkSubpixelLayout, GdkNativeDesktopError> {
-    Ok(match order {
-        0 => GdkSubpixelLayout::Unknown,
+// GDK translate_subpixel_order: orders a driver reports beyond the RandR range read as unknown.
+fn subpixel_layout(order: u8) -> GdkSubpixelLayout {
+    match order {
         1 => GdkSubpixelLayout::HorizontalRgb,
         2 => GdkSubpixelLayout::HorizontalBgr,
         3 => GdkSubpixelLayout::VerticalRgb,
         4 => GdkSubpixelLayout::VerticalBgr,
         5 => GdkSubpixelLayout::None,
-        _ => return Err(GdkNativeDesktopError::InvalidProperty),
-    })
+        _ => GdkSubpixelLayout::Unknown,
+    }
 }
 
 // GDK init_randr15, else init_randr13: monitors over a lit first output (taking its rate, subpixel,
-// scale and EDID), else lit outputs; without an EDID model the monitor or output name is the model.
+// scale and EDID manufacturer), else lit outputs; the monitor or output name is always the model.
 fn randr_monitors(
     discovered: &crate::x11::outputs::X11OutputSnapshot,
     scale: crate::scaling::ScaleFactor,
@@ -3431,10 +3440,10 @@ fn randr_monitors(
                 width_mm: millimeters.0,
                 height_mm: millimeters.1,
                 manufacturer: output.manufacturer.clone(),
-                model: output.model.clone().or_else(|| Some(name.to_owned())),
+                model: Some(name.to_owned()),
                 refresh_rate_millihz: output.refresh_rate_millihz,
                 scale: output.scale,
-                subpixel: subpixel_layout(output.subpixel)?,
+                subpixel: subpixel_layout(output.subpixel),
                 primary,
                 plug_name: name.to_owned(),
             },
@@ -4907,6 +4916,19 @@ impl GdkNativeDisplay {
         Ok(())
     }
 
+    /// Execute the session policy protocol on the serialized native worker. Settings editors
+    /// join the elected owner; only an owner reconciles native scales and compatibility settings.
+    pub async fn desktop_scale_policy(
+        &self,
+        command: crate::x11::scale_policy::ScalePolicyCommand,
+    ) -> Result<crate::x11::scale_policy::ScalePolicyReport, GdkNativeDesktopError> {
+        use crate::x11_worker::{X11Operation as O, X11OperationResult as R};
+        match self.submit(O::ScalePolicy(command)).await? {
+            R::ScalePolicy(report) => Ok(report),
+            _ => Err(GdkNativeDesktopError::WrongReply),
+        }
+    }
+
     /// Explicit desktop-controller publication to toolkit-owned native output properties.
     /// Connector preferences survive disconnection in the configuration. Unchanged preferences
     /// generate no property writes. Writes are per-output; an error can follow earlier writes.
@@ -5110,11 +5132,37 @@ impl GdkNativeDisplay {
                 first.primary = true;
             }
         }
-        // EWMH constrains the workarea to one rectangle; GDK applies it to the primary monitor.
+        let per_output = if self
+            .window_manager_supports(root, crate::desktop_wm::OUTPUT_WORKAREAS_PROPERTY)
+            .await?
+        {
+            match self
+                .property_words(
+                    Some(root),
+                    crate::desktop_wm::OUTPUT_WORKAREAS_PROPERTY,
+                    EWMH_CARDINAL_TYPE,
+                )
+                .await
+            {
+                Ok(words) => words.unwrap_or_default(),
+                Err(GdkNativeDesktopError::InvalidProperty) => Vec::new(),
+                Err(error) => return Err(error),
+            }
+        } else {
+            Vec::new()
+        };
+        // Native workareas retain each output's reservations and exact scale. Other WMs keep
+        // the standard primary-monitor EWMH interpretation.
         for (_, snapshot) in &mut monitors {
+            if let Some(area) =
+                crate::desktop_wm::published_workarea(&per_output, snapshot.native_bounds)
+            {
+                snapshot.workarea = GdkMonitorGeometry::from_native(area, snapshot.scale);
+                continue;
+            }
             if let Some(area) = workarea.filter(|_| snapshot.primary) {
                 if let Some(area) = snapshot.native_bounds.intersection(area) {
-                    snapshot.workarea = GdkMonitorGeometry::from_native(area, scale);
+                    snapshot.workarea = GdkMonitorGeometry::from_native(area, snapshot.scale);
                 }
             }
         }

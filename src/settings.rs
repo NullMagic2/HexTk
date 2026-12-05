@@ -494,7 +494,7 @@ impl SettingsRegistry {
         for spec in builtin_specs() {
             let parser = settings_domain_parser(&spec.domain);
             registry
-                .install_property_parser(spec, parser)
+                .install_schema(spec, parser)
                 .expect("valid builtin setting schema");
         }
         registry
@@ -555,12 +555,25 @@ impl SettingsRegistry {
 
     pub fn install_property(&self, spec: SettingSpec) -> Result<(), SettingsError> {
         let parser = settings_domain_parser(&spec.domain);
-        self.install_property_parser(spec, parser)
+        self.install_schema(spec, parser)
+    }
+
+    /// gtk_settings_install_property_parser refuses a missing parser (g_return_if_fail);
+    /// install_property picks the type's parser itself.
+    pub fn install_property_parser(
+        &self,
+        spec: SettingSpec,
+        parser: Option<Rc<SettingParser>>,
+    ) -> Result<(), SettingsError> {
+        if parser.is_none() {
+            return Err(SettingsError::ParserRequired);
+        }
+        self.install_schema(spec, parser)
     }
 
     /// Install a schema; every display then notifies the property once, after replaying any
     /// queued legacy input for it.
-    pub fn install_property_parser(
+    fn install_schema(
         &self,
         mut spec: SettingSpec,
         parser: Option<Rc<SettingParser>>,

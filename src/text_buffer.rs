@@ -75,6 +75,14 @@ struct MarkState {
     gravity: TextMarkGravity,
     visible: bool,
     admission: Option<(WeakTextBuffer, TextMarkHandle)>,
+    notify: Signal<&'static str>,
+}
+
+/// GtkTextMark's properties, both construct-only: "name" and "left-gravity".
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TextMarkPropertyValue {
+    Name(Option<Rc<str>>),
+    LeftGravity(bool),
 }
 
 /// Reference-counted mark body, distinct from each buffer admission; an attached buffer owns it and
@@ -147,8 +155,42 @@ impl TextMark {
                 gravity,
                 visible,
                 admission: None,
+                notify: Signal::new(),
             })),
         }
+    }
+
+    pub fn property(&self, name: &str) -> Result<TextMarkPropertyValue, TextBufferError> {
+        match name {
+            "name" => Ok(TextMarkPropertyValue::Name(self.get_name())),
+            "left-gravity" => Ok(TextMarkPropertyValue::LeftGravity(self.get_left_gravity())),
+            _ => Err(TextBufferError::UnknownProperty),
+        }
+    }
+
+    /// g_object_set refuses both construct-only properties after construction: the mark keeps
+    /// its name and gravity and notifies nothing.
+    pub fn set_property(
+        &self,
+        name: &str,
+        _value: TextMarkPropertyValue,
+    ) -> Result<(), TextBufferError> {
+        match name {
+            "name" | "left-gravity" => Err(TextBufferError::ConstructOnly),
+            _ => Err(TextBufferError::UnknownProperty),
+        }
+    }
+
+    /// Property notifications by name; both properties are construct-only, so GTK emits none
+    /// after construction.
+    pub fn connect_notify(&self, callback: impl Fn(&&'static str) + 'static) -> HandlerId {
+        let notify = self.inner.borrow().notify.clone();
+        notify.connect(callback)
+    }
+
+    pub fn disconnect_notify(&self, handler: HandlerId) -> bool {
+        let notify = self.inner.borrow().notify.clone();
+        notify.disconnect(handler)
     }
 
     pub fn downgrade(&self) -> WeakTextMark {
@@ -321,6 +363,17 @@ pub struct TextIter {
 impl TextIter {
     pub fn offset(self) -> usize {
         self.offset
+    }
+
+    /// gtk_text_iter_copy: an iterator is a plain value, so the copy keeps its position and
+    /// generation (and goes stale with the original).
+    pub fn copy(self) -> Self {
+        self
+    }
+
+    /// gtk_text_iter_free: releases a copy; None is GTK's guarded NULL and does nothing.
+    pub fn free(iter: Option<Self>) {
+        let _ = iter;
     }
 
     pub fn generation(self) -> u64 {
@@ -773,6 +826,30 @@ impl TextIter {
         Ok(found)
     }
 
+    /// forward_find_char with a fallible predicate and a bounded report; the iterator moves to
+    /// the reported position (unchanged after a predicate error).
+    pub fn forward_find_char_report<E>(
+        &mut self,
+        image: &TextBufferSnapshot,
+        predicate: impl FnMut(char) -> Result<bool, E>,
+        limit: Option<TextIter>,
+    ) -> Result<TextCharFindReport<E>, TextBufferError> {
+        let report = image.find_char_report(*self, limit, true, predicate)?;
+        *self = report.position;
+        Ok(report)
+    }
+
+    pub fn backward_find_char_report<E>(
+        &mut self,
+        image: &TextBufferSnapshot,
+        predicate: impl FnMut(char) -> Result<bool, E>,
+        limit: Option<TextIter>,
+    ) -> Result<TextCharFindReport<E>, TextBufferError> {
+        let report = image.find_char_report(*self, limit, false, predicate)?;
+        *self = report.position;
+        Ok(report)
+    }
+
     pub fn get_buffer(
         self,
         image: &TextBufferSnapshot,
@@ -1011,6 +1088,11 @@ pub enum TextBufferError {
     ObsoleteSnapshot,
     Tag(TextTagError),
     UnbalancedUserAction,
+    /// Every automatic user-action lease slot is held by an enclosing operation.
+    AutomaticActionLimit,
+    /// A write to a construct-only TextMark property.
+    ConstructOnly,
+    UnknownProperty,
 }
 
 impl std::fmt::Display for TextBufferError {
@@ -1769,9 +1851,10 @@ impl TextBufferSnapshot {
         Ok(first.cmp(&second))
     }
 
-    /// Equal positions require two valid iterators in this same document.
+    /// gtk_text_iter_equal compares the two recorded positions without a validity check: stale
+    /// iterators of one document compare by position, iterators of two documents never match.
     pub fn equal_iters(&self, first: TextIter, second: TextIter) -> Result<bool, TextBufferError> {
-        Ok(self.compare_iters(first, second)? == std::cmp::Ordering::Equal)
+        Ok(first.owner == second.owner && first.offset == second.offset)
     }
 
     /// Return ascending original endpoints; equal inputs keep their original order.
@@ -2439,12 +2522,36 @@ impl TextBufferSnapshot {
         forward: bool,
         mut predicate: impl FnMut(char) -> bool,
     ) -> Result<(TextIter, bool), TextBufferError> {
-        let mut offset = self.validate(iter)?;
+        let report = self.find_char_report(iter, limit, forward, |character| {
+            Ok::<_, std::convert::Infallible>(predicate(character))
+        })?;
+        Ok((report.position, report.matched))
+    }
+
+    /// The char-find walk with a fallible predicate. A predicate error stops the walk and
+    /// leaves the position at the start; the report keeps the error as returned.
+    pub fn find_char_report<E>(
+        &self,
+        iter: TextIter,
+        limit: Option<TextIter>,
+        forward: bool,
+        mut predicate: impl FnMut(char) -> Result<bool, E>,
+    ) -> Result<TextCharFindReport<E>, TextBufferError> {
+        let start = self.validate(iter)?;
         let bound = match limit {
             Some(limit) => self.validate(limit)?,
             None if forward => self.character_count(),
             None => 0,
         };
+        let mut report = TextCharFindReport {
+            start,
+            position: iter,
+            last_queried: None,
+            calls: 0,
+            matched: false,
+            error: None,
+        };
+        let mut offset = start;
         loop {
             match forward {
                 true if offset < bound => offset += 1,
@@ -2454,11 +2561,22 @@ impl TextBufferSnapshot {
             let Some(character) = self.document.character(offset) else {
                 break;
             };
-            if predicate(character) {
-                return Ok((self.iter(offset), true));
+            report.calls += 1;
+            report.last_queried = Some(offset);
+            match predicate(character) {
+                Ok(false) => {}
+                Ok(true) => {
+                    report.matched = true;
+                    break;
+                }
+                Err(error) => {
+                    report.error = Some(error);
+                    return Ok(report);
+                }
             }
         }
-        Ok((self.iter(offset), false))
+        report.position = self.iter(offset);
+        Ok(report)
     }
 }
 
@@ -2499,6 +2617,33 @@ pub struct TextBufferChange {
     pub kind: TextBufferChangeKind,
     pub before: Rc<TextBufferSnapshot>,
     pub after: Rc<TextBufferSnapshot>,
+    /// The outer user action open when the image was replaced, if any.
+    pub user_action: Option<TextUserActionId>,
+}
+
+/// Sealed identity of one outer user action, issued at its begin and never reused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextUserActionId(OwnerId);
+
+/// Nesting depth of automatic user actions (interactive edits) one buffer admits at once.
+pub const MAX_AUTOMATIC_USER_ACTIONS: usize = 64;
+
+// One automatic action's claim on the level it opened; closing that level invalidates it.
+struct ActionLease {
+    level: u32,
+    valid: bool,
+}
+
+/// Bounded char-find report: the last queried offset, how often the predicate ran, whether it
+/// matched and the predicate's own error; no per-character history is kept.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TextCharFindReport<E> {
+    pub start: usize,
+    pub position: TextIter,
+    pub last_queried: Option<usize>,
+    pub calls: usize,
+    pub matched: bool,
+    pub error: Option<E>,
 }
 
 /// Only outer user-action boundaries emit.
@@ -2512,6 +2657,7 @@ pub enum TextUserActionKind {
 #[derive(Clone, Debug)]
 pub struct TextUserActionEvent {
     pub kind: TextUserActionKind,
+    pub action: TextUserActionId,
     pub before: Rc<TextBufferSnapshot>,
     pub after: Rc<TextBufferSnapshot>,
 }
@@ -2522,6 +2668,8 @@ struct State {
     next_mark: u64,
     action_depth: u32,
     action_before: Option<Rc<TextBufferSnapshot>>,
+    action_id: Option<TextUserActionId>,
+    lease_slots: Vec<Option<ActionLease>>,
 }
 
 struct Inner {
@@ -3176,6 +3324,8 @@ impl TextBuffer {
                     next_mark: INITIAL_NEXT_MARK_ID,
                     action_depth: 0,
                     action_before: None,
+                    action_id: None,
+                    lease_slots: Vec::new(),
                 }),
                 has_selection: Cell::new(false),
                 notified_cursor: Cell::new(0),
@@ -3598,8 +3748,9 @@ impl TextBuffer {
             };
             state.image = after.clone();
             state.mark_objects = mark_objects;
-            events
+            (events, state.action_id)
         };
+        let (events, user_action) = events;
         for event in &events {
             self.emit_mark_notification(event);
         }
@@ -3615,6 +3766,7 @@ impl TextBuffer {
             kind,
             before,
             after,
+            user_action,
         });
         if text_edit {
             self.notify_cursor_position();
@@ -3860,10 +4012,18 @@ impl TextBuffer {
         second: TextIter,
         default_editable: bool,
     ) -> Result<bool, TextBufferError> {
+        // GTK guards the range and tag table first, and an empty range opens no user action.
+        self.snapshot().validate(position)?;
+        let range = ordered(source.validate(first)?, source.validate(second)?);
+        if !source.tags.same_table(&self.inner.table.snapshot()) {
+            return Err(TextBufferError::Tag(TextTagError::ForeignHandle));
+        }
         if !self.can_insert(position, default_editable)? {
             return Ok(false);
         }
-        self.grouped(|| self.insert_range(position, source, first, second))?;
+        if !range.is_empty() {
+            self.grouped(|| self.insert_range(position, source, first, second))?;
+        }
         Ok(true)
     }
 
@@ -3945,13 +4105,50 @@ impl TextBuffer {
         self.insert_interactive(position, text, default_editable)
     }
 
-    /// Run operation inside a user action, as GTK's interactive operations do.
-    fn grouped<T, E>(&self, operation: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    /// Run operation inside a user action, as GTK's interactive operations do. The lease is
+    /// installed before the begin callbacks; the closing end runs only while it is still valid.
+    fn grouped<T, E: From<TextBufferError>>(
+        &self,
+        operation: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let slot = self.install_action_lease()?;
         self.begin_user_action();
         let result = operation();
-        // A callback may already have closed the group; an unmatched end is harmless here.
-        self.end_user_action().ok();
+        if self.release_action_lease(slot) {
+            self.end_user_action().ok();
+        }
         result
+    }
+
+    fn install_action_lease(&self) -> Result<usize, TextBufferError> {
+        let mut state = self.inner.state.borrow_mut();
+        let lease = ActionLease {
+            level: state.action_depth + 1,
+            valid: true,
+        };
+        if let Some(slot) = state.lease_slots.iter().position(Option::is_none) {
+            state.lease_slots[slot] = Some(lease);
+            return Ok(slot);
+        }
+        if state.lease_slots.len() >= MAX_AUTOMATIC_USER_ACTIONS {
+            return Err(TextBufferError::AutomaticActionLimit);
+        }
+        state.lease_slots.push(Some(lease));
+        Ok(state.lease_slots.len() - 1)
+    }
+
+    // Frees the slot for reuse; false when a callback closed the leased level meanwhile.
+    fn release_action_lease(&self, slot: usize) -> bool {
+        let mut state = self.inner.state.borrow_mut();
+        let lease = state.lease_slots.get_mut(slot).and_then(Option::take);
+        lease.is_some_and(|lease| lease.valid && state.action_depth == lease.level)
+    }
+
+    /// Automatic user actions currently holding a lease, and slots allocated for reuse.
+    pub fn automatic_action_leases(&self) -> (usize, usize) {
+        let state = self.inner.state.borrow();
+        let held = state.lease_slots.iter().flatten().count();
+        (held, state.lease_slots.len())
     }
 
     /// Delete each maximal editable run via delete emissions, rechecking permissions after each;
@@ -4517,8 +4714,11 @@ impl TextBuffer {
             state.action_depth += 1;
             (state.action_depth == 1).then(|| {
                 state.action_before = Some(state.image.clone());
+                let action = TextUserActionId(OwnerId::new());
+                state.action_id = Some(action);
                 TextUserActionEvent {
                     kind: TextUserActionKind::Began,
+                    action,
                     before: state.image.clone(),
                     after: state.image.clone(),
                 }
@@ -4536,9 +4736,19 @@ impl TextBuffer {
             if state.action_depth == 0 {
                 return Err(TextBufferError::UnbalancedUserAction);
             }
+            let closed = state.action_depth;
+            for lease in state.lease_slots.iter_mut().flatten() {
+                lease.valid &= lease.level != closed;
+            }
             state.action_depth -= 1;
-            (state.action_depth == 0).then(|| TextUserActionEvent {
+            let action = if state.action_depth == 0 {
+                state.action_id.take()
+            } else {
+                None
+            };
+            action.map(|action| TextUserActionEvent {
                 kind: TextUserActionKind::Ended,
+                action,
                 before: state
                     .action_before
                     .take()

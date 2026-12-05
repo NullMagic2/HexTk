@@ -318,6 +318,8 @@ pub enum ActionProperty {
     DrawAsRadio,
     CurrentValue,
     RadioGroup,
+    /// GtkRadioAction "value": writable, and every write notifies, an equal one included.
+    Value,
 }
 
 impl ActionProperty {
@@ -344,6 +346,7 @@ impl ActionProperty {
             Self::DrawAsRadio => "draw-as-radio",
             Self::CurrentValue => "current-value",
             Self::RadioGroup => "group",
+            Self::Value => "value",
         }
     }
 }
@@ -353,6 +356,7 @@ pub enum ActionPropertyValue {
     Text(Option<String>),
     Boolean(bool),
     Icon(Option<Rc<GdkLaunchIcon>>),
+    Integer(i32),
 }
 
 /// The committed property values of one action.
@@ -540,6 +544,11 @@ struct ActionInner {
     notification_freezes: Cell<usize>,
     pending_notifications: RefCell<Vec<ActionProperty>>,
     icon_error: RefCell<Option<crate::image::ImageError>>,
+    // G_SIGNAL_NO_RECURSE "activate" and radio "changed": emission running, restart requested.
+    activating: Cell<bool>,
+    activate_restart: Cell<bool>,
+    changing: Cell<bool>,
+    change_restart: Cell<bool>,
 }
 
 #[derive(Clone)]
@@ -644,6 +653,10 @@ impl Action {
                 notification_freezes: Cell::new(0),
                 pending_notifications: RefCell::new(Vec::new()),
                 icon_error: RefCell::new(None),
+                activating: Cell::new(false),
+                activate_restart: Cell::new(false),
+                changing: Cell::new(false),
+                change_restart: Cell::new(false),
                 accel_closure: AcceleratorClosure::new(move |_| {
                     let Some(inner) = closure_owner.upgrade() else {
                         return false;
@@ -714,12 +727,40 @@ impl Action {
         if let Some(group) = &group {
             group.0.pre.emit(self);
         }
-        self.0.class.activate(self)?;
-        self.0.activated.emit(self);
+        let result = self.emit_activate_signal();
         if let Some(group) = &group {
             group.0.post.emit(self);
         }
-        Ok(())
+        result
+    }
+
+    /// "activate" is G_SIGNAL_NO_RECURSE and run-first: a request while it runs only flags the
+    /// running emission, which restarts at its class handler once the current handler returns.
+    fn emit_activate_signal(&self) -> Result<(), ActionError> {
+        let inner = &self.0;
+        if inner.activating.replace(true) {
+            inner.activate_restart.set(true);
+            return Ok(());
+        }
+        let result = loop {
+            inner.activate_restart.set(false);
+            if let Err(error) = inner.class.activate(self) {
+                break Err(error);
+            }
+            if inner.activate_restart.get() {
+                continue;
+            }
+            let ids = inner.activated.snapshot_ids();
+            let restart = &inner.activate_restart;
+            inner
+                .activated
+                .emit_in(self, &ids, |_, ()| false, || restart.get());
+            if !restart.get() {
+                break Ok(());
+            }
+        };
+        inner.activating.set(false);
+        result
     }
 
     pub fn activate_default(&self) -> Result<(), ActionError> {
@@ -1294,6 +1335,17 @@ impl Action {
             ActionProperty::DrawAsRadio if snapshot.active.is_some() => {
                 Boolean(snapshot.draw_as_radio)
             }
+            ActionProperty::Active if snapshot.active.is_some() => {
+                Boolean(snapshot.active.unwrap_or(false))
+            }
+            ActionProperty::CurrentValue => match RadioAction::from_action(self) {
+                Some(radio) => ActionPropertyValue::Integer(radio.get_current_value()),
+                None => return Err(ActionError::InvalidTarget),
+            },
+            ActionProperty::Value => match RadioAction::from_action(self) {
+                Some(radio) => ActionPropertyValue::Integer(radio.value()),
+                None => return Err(ActionError::InvalidTarget),
+            },
             _ => return Err(ActionError::InvalidTarget),
         };
         Ok(value)
@@ -1327,6 +1379,26 @@ impl Action {
             (ActionProperty::AlwaysShowImage, Boolean(value)) => self.set_always_show_image(value),
             (ActionProperty::DrawAsRadio, Boolean(value)) if self.snapshot().active.is_some() => {
                 ToggleAction(self.clone()).set_draw_as_radio(value)
+            }
+            (ActionProperty::Active, Boolean(value)) if self.snapshot().active.is_some() => {
+                ToggleAction(self.clone()).set_active(value)
+            }
+            // GTK warns about a value no member holds and still notifies the write.
+            (ActionProperty::CurrentValue, ActionPropertyValue::Integer(value)) => {
+                match RadioAction::from_action(self).map(|radio| radio.set_current_value(value)) {
+                    Some(Err(ActionError::MissingRadioValue)) => Ok(()),
+                    Some(result) => result,
+                    None => Err(ActionError::InvalidTarget),
+                }
+            }
+            (ActionProperty::Value, ActionPropertyValue::Integer(value)) => {
+                match RadioAction::from_action(self) {
+                    Some(radio) => {
+                        radio.store_value(value);
+                        Ok(())
+                    }
+                    None => Err(ActionError::InvalidTarget),
+                }
             }
             _ => Err(ActionError::InvalidTarget),
         };
@@ -1767,6 +1839,24 @@ impl Drop for GroupInner {
 #[derive(Clone)]
 pub struct ActionGroup(Rc<GroupInner>);
 
+/// A group reference that does not keep the group alive.
+#[derive(Clone)]
+pub struct WeakActionGroup(Weak<GroupInner>);
+
+impl WeakActionGroup {
+    pub fn upgrade(&self) -> Option<ActionGroup> {
+        self.0.upgrade().map(ActionGroup)
+    }
+}
+
+/// A GObject property value of an action group.
+#[derive(Clone)]
+pub enum ActionGroupPropertyValue {
+    Text(Option<String>),
+    Boolean(bool),
+    AccelGroup(Option<AcceleratorGroup>),
+}
+
 impl fmt::Debug for ActionGroup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ActionGroup")
@@ -1816,6 +1906,10 @@ impl ActionGroup {
             notify: crate::signal::NotifySignal::new(),
             translation: RefCell::new(ActionTranslateProvider::default()),
         }))
+    }
+
+    pub fn downgrade(&self) -> WeakActionGroup {
+        WeakActionGroup(Rc::downgrade(&self.0))
     }
 
     pub fn get_name(&self) -> String {
@@ -1869,7 +1963,8 @@ impl ActionGroup {
     pub fn add_action(&self, action: &Action) -> Result<(), ActionError> {
         self.check_admission(action)?;
         let name = action.get_name();
-        if self.0.state.borrow().actions.contains_key(&name) {
+        // GTK's uniqueness check looks the name up through the get_action class method.
+        if self.get_action(&name).is_some() {
             return Err(ActionError::DuplicateName);
         }
         action.0.state.borrow_mut().group = Some(Membership {
@@ -1942,15 +2037,9 @@ impl ActionGroup {
         property: ActionProperty,
         group_property: ActionGroupProperty,
     ) {
-        if std::mem::replace(select(&mut self.0.state.borrow_mut()), value) == value {
-            return;
+        if self.write_flag(value, select, property) {
+            self.emit_changed(group_property);
         }
-        for action in self.list_actions() {
-            if self.owns(&action) {
-                action.notify(property);
-            }
-        }
-        self.emit_changed(group_property);
     }
 
     // GObject notify of a group property (the translation function is not one), then the
@@ -1983,7 +2072,22 @@ impl ActionGroup {
         );
     }
 
+    /// Setting the group already held changes nothing and notifies nothing, as GTK.
     pub fn set_accel_group(&self, group: Option<AcceleratorGroup>) -> Result<(), ActionError> {
+        let same = match (&self.0.state.borrow().accel_group, &group) {
+            (Some(held), Some(new)) => held.same_group(new),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return Ok(());
+        }
+        self.store_accel_group(group)?;
+        self.emit_changed(ActionGroupProperty::AccelGroup);
+        Ok(())
+    }
+
+    fn store_accel_group(&self, group: Option<AcceleratorGroup>) -> Result<(), ActionError> {
         let retired = std::mem::replace(&mut self.0.state.borrow_mut().accel_group, group.clone());
         drop(retired);
         for action in self.list_actions() {
@@ -1991,8 +2095,70 @@ impl ActionGroup {
                 action.set_accel_group(group.clone())?;
             }
         }
-        self.emit_changed(ActionGroupProperty::AccelGroup);
         Ok(())
+    }
+
+    pub fn property(
+        &self,
+        property: ActionGroupProperty,
+    ) -> Result<ActionGroupPropertyValue, ActionError> {
+        let state = self.0.state.borrow();
+        let value = match property {
+            ActionGroupProperty::Name => ActionGroupPropertyValue::Text(Some(state.name.clone())),
+            ActionGroupProperty::Sensitive => ActionGroupPropertyValue::Boolean(state.sensitive),
+            ActionGroupProperty::Visible => ActionGroupPropertyValue::Boolean(state.visible),
+            ActionGroupProperty::AccelGroup => {
+                ActionGroupPropertyValue::AccelGroup(state.accel_group.clone())
+            }
+            ActionGroupProperty::Translation => return Err(ActionError::InvalidTarget),
+        };
+        Ok(value)
+    }
+
+    /// g_object_set twin: every accepted write notifies once, even an equal one; the
+    /// construct-only name is refused without a notify.
+    pub fn set_property(
+        &self,
+        property: ActionGroupProperty,
+        value: ActionGroupPropertyValue,
+    ) -> Result<(), ActionError> {
+        use ActionGroupPropertyValue::{AccelGroup, Boolean};
+        match (property, value) {
+            (ActionGroupProperty::Sensitive, Boolean(value)) => {
+                self.write_flag(
+                    value,
+                    |state| &mut state.sensitive,
+                    ActionProperty::Sensitive,
+                );
+            }
+            (ActionGroupProperty::Visible, Boolean(value)) => {
+                self.write_flag(value, |state| &mut state.visible, ActionProperty::Visible);
+            }
+            (ActionGroupProperty::AccelGroup, AccelGroup(group)) => {
+                self.store_accel_group(group)?
+            }
+            _ => return Err(ActionError::InvalidTarget),
+        }
+        self.emit_changed(property);
+        Ok(())
+    }
+
+    /// Stores a flag and notifies the owned actions when it changed (true); no group notify.
+    fn write_flag(
+        &self,
+        value: bool,
+        select: impl Fn(&mut GroupState) -> &mut bool,
+        property: ActionProperty,
+    ) -> bool {
+        if std::mem::replace(select(&mut self.0.state.borrow_mut()), value) == value {
+            return false;
+        }
+        for action in self.list_actions() {
+            if self.owns(&action) {
+                action.notify(property);
+            }
+        }
+        true
     }
 
     pub fn set_translate_func(&self, translator: Option<ActionTranslator>) {
@@ -2139,6 +2305,12 @@ impl ToggleAction {
         &self.0
     }
 
+    /// GTK_TOGGLE_ACTION() of an action: the toggle view of a toggle or radio action.
+    pub fn from_action(action: &Action) -> Option<Self> {
+        let toggle = !matches!(action.0.state.borrow().mode, ActionMode::Plain);
+        toggle.then(|| Self(action.clone()))
+    }
+
     pub fn get_active(&self) -> bool {
         self.0.snapshot().active.unwrap_or(false)
     }
@@ -2218,6 +2390,12 @@ impl RadioAction {
         &self.0
     }
 
+    /// GTK_RADIO_ACTION() of an action: the radio view of a radio action.
+    pub fn from_action(action: &Action) -> Option<Self> {
+        let radio = matches!(action.0.state.borrow().mode, ActionMode::Radio(_));
+        radio.then(|| Self(action.clone()))
+    }
+
     pub fn toggle(&self) -> ToggleAction {
         ToggleAction(self.0.clone())
     }
@@ -2231,6 +2409,19 @@ impl RadioAction {
 
     pub fn value(&self) -> i32 {
         self.radio(|radio| radio.value)
+    }
+
+    /// The "value" property write (GTK has no typed setter): the group's current value follows
+    /// when this member is active, and "value" notifies every time, even for an equal value.
+    pub fn set_value(&self, value: i32) -> Result<(), ActionError> {
+        self.0
+            .set_property(ActionProperty::Value, ActionPropertyValue::Integer(value))
+    }
+
+    fn store_value(&self, value: i32) {
+        if let ActionMode::Radio(radio) = &mut self.0.0.state.borrow_mut().mode {
+            radio.value = value;
+        }
     }
 
     fn group_storage(&self) -> RadioGroup {
@@ -2309,6 +2500,36 @@ impl RadioAction {
         self.0.0.radio_changed.connect(callback)
     }
 
+    /// "changed" is G_SIGNAL_NO_RECURSE and run-first: a request while it runs is dropped and
+    /// the running emission restarts, with its own current action, once the handler returns.
+    fn emit_changed(&self, current: &RadioAction) {
+        let inner = &self.0.0;
+        if inner.changing.replace(true) {
+            inner.change_restart.set(true);
+            return;
+        }
+        let event = RadioActionChanged {
+            action: self.clone(),
+            current: current.clone(),
+        };
+        loop {
+            inner.change_restart.set(false);
+            inner.class.changed(self, current);
+            if inner.change_restart.get() {
+                continue;
+            }
+            let ids = inner.radio_changed.snapshot_ids();
+            let restart = &inner.change_restart;
+            inner
+                .radio_changed
+                .emit_in(&event, &ids, |_, ()| false, || restart.get());
+            if !restart.get() {
+                break;
+            }
+        }
+        inner.changing.set(false);
+    }
+
     /// Activating an inactive member deactivates its active peer, then every member observes
     /// changed; an active member only turns off when another member is also active.
     fn activate_radio(&self) -> Result<(), ActionError> {
@@ -2325,11 +2546,7 @@ impl RadioAction {
             }
             for member in self.get_group() {
                 member.0.notify(ActionProperty::CurrentValue);
-                member.0.0.class.changed(&member, self);
-                member.0.0.radio_changed.emit(&RadioActionChanged {
-                    action: member.clone(),
-                    current: self.clone(),
-                });
+                member.emit_changed(self);
             }
         }
         self.toggle().toggled();
@@ -3189,6 +3406,8 @@ fn connect_entry_callback(action: &Action, entry: &ActionEntry, data: &ActionCal
 
 const UI_MANAGER_ROOT_OPEN: &str = "<ui>";
 const UI_MANAGER_ROOT_CLOSE: &str = "</ui>";
+/// Spaces per nesting level in gtk_ui_manager_get_ui output.
+const UI_PRINT_INDENT: usize = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UiManagerItemType {
@@ -4548,6 +4767,19 @@ impl UiManager {
         Ok(())
     }
 
+    /// A handler of this update removed the node's definition: as GTK's update pass deletes
+    /// nodes left without merge ids, the node gets no new widget.
+    fn unmerged_during_update(&self, definition: &UiDefinition) -> bool {
+        self.0.dirty.get()
+            && !self
+                .0
+                .tree
+                .borrow()
+                .snapshot(false)
+                .iter()
+                .any(|live| live.path == definition.path)
+    }
+
     /// Resolves actions, reuses or creates bodies, reattaches them in tree order and
     /// destroys bodies that were not reused. Subtrees whose action is missing stay as they were.
     fn apply_update(&self) -> Result<(), UiManagerError> {
@@ -4668,7 +4900,7 @@ impl UiManager {
                                     .and_then(|node| node.body.last_widget())
                                     .is_none()
                             });
-                    if missing_host || missing_sibling {
+                    if missing_host || missing_sibling || self.unmerged_during_update(definition) {
                         UiBody::None
                     } else {
                         let toolbar_parent = ui_parent_kind(&definition.parent, &definitions)
@@ -4886,45 +5118,45 @@ impl UiManager {
                 self.0.error.replace(Some(error));
             }
         }
-        fn escape(text: &str) -> String {
-            text.replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-                .replace('\'', "&apos;")
-        }
-        fn emit(parent: &str, nodes: &[UiDefinition], output: &mut String) {
+        // GTK's print_node: one element per line, two spaces per level, containers on their own
+        // lines, self-closing leaves; values unescaped, popup accelerators flag not printed.
+        fn emit(parent: &str, nodes: &[UiDefinition], depth: usize, output: &mut String) {
             for node in nodes.iter().filter(|node| node.parent == parent) {
-                let tag = match node.kind {
-                    UiManagerItemType::Menubar => "menubar",
-                    UiManagerItemType::Menu => "menu",
-                    UiManagerItemType::Toolbar => "toolbar",
-                    UiManagerItemType::Placeholder => "placeholder",
-                    UiManagerItemType::Popup | UiManagerItemType::PopupWithAccels => "popup",
-                    UiManagerItemType::MenuItem => "menuitem",
-                    UiManagerItemType::ToolItem => "toolitem",
-                    UiManagerItemType::Separator => "separator",
-                    UiManagerItemType::Accelerator => "accelerator",
+                let (tag, container) = match node.kind {
+                    UiManagerItemType::Menubar => ("menubar", true),
+                    UiManagerItemType::Menu => ("menu", true),
+                    UiManagerItemType::Toolbar => ("toolbar", true),
+                    UiManagerItemType::Placeholder => ("placeholder", true),
+                    UiManagerItemType::Popup | UiManagerItemType::PopupWithAccels => {
+                        ("popup", true)
+                    }
+                    UiManagerItemType::MenuItem => ("menuitem", false),
+                    UiManagerItemType::ToolItem => ("toolitem", false),
+                    UiManagerItemType::Separator => ("separator", false),
+                    UiManagerItemType::Accelerator => ("accelerator", false),
                     UiManagerItemType::Auto => continue,
                 };
-                output.push_str(&format!("<{tag}"));
+                let indent = " ".repeat(depth * UI_PRINT_INDENT);
+                output.push_str(&format!("{indent}<{tag}"));
                 if !node.anonymous {
-                    output.push_str(&format!(" name=\"{}\"", escape(&node.name)));
-                }
-                if node.kind == UiManagerItemType::PopupWithAccels {
-                    output.push_str(" accelerators=\"true\"");
+                    output.push_str(&format!(" name=\"{}\"", node.name));
                 }
                 if let Some(action) = &node.original_action {
-                    output.push_str(&format!(" action=\"{}\"", escape(action)));
+                    output.push_str(&format!(" action=\"{action}\""));
                 }
-                output.push('>');
-                emit(&node.path, nodes, output);
-                output.push_str(&format!("</{tag}>"));
+                if !container {
+                    output.push_str("/>\n");
+                    continue;
+                }
+                output.push_str(">\n");
+                emit(&node.path, nodes, depth + 1, output);
+                output.push_str(&format!("{indent}</{tag}>\n"));
             }
         }
-        let mut output = String::from(UI_MANAGER_ROOT_OPEN);
-        emit("/", &self.0.tree.borrow().snapshot(true), &mut output);
+        let mut output = format!("{UI_MANAGER_ROOT_OPEN}\n");
+        emit("/", &self.0.tree.borrow().snapshot(true), 1, &mut output);
         output.push_str(UI_MANAGER_ROOT_CLOSE);
+        output.push('\n');
         output
     }
 

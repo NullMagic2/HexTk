@@ -1003,15 +1003,18 @@ impl Application {
         Ok(())
     }
 
-    /// Native adapters report activation explicitly; list order reflects this observation.
+    /// Native adapters report activation explicitly; list order reflects this observation. As
+    /// GTK's focus-in handler, every activation of a listed window notifies active-window.
     pub fn window_activated(&self, window: &Window) -> Result<(), ApplicationError> {
-        if let Some(position) = self.position_of(window).filter(|position| *position != 0) {
+        let Some(position) = self.position_of(window) else {
+            return Ok(());
+        };
+        if position != 0 {
             let mut windows = self.0.windows.borrow_mut();
             let entry = windows.remove(position);
             windows.insert(0, entry);
-            drop(windows);
-            self.0.changed.emit(&"active-window");
         }
+        self.0.changed.emit(&"active-window");
         Ok(())
     }
 
@@ -2467,8 +2470,15 @@ impl SessionWorker {
             }
             SessionInhibitor::Native(*remote)
         };
-        let cookie = self.next_cookie;
-        self.next_cookie = cookie.wrapping_add(1).max(1);
+        // GTK returns the session manager's own cookie; portal handles get local cookies.
+        let cookie = match &inhibitor {
+            SessionInhibitor::Native(remote) => *remote,
+            SessionInhibitor::Portal(_) => {
+                let cookie = self.next_cookie;
+                self.next_cookie = cookie.wrapping_add(1).max(1);
+                cookie
+            }
+        };
         let record = SessionCookie {
             inhibitor,
             completion: Some(completion.clone()),
@@ -2497,11 +2507,15 @@ impl SessionWorker {
     fn release(&mut self, cookie: u32) -> Result<(), ApplicationSessionError> {
         self.connect()?;
         let endpoint = self.endpoint.as_mut().expect("connected session endpoint");
-        let record = self
-            .cookies
-            .get(&cookie)
-            .ok_or(ApplicationSessionError::UnknownCookie)?;
         let what = "inhibitor release result";
+        // GTK hands any nonzero cookie to the session manager, which refuses unknown ones.
+        let Some(record) = self.cookies.get(&cookie) else {
+            if endpoint.portal {
+                return Err(ApplicationSessionError::UnknownCookie);
+            }
+            let (path, interface) = (endpoint.path, endpoint.interface);
+            return endpoint.call_empty(path, interface, "Uninhibit", vec![V::U32(cookie)], what);
+        };
         match &record.inhibitor {
             SessionInhibitor::Portal(handle) => {
                 endpoint.call_empty(handle, SESSION_REQUEST_INTERFACE, "Close", Vec::new(), what)?

@@ -2631,7 +2631,14 @@ fn allocate_box(
             let content_offset = if child.packing.fill {
                 u32::from(child.packing.padding)
             } else {
-                (slot_size - content_size) / BOX_PADDING_EDGES
+                let spare = slot_size - content_size;
+                // GTK packs center-box sides from the far edge in RTL, centering a nonfill
+                // child in its mirrored slot, so the odd pixel stays on the other side.
+                if rtl && center.is_some() {
+                    spare - spare / BOX_PADDING_EDGES
+                } else {
+                    spare / BOX_PADDING_EDGES
+                }
             };
             let start = if pack == WidgetBoxPack::Start {
                 cursor

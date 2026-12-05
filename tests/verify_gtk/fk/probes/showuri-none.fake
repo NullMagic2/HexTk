@@ -1,0 +1,11 @@
+own org.freedesktop.portal.Desktop 1
+own org.hextk.FakeControl 1
+ready
+== names
+      string "org.freedesktop.DBus"
+      string ":1.0"
+      string "org.hextk.FakeControl"
+      string "org.freedesktop.portal.Desktop"
+      string ":1.2"
+== activatable
+      string "org.freedesktop.DBus"

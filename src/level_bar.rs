@@ -21,7 +21,7 @@ use crate::widget::{
 };
 use crate::widget_layout::{WidgetAxisSize, WidgetLayoutAxis, WidgetLayoutDirection};
 use crate::widget_object::WidgetObject;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -126,6 +126,9 @@ pub enum LevelBarError {
     Layout(LayoutError),
     Geometry(GeometryError),
     Path(PathError),
+    /// A guarded geometry no longer describes this bar: another bar, a committed change since
+    /// the capture (also a reverted one), reparenting, destruction or drop.
+    Stale(crate::widget_object::WidgetAncestryError),
 }
 
 impl From<WidgetError> for LevelBarError {
@@ -270,6 +273,8 @@ struct Inner {
     changed: Signal<LevelBarChange>,
     offset_changed: Signal<LevelBarOffsetChange>,
     class_error: RefCell<Option<LevelBarError>>,
+    /// Advances on every committed state write.
+    revision: Cell<u64>,
 }
 
 /// Concrete windowless Rust body; programmatic values need no input eligibility.
@@ -344,6 +349,7 @@ impl LevelBar {
                     changed: Signal::new(),
                     offset_changed: Signal::new(),
                     class_error: RefCell::new(None),
+                    revision: Cell::new(0),
                 }
             }),
         };
@@ -506,6 +512,8 @@ impl LevelBar {
         }
         widget.queue_draw()?;
         apply(&mut self.inner.state.borrow_mut());
+        let revision = &self.inner.revision;
+        revision.set(revision.get().wrapping_add(1));
         for change in changes {
             if let Some(name) = change.property_name() {
                 widget.notify_property(name);
@@ -922,6 +930,38 @@ impl LevelBar {
             horizontal: RequestedSize::new(horizontal, horizontal)?,
             vertical: RequestedSize::new(vertical, vertical)?,
         })
+    }
+
+    /// Advances on every committed value, interval, mode, orientation or offset write.
+    pub fn revision(&self) -> u64 {
+        self.inner.revision.get()
+    }
+
+    /// allocate retained with this bar's revision and guarded ancestry.
+    pub fn capture_geometry(
+        &self,
+        bounds: PixelRect,
+        metrics: &LevelBarLayoutMetrics,
+    ) -> Result<crate::widget_object::WidgetCapture<LevelBarGeometry>, LevelBarError> {
+        let geometry = self.allocate(bounds, metrics)?;
+        let weak = self.downgrade();
+        Ok(
+            crate::widget_object::WidgetCapture::new(&self.widget(), std::iter::empty(), geometry)
+                .map_err(LevelBarError::Stale)?
+                .with_revision(move || weak.upgrade().map(|bar| bar.revision())),
+        )
+    }
+
+    /// Rectangle primitives of a captured geometry, handed off only while it is current.
+    pub fn current_primitives(
+        &self,
+        capture: &crate::widget_object::WidgetCapture<LevelBarGeometry>,
+        flatten: FlattenOptions,
+    ) -> Result<Vec<LevelBarPrimitive>, LevelBarError> {
+        capture
+            .current(&self.widget())
+            .map_err(LevelBarError::Stale)?
+            .primitives(flatten)
     }
 
     /// Allocate physical nodes from trough content. Discrete division leaves trailing pixels

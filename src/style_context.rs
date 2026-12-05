@@ -785,7 +785,12 @@ impl StyleContext {
             .map(WidgetPath::copy)
     }
 
+    /// Only a standalone context's root is a path node; GTK refuses a path for a widget's own
+    /// context (gtk_style_context_set_path asserts GTK_IS_CSS_PATH_NODE) and keeps its path.
     pub fn set_path(&self, path: &WidgetPath) -> Result<(), StyleContextError> {
+        if self.inner.standalone_owner.borrow().is_none() {
+            return Err(StyleContextError::SourceMismatch);
+        }
         self.set_path_kind(path, false)
     }
 
@@ -3158,7 +3163,59 @@ impl StyleContext {
         Ok(colors)
     }
 
+    /// gtk_style_context_get_style_property for a widget style property installed by OWNER:
+    /// providers by priority (CSS -Owner-name declarations, the widget modifier at application
+    /// priority), then stored legacy values, then the class default.
+    pub(crate) fn widget_style_property(
+        &self,
+        owner: &str,
+        property: &crate::style_values::StylePropertySpec,
+        parser: Option<&crate::style_values::StylePropertyParser>,
+    ) -> StyleValue {
+        let state = self.get_state();
+        let kind = property.default.kind();
+        let css_name = format!("-{owner}-{}", property.name);
+        // Only capture the cascade when some provider declares a widget style property.
+        let declared = self
+            .provider_sheets()
+            .iter()
+            .any(|sheet| sheet.has_style_properties());
+        let css = declared
+            .then(|| self.get_extra_style().ok())
+            .flatten()
+            .and_then(|extra| {
+                let (text, priority) = extra.style_property_with_priority(&css_name)?;
+                crate::style_values::parse_css_style_property(text, &property.default, parser)
+                    .map(|value| (value, priority))
+            });
+        let modifier = self
+            .modifier_values()
+            .and_then(|modifier| modifier.explicit_property(&property.name, state))
+            .filter(|value| value.kind() == kind);
+        let (above, below) = match css {
+            Some((value, priority)) if priority > STYLE_PROVIDER_PRIORITY_APPLICATION => {
+                (Some(value), None)
+            }
+            css => (None, css.map(|(value, _)| value)),
+        };
+        above
+            .or(modifier)
+            .or(below)
+            .or_else(|| {
+                self.style_properties()
+                    .explicit_property(&property.name, state)
+                    .filter(|value| value.kind() == kind)
+            })
+            .unwrap_or_else(|| property.default.clone())
+    }
+
     pub fn get_style_property(&self, name: &str) -> Result<StyleValue, StyleContextError> {
+        // A widget's context answers the properties its widget class installed.
+        if let Some(widget) = self.widget() {
+            if let Some((owner, spec, parser)) = widget.style_class().style_property_owner(name) {
+                return Ok(self.widget_style_property(&owner, &spec, parser.as_ref()));
+            }
+        }
         let state = self.get_state();
         let base = self
             .style_properties()
@@ -3625,23 +3682,53 @@ impl StyleContext {
         Ok((Some(font.description), own))
     }
 
-    pub fn to_string(&self, recursive: bool) -> String {
-        let mut result = String::new();
-        let mut current = Some(self.clone());
-        let mut depth = 0;
-        while let Some(context) = current {
-            let state = context.inner.state.borrow();
-            result.push_str(&format!(
-                "{}{:?} {:?} scale={}\n",
-                "  ".repeat(depth),
-                state.node,
-                state.flags,
-                state.scale
-            ));
-            current = state.parent.clone().filter(|_| recursive);
-            depth += 1;
+    /// gtk_css_node_print of the node: name#id.class:state, a hidden widget's node in brackets.
+    /// RECURSE prints child CSS nodes (never the parent context); contexts keep none.
+    pub fn to_string(&self, _recursive: bool) -> String {
+        let state = self.inner.state.borrow();
+        let node = &state.node;
+        let css = node.state();
+        // gtk_css_node_declaration_print's state names in GtkStateFlags bit order.
+        let names = [
+            (css.active, "active"),
+            (css.hover, "hover"),
+            (css.selected, "selected"),
+            (css.disabled, "disabled"),
+            (css.indeterminate, "indeterminate"),
+            (css.focus, "focus"),
+            (css.backdrop, "backdrop"),
+            (css.dir_ltr, "dir(ltr)"),
+            (css.dir_rtl, "dir(rtl)"),
+            (css.link, "link"),
+            (css.visited, "visited"),
+            (css.checked, "checked"),
+            (css.drop_active, "drop(active)"),
+        ];
+        let mut line = node.name().to_owned();
+        if let Some(id) = node.id() {
+            line.push('#');
+            line.push_str(id);
         }
-        result
+        for class in node.classes() {
+            line.push('.');
+            line.push_str(class);
+        }
+        for (_, name) in names.iter().filter(|(set, _)| *set) {
+            line.push(':');
+            line.push_str(name);
+        }
+        // A widget's node is hidden with the widget; GTK's destroy does not hide the node of a
+        // shown widget, and a standalone context's private owner is never shown.
+        let standalone = self.inner.standalone_owner.borrow().is_some();
+        let hidden = !standalone
+            && self
+                .widget()
+                .is_some_and(|widget| !widget.is_destroyed() && !widget.is_visible());
+        if hidden {
+            format!("[{line}]\n")
+        } else {
+            format!("{line}\n")
+        }
     }
 }
 

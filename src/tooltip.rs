@@ -23,6 +23,9 @@ pub const DEFAULT_TOOLTIP_CONTENT_SPACING: i16 = 6;
 /// Natural-width cap of the wrapping tooltip label, in approximate characters.
 pub const TOOLTIP_LABEL_MAX_WIDTH_CHARS: i32 = 70;
 
+/// gtktooltipwindow.ui starts the hidden image as this icon name at button size.
+const TOOLTIP_IMAGE_PLACEHOLDER: &str = "image-missing";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TooltipError {
     Destroyed,
@@ -70,13 +73,16 @@ impl WidgetObject for Tooltip {
 }
 
 impl Tooltip {
-    /// GTK3.24.52 gtktooltipwindow.ui body: hidden show-all-exempt image and wrapping label
-    /// children, packed without expansion.
+    /// GTK3.24.52 gtktooltipwindow.ui body: hidden show-all-exempt image (image-missing until
+    /// an icon is set) and wrapping label children, packed without expansion.
     pub fn new() -> Self {
         let body = WidgetBox::new(BoxOrientation::Horizontal, DEFAULT_TOOLTIP_CONTENT_SPACING);
         let label = Label::new("");
         let image = Image::new();
         let fresh = "fresh tooltip child policy";
+        image
+            .set_from_icon_name(Some(TOOLTIP_IMAGE_PLACEHOLDER), IconSize::BUTTON)
+            .expect(fresh);
         image.widget().set_no_show_all(true).expect(fresh);
         image
             .widget()

@@ -927,10 +927,11 @@ impl GdkDragContext {
         });
         if let Some(dimensions) = dimensions {
             let region = crate::gdk_window::GdkWindowRegion::new([dimensions.bounds()]);
-            let frame = icon
-                .begin_draw_frame(&region)
-                .await
-                .map_err(GdkDragError::Window)?;
+            // A frame already painting the icon (an overlapping refresh) paints this background.
+            let frame = match icon.begin_draw_frame(&region).await {
+                Err(crate::gdk_window::GdkWindowError::InvalidDrawingContext) => return Ok(()),
+                result => result.map_err(GdkDragError::Window)?,
+            };
             icon.end_draw_frame(frame)
                 .await
                 .map_err(GdkDragError::Window)?;
@@ -3736,9 +3737,12 @@ impl GdkDropContext {
         Rc::ptr_eq(&self.0, &other.0)
     }
 
-    /// gdk_drag_context_get_actions on the destination: the action suggested by the last
-    /// XdndPosition, as GDK records it.
+    /// gdk_drag_context_get_actions on the destination: a same-process source's actions (GDK's
+    /// xdnd_read_actions local branch), else the action suggested by the last XdndPosition.
     pub fn get_actions(&self) -> GdkDragActions {
+        if let Some(source) = self.local_source() {
+            return source.get_actions();
+        }
         GdkDragActions::new(self.0.observation.get().suggested)
     }
 

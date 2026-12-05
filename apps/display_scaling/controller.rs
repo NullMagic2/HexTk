@@ -8,11 +8,12 @@
 mod settings;
 
 use hex_toolkit::desktop_scale_bridge::{
-    DesktopScaleBridgeBlocker, DesktopScaleBridgePlan, DesktopScaleBridgeProfile, XfceScaleBridge,
+    DesktopScaleBridgeBlocker, DesktopScaleBridgePlan, DesktopScaleBridgeProfile,
 };
 use hex_toolkit::display_scaling::{
     OutputScaleConfig, OutputScaleInstallation, OutputScaleStartup,
 };
+use hex_toolkit::x11::scale_policy::ScalePolicyCommand as Policy;
 use hex_toolkit::{GdkNativeDisplayManager, MainContext, ScaleFactor};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -29,10 +30,12 @@ const HELP: &str = "HexTk display scale controller
   --enable-autostart        Enable restoration at login
   --disable-autostart       Disable restoration at login
   --autostart-file PATH     Select a login entry instead of the user default
+  --policy-status           Report the current owner, configuration and revision (read-only)
   --list                    List active output names and effective scales
   --set OUTPUT PERCENT      Save and apply a scale, for example --set eDP-1 125
   --reset OUTPUT            Save removal of the HexTk override (desktop default)
-  --watch                   Reconcile saved preferences and output reconnects each second
+  --watch                   Own or follow the session scale policy; recover after owner exit
+  --autostart               Managed login entry; skip when the session supervises the controller
   --bridge-xfce             Enable shared appearance and compatible GTK/Xfce integer scaling
   --bridge-off              Stop bridge publication; retain current Xfconf choices
   --bridge-status           Report bridge capability for the current active outputs
@@ -61,8 +64,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut applications = None;
     let mut bridge_change = None;
     let mut bridge_status = false;
+    let mut autostart = false;
+    let mut policy_status = false;
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            "--autostart" => autostart = true,
+            "--policy-status" => policy_status = true,
             "--help" => {
                 println!("{HELP}");
                 return Ok(());
@@ -137,7 +144,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(format!("unknown argument {argument}; use --help").into()),
         }
     }
+    if autostart && std::env::var_os("HEXTK_POLICY_SUPERVISED").is_some() {
+        return Ok(());
+    }
     if !list
+        && !policy_status
         && !watch
         && change.is_none()
         && startup_change.is_none()
@@ -154,7 +165,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             || change.is_some()
             || duration.is_some()
             || bridge_change.is_some()
-            || bridge_status)
+            || bridge_status
+            || policy_status)
     {
         return Err("installation is a separate action".into());
     }
@@ -173,7 +185,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if duration.is_some() && !watch && !settings {
         return Err("--duration requires --watch or --settings".into());
     }
-    if settings && (list || watch || change.is_some() || bridge_change.is_some() || bridge_status) {
+    if settings
+        && (list
+            || watch
+            || change.is_some()
+            || bridge_change.is_some()
+            || bridge_status
+            || policy_status)
+    {
         return Err("--settings is a separate action".into());
     }
     let preferences_path = if settings
@@ -183,6 +202,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         || change.is_some()
         || bridge_change.is_some()
         || bridge_status
+        || policy_status
     {
         Some(match path {
             Some(path) => absolute(path)?,
@@ -255,21 +275,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             return run_settings(preferences_path.clone(), startup, display_name, duration);
         }
     }
-    if let Some(enabled) = bridge_change {
-        let profile_path = DesktopScaleBridgeProfile::path_for(
-            preferences_path
-                .as_ref()
-                .ok_or("missing configuration path")?,
-        );
-        let mut profile = DesktopScaleBridgeProfile::load(&profile_path)?;
-        profile.enabled = enabled;
-        profile.save(&profile_path)?;
-        println!("Saved {}", profile_path.display());
-        if !enabled && !list && !watch && change.is_none() && !bridge_status {
-            println!("Xfce bridge disabled; current Xfconf choices retained");
-            return Ok(());
-        }
-    }
     let context = MainContext::new();
     let manager = GdkNativeDisplayManager::new();
     let name = display_name
@@ -284,28 +289,70 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         NATIVE_TIMEOUT,
     )??;
     let path = preferences_path;
-    let publish_bridge = change.is_some() || bridge_change == Some(true);
     if let Some((name, scale)) = change {
         let path = path.as_ref().ok_or("missing configuration path")?;
-        let mut config = OutputScaleConfig::load(path)?;
-        config.set(&name, scale)?;
-        config.save(path)?;
-        println!("Saved {}", path.display());
-        let report =
-            context.wait_future(display.apply_output_scale_config(&config), NATIVE_TIMEOUT)??;
-        for name in report.unavailable {
-            println!("{name}: saved for reconnect");
+        let report = context.wait_future(
+            display.desktop_scale_policy(Policy::EditScale {
+                path: path.clone(),
+                name,
+                scale,
+            }),
+            NATIVE_TIMEOUT,
+        )??;
+        println!(
+            "Saved {}; {}",
+            path.display(),
+            if report.publisher {
+                "applied"
+            } else {
+                "queued for the session controller"
+            }
+        );
+        if let Some(status) = report.bridge_status {
+            println!("{status}");
+        }
+        if let Some(application) = report.application {
+            for name in application.unavailable {
+                println!("{name}: saved for reconnect");
+            }
         }
     }
-    if publish_bridge || bridge_status {
+    if let Some(enabled) = bridge_change {
+        let path = path.as_ref().ok_or("missing configuration path")?;
+        let report = context.wait_future(
+            display.desktop_scale_policy(Policy::SetBridge {
+                path: path.clone(),
+                enabled,
+            }),
+            NATIVE_TIMEOUT,
+        )??;
+        println!(
+            "Saved {}; {}",
+            DesktopScaleBridgeProfile::path_for(path).display(),
+            report
+                .bridge_status
+                .as_deref()
+                .unwrap_or("queued for the session controller")
+        );
+    }
+    if list || bridge_status {
+        context.wait_future(display.refresh_outputs(Default::default()), NATIVE_TIMEOUT)??;
+    }
+    if bridge_status {
         let path = path.as_ref().ok_or("missing configuration path")?;
         let config = OutputScaleConfig::load(path)?;
-        if bridge_change == Some(true) {
-            context.wait_future(display.apply_output_scale_config(&config), NATIVE_TIMEOUT)??;
-        }
+        println!("{}", reconcile_bridge(&context, &display, path, &config)?);
+    }
+    if policy_status {
+        let report = context.wait_future(
+            display.desktop_scale_policy(Policy::Inspect {
+                path: path.as_ref().ok_or("missing configuration path")?.clone(),
+            }),
+            NATIVE_TIMEOUT,
+        )??;
         println!(
             "{}",
-            reconcile_bridge(&context, &display, path, &config, publish_bridge)?
+            serde_json::json!({"owner":report.owner,"revision":report.revision,"configuration":report.configuration})
         );
     }
     if list {
@@ -324,27 +371,34 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if watch {
+        context.wait_future(
+            display.desktop_scale_policy(Policy::Inspect {
+                path: path.as_ref().ok_or("missing configuration path")?.clone(),
+            }),
+            NATIVE_TIMEOUT,
+        )??;
         let start = Instant::now();
         let mut previous_error = None;
         let mut previous_bridge = None;
         loop {
             let result = (|| -> Result<(), Box<dyn std::error::Error>> {
                 context.wait_future(display.sync(), NATIVE_TIMEOUT)??;
-                let config =
-                    OutputScaleConfig::load(path.as_ref().ok_or("missing configuration path")?)?;
-                context
-                    .wait_future(display.apply_output_scale_config(&config), NATIVE_TIMEOUT)??;
-                let status = reconcile_bridge(
-                    &context,
-                    &display,
-                    path.as_ref().ok_or("missing configuration path")?,
-                    &config,
-                    true,
-                )?;
+                let report = context.wait_future(
+                    display.desktop_scale_policy(Policy::Reconcile {
+                        path: path.as_ref().ok_or("missing configuration path")?.clone(),
+                        claim: true,
+                    }),
+                    NATIVE_TIMEOUT,
+                )??;
+                let status = report
+                    .bridge_status
+                    .unwrap_or_else(|| format!("Scale policy: following owner {:?}", report.owner));
                 if previous_bridge.as_ref() != Some(&status) {
                     println!("{status}");
                     previous_bridge = Some(status);
                 }
+                context.wait_future(display.poll_events(256), NATIVE_TIMEOUT)??;
+                while display.pop_queued_event().is_some() {}
                 Ok(())
             })();
             match result {
@@ -365,6 +419,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             std::thread::sleep(RECONCILE_INTERVAL);
         }
+        context.wait_future(
+            display.desktop_scale_policy(Policy::Release),
+            NATIVE_TIMEOUT,
+        )??;
     }
     Ok(())
 }
@@ -374,7 +432,6 @@ fn reconcile_bridge(
     display: &hex_toolkit::GdkNativeDisplay,
     path: &std::path::Path,
     config: &OutputScaleConfig,
-    publish: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let profile = DesktopScaleBridgeProfile::load(&DesktopScaleBridgeProfile::path_for(path))?;
     if !profile.enabled {
@@ -408,36 +465,9 @@ fn reconcile_bridge(
                 reason,
                 DesktopScaleBridgeBlocker::FractionalScale | DesktopScaleBridgeBlocker::MixedScales
             );
-            if appearance && publish {
-                let report = XfceScaleBridge::connect_session()?.publish_appearance(&profile)?;
-                Ok(format!(
-                    "Xfce window scaling blocked: {reason}; shared appearance reconciled at existing GTK scale {} (xfsettingsd required)",
-                    report.gtk_window_scale
-                ))
-            } else {
-                Ok(format!(
-                    "Xfce bridge blocked: {reason}; {}",
-                    if appearance {
-                        "shared appearance available; status only, no settings published"
-                    } else {
-                        "no settings published"
-                    }
-                ))
-            }
+            Ok(format!("Xfce bridge blocked: {reason}; {}", if appearance { "shared appearance available; status only, no settings published" } else { "no settings published" }))
         }
-        DesktopScaleBridgePlan::Publish(settings) => {
-            if publish {
-                XfceScaleBridge::connect_session()?.publish(&settings)?;
-            }
-            Ok(format!(
-                "Xfce bridge: compatible uniform integer layout; {} (xfsettingsd required)",
-                if publish {
-                    "Xfconf reconciled"
-                } else {
-                    "status only; no settings published"
-                }
-            ))
-        }
+        DesktopScaleBridgePlan::Publish(_) => Ok("Xfce bridge: compatible uniform integer layout; status only; no settings published (xfsettingsd required)".into()),
     }
 }
 

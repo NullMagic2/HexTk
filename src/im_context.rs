@@ -1305,8 +1305,8 @@ impl ImContextSimple {
         sequence_count: usize,
     ) -> Result<(), ImError> {
         let stride = max_sequence_length + 2;
-        if max_sequence_length == 0
-            || max_sequence_length > MAX_IM_COMPOSE_KEYS
+        // GTK guards only the sequence length bound; an empty table adds nothing.
+        if max_sequence_length > MAX_IM_COMPOSE_KEYS
             || Some(data.len()) != stride.checked_mul(sequence_count)
         {
             return Err(ImError::InvalidText);
@@ -1925,6 +1925,8 @@ impl ImContextClass for SimpleImClass {
 /// GTK's ids of its built-in contexts, which get_context_id reports.
 const IM_SIMPLE_CONTEXT_ID: &str = "gtk-im-context-simple";
 const IM_NONE_CONTEXT_ID: &str = "gtk-im-context-none";
+/// The input method menu's row for gtk-im-context-none (C_("input method menu", "None")).
+const IM_NONE_MENU_LABEL: &str = "None";
 /// Short spellings accepted in module lists and requests.
 const IM_SIMPLE_CONTEXT_ALIAS: &str = "simple";
 const IM_NONE_CONTEXT_ALIAS: &str = "none";
@@ -2208,7 +2210,8 @@ impl ImMulticontext {
         self.class.detach(&self.context, false)
     }
 
-    /// Appends a System row and one radio row per registered module; activation selects it.
+    /// Appends GTK's System and None rows, then the built-in Simple row and the other modules by
+    /// name (_gtk_im_module_list keeps Simple first); activation selects the row's module.
     pub fn append_menuitems(&self, shell: &crate::menu::MenuShell) -> Result<usize, ImError> {
         self.class.menus.borrow_mut().retain(|menu| {
             menu.shell
@@ -2221,10 +2224,20 @@ impl ImMulticontext {
             Some(module) => format!("System ({})", module.name),
             None => "System".to_owned(),
         };
-        let mut targets = vec![(None, system_label)];
+        let mut targets = vec![
+            (None, system_label),
+            (
+                Some(IM_NONE_CONTEXT_ID.to_owned()),
+                IM_NONE_MENU_LABEL.to_owned(),
+            ),
+        ];
+        let (simple, others): (Vec<_>, Vec<_>) = modules
+            .into_iter()
+            .partition(|module| module.id == IM_SIMPLE_CONTEXT_ID);
         targets.extend(
-            modules
+            simple
                 .into_iter()
+                .chain(others)
                 .map(|module| (Some(module.id), module.name)),
         );
         let mut rows = Vec::new();

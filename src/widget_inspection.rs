@@ -120,8 +120,15 @@ async fn widget_simulate_pair(
     let Some(window) = windows.first() else {
         return Ok(false);
     };
+    // gdk_test_simulate_* refuse an unmapped window, so a hidden widget gets nothing.
+    if !window.is_visible().await? {
+        return Ok(false);
+    }
     match detail {
         GdkInputSimulationDetail::Key(keyval) => {
+            if !keyval_has_key(window, keyval).await? {
+                return Ok(false);
+            }
             window
                 .simulate_key_pair(CENTER_SENTINEL, CENTER_SENTINEL, keyval, modifiers)
                 .await?
@@ -133,6 +140,25 @@ async fn widget_simulate_pair(
         }
     }
     Ok(true)
+}
+
+// gdk_test_simulate_key fails, sending nothing, when no keycode of the keymap yields the keyval.
+async fn keyval_has_key(window: &GdkWindow, keyval: u32) -> Result<bool, WidgetInspectionError> {
+    let display = window
+        .native_display()
+        .native_desktop()
+        .ok_or(GdkWindowError::UnboundNativeDisplay)?;
+    let keymap = match display
+        .get_prepared_keymap()
+        .map_err(GdkWindowError::Keymap)?
+    {
+        Some(keymap) => keymap,
+        None => display
+            .prepare_keymap()
+            .await
+            .map_err(GdkWindowError::Keymap)?,
+    };
+    Ok(!keymap.get_entries_for_keyval(keyval).is_empty())
 }
 
 // Matches GTK tick-then-main-loop: the frame driver ends its phase dispatch before main
@@ -283,15 +309,23 @@ pub fn find_widget(
     }
 }
 
+/// A destroyed range has dropped its adjustment, as GTK's dispose does: it reads 0.
 pub fn slider_get_value(widget: &OwnedWidget) -> f64 {
+    if widget.widget_state().is_destroyed() {
+        return 0.0;
+    }
     widget
         .value_interfaces()
         .slider
         .map_or(0.0, |adjustment| adjustment.get_value())
 }
 
-/// Set a slider to a percentage of its page-adjusted range; no slider is not an error.
+/// Set a slider to a percentage of its page-adjusted range; no slider (a destroyed range has
+/// none) is not an error.
 pub fn slider_set_perc(widget: &OwnedWidget, percentage: f64) -> Result<(), AdjustmentError> {
+    if widget.widget_state().is_destroyed() {
+        return Ok(());
+    }
     let Some(adjustment) = widget.value_interfaces().slider else {
         return Ok(());
     };

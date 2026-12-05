@@ -1,0 +1,49 @@
+monitor volumes|1 fake=1
+live fresh|row=1 mounted=0 eject_visible=0
+live activate|row=1
+live mount first op=GtkMountOperation
+live mount after op=GtkMountOperation
+fake mount op=GtkMountOperation
+live open-location FIXTURE/Documents flags=1
+live after mount|row=1 mounted=1 eject_visible=1
+live eject|button=1
+live unmount first op=GtkMountOperation
+live unmount after op=GtkMountOperation
+fake unmount op=GtkMountOperation
+live after unmount|row=1 mounted=0 eject_visible=0
+live activate|row=1
+live mount first op=GtkMountOperation
+live mount after op=GtkMountOperation
+fake mount op=GtkMountOperation
+live open-location FIXTURE/Documents flags=1
+live eject|button=1
+live unmount first op=GtkMountOperation
+live unmount after op=GtkMountOperation
+fake unmount op=GtkMountOperation
+selfdisconnect activate|row=1
+selfdisconnect mount first op=GtkMountOperation
+selfdisconnect mount after op=GtkMountOperation
+fake mount op=GtkMountOperation
+selfdisconnect open-location FIXTURE/Documents flags=1
+selfdisconnect eject|button=1
+selfdisconnect unmount first op=GtkMountOperation
+selfdisconnect unmount after op=GtkMountOperation
+fake unmount op=GtkMountOperation
+selfdisconnect-again activate|row=1
+selfdisconnect-again mount after op=GtkMountOperation
+fake mount op=GtkMountOperation
+selfdisconnect-again open-location FIXTURE/Documents flags=1
+selfdisconnect-again eject|button=1
+selfdisconnect-again unmount after op=GtkMountOperation
+fake unmount op=GtkMountOperation
+destroy-in-mount activate|row=1
+destroy-in-mount mount first op=GtkMountOperation
+destroy-in-mount destroyed in mount
+fake mount op=GtkMountOperation
+destroy-in-mount state|sidebar=0 mounted=1
+destroy-in-unmount fresh|row=1 mounted=1 eject_visible=1
+destroy-in-unmount eject|button=1
+destroy-in-unmount unmount first op=GtkMountOperation
+destroy-in-unmount destroyed in unmount
+fake unmount op=GtkMountOperation
+destroy-in-unmount state|sidebar=0 mounted=0

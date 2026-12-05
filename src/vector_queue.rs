@@ -4,7 +4,7 @@
 //! Architecture: One worker owns selected Vulkan/CPU rendering and once-only completions; three
 //! unfinished slots include running work, and latest-pending supersedes queued work only. Linux
 //! DMA_BUF, GPU ICC readback and managed final jobs share that worker and native owner, without CPU
-//! FD fallback. Wakers run outside the queue locks.
+//! FD fallback. Waker hooks run outside the queue locks; their unwinds set a sticky fault bit.
 
 use crate::frame_queue::{FrameQueueMode, FrameStatus};
 use crate::icc::IccProfile;
@@ -125,9 +125,50 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-fn wake_all(wakers: Vec<Waker>) {
-    for waker in wakers {
-        waker.wake();
+/// Run one caller waker hook (clone, wake or drop) outside every lock; an unwind is contained and
+/// returned as None so workers, stored results and running work are unaffected.
+pub(crate) fn waker_hook<T>(hook: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(hook)).ok()
+}
+
+/// Wake (or dispose of an unused waker) outside the lock, setting the owner's sticky fault bit
+/// when the hook unwinds.
+pub(crate) fn retire_waker(fault: &Mutex<impl SchedulingFault>, waker: Option<Waker>, wake: bool) {
+    let Some(waker) = waker else {
+        return;
+    };
+    let contained = if wake {
+        waker_hook(|| waker.wake())
+    } else {
+        waker_hook(|| drop(waker))
+    };
+    if contained.is_none() {
+        lock(fault).set_fault();
+    }
+}
+
+pub(crate) trait SchedulingFault {
+    fn set_fault(&mut self);
+}
+
+fn wake_all(wakers: Vec<(Arc<Mutex<AdmissionCompletion>>, Waker)>) {
+    for (completion, waker) in wakers {
+        retire_waker(&completion, Some(waker), true);
+    }
+}
+
+// Register a waker cloned outside the lock; returns the replaced waker for disposal.
+pub(crate) fn register_waker(
+    fault: &mut bool,
+    slot: &mut Option<Waker>,
+    cloned: Option<Waker>,
+) -> Option<Waker> {
+    match cloned {
+        Some(waker) => slot.replace(waker),
+        None => {
+            *fault = true;
+            None
+        }
     }
 }
 
@@ -135,6 +176,13 @@ struct Completion {
     status: FrameStatus,
     result: Option<Result<VectorOutput, VectorQueueError>>,
     waker: Option<Waker>,
+    scheduling_fault: bool,
+}
+
+impl SchedulingFault for Completion {
+    fn set_fault(&mut self) {
+        self.scheduling_fault = true;
+    }
 }
 
 enum OutputKind {
@@ -166,7 +214,16 @@ struct AdmissionCompletion {
     result: Option<Result<(), VectorAdmissionError>>,
     taken: bool,
     waker: Option<Waker>,
+    scheduling_fault: bool,
 }
+
+impl SchedulingFault for AdmissionCompletion {
+    fn set_fault(&mut self) {
+        self.scheduling_fault = true;
+    }
+}
+
+type AdmissionWakers = Vec<(Arc<Mutex<AdmissionCompletion>>, Waker)>;
 
 struct State {
     next_id: u64,
@@ -189,7 +246,7 @@ impl Shared {
     }
 
     // Resolve capacity observers once a slot frees or the queue closes; wake outside the lock.
-    fn release_admission(&self, state: &mut State) -> Vec<Waker> {
+    fn release_admission(&self, state: &mut State) -> AdmissionWakers {
         let closed = self.closing.load(Ordering::Acquire);
         if !closed && !self.admission_available(state) {
             return Vec::new();
@@ -203,7 +260,10 @@ impl Shared {
                 } else {
                     Ok(())
                 });
-                wakers.extend(guard.waker.take());
+                if let Some(waker) = guard.waker.take() {
+                    drop(guard);
+                    wakers.push((completion, waker));
+                }
             }
         }
         wakers
@@ -248,9 +308,7 @@ fn complete(completion: &Mutex<Completion>, outcome: Result<VectorOutput, Vector
         guard.result = Some(outcome);
         guard.waker.take()
     };
-    if let Some(waker) = waker {
-        waker.wake();
-    }
+    retire_waker(completion, waker, true);
 }
 
 struct Owner {
@@ -499,6 +557,7 @@ impl VectorFrameQueue {
             status: FrameStatus::Queued,
             result: None,
             waker: None,
+            scheduling_fault: false,
         }));
         let retired = if replacing {
             state.queued.pop_front()
@@ -535,6 +594,7 @@ impl VectorFrameQueue {
             result: None,
             taken: false,
             waker: None,
+            scheduling_fault: false,
         }));
         let mut state = lock(&shared.state);
         if shared.closing.load(Ordering::Acquire) {
@@ -674,27 +734,53 @@ impl Future for VectorAdmissionFuture {
     type Output = Result<(), VectorAdmissionError>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let result = {
+        let mut cloned = None;
+        if lock(&self.completion).result.is_none() {
+            cloned = Some(waker_hook(|| context.waker().clone()));
+        }
+        let (result, retired) = {
             let mut completion = lock(&self.completion);
             if completion.taken {
+                drop(completion);
+                retire_waker(&self.completion, cloned.flatten(), false);
                 return Poll::Ready(Err(VectorAdmissionError::AlreadyTaken));
             }
             let Some(result) = completion.result.take() else {
-                completion.waker = Some(context.waker().clone());
+                let AdmissionCompletion {
+                    waker,
+                    scheduling_fault,
+                    ..
+                } = &mut *completion;
+                let stale = register_waker(scheduling_fault, waker, cloned.flatten());
+                drop(completion);
+                retire_waker(&self.completion, stale, false);
                 return Poll::Pending;
             };
             completion.taken = true;
-            completion.waker = None;
-            result
+            let retired = [completion.waker.take(), cloned.flatten()];
+            (result, retired)
         };
+        for waker in retired {
+            retire_waker(&self.completion, waker, false);
+        }
         self.unregister();
         Poll::Ready(result)
+    }
+}
+
+impl VectorAdmissionFuture {
+    /// Sticky bit: a waker hook (clone, wake or disposal) of this observer unwound and was
+    /// contained; the observation result is unaffected but a lost wake may need a repoll.
+    pub fn scheduling_fault(&self) -> bool {
+        lock(&self.completion).scheduling_fault
     }
 }
 
 impl Drop for VectorAdmissionFuture {
     fn drop(&mut self) {
         self.unregister();
+        let waker = lock(&self.completion).waker.take();
+        retire_waker(&self.completion, waker, false);
     }
 }
 
@@ -723,6 +809,12 @@ impl<T> VectorJobFuture<T> {
         lock(&self.completion).status
     }
 
+    /// Sticky one-bit diagnosis: a caller waker hook of this job (clone, wake, replaced or final
+    /// disposal) unwound and was contained. Results and running work are never replaced.
+    pub fn scheduling_fault(&self) -> bool {
+        lock(&self.completion).scheduling_fault
+    }
+
     /// Cancel queued work only; already running rendering must finish normally.
     pub fn cancel(&self) -> bool {
         let waker = {
@@ -744,9 +836,7 @@ impl<T> VectorJobFuture<T> {
             removed
         });
         drop(removed);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        retire_waker(&self.completion, waker, true);
         true
     }
 }
@@ -755,21 +845,42 @@ impl<T> Future for VectorJobFuture<T> {
     type Output = Result<T, VectorQueueError>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let result = {
+        let mut cloned = None;
+        if matches!(
+            lock(&self.completion).status,
+            FrameStatus::Queued | FrameStatus::Running
+        ) {
+            cloned = Some(waker_hook(|| context.waker().clone()));
+        }
+        let (result, retired) = {
             let mut completion = lock(&self.completion);
             match completion.status {
-                FrameStatus::Taken => return Poll::Ready(Err(VectorQueueError::AlreadyTaken)),
+                FrameStatus::Taken => {
+                    drop(completion);
+                    retire_waker(&self.completion, cloned.flatten(), false);
+                    return Poll::Ready(Err(VectorQueueError::AlreadyTaken));
+                }
                 FrameStatus::Completed => {
                     completion.status = FrameStatus::Taken;
-                    completion.waker = None;
-                    completion.result.take()
+                    let retired = [completion.waker.take(), cloned.flatten()];
+                    (completion.result.take(), retired)
                 }
                 _ => {
-                    completion.waker = Some(context.waker().clone());
+                    let Completion {
+                        waker,
+                        scheduling_fault,
+                        ..
+                    } = &mut *completion;
+                    let stale = register_waker(scheduling_fault, waker, cloned.flatten());
+                    drop(completion);
+                    retire_waker(&self.completion, stale, false);
                     return Poll::Pending;
                 }
             }
         };
+        for waker in retired {
+            retire_waker(&self.completion, waker, false);
+        }
         // Each future only receives the output kind it submitted.
         Poll::Ready(match result {
             Some(Ok(output)) => Ok((self.extract)(output).expect("submitted output kind")),
@@ -782,5 +893,7 @@ impl<T> Future for VectorJobFuture<T> {
 impl<T> Drop for VectorJobFuture<T> {
     fn drop(&mut self) {
         self.cancel();
+        let waker = lock(&self.completion).waker.take();
+        retire_waker(&self.completion, waker, false);
     }
 }

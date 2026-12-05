@@ -107,6 +107,41 @@ fn foreign_targets_and_symlinks_are_rejected_before_installation() {
 }
 
 #[test]
+fn upgrading_the_old_session_adds_the_native_wm_without_overwriting_foreign_helpers() {
+    let dir = Directory::new("wm-upgrade");
+    let layout = dir.layout();
+    layout.install(Path::new(DESKTOP)).unwrap();
+    let helper = layout.executable().with_file_name("xfwm4");
+    std::fs::remove_file(&helper).unwrap();
+    let receipt = dir
+        .0
+        .join("prefix space/share/hextk/native-desktop-install.json");
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+    legacy["commands"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|path| path.as_str() != helper.to_str());
+    std::fs::write(&receipt, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    std::fs::write(&helper, "foreign WM command").unwrap();
+    assert!(layout.install(Path::new(DESKTOP)).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&helper).unwrap(),
+        "foreign WM command"
+    );
+    std::fs::remove_file(&helper).unwrap();
+    layout.install(Path::new(DESKTOP)).unwrap();
+    assert!(helper.is_file());
+    assert_eq!(
+        DesktopComponentInstallation::from_receipt(&dir.0.join("prefix space"))
+            .unwrap()
+            .unwrap()
+            .executable(),
+        layout.executable()
+    );
+}
+
+#[test]
 fn desktop_preferences_validate_before_replacing_the_last_valid_file() {
     let dir = Directory::new("preferences");
     let path = dir.0.join("desktop.json");

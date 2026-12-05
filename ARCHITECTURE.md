@@ -293,7 +293,10 @@ hex-toolkit/
 │   ├── x11/error_trap.rs Nested native request/error intervals, checked barriers and retained asynchronous status
 │   ├── x11/outputs.rs    RandR/ICC discovery, exact per-output policy, change tracking and renderer binding
 │   ├── x11/xsettings.rs  Shared bounded native settings protocol, exact desktop names and owner-qualified snapshots
+│   ├── x11/report.rs     Reported hint, window-control, focus, GPU-query and DRI3 requests with barrier evidence
 │   ├── x11_selection.rs Typed text/URI/target reads, Label copy, Entry paste and MULTIPLE/INCR worker
+│   ├── x11_selection/multiple.rs Requestor MULTIPLE preflight, correlation, children and retirement; owner serve reports
+│   ├── x11_selection/typed.rs Decoded reads, UTF8/Label/Entry offers, Label copy claim and Entry paste futures
 │   ├── x11_worker.rs    Owned native/ICC futures, FIFO job scheduling and mandatory destruction/unmap cleanup
 │   ├── x11_window.rs    Window lifecycle, scaled defaults, advisory size/close/input hints and HeaderBar input
 │   ├── x11_pixel.rs     Actual-visual TrueColor/ARGB tiles, safe byte encoding and native readback

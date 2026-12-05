@@ -1502,6 +1502,83 @@ fn tooltip_retirement_clears_pending_hidden_and_destroyed_custom_windows() {
     });
 }
 
+// One settle step: run the context once and translate one pending native event, so a test can
+// stop while an asynchronous popup creation is still between its awaits.
+fn step(session: &FakeSession) {
+    let queues = session.manager.event_queues();
+    session.context.iteration().unwrap();
+    if session.run(session.display.has_pending()).unwrap() {
+        match session.run(session.display.translate_next_native(&queues)) {
+            Ok(_) | Err(hex_toolkit::gdk_desktop::GdkNativeDesktopError::Stale) => (),
+            Err(error) => panic!("native event translation: {error:?}"),
+        }
+    }
+}
+
+#[test]
+fn tooltip_placement_superseded_or_hidden_during_popup_creation_keeps_the_window() {
+    menu_scenario(|| {
+        use hex_toolkit::{Button, OwnedWidget};
+        let (_server, session, _) = mixed();
+        let owner = host(&session);
+        let anchor = Button::new("tooltip creation");
+        anchor.widget().show().unwrap();
+        owner
+            .set_child(Some(&OwnedWidget::new(anchor.clone())))
+            .unwrap();
+        settle(&session);
+        let (tooltip, custom) = custom_tooltip_for(&session, &owner, &anchor);
+        // A new placement while the first one is still creating the popup supersedes it without
+        // destroying the half-created window or re-entering the service.
+        tooltip.toggle(&anchor.widget()).unwrap();
+        let start = std::time::Instant::now();
+        while custom.widget().get_window().is_none() {
+            assert!(
+                start.elapsed() < MENU_DEADLINE,
+                "popup creation did not bind"
+            );
+            step(&session);
+        }
+        assert!(!custom.widget().get_mapped());
+        tooltip.focus_in(&anchor.widget()).unwrap();
+        pump_until(&session, || {
+            let error = tooltip.take_error();
+            assert!(error.is_none(), "superseded placement: {error:?}");
+            custom.widget().get_mapped()
+        });
+        assert!(!custom.widget().is_destroyed());
+        assert!(tooltip.is_visible());
+        tooltip.hide();
+        pump_until(&session, || !custom.widget().get_mapped());
+
+        // Hiding while a fresh popup is being created leaves the window usable for the next show.
+        let replacement = new_tooltip_window(&owner);
+        anchor
+            .widget()
+            .set_tooltip_window(Some(&replacement))
+            .unwrap();
+        tooltip.focus_in(&anchor.widget()).unwrap();
+        let start = std::time::Instant::now();
+        while replacement.widget().get_window().is_none() {
+            assert!(
+                start.elapsed() < MENU_DEADLINE,
+                "popup creation did not bind"
+            );
+            step(&session);
+        }
+        tooltip.hide();
+        settle(&session);
+        assert!(!replacement.widget().is_destroyed());
+        assert!(!replacement.widget().get_mapped());
+        assert!(!tooltip.is_visible());
+        tooltip.focus_in(&anchor.widget()).unwrap();
+        pump_until(&session, || replacement.widget().get_mapped());
+        let error = tooltip.take_error();
+        assert!(error.is_none(), "after hidden creation: {error:?}");
+        owner.widget().destroy();
+    });
+}
+
 #[test]
 fn tooltip_reclamps_after_output_removal_without_a_density_change() {
     menu_scenario(|| {

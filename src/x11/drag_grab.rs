@@ -278,6 +278,12 @@ impl X11Connection {
         }
     }
 
+    /// A second drag grab replaces the first, as in GDK: the lease is forgotten without an ungrab
+    /// (the new grabs take over), so the earlier drag's retirement changes nothing.
+    pub fn supersede_drag_lease(&mut self) {
+        self.drag_grab = None;
+    }
+
     pub(super) fn supersede_drag_grab(&mut self, pointer: bool) {
         if let Some(record) = self.drag_grab.as_mut() {
             if pointer {

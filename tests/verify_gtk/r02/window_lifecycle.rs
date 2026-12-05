@@ -580,7 +580,6 @@ fn empty_geometry_hints_keep_the_size_and_destroyed_windows_refuse_hints_like_gt
 }
 
 #[test]
-#[ignore = "open: GTK clamps and rounds a mapped or withdrawn window to its geometry hints without a window manager; HexTk only publishes the hints and keeps 100x80 (window.rs)"]
 fn geometry_hints_clamp_and_round_the_size_while_resize_to_geometry_does_nothing_like_gtk() {
     sweep_geometry("geometry hints open rows", true);
 }

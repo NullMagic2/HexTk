@@ -2801,6 +2801,9 @@ impl StyleRenderRequest {
         let gap = self
             .gap
             .ok_or(StylePaintError::Unsupported("frame gap side"))?;
+        if !self.gap_is_valid() {
+            return Err(StylePaintError::InvalidGeometry);
+        }
         let Some(bounds) = self.css_box()? else {
             return Ok(CellPaint::default());
         };
@@ -3046,9 +3049,11 @@ impl StyleRenderRequest {
             }
             StylePrimitive::BoxGap => {
                 let mut paint = self.paint_css_background(context, context.get_junction_sides())?;
-                paint
-                    .clipped_fills
-                    .extend(self.paint_css_frame_gap(context)?.clipped_fills);
+                match self.paint_css_frame_gap(context) {
+                    Ok(frame) => paint.clipped_fills.extend(frame.clipped_fills),
+                    Err(StylePaintError::InvalidGeometry) => {}
+                    Err(error) => return Err(error),
+                }
                 paint
             }
             StylePrimitive::Extension => self.paint_css_extension(context)?,
@@ -3063,6 +3068,13 @@ impl StyleRenderRequest {
             _ => return Ok(None),
         };
         Ok(Some(paint))
+    }
+
+    // gtk_render_frame_gap's guards: finite, non-negative and ordered gap ends.
+    fn gap_is_valid(&self) -> bool {
+        self.gap.is_none_or(|gap| {
+            gap.start.is_finite() && gap.end.is_finite() && gap.start >= 0.0 && gap.end >= gap.start
+        })
     }
 
     pub fn paint_default(
@@ -3093,19 +3105,17 @@ impl StyleRenderRequest {
             return LegacyStyle::with_class(context, Rc::new(DefaultLegacyStyleClass))
                 .draw_arrow(self);
         }
-        if let Some(gap) = self.gap {
-            if !gap.start.is_finite()
-                || !gap.end.is_finite()
-                || gap.start < 0.0
-                || gap.end < gap.start
-            {
-                return Err(StylePaintError::InvalidGeometry);
-            }
+        // gtk_paint_box_gap still draws the background when gtk_render_frame_gap refuses the gap.
+        if primitive != StylePrimitive::BoxGap && !self.gap_is_valid() {
+            return Err(StylePaintError::InvalidGeometry);
         }
         if let Some(context) = context {
             if let Some(paint) = self.paint_css_primitive(primitive, context)? {
                 return Ok(paint);
             }
+        }
+        if !self.gap_is_valid() {
+            return Err(StylePaintError::InvalidGeometry);
         }
         if let Some(layout) = self
             .layout
@@ -3280,6 +3290,11 @@ impl StyleRenderRequest {
                 // gtk_render_line: 1 px through the pixel centres (+0.5) with square caps;
                 // explicit end points are not bounded by the request rectangle.
                 let centred = points.map(|[px, py]| [px + 0.5, py + 0.5]);
+                // Cairo draws no square cap on a degenerate sub-path (its orientation is
+                // indeterminate), so a zero-length line paints nothing.
+                if centred[0] == centred[1] {
+                    return Ok(paint);
+                }
                 let clip = match self.line {
                     Some(_) => line_clip(&centred, self.clip)?,
                     None => clip,
@@ -5286,15 +5301,17 @@ impl LegacyStyleDefaults {
         let Some(screen) = screen else {
             return self.0.fallback.clone();
         };
-        let mut screens = self.0.screens.borrow_mut();
+        let screens = self.0.screens.borrow();
         if let Some((_, style)) = screens
             .iter()
             .find(|(key, _)| key.display() == screen.display() && key.number() == screen.number())
         {
             return style.clone();
         }
-        let style = LegacyStyle::new();
-        screens.push((screen, style.clone()));
+        drop(screens);
+        // gtk_widget_get_default_style: one gtk_style_new per screen, so it has a context.
+        let style = self.style_new().unwrap_or_else(|_| LegacyStyle::new());
+        self.0.screens.borrow_mut().push((screen, style.clone()));
         style
     }
 
@@ -5663,6 +5680,21 @@ impl LegacyStyle {
         property: &str,
         state: WidgetPathState,
     ) -> Result<StyleValue, StylePaintError> {
+        // gtk_style_get peeks widget style properties through the context's cascade, CSS
+        // -Owner-name declarations included; other names stay legacy StyleProperties.
+        if let Some(context) = self.get_context() {
+            let installed = context.widget().is_some_and(|widget| {
+                widget
+                    .style_class()
+                    .style_property_owner(property)
+                    .is_some()
+            });
+            if installed {
+                return context
+                    .get_style_property(property)
+                    .map_err(StylePaintError::from);
+            }
+        }
         self.properties()
             .get_property(property, state)
             .map_err(source)
@@ -6162,36 +6194,51 @@ macro_rules! legacy_paint_functions {
 }
 
 legacy_paint_functions! {
-    paint_arrow => draw_arrow,
     paint_box => draw_box,
-    paint_box_gap => draw_box_gap,
     paint_check => draw_check,
-    paint_diamond => draw_diamond,
     paint_expander => draw_expander,
-    paint_extension => draw_extension,
-    paint_flat_box => draw_flat_box,
-    paint_handle => draw_handle,
     paint_hline => draw_hline,
     paint_layout => draw_layout,
     paint_option => draw_option,
     paint_resize_grip => draw_resize_grip,
-    paint_shadow => draw_shadow,
-    paint_shadow_gap => draw_shadow_gap,
-    paint_slider => draw_slider,
     paint_spinner => draw_spinner,
     paint_tab => draw_tab,
     paint_vline => draw_vline,
 }
 
-pub fn paint_focus(
-    style: &LegacyStyle,
-    request: &StyleRenderRequest,
-) -> Result<CellPaint, StylePaintError> {
+// The gtk_paint_* entry points that g_return_if_fail on a negative width or height before
+// dispatching (gtkstyle.c), so the style class never sees those extents.
+macro_rules! guarded_legacy_paint_functions {
+    ($($name:ident => $method:ident),* $(,)?) => {$(
+        pub fn $name(
+            style: &LegacyStyle,
+            request: &StyleRenderRequest,
+        ) -> Result<CellPaint, StylePaintError> {
+            refuse_negative_extent(request)?;
+            style.$method(request)
+        }
+    )*};
+}
+
+guarded_legacy_paint_functions! {
+    paint_arrow => draw_arrow,
+    paint_box_gap => draw_box_gap,
+    paint_diamond => draw_diamond,
+    paint_extension => draw_extension,
+    paint_flat_box => draw_flat_box,
+    paint_focus => draw_focus,
+    paint_handle => draw_handle,
+    paint_shadow => draw_shadow,
+    paint_shadow_gap => draw_shadow_gap,
+    paint_slider => draw_slider,
+}
+
+fn refuse_negative_extent(request: &StyleRenderRequest) -> Result<(), StylePaintError> {
     let bounds = request.legacy_rectangle()?;
     if bounds.width < 0 || bounds.height < 0 {
         return Err(StylePaintError::InvalidGeometry);
     }
-    style.draw_focus(request)
+    Ok(())
 }
 
 pub trait ThemingEngineClass {
@@ -6280,8 +6327,9 @@ impl ThemingEngine {
         self.0.context.get_state()
     }
 
+    /// gtk_theming_engine_get_path: GTK's context answers NULL for an empty widget path.
     pub fn get_path(&self) -> Option<WidgetPath> {
-        self.0.context.get_path()
+        self.0.context.get_path().filter(|path| path.length() > 0)
     }
 
     pub fn get_direction(&self) -> StyleDirection {
@@ -7163,8 +7211,10 @@ pub trait RcStyleClass {
         Ok(RcStyle::with_class(style.0.class.clone()))
     }
 
+    /// gtk_rc_style_real_create_style: gtk_style_new(), a style bound to a fresh context whose
+    /// path is one GtkWidget (no display is known here, so the context has no screen).
     fn create_style(&self, _style: &RcStyle) -> Result<LegacyStyle, StylePaintError> {
-        Ok(LegacyStyle::new())
+        LegacyStyleDefaults::new().style_new()
     }
 
     fn merge(&self, destination: &RcStyle, source: &RcStyle) -> Result<(), StylePaintError> {

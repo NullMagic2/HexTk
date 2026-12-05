@@ -52,6 +52,10 @@ pub trait ScaleClass {
     fn get_layout_offsets(&self, scale: &Scale) -> ScaleLayoutOffsets {
         scale.get_layout_offsets_default()
     }
+
+    /// GtkScaleClass draw_value: GTK 3.24 declares it (NULL) and never calls it, nor does
+    /// HexTk; an override may chain here, which does nothing.
+    fn draw_value(&self, _scale: &Scale) {}
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -773,10 +777,12 @@ impl Scale {
         scale.widget().set_can_focus(true)?;
         scale.synchronize_orientation_style()?;
         scale.range().bind_geometry_owner(&scale.widget())?;
-        // Dispose destroys the scale's own handlers; the destroyed scale keeps its last state.
+        // Dispose destroys the scale's own handlers and its formatter, whose captures may hold
+        // the scale; the destroyed scale keeps its last state and formats with its digits.
         let weak = scale.downgrade();
         scale.widget().connect_changed(move |change| {
             if let (WidgetChange::Destroyed, Some(scale)) = (change, weak.upgrade()) {
+                drop(scale.inner.formatter.replace(None));
                 scale.inner.format_value.disconnect_all();
                 scale.inner.format_after.disconnect_all();
                 scale.inner.changed.disconnect_all();

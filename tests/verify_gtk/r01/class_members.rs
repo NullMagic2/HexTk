@@ -18,8 +18,8 @@ const TABLE: &str = include_str!("probes/class_members.out");
 const KEY_FIELDS: usize = 2;
 /// ATK_ROLE_UNKNOWN, the role of a plain widget's accessible.
 const UNKNOWN_ROLE: AccessibleRole = AccessibleRole(66);
-/// Open (ignored test a_plain_widget_accessible_starts_with_the_unknown_role_like_gtk): a plain
-/// widget's accessible starts with the invalid role in HexTk; GTK gives it ATK_ROLE_UNKNOWN.
+/// Rows of a_plain_widget_accessible_starts_with_the_unknown_role_like_gtk: a plain widget's
+/// accessible starts with ATK_ROLE_UNKNOWN.
 const OPEN_ROWS: [&str; 2] = ["role|before change", "role|initial is unknown"];
 
 struct Base;
@@ -49,7 +49,6 @@ fn css_names_accessible_roles_composite_marks_and_defaults_follow_gtk_across_ins
 }
 
 #[test]
-#[ignore = "open: a plain widget's accessible starts with the invalid role; GTK gives ATK_ROLE_UNKNOWN"]
 fn a_plain_widget_accessible_starts_with_the_unknown_role_like_gtk() {
     sweep_class(true);
 }

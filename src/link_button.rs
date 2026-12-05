@@ -57,6 +57,34 @@ pub enum LinkButtonError {
     Widget(WidgetError),
     Style(crate::widget::WidgetStyleError),
     Drag(crate::widget::WidgetDragError),
+    /// An open intent of another link button.
+    ForeignIntent,
+    /// The intent was completed, or a newer begin_open replaced it.
+    RetiredIntent,
+    /// The URI was set since the intent began; the intent is retired.
+    UriChanged,
+}
+
+/// A caller-declared open in progress: the exact link body (weak), its request generation and
+/// the URI generation and value it opens.
+#[derive(Clone, Debug)]
+pub struct LinkButtonOpenIntent {
+    link: WeakLinkButton,
+    request: u64,
+    uri_generation: u64,
+    uri: Arc<str>,
+}
+
+impl LinkButtonOpenIntent {
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+}
+
+impl fmt::Debug for WeakLinkButton {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("WeakLinkButton")
+    }
 }
 
 impl From<crate::widget::WidgetDragError> for LinkButtonError {
@@ -108,6 +136,9 @@ struct Inner {
     open_error: RefCell<Option<UriLaunchError>>,
     activate_link: HandledSignal<LinkButton>,
     click_handler: Cell<Option<HandlerId>>,
+    uri_generation: Cell<u64>,
+    open_requests: Cell<u64>,
+    open_pending: Cell<Option<u64>>,
 }
 
 impl Drop for Inner {
@@ -163,6 +194,9 @@ impl LinkButton {
                 open_error: RefCell::new(None),
                 activate_link: HandledSignal::new(),
                 click_handler: Cell::new(None),
+                uri_generation: Cell::new(0),
+                open_requests: Cell::new(0),
+                open_pending: Cell::new(None),
             }),
         };
         link.widget()
@@ -330,6 +364,8 @@ impl LinkButton {
         // Terminal destroy: a destroyed link keeps its last URI and visited state.
         self.widget().ensure_live()?;
         *self.inner.uri.borrow_mut() = Arc::from(uri);
+        let generation = &self.inner.uri_generation;
+        generation.set(generation.get().wrapping_add(1));
         self.widget().notify_property("uri");
         self.set_visited(false)
     }
@@ -407,6 +443,50 @@ impl LinkButton {
         }
         let _ = self.set_visited(true);
         true
+    }
+
+    /// Declare that the caller opens the current URI itself (an activate-link handler that
+    /// returned true); a newer declaration retires this one.
+    pub fn begin_open(&self) -> Result<LinkButtonOpenIntent, LinkButtonError> {
+        self.widget().ensure_live()?;
+        let request = self.inner.open_requests.get().wrapping_add(1);
+        self.inner.open_requests.set(request);
+        self.inner.open_pending.set(Some(request));
+        Ok(LinkButtonOpenIntent {
+            link: self.downgrade(),
+            request,
+            uri_generation: self.inner.uri_generation.get(),
+            uri: self.get_uri(),
+        })
+    }
+
+    /// Complete this link's pending intent once for the unchanged URI, retiring it before any
+    /// callback; only success marks the link visited (returned).
+    pub fn complete_open(
+        &self,
+        intent: &LinkButtonOpenIntent,
+        success: bool,
+    ) -> Result<bool, LinkButtonError> {
+        let owner = intent
+            .link
+            .upgrade()
+            .ok_or(LinkButtonError::ForeignIntent)?;
+        if !Rc::ptr_eq(&owner.inner, &self.inner) {
+            return Err(LinkButtonError::ForeignIntent);
+        }
+        self.widget().ensure_live()?;
+        if self.inner.open_pending.get() != Some(intent.request) {
+            return Err(LinkButtonError::RetiredIntent);
+        }
+        self.inner.open_pending.set(None);
+        if self.inner.uri_generation.get() != intent.uri_generation {
+            return Err(LinkButtonError::UriChanged);
+        }
+        if !success {
+            return Ok(false);
+        }
+        self.set_visited(true)?;
+        Ok(true)
     }
 
     /// Latest refused default launch.

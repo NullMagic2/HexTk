@@ -5,10 +5,10 @@
 //! one worker thread; futures retain owned results and weak queue references.
 use crate::audio_device::{
     AudioControlCurrentChannelMap, AudioControlDevice, AudioControlEnumeratedItem,
-    AudioControlEventRead, AudioControlId, AudioControlInfo, AudioControlLockAction,
-    AudioControlPcmAssociation, AudioControlPcmEndpointId, AudioControlPcmEndpointInfo,
-    AudioControlPcmProbe, AudioControlProtocol, AudioControlTlv, AudioControlValues,
-    AudioDeviceCard, AudioDeviceError,
+    AudioControlEventRead, AudioControlEventReport, AudioControlId, AudioControlInfo,
+    AudioControlLockAction, AudioControlPcmAssociation, AudioControlPcmEndpointId,
+    AudioControlPcmEndpointInfo, AudioControlPcmProbe, AudioControlProtocol, AudioControlTlv,
+    AudioControlValues, AudioDeviceCard, AudioDeviceError,
 };
 use std::collections::VecDeque;
 use std::error::Error;
@@ -34,6 +34,10 @@ pub enum AudioDeviceRequest {
     },
     SubscribeEvents(bool),
     ReadEvents {
+        limit: usize,
+    },
+    /// AudioControlDevice::read_event_report; the reply forwards the original owned report.
+    ReadEventReport {
         limit: usize,
     },
     /// Return card/protocol metadata cached when the descriptor opened.
@@ -69,6 +73,7 @@ pub enum AudioDeviceReply {
     ControlLock(AudioControlInfo),
     EventsSubscribed(bool),
     Events(AudioControlEventRead),
+    EventReport(AudioControlEventReport),
     CardInfo {
         card: AudioDeviceCard,
         protocol: AudioControlProtocol,
@@ -349,6 +354,9 @@ fn execute(
             Ok(Reply::EventsSubscribed(device.events_subscribed()))
         }
         Request::ReadEvents { limit } => device.read_events(limit).map(Reply::Events),
+        Request::ReadEventReport { limit } => {
+            device.read_event_report(limit).map(Reply::EventReport)
+        }
         Request::CardInfo => Ok(Reply::CardInfo {
             card: device.card_info().clone(),
             protocol: device.protocol(),

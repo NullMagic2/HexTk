@@ -19,7 +19,7 @@ use crate::file_filter::{
 use crate::icon_theme::{IconLookupFlags, IconTheme, IconThemeError};
 use crate::image::{ImageGicon, ImagePixels};
 use crate::localization::{FilenameCharsets, LocaleError, RuntimeCharset};
-use crate::signal::{HandlerId, Signal};
+use crate::signal::{HandlerId, NotifySignal, PropertyNotify, Signal};
 use crate::widget::WidgetState;
 use crate::widget_box::WidgetBox;
 use crate::widget_object::{OwnedWidget, WidgetObject};
@@ -273,8 +273,8 @@ pub struct RecentMetadata {
     pub is_private: bool,
 }
 
-/// Registration order is preserved; the first application wins equal last-used timestamps, as in
-/// GTK. Clones share an immutable snapshot; unexpandable filename commands keep their template.
+/// Registration order is preserved and the latest registered application wins equal last-used
+/// times (GTK). Clones share one snapshot; unexpandable filename commands keep their template.
 #[derive(Clone, Debug)]
 pub struct RecentInfo {
     metadata: Arc<RecentMetadata>,
@@ -554,12 +554,14 @@ impl RecentInfo {
             .any(|candidate| candidate == group)
     }
 
+    /// GTK keeps applications newest registration first and the first wins a tie, so here
+    /// (registration order) the latest registered of the tied applications wins.
     pub fn last_application(&self) -> Option<&str> {
         let mut stamp = -1;
         let mut name = None;
         for application in &self.metadata.applications {
             if !self.unavailable_applications.contains(&application.name)
-                && application.stamp > stamp
+                && (application.stamp > stamp || (name.is_some() && application.stamp == stamp))
             {
                 stamp = application.stamp;
                 name = Some(application.name.as_str());
@@ -977,6 +979,9 @@ struct RecentManagerInner {
     content_type_query: RefCell<Option<RecentContentTypeQuery>>,
     changed_stops: RefCell<Vec<Rc<Cell<bool>>>>,
     filename_runtime: RuntimeCharset,
+    notify: NotifySignal,
+    /// GTK's priv->size: the size last published, which "size" notifications compare against.
+    published_size: Cell<usize>,
 }
 
 /// Resolves a URI to its MIME type, standing in for the GIO standard::content-type query;
@@ -1036,6 +1041,8 @@ impl RecentManager {
             services: RefCell::new(services),
             changed_stops: RefCell::new(Vec::new()),
             filename_runtime,
+            notify: NotifySignal::new(),
+            published_size: Cell::new(0),
         }))
     }
 
@@ -1219,9 +1226,11 @@ impl RecentManager {
         self.commit(items)
     }
 
+    /// Purging publishes size zero without a notification, as GTK's purge does.
     pub fn purge_items(&self) -> Result<i32, RecentControlError> {
         let size = i32::try_from(self.size()).unwrap_or(i32::MAX);
         if size != 0 {
+            self.0.published_size.set(0);
             self.commit(Vec::new())?;
         }
         Ok(size)
@@ -1253,6 +1262,29 @@ impl RecentManager {
     pub fn block_changed(&self, handler: HandlerId, blocked: bool) -> bool {
         self.0.changed.set_blocked(handler, blocked)
             || self.0.changed_after.set_blocked(handler, blocked)
+    }
+
+    /// GObject "notify" (detail = one property name). Only "size" is ever notified: the
+    /// construct-only "filename" never is.
+    pub fn connect_notify(
+        &self,
+        detail: Option<&str>,
+        callback: impl Fn(&PropertyNotify) + 'static,
+    ) -> HandlerId {
+        self.0.notify.connect(detail, callback)
+    }
+
+    pub fn disconnect_notify(&self, handler: HandlerId) -> bool {
+        self.0.notify.disconnect(handler)
+    }
+
+    // GTK's build_recent_items_list: "size" notifies when the count differs from the published
+    // one. Default changed handling publishes; a class that never chains up publishes nothing.
+    fn publish_size(&self) {
+        let size = self.size();
+        if self.0.published_size.replace(size) != size {
+            self.0.notify.emit("size");
+        }
     }
 
     // Ordinary then after handlers over the membership captured when the emission began.
@@ -4265,6 +4297,7 @@ fn parse_recent_xbel(xml: &str) -> Result<Vec<RecentInfo>, RecentControlError> {
     }
     let mut items = Vec::new();
     let mut uris = std::collections::BTreeSet::new();
+    let parsed_at = unix_now();
     for child in &root.children {
         let node = &document.nodes[*child];
         let child_namespaces = bookmark_namespaces(node, &namespaces);
@@ -4275,12 +4308,13 @@ fn parse_recent_xbel(xml: &str) -> Result<Vec<RecentInfo>, RecentControlError> {
         if !uris.insert(uri.clone()) {
             return Err(RecentControlError::Duplicate);
         }
+        // GBookmarkFile dates a bookmark missing a time with the parse time.
         let timestamp = |name| {
             node.attributes
                 .get(name)
                 .map(|value| parse_bookmark_time(value))
                 .transpose()
-                .map(|value| value.unwrap_or(-1))
+                .map(|value| value.unwrap_or(parsed_at))
         };
         let mut metadata = RecentMetadata {
             uri,
@@ -4919,10 +4953,12 @@ struct RecentChangedRun {
     manager: WeakRecentManager,
 }
 
+// Only work that arrived during the run is rescheduled (an edit queues its own timeout): a
+// class handler that never saves leaves the file dirty without re-emitting changed, as GTK's.
 impl Drop for RecentChangedRun {
     fn drop(&mut self) {
         self.services.running.set(false);
-        if self.services.again.replace(false) || self.services.dirty.get() {
+        if self.services.again.replace(false) {
             if let Some(manager) = self.manager.upgrade() {
                 if let Err(error) = manager.queue_changed() {
                     manager.retain_storage_error(error);
@@ -4947,11 +4983,12 @@ impl RecentManager {
             .map_err(RecentControlError::Storage)?
             .await
             .map_err(RecentControlError::Storage)?;
+        // GTK's build_recent_items_list starts empty when the file does not parse (an empty
+        // file included); the first change rewrites it.
         let items = outcome
             .contents
             .as_deref()
-            .map(parse_recent_xbel)
-            .transpose()?
+            .and_then(|text| parse_recent_xbel(text).ok())
             .unwrap_or_default();
         let services = Rc::new(RecentManagerServices {
             storage,
@@ -4974,6 +5011,7 @@ impl RecentManager {
             class,
         );
         manager.store_items(items.into_iter().rev(), false);
+        manager.0.published_size.set(manager.size());
         let weak = manager.downgrade();
         let source = main_loop
             .timeout_add(RECENT_CHANGE_DELAY_MILLISECONDS, move || {
@@ -5034,6 +5072,7 @@ impl RecentManager {
         let Some(services) = self.services() else {
             let normal = self.0.changed.snapshot_ids();
             let after = self.0.changed_after.snapshot_ids();
+            self.publish_size();
             self.deliver_changed(&normal, &after, &Rc::new(Cell::new(false)));
             return Ok(());
         };
@@ -5117,7 +5156,9 @@ impl RecentManager {
             if self.revision() != revision || services.dirty.get() {
                 return Err(RecentControlError::StaleOperation);
             }
-            return self.admit_external(&services, contents);
+            let admitted = self.admit_external(&services, contents);
+            self.publish_size();
+            return admitted;
         }
         let mut items = self.get_items();
         let enabled =
@@ -5147,6 +5188,7 @@ impl RecentManager {
         if self.revision() == revision {
             self.store_items(items.into_iter().rev(), false);
             services.dirty.set(false);
+            self.publish_size();
         }
         Ok(())
     }

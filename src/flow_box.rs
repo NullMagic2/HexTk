@@ -1042,9 +1042,8 @@ impl FlowBox {
         flow.widget()
             .set_has_window(true)
             .expect("fresh FlowBox window policy");
-        flow.widget()
-            .set_can_focus(true)
-            .expect("fresh flow is live");
+        // GTK leaves the box itself unfocusable (its children take focus), so move-cursor and
+        // focus fall back to the container behaviour until can-focus is set.
         flow.install_pointer_input();
         flow
     }

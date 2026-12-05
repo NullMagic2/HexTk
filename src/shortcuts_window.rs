@@ -373,6 +373,10 @@ impl ShortcutsWindow {
             if matches!(change, WidgetChange::Destroyed) {
                 if let Some(owner) = weak.upgrade() {
                     owner.retire_owner_window();
+                    // GObject dispose: destroy drops every handler, pending ones included.
+                    owner.0.close.disconnect_all();
+                    owner.0.search.disconnect_all();
+                    owner.0.notify.disconnect_all();
                 }
             }
         })?;
@@ -524,7 +528,9 @@ impl ShortcutsWindow {
         }
     }
 
+    /// Terminal destroy: a destroyed window refuses the write and notifies nothing.
     pub fn set_section_name(&self, name: Option<&str>) -> Result<(), ShortcutsWindowError> {
+        self.widget().ensure_live()?;
         self.0.initial_section.replace(name.map(str::to_owned));
         if let Some(child) = name.and_then(|name| self.0.stack.child_by_name(name)) {
             self.0
@@ -537,6 +543,7 @@ impl ShortcutsWindow {
     }
 
     pub fn set_view_name(&self, view: Option<&str>) -> Result<(), ShortcutsWindowError> {
+        self.widget().ensure_live()?;
         self.0.view.replace(view.map(str::to_owned));
         for section in self.sections() {
             section
@@ -638,13 +645,19 @@ impl ShortcutsWindow {
     }
 
     /// Emit the close keybinding signal, then run the class default; returns the queued task.
+    /// Terminal destroy: a destroyed window emits neither close nor search.
     pub fn close(&self) -> Result<Option<TaskId>, ShortcutsWindowError> {
-        self.0.close.emit(self);
-        self.0.class.close(self)
+        self.widget().ensure_live()?;
+        let close = &self.0.close;
+        close.emit_in(self, &close.phase_ids(false), |_, ()| false, || false);
+        let task = self.0.class.close(self)?;
+        close.emit_in(self, &close.phase_ids(true), |_, ()| false, || false);
+        Ok(task)
     }
 
     /// Emit the search keybinding signal, then run the class default.
     pub fn search(&self) -> Result<(), ShortcutsWindowError> {
+        self.widget().ensure_live()?;
         self.0.search.emit(self);
         self.0.class.search(self)
     }
@@ -670,6 +683,11 @@ impl ShortcutsWindow {
 
     pub fn connect_close(&self, callback: impl Fn(&ShortcutsWindow) + 'static) -> HandlerId {
         self.0.close.connect(callback)
+    }
+
+    /// close is G_SIGNAL_RUN_LAST: these handlers run after the class method.
+    pub fn connect_close_after(&self, callback: impl Fn(&ShortcutsWindow) + 'static) -> HandlerId {
+        self.0.close.connect_after(callback)
     }
 
     pub fn connect_search(&self, callback: impl Fn(&ShortcutsWindow) + 'static) -> HandlerId {

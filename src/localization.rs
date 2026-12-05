@@ -1365,6 +1365,13 @@ impl TranslationContext {
         self.invalidate();
     }
 
+    /// The message locale chosen by set_languages (gtk_init's selection), if any.
+    pub fn selected_message_locale(&self) -> Option<String> {
+        let state = self.0.state.borrow();
+        let locale = state.locale.as_ref().filter(|locale| locale.explicit)?;
+        Some(locale.message_locale.clone())
+    }
+
     pub fn use_runtime_languages(&self) {
         self.0.state.borrow_mut().locale = None;
         self.invalidate();

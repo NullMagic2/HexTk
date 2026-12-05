@@ -173,12 +173,15 @@ fn claiming_in_the_capture_phase_consumes_the_sequence_before_the_target() {
             log.names()
         );
         scene.settle_for(QUIET_PERIOD);
+        // GTK reports an ending event unhandled, so the target's release signal still runs
+        // (probe V/probes/gtk2-r09/claimrel.c); the inner gesture and press never see it.
         assert_eq!(
             log.names(),
             [
                 "window:state:Claimed",
                 "window:pressed:1",
-                "window:released:1"
+                "window:released:1",
+                "inner:button-release-event"
             ]
         );
         assert!(!claimer.is_active(), "the sequence ended with the release");

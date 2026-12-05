@@ -1452,10 +1452,10 @@ impl From<crate::widget_box::WidgetBoxError> for GtkTestError {
     }
 }
 
-/// gtk_test_create_widget for an already constructed body: non-window widgets are shown and
-/// destruction quits the innermost running main loop.
+/// gtk_test_create_widget for an already constructed body: non-window widgets are shown. Only
+/// the windows of the test_create_simple_window family quit the main loop when destroyed.
 pub fn test_create_widget<T: crate::widget_object::WidgetObject>(
-    main_loop: &crate::context::MainLoop,
+    _main_loop: &crate::context::MainLoop,
     widget: T,
 ) -> Result<T, crate::widget::WidgetError> {
     let state = widget.widget_state();
@@ -1465,6 +1465,14 @@ pub fn test_create_widget<T: crate::widget_object::WidgetObject>(
     if !is_window {
         state.show()?;
     }
+    Ok(widget)
+}
+
+// GTK's try_main_quit: destruction quits the innermost running main loop.
+fn quit_on_destroy(
+    main_loop: &crate::context::MainLoop,
+    state: &crate::widget::WidgetState,
+) -> Result<(), crate::widget::WidgetError> {
     let weak = main_loop.downgrade();
     state.connect_changed(move |change| {
         if matches!(change, crate::widget::WidgetChange::Destroyed) {
@@ -1476,7 +1484,7 @@ pub fn test_create_widget<T: crate::widget_object::WidgetObject>(
             }
         }
     })?;
-    Ok(widget)
+    Ok(())
 }
 
 /// gtk_test_create_simple_window: a titled Window holding a shown vertical Box with a Label;
@@ -1487,6 +1495,7 @@ pub fn test_create_simple_window(
     dialog_text: &str,
 ) -> Result<crate::window::Window, GtkTestError> {
     let window = test_create_widget(main_loop, crate::window::Window::new())?;
+    quit_on_destroy(main_loop, &window.widget())?;
     window.set_title(Some(window_title))?;
     let content = crate::widget_box::WidgetBox::new(crate::box_layout::BoxOrientation::Vertical, 0);
     let content = test_create_widget(main_loop, content)?;
@@ -1546,6 +1555,10 @@ pub async fn test_spin_button_click(
     let Some(window) = spinner.panel_window(panel) else {
         return false;
     };
+    // gdk_test_simulate_button refuses an unmapped window (a hidden spin button's panel).
+    if !window.is_visible().await.unwrap_or(false) {
+        return false;
+    }
     let Ok(width) = window.get_width().await else {
         return false;
     };

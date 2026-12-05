@@ -158,13 +158,25 @@ pub enum ScrolledWindowEdge {
     Bottom,
 }
 
-/// Validated logical content size policy for one axis. None maps to GTK's -1; the maximum
-/// caps the request, never the allocation.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Content size policy for one axis: None (GTK's -1) is unset and the maximum caps the request;
+/// GTK stores any negative limit as written (stored) and treats it as unset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScrolledWindowAxisSizing {
     minimum: Option<u32>,
     maximum: Option<u32>,
     propagate_natural: bool,
+    stored: [i32; 2],
+}
+
+impl Default for ScrolledWindowAxisSizing {
+    fn default() -> Self {
+        Self {
+            minimum: None,
+            maximum: None,
+            propagate_natural: false,
+            stored: [UNSET_SCROLLED_WINDOW_CONTENT_SIZE; 2],
+        }
+    }
 }
 
 impl ScrolledWindowAxisSizing {
@@ -185,7 +197,13 @@ impl ScrolledWindowAxisSizing {
             minimum,
             maximum,
             propagate_natural,
+            stored: [signed_size(minimum), signed_size(maximum)],
         })
+    }
+
+    /// The minimum and maximum as written (GTK's -1 or any negative value when unset).
+    pub const fn stored(self) -> [i32; 2] {
+        self.stored
     }
 
     pub const fn minimum(self) -> Option<u32> {
@@ -299,6 +317,8 @@ pub enum ScrolledWindowError {
     InvalidValue,
     /// The widget is not this owner's bin child or that child's Viewport content.
     NotChild,
+    /// A scroll context's owner or bin body was reparented (even back), replaced or destroyed.
+    StaleContext(crate::widget_object::WidgetAncestryError),
 }
 
 impl fmt::Display for ScrolledWindowError {
@@ -439,6 +459,8 @@ struct BinChild {
     widget: OwnedWidget,
     auto_viewport: Option<Viewport>,
     handler: HandlerId,
+    /// Observer of a Viewport bin's axis replacements, for the connection-fault latch.
+    source: Option<(crate::viewport::WeakViewport, HandlerId)>,
 }
 
 // Overlay indicator windows (horizontal, vertical) inside the owner window; dropping a
@@ -460,6 +482,11 @@ struct Inner {
     widget: WidgetState,
     container: RefCell<Option<Container>>,
     child: RefCell<Option<BinChild>>,
+    /// Latched per axis (horizontal, vertical) when the bin child's scroll source was replaced
+    /// with an adjustment other than this owner's; only a complete reattachment clears it.
+    connection_fault: Cell<[bool; 2]>,
+    /// Set while this owner itself assigns the bin child's adjustments.
+    composing: Cell<bool>,
     scrollbars: [Scrollbar; 2],
     class: Rc<dyn ScrolledWindowClass>,
     state: RefCell<State>,
@@ -617,6 +644,8 @@ impl ScrolledWindow {
                 ),
                 container: RefCell::new(None),
                 child: RefCell::new(None),
+                connection_fault: Cell::new([false; 2]),
+                composing: Cell::new(false),
                 scrollbars,
                 class,
                 state: RefCell::new(State {
@@ -827,19 +856,19 @@ impl ScrolledWindow {
 
     /// Source -1/value representations of the content size limits.
     pub fn min_content_width(&self) -> i32 {
-        signed_size(self.state().horizontal_sizing.minimum)
+        self.state().horizontal_sizing.stored[0]
     }
 
     pub fn min_content_height(&self) -> i32 {
-        signed_size(self.state().vertical_sizing.minimum)
+        self.state().vertical_sizing.stored[0]
     }
 
     pub fn max_content_width(&self) -> i32 {
-        signed_size(self.state().horizontal_sizing.maximum)
+        self.state().horizontal_sizing.stored[1]
     }
 
     pub fn max_content_height(&self) -> i32 {
-        signed_size(self.state().vertical_sizing.maximum)
+        self.state().vertical_sizing.stored[1]
     }
 
     pub fn propagate_natural_width(&self) -> bool {
@@ -976,8 +1005,102 @@ impl ScrolledWindow {
             (OwnedWidget::new(viewport.clone()), Some(viewport))
         };
         self.attach_child(bin.clone(), auto_viewport)?;
+        let _composing = ComposingScope::enter(&self.inner.composing);
         set_child_adjustments(&bin, Some(horizontal), Some(vertical))?;
         Ok(())
+    }
+
+    /// Latched connection faults (horizontal, vertical): the public bin child's scroll source
+    /// was replaced independently of this owner, even if it was later set back.
+    pub fn connection_faults(&self) -> [bool; 2] {
+        self.inner.connection_fault.get()
+    }
+
+    /// Staged reattachment of faulted axes in order; a failure stops it with earlier axes kept.
+    /// Faults clear only when the same bin child then exposes exactly both owner adjustments.
+    pub fn reattach_connections(&self) -> Result<ScrolledWindowReattachment, ScrolledWindowError> {
+        self.widget().ensure_live()?;
+        let bin = self.child().ok_or(ScrolledWindowError::NotChild)?;
+        let faults = self.connection_faults();
+        let mut report = ScrolledWindowReattachment {
+            horizontal: None,
+            vertical: None,
+            restored: false,
+        };
+        for (index, axis) in [WidgetLayoutAxis::Horizontal, WidgetLayoutAxis::Vertical]
+            .into_iter()
+            .enumerate()
+        {
+            if !faults[index] {
+                continue;
+            }
+            let outcome = {
+                let _composing = ComposingScope::enter(&self.inner.composing);
+                match bin.scrollable() {
+                    Some(scrollable) => scrollable
+                        .set_scroll_adjustment(axis, Some(self.axis(index)))
+                        .map_err(|error| error.to_string()),
+                    None => Err("bin child is not scrollable".to_owned()),
+                }
+            };
+            let failed = outcome.is_err();
+            match axis {
+                WidgetLayoutAxis::Horizontal => report.horizontal = Some(outcome),
+                WidgetLayoutAxis::Vertical => report.vertical = Some(outcome),
+            }
+            if failed {
+                return Ok(report);
+            }
+        }
+        let same_bin = self
+            .child()
+            .is_some_and(|current| current.shares_object_with(&bin));
+        let exact = bin.scrollable().is_some_and(|scrollable| {
+            [WidgetLayoutAxis::Horizontal, WidgetLayoutAxis::Vertical]
+                .into_iter()
+                .enumerate()
+                .all(|(index, axis)| {
+                    scrollable
+                        .scroll_adjustment(axis)
+                        .same_owner(&self.axis(index))
+                })
+        });
+        if same_bin && exact {
+            self.inner.connection_fault.set([false; 2]);
+            report.restored = true;
+        }
+        Ok(report)
+    }
+
+    // A Viewport bin's axis replacement by anyone but this owner latches a fault when the new
+    // source is not this owner's adjustment.
+    fn observe_bin_source(
+        &self,
+        widget: &OwnedWidget,
+    ) -> Option<(crate::viewport::WeakViewport, HandlerId)> {
+        let viewport = widget.downcast_ref::<Viewport>()?;
+        let owner = self.downgrade();
+        let source = viewport.downgrade();
+        let handler = viewport.connect_changed(move |change| {
+            let crate::viewport::ViewportChangeKind::Axis { axis, .. } = change else {
+                return;
+            };
+            let (Some(owner), Some(viewport)) = (owner.upgrade(), source.upgrade()) else {
+                return;
+            };
+            if owner.inner.composing.get() {
+                return;
+            }
+            let index = axis_index(*axis);
+            if !crate::viewport::Scrollable::scroll_adjustment(&viewport, *axis)
+                .same_owner(&owner.axis(index))
+            {
+                let mut faults = owner.inner.connection_fault.get();
+                faults[index] = true;
+                owner.inner.connection_fault.set(faults);
+            }
+        });
+        Some((viewport.downgrade(), handler))
     }
 
     /// gtk_scrolled_window_remove: the added Viewport and its content leave together; the bin
@@ -1003,7 +1126,10 @@ impl ScrolledWindow {
                 viewport.remove(&content.ok_or(ScrolledWindowError::NotChild)?)?;
             }
         }
-        set_child_adjustments(&bin, None, None)?;
+        {
+            let _composing = ComposingScope::enter(&self.inner.composing);
+            set_child_adjustments(&bin, None, None)?;
+        }
         self.detach_child()
     }
 
@@ -1067,10 +1193,12 @@ impl ScrolledWindow {
                 return Err(error.into());
             }
         };
+        let source = self.observe_bin_source(&widget);
         self.inner.child.replace(Some(BinChild {
             widget,
             auto_viewport,
             handler,
+            source,
         }));
         transition.publish_now()?;
         if state.is_visible() {
@@ -1104,6 +1232,12 @@ impl ScrolledWindow {
             return Ok(());
         };
         state.disconnect_changed(bin.handler);
+        if let Some((viewport, handler)) = &bin.source {
+            if let Some(viewport) = viewport.upgrade() {
+                viewport.disconnect_changed(*handler);
+            }
+        }
+        self.inner.connection_fault.set([false; 2]);
         state.release_container_parent(self.inner.owner);
         if let Some(transition) = transition {
             transition.publish_now()?;
@@ -1401,6 +1535,30 @@ impl ScrolledWindow {
     }
 }
 
+/// One staged reattachment: per-axis results (None when not faulted or not reached) and
+/// whether the exact composition was restored.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScrolledWindowReattachment {
+    pub horizontal: Option<Result<(), String>>,
+    pub vertical: Option<Result<(), String>>,
+    pub restored: bool,
+}
+
+// Restores the composing flag after one owner-made adjustment assignment.
+struct ComposingScope<'a>(&'a Cell<bool>, bool);
+
+impl<'a> ComposingScope<'a> {
+    fn enter(flag: &'a Cell<bool>) -> Self {
+        Self(flag, flag.replace(true))
+    }
+}
+
+impl Drop for ComposingScope<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
 /// Gives a Scrollable bin child the owner axes, or fresh ones on removal (None).
 fn set_child_adjustments(
     child: &OwnedWidget,
@@ -1438,16 +1596,55 @@ impl BarMetrics {
 }
 
 /// Normalized scroll input for an allocated composition; no wheel settings or bubbling.
+/// It keeps the owner and the bin body it was created with under ancestry guards.
 pub struct ScrolledWindowScrollContext {
     owner: WeakScrolledWindow,
+    owner_guard: crate::widget_object::WidgetAncestryGuard,
+    body: Option<(
+        crate::widget_object::WeakOwnedWidget,
+        crate::widget_object::WidgetAncestryGuard,
+    )>,
 }
 
 impl ScrolledWindowScrollContext {
     pub fn new(owner: &ScrolledWindow) -> Result<Self, ScrolledWindowError> {
         owner.widget().ensure_interactive()?;
+        let stale = ScrolledWindowError::StaleContext;
+        let owner_guard =
+            crate::widget_object::WidgetAncestryGuard::capture(&owner.widget()).map_err(stale)?;
+        let body = match owner.child() {
+            Some(body) => Some((
+                body.downgrade(),
+                crate::widget_object::WidgetAncestryGuard::capture(&body.widget_state())
+                    .map_err(stale)?,
+            )),
+            None => None,
+        };
         Ok(Self {
             owner: owner.downgrade(),
+            owner_guard,
+            body,
         })
+    }
+
+    // The owner keeps its captured ancestry and the same bin body keeps its own.
+    fn check_epochs(&self, owner: &ScrolledWindow) -> Result<(), ScrolledWindowError> {
+        let stale = ScrolledWindowError::StaleContext;
+        self.owner_guard.check(&owner.widget()).map_err(stale)?;
+        let current = owner.child();
+        match (&self.body, current) {
+            (None, None) => Ok(()),
+            (Some((weak, guard)), Some(current)) => {
+                let same = weak
+                    .upgrade()
+                    .is_some_and(|body| body.shares_object_with(&current));
+                if !same {
+                    return Err(stale(crate::widget_object::WidgetAncestryError::Foreign));
+                }
+                guard.check(&current.widget_state()).map_err(stale)
+            }
+            _ => Err(stale(crate::widget_object::WidgetAncestryError::Foreign)),
+        }
     }
 
     /// Require an interactive owner and committed allocation. External axes are allowed despite
@@ -1455,6 +1652,7 @@ impl ScrolledWindowScrollContext {
     fn preflight(&self, axis: WidgetLayoutAxis) -> Result<ScrolledWindow, ScrolledWindowError> {
         let owner = self.owner.upgrade().ok_or(WidgetError::Destroyed)?;
         owner.widget().ensure_interactive()?;
+        self.check_epochs(&owner)?;
         let allocation = owner
             .state()
             .allocation
@@ -2686,12 +2884,12 @@ impl ScrolledWindow {
         ];
         for (axis, [minimum, maximum, natural]) in sizing {
             let (old, new) = (before.sizing(axis), after.sizing(axis));
-            if old.minimum != new.minimum {
-                let values = (signed_size(old.minimum), signed_size(new.minimum));
+            if old.stored[0] != new.stored[0] {
+                let values = (old.stored[0], new.stored[0]);
                 changed.push((minimum, V::ContentSize(values.0), V::ContentSize(values.1)));
             }
-            if old.maximum != new.maximum {
-                let values = (signed_size(old.maximum), signed_size(new.maximum));
+            if old.stored[1] != new.stored[1] {
+                let values = (old.stored[1], new.stored[1]);
                 changed.push((maximum, V::ContentSize(values.0), V::ContentSize(values.1)));
             }
             if old.propagate_natural != new.propagate_natural {
@@ -2772,14 +2970,44 @@ impl ScrolledWindow {
         }
     }
 
-    fn size_limit(value: i32) -> Result<Option<u32>, ScrolledWindowError> {
-        if value == UNSET_SCROLLED_WINDOW_CONTENT_SIZE {
-            Ok(None)
+    /// gtk_scrolled_window_set_min/max_content_*: GTK's guard compares the pair only when
+    /// neither is -1, so any other value is stored as written; a negative one acts as unset.
+    fn write_limit(
+        &self,
+        axis: WidgetLayoutAxis,
+        index: usize,
+        value: i32,
+    ) -> Result<(), ScrolledWindowError> {
+        let mut sizing = self.sizing(axis);
+        let other = sizing.stored[1 - index];
+        let unset = UNSET_SCROLLED_WINDOW_CONTENT_SIZE;
+        let inverted = if index == 0 {
+            value > other
         } else {
-            u32::try_from(value)
-                .map(Some)
-                .map_err(|_| ScrolledWindowError::InvalidSizing)
+            value < other
+        };
+        if value != unset && other != unset && inverted {
+            return Err(ScrolledWindowError::InvalidSizing);
         }
+        let limit = u32::try_from(value).ok();
+        if limit.is_some_and(|limit| limit > MAX_PIXEL_COUNT) {
+            return Err(ScrolledWindowError::InvalidSizing);
+        }
+        if index == 0 {
+            sizing.minimum = limit;
+        } else {
+            sizing.maximum = limit;
+        }
+        // A negative partner is unset in effect, so no inversion remains.
+        if sizing
+            .minimum
+            .zip(sizing.maximum)
+            .is_some_and(|(low, high)| low > high)
+        {
+            return Err(ScrolledWindowError::InvalidSizing);
+        }
+        sizing.stored[index] = value;
+        self.set_sizing(axis, sizing)
     }
 
     fn update_sizing(
@@ -2789,36 +3017,23 @@ impl ScrolledWindow {
     ) -> Result<(), ScrolledWindowError> {
         let mut sizing = self.sizing(axis);
         edit(&mut sizing);
-        let sizing = ScrolledWindowAxisSizing::new(
-            sizing.minimum,
-            sizing.maximum,
-            sizing.propagate_natural,
-        )?;
         self.set_sizing(axis, sizing)
     }
 
     pub fn set_min_content_width(&self, value: i32) -> Result<(), ScrolledWindowError> {
-        let limit = Self::size_limit(value)?;
-        self.update_sizing(WidgetLayoutAxis::Horizontal, |sizing| {
-            sizing.minimum = limit
-        })
+        self.write_limit(WidgetLayoutAxis::Horizontal, 0, value)
     }
 
     pub fn set_min_content_height(&self, value: i32) -> Result<(), ScrolledWindowError> {
-        let limit = Self::size_limit(value)?;
-        self.update_sizing(WidgetLayoutAxis::Vertical, |sizing| sizing.minimum = limit)
+        self.write_limit(WidgetLayoutAxis::Vertical, 0, value)
     }
 
     pub fn set_max_content_width(&self, value: i32) -> Result<(), ScrolledWindowError> {
-        let limit = Self::size_limit(value)?;
-        self.update_sizing(WidgetLayoutAxis::Horizontal, |sizing| {
-            sizing.maximum = limit
-        })
+        self.write_limit(WidgetLayoutAxis::Horizontal, 1, value)
     }
 
     pub fn set_max_content_height(&self, value: i32) -> Result<(), ScrolledWindowError> {
-        let limit = Self::size_limit(value)?;
-        self.update_sizing(WidgetLayoutAxis::Vertical, |sizing| sizing.maximum = limit)
+        self.write_limit(WidgetLayoutAxis::Vertical, 1, value)
     }
 
     pub fn set_propagate_natural_width(&self, value: bool) -> Result<(), ScrolledWindowError> {
@@ -2864,6 +3079,7 @@ impl ScrolledWindow {
         if let Some(child) = self.child() {
             let axis = [WidgetLayoutAxis::Horizontal, WidgetLayoutAxis::Vertical][index];
             if let Some(scrollable) = child.scrollable() {
+                let _composing = ComposingScope::enter(&self.inner.composing);
                 scrollable
                     .set_scroll_adjustment(axis, Some(adjustment.clone()))
                     .map_err(ScrolledWindowError::Scrollable)?;

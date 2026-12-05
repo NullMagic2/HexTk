@@ -8,7 +8,7 @@
 //! Owner-event dispatch uses a run-first class and ordered callbacks.
 //! Provenance: GTK3.24.52 gtkclipboard.c/gtkselection.c, LGPL-2.0-or-later.
 
-use crate::context::MainContext;
+use crate::context::{ContextError, MainContext, WeakMainContext};
 use crate::gdk_desktop::GdkDisplay;
 use crate::image::ImagePixels;
 use crate::selection_data::{
@@ -133,14 +133,14 @@ struct ServedClaim {
 struct X11BackendState {
     worker: X11SelectionWorker,
     timestamp: Rc<dyn Fn() -> u32>,
-    context: MainContext,
+    context: WeakMainContext,
     claims: RefCell<Vec<ServedClaim>>,
     serving: Cell<bool>,
     last_times: RefCell<Vec<(X11Atom, u32)>>,
 }
 
-/// The serving task started by the first claim runs on the given main context; it holds the
-/// backend weakly and ends with the worker.
+/// The first claim starts a serving task on the context (weak both ways, ending with the
+/// worker); once the context is dropped, claims fail with a context error.
 #[derive(Clone)]
 pub struct X11ClipboardBackend(Rc<X11BackendState>);
 
@@ -153,7 +153,7 @@ impl X11ClipboardBackend {
         Self(Rc::new(X11BackendState {
             worker,
             timestamp,
-            context,
+            context: context.downgrade(),
             claims: RefCell::new(Vec::new()),
             serving: Cell::new(false),
             last_times: RefCell::new(Vec::new()),
@@ -264,13 +264,15 @@ impl X11ClipboardBackend {
         }
     }
 
-    fn start_serving(&self) {
-        if self.0.serving.replace(true) {
-            return;
+    fn start_serving(&self) -> Result<(), ClipboardError> {
+        if self.0.serving.get() {
+            return Ok(());
         }
+        let context = live_context(&self.0.context)?;
+        self.0.serving.set(true);
         let notices = self.0.worker.notices();
         let backend = Rc::downgrade(&self.0);
-        self.0.context.spawn_local(async move {
+        context.spawn_local(async move {
             while let Some(notice) = notices.next().await {
                 let Some(state) = backend.upgrade() else {
                     return;
@@ -284,6 +286,7 @@ impl X11ClipboardBackend {
                 }
             }
         });
+        Ok(())
     }
 
     // Runs the provider for each deferred target, like a GTK selection-get; a failed or empty
@@ -369,7 +372,7 @@ impl ClipboardBackend for X11ClipboardBackend {
             let selection = backend.atom(&selection).await?;
             let atoms = backend.atoms(&server.targets).await?;
             let offer = Arc::new(X11SelectionOffer::new_deferred(atoms.clone()).map_err(native)?);
-            backend.start_serving();
+            backend.start_serving()?;
             let time_ms = backend.time(selection).await?;
             let pending = backend
                 .0
@@ -537,10 +540,10 @@ fn store_policy(targets: Vec<X11Atom>) -> X11SelectionStoreTargets {
     }
 }
 
-// backend serves every display when given; otherwise each native display gets an X11 backend
-// on first use, stamped with the timestamp source.
+// backend serves every display, else each native display gets a timestamped X11 backend on
+// first use. Queued clipboard tasks reach these services: the runtime holds the context.
 struct RuntimeServices {
-    context: MainContext,
+    context: WeakMainContext,
     backend: Option<Rc<dyn ClipboardBackend>>,
     timestamp: Rc<dyn Fn() -> u32>,
     native: RefCell<Vec<(GdkDisplay, Rc<dyn ClipboardBackend>)>>,
@@ -549,6 +552,7 @@ struct RuntimeServices {
 }
 
 struct RuntimeInner {
+    context: MainContext,
     services: Rc<RuntimeServices>,
     clipboards: RefCell<Vec<Rc<ClipboardInner>>>,
 }
@@ -584,13 +588,14 @@ impl ClipboardRuntime {
     ) -> Self {
         Self(Rc::new(RuntimeInner {
             services: Rc::new(RuntimeServices {
-                context,
+                context: context.downgrade(),
                 backend,
                 timestamp,
                 native: RefCell::new(Vec::new()),
                 uris: SelectionUriService::new(),
                 locale,
             }),
+            context,
             clipboards: RefCell::new(Vec::new()),
         }))
     }
@@ -614,7 +619,7 @@ impl ClipboardRuntime {
             return Ok(backend);
         }
         let backend: Rc<dyn ClipboardBackend> = Rc::new(X11ClipboardBackend::connect(
-            services.context.clone(),
+            self.0.context.clone(),
             display,
             services.timestamp.clone(),
         )?);
@@ -630,7 +635,7 @@ impl ClipboardRuntime {
     }
 
     pub fn context(&self) -> MainContext {
-        self.0.services.context.clone()
+        self.0.context.clone()
     }
 
     /// Dispatches an owner-change event to the known clipboard for its display and selection.
@@ -759,7 +764,10 @@ impl Drop for OwnerInner {
             provider.orphaned.set(true);
             clipboard.owner_change_default();
             let expected = Rc::downgrade(&provider);
-            let context = clipboard.0.services.context.clone();
+            // Without a context nothing runs the release; the backend closes with the clipboard.
+            let Ok(context) = live_context(&clipboard.0.services.context) else {
+                continue;
+            };
             context.spawn_local(async move {
                 clipboard.wait_available().await;
                 let _ = clipboard.clear_provider(Some(expected)).await;
@@ -989,8 +997,9 @@ impl Clipboard {
         .await
     }
 
+    /// The runtime's context; once it is dropped, a detached one whose tasks never run.
     pub(crate) fn main_context(&self) -> MainContext {
-        self.0.services.context.clone()
+        self.0.services.context.upgrade().unwrap_or_default()
     }
 
     pub(crate) fn shares_identity(&self, other: &Self) -> bool {
@@ -1223,8 +1232,8 @@ impl Clipboard {
         self.clear_provider(None)
     }
 
-    // The display closed under the clipboard: its provider is retired at once (clear callback
-    // included) and nothing is released, since the connection is gone.
+    // The display closed: the provider retires at once (clear runs) and, as GTK's selection dies
+    // with its connection, the worker (on a connection of its own) releases the selection.
     fn display_closed(&self) {
         let retired = self.0.provider.borrow_mut().take();
         self.owner_change_default();
@@ -1232,6 +1241,12 @@ impl Clipboard {
         let owned = retired.is_some();
         self.retire(retired);
         if owned {
+            let released = self.0.backend.release(self.0.selection.clone());
+            if let Ok(context) = live_context(&self.0.services.context) {
+                context.spawn_local(async move {
+                    let _ = released.await;
+                });
+            }
             self.0.provider_changed.emit(&false);
         }
         // GTK frees the clipboard with its display: no handler runs afterwards.
@@ -1494,9 +1509,11 @@ impl Clipboard {
                 .0
                 .backend
                 .set_store_targets(self.0.selection.clone(), Some(targets));
-            self.0.services.context.spawn_local(async move {
-                let _ = advertised.await;
-            });
+            if let Ok(context) = live_context(&self.0.services.context) {
+                context.spawn_local(async move {
+                    let _ = advertised.await;
+                });
+            }
         }
         Ok(())
     }
@@ -1624,11 +1641,9 @@ impl Clipboard {
             if start.elapsed() >= CLIPBOARD_TIMEOUT {
                 return Err(ClipboardError::Timeout);
             }
-            self.0
-                .services
-                .context
+            live_context(&self.0.services.context)?
                 .nested_iteration()
-                .map_err(|error| ClipboardError::Context(format!("{error:?}")))?;
+                .map_err(context_error)?;
             let notified = gate.notified.lock().map_err(|_| ClipboardError::Closed)?;
             let (mut notified, _) = gate
                 .ready
@@ -1692,6 +1707,17 @@ fn clipboard_read_error(error: crate::x11_selection::X11SelectionError) -> Clipb
             _ => return native(&error),
         }
     }
+}
+
+// A dropped main context fails like a closed one.
+fn live_context(context: &WeakMainContext) -> Result<MainContext, ClipboardError> {
+    context
+        .upgrade()
+        .ok_or_else(|| context_error(ContextError::Closed))
+}
+
+fn context_error(error: ContextError) -> ClipboardError {
+    ClipboardError::Context(format!("{error:?}"))
 }
 
 fn target(name: &str) -> Result<SelectionTarget, ClipboardError> {

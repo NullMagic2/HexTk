@@ -117,6 +117,8 @@ struct NumerableInner {
     icons: Rc<dyn ImageIconProvider>,
     fonts: Rc<dyn NumerableFontProvider>,
     notify: Signal<NumerableIconProperty>,
+    // Notifications queued while a generic property write runs (GObject's notify freeze).
+    frozen: RefCell<Option<Vec<NumerableIconProperty>>>,
     style_watch: RefCell<Option<StyleWatch>>,
     bindings: RefCell<Vec<NumerableBinding>>,
     cache: RefCell<Option<NumerableCache>>,
@@ -156,6 +158,7 @@ impl NumerableIcon {
             icons,
             fonts,
             notify: Signal::new(),
+            frozen: RefCell::new(None),
             style_watch: RefCell::new(None),
             bindings: RefCell::new(Vec::new()),
             cache: RefCell::new(None),
@@ -220,7 +223,26 @@ impl NumerableIcon {
         }
     }
 
+    /// g_object_set: notifications freeze while the setter runs, the written property is
+    /// queued even when its value is unchanged, and the thaw emits the queue newest first.
     pub fn set_property(
+        &self,
+        property: NumerableIconProperty,
+        value: NumerableIconPropertyValue,
+    ) -> Result<(), NumerableIconError> {
+        let outer = self.0.frozen.replace(Some(Vec::new()));
+        let result = self.write_property(property, value);
+        let mut queue = self.0.frozen.replace(outer).unwrap_or_default();
+        if result.is_ok() && !queue.contains(&property) {
+            queue.push(property);
+        }
+        for queued in queue.iter().rev() {
+            self.notify(*queued);
+        }
+        result
+    }
+
+    fn write_property(
         &self,
         property: NumerableIconProperty,
         value: NumerableIconPropertyValue,
@@ -272,7 +294,7 @@ impl NumerableIcon {
             }
         });
         if clear_label {
-            self.0.notify.emit(&NumerableIconProperty::Label);
+            self.notify(NumerableIconProperty::Label);
         }
         if count != 0 {
             let count = count.clamp(-NUMERABLE_COUNT_LIMIT, NUMERABLE_COUNT_LIMIT);
@@ -296,7 +318,7 @@ impl NumerableIcon {
             }
         });
         if clear_count {
-            self.0.notify.emit(&NumerableIconProperty::Count);
+            self.notify(NumerableIconProperty::Count);
         }
         if let Some(label) = label {
             self.edit(|state| {
@@ -453,6 +475,16 @@ impl NumerableIcon {
     fn finish(&self, property: NumerableIconProperty) {
         let error = self.refresh_images().err().map(|error| error.to_string());
         *self.0.last_error.borrow_mut() = error;
+        self.notify(property);
+    }
+
+    fn notify(&self, property: NumerableIconProperty) {
+        if let Some(queue) = self.0.frozen.borrow_mut().as_mut() {
+            if !queue.contains(&property) {
+                queue.push(property);
+            }
+            return;
+        }
         self.0.notify.emit(&property);
     }
 

@@ -74,6 +74,8 @@ pub mod cursor_blink;
 pub mod desktop_installation;
 pub mod desktop_scale_bridge;
 pub mod desktop_shell;
+pub mod desktop_snap;
+pub mod desktop_wm;
 pub mod display_scaling;
 pub mod gdk_cairo;
 pub mod gdk_gl;

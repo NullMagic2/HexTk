@@ -347,7 +347,6 @@ struct GestureInner {
     signals: GestureSignals,
     emissions: RefCell<Vec<(GestureSignalKind, Rc<Cell<bool>>)>>,
     class: Rc<dyn GestureClass>,
-    active_event: RefCell<Vec<GdkEvent>>,
     timing: GestureTiming,
 }
 
@@ -473,7 +472,6 @@ impl Gesture {
             signals: GestureSignals::default(),
             emissions: RefCell::new(Vec::new()),
             class,
-            active_event: RefCell::new(Vec::new()),
             timing: GestureTiming::default(),
         });
         group.members.borrow_mut().push(Rc::downgrade(&inner));
@@ -971,6 +969,19 @@ impl Gesture {
     pub fn update_default(&self, sequence: Sequence) -> Result<(), ControllerError> {
         if self.is_recognized() && self.handles_sequence(sequence) {
             self.update_kind(sequence)
+        } else if matches!(self.kind(), GestureKind::Drag | GestureKind::Pan)
+            && self.get_point(sequence).is_none()
+        {
+            // GTK's drag update handler always emits; with its point reset away by an earlier
+            // update handler it reports the last offset unchanged.
+            let offset = {
+                let state = self.inner.state.borrow();
+                GdkEventPoint {
+                    x: state.last.x - state.start.x,
+                    y: state.last.y - state.start.y,
+                }
+            };
+            self.emit_drag_update(&offset)
         } else {
             Ok(())
         }
@@ -1242,9 +1253,11 @@ impl Gesture {
             }
             Ok(self.get_sequence_state(sequence) == EventSequenceState::Claimed)
         });
-        // The terminal point stays queryable through end callbacks, then always retires.
+        // The terminal point stays queryable through end callbacks, then always retires; GTK
+        // reads the claim after the removal, so an ending event is never reported handled.
         if phase == GdkTouchpadPhase::End {
             self.remove_point(sequence);
+            return result.map(|_| false);
         }
         result
     }
@@ -1652,23 +1665,23 @@ impl Gesture {
                 GdkEventType::MotionNotify => Self::emit_stylus_proximity,
                 _ => return Ok(false),
             };
-        self.inner.active_event.borrow_mut().push(event.copy());
-        let result = emit(self, &point);
-        let retired = self.inner.active_event.borrow_mut().pop();
-        drop(retired);
-        result.map(|()| true)
+        emit(self, &point).map(|()| true)
+    }
+
+    // GTK's gesture_get_current_event: the last event of the current sequence's point, so
+    // proximity (no pressed point) and up (point already removed) read nothing.
+    fn current_event(&self) -> Option<GdkEvent> {
+        self.get_last_event(self.get_current_sequence())
     }
 
     pub fn get_device_tool(&self) -> Option<GdkDeviceTool> {
-        self.inner
-            .active_event
-            .borrow()
-            .last()
+        self.current_event()
+            .as_ref()
             .and_then(GdkEvent::get_device_tool)
     }
 
     pub fn get_axis(&self, axis: GdkAxisUse) -> Result<Option<f64>, ControllerError> {
-        let event = self.inner.active_event.borrow().last().map(GdkEvent::copy);
+        let event = self.current_event();
         match event {
             Some(event) => event
                 .get_axis(axis)
@@ -1679,7 +1692,7 @@ impl Gesture {
 
     /// Reads axes up to an explicit Ignore sentinel; None when any axis is absent.
     pub fn get_axes(&self, axes: &[GdkAxisUse]) -> Result<Option<Vec<f64>>, ControllerError> {
-        let event = self.inner.active_event.borrow().last().map(GdkEvent::copy);
+        let event = self.current_event();
         let Some(event) = event else {
             return Ok(None);
         };
@@ -1712,13 +1725,16 @@ impl Gesture {
             .emissions
             .borrow_mut()
             .push((kind, stopped.clone()));
-        let interrupted = || {
-            stopped.get()
-                || self
-                    .controller
-                    .get_widget()
-                    .is_none_or(|widget| widget.is_destroyed())
+        // A widget destroyed by a handler ends the emission; a gesture whose widget was already
+        // gone (GTK keeps emitting for it: set_state, reset) runs every handler.
+        let live = |gesture: &Self| {
+            gesture
+                .controller
+                .get_widget()
+                .is_some_and(|widget| !widget.is_destroyed())
         };
+        let started_live = live(self);
+        let interrupted = || stopped.get() || started_live && !live(self);
         let ordinary_ids = signal.ordinary.snapshot_ids();
         let after_ids = signal.after.snapshot_ids();
         let ordinary = || {

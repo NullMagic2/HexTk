@@ -24,6 +24,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
 
+mod paste;
+pub use paste::*;
+
 /// Obscured glyph used until a font map lets find_invisible_char check coverage.
 pub const DEFAULT_ENTRY_MASK_CHARACTER: char = '\u{2022}';
 /// find_invisible_char candidates: black circle, bullet, heavy and sixteen-pointed asterisks.
@@ -782,6 +785,35 @@ pub struct EntryMoveRequest {
     pub presentation: EntryPresentation,
 }
 
+/// Why activate_default did or did not ask the containing Window to activate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EntryWindowActivationCondition {
+    Admitted,
+    /// The default is this Entry, so activation would loop back to it.
+    DefaultIsEntry,
+    /// This Entry has focus and the default is missing or insensitive.
+    FocusedWithoutSensitiveDefault,
+}
+
+/// One containing-Window activation: the Window and default target captured before it, the
+/// Window's full report (None when the condition refused it) and the summary copied once.
+#[derive(Clone)]
+pub struct EntryWindowActivation {
+    pub window: crate::window::Window,
+    pub default: Option<crate::window::WindowDefaultTarget>,
+    pub condition: EntryWindowActivationCondition,
+    pub activated: Option<bool>,
+    pub report: Option<crate::window::WindowDefaultActivation>,
+    pub summary: EntryWindowSummary,
+}
+
+/// Widget-free copy of one containing-Window activation history, fixed when it completes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EntryWindowSummary {
+    pub condition: EntryWindowActivationCondition,
+    pub window: Option<crate::window::WindowDefaultSummary>,
+}
+
 /// Rejected user action or presentation value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryError {
@@ -1278,6 +1310,8 @@ struct Inner {
     preedit_changed: Signal<String>,
     truncate_multiline: Cell<bool>,
     truncate_multiline_changed: Signal<PropertyChange<bool>>,
+    /// Advances on every effective visibility, mask or truncate-multiline change.
+    presentation_epoch: Cell<u64>,
     overwrite_mode: Cell<bool>,
     overwrite_mode_changed: Signal<PropertyChange<bool>>,
     activates_default: Cell<bool>,
@@ -1477,6 +1511,7 @@ impl Entry {
                 preedit_changed: Signal::new(),
                 truncate_multiline: Cell::new(false),
                 truncate_multiline_changed: Signal::new(),
+                presentation_epoch: Cell::new(0),
                 overwrite_mode: Cell::new(false),
                 overwrite_mode_changed: Signal::new(),
                 activates_default: Cell::new(false),
@@ -2162,6 +2197,7 @@ impl Entry {
 
     /// gtk_entry_set_visibility and set_invisible_char notify before they recompute.
     fn announce_presentation(&self, previous: EntryPresentation, current: EntryPresentation) {
+        self.advance_presentation_epoch();
         if previous.text_visible != current.text_visible {
             self.notify_property(EntryProperty::Visibility);
         }
@@ -2411,6 +2447,9 @@ impl Entry {
 
     /// Paste policy only; no text, cursor or clipboard service changes.
     pub fn set_truncate_multiline(&self, truncate: bool) {
+        if self.inner.truncate_multiline.get() != truncate && !self.write_refused() {
+            self.advance_presentation_epoch();
+        }
         self.commit_flag(
             &self.inner.truncate_multiline,
             &self.inner.truncate_multiline_changed,
@@ -2623,7 +2662,7 @@ impl Entry {
             ] {
                 self.notify_property(property);
             }
-            drop(self.inner.editable.replace_buffer(buffer));
+            self.inner.editable.replace_buffer_checked(buffer)?;
         }
         if self.peek_buffer().is_none() {
             return self.set_buffer_now(Some(&EditableBuffer::new("")?));
@@ -3044,9 +3083,17 @@ impl Entry {
             }
             overwrite_end = Some(end);
         }
-        self.inner
-            .editable
-            .replace_selection_with_overwrite(text, overwrite_end)?;
+        // gtk_entry_enter_text: the deletion and the insertion each emit changed, then the
+        // cursor moves through set_position (selection-bound notifies before cursor-position).
+        let model = &self.inner.editable;
+        let selection = current.selection_bounds();
+        if !selection.is_empty() {
+            model.delete_text(selection.start, Some(selection.end))?;
+        } else if let Some(end) = overwrite_end {
+            model.delete_text(current.cursor, Some(end))?;
+        }
+        let end = model.insert_text(model.get_position(), text)?;
+        model.set_position(Some(end));
         Ok(())
     }
 
@@ -3435,8 +3482,14 @@ impl Entry {
             target.emit_action(crate::widget::ButtonAction::Activate)?;
             return Ok(());
         }
+        self.activate_containing_window().map(drop)
+    }
+
+    /// activate_default's containing-Window half, reported (None without a Window): Window and
+    /// default captured before activation, the selection condition and the Window's result.
+    pub fn activate_containing_window(&self) -> Result<Option<EntryWindowActivation>, EntryError> {
         let Some(window) = self.widget().containing_window()? else {
-            return Ok(());
+            return Ok(None);
         };
         let default = window.get_default_widget();
         let is_entry = |state: &WidgetState| state.shares_state_with(&self.widget());
@@ -3449,10 +3502,27 @@ impl Entry {
         let default_sensitive = default
             .as_ref()
             .is_some_and(|selected| selected.widget_state().is_sensitive());
-        if !default_is_entry && !(focus_is_entry && !default_sensitive) {
-            window.activate_default();
-        }
-        Ok(())
+        let condition = if default_is_entry {
+            EntryWindowActivationCondition::DefaultIsEntry
+        } else if focus_is_entry && !default_sensitive {
+            EntryWindowActivationCondition::FocusedWithoutSensitiveDefault
+        } else {
+            EntryWindowActivationCondition::Admitted
+        };
+        let report = (condition == EntryWindowActivationCondition::Admitted)
+            .then(|| window.activate_reported(crate::window::WindowActivationKind::Default));
+        let summary = EntryWindowSummary {
+            condition,
+            window: report.as_ref().map(|report| report.summary),
+        };
+        Ok(Some(EntryWindowActivation {
+            window,
+            default,
+            condition,
+            activated: report.as_ref().map(|report| report.summary.accepted),
+            report,
+            summary,
+        }))
     }
 
     pub fn connect_activate(&self, callback: impl Fn(&EntryActivation) + 'static) -> HandlerId {
@@ -4148,6 +4218,10 @@ impl Entry {
     /// Chains straight to the parent grab-focus, as GTK: no grab-focus emission, no selection
     /// and no has-focus notification.
     pub fn grab_focus_without_selecting(&self) -> Result<bool, EntryError> {
+        // GTK reaches gtk_widget_grab_focus through the window, which ignores insensitive widgets.
+        if !self.widget().is_destroyed() && !self.widget().is_effectively_sensitive() {
+            return Ok(false);
+        }
         let previous = self.inner.suppress_focus_selection.replace(true);
         let result = self.widget().grab_focus_default();
         self.inner.suppress_focus_selection.set(previous);
@@ -4306,8 +4380,17 @@ impl Entry {
         self.class().get_text_area_size(self)
     }
 
+    /// GTK reads its gadget's content allocation: empty while the entry is hidden (or was never
+    /// shown), and never negative for an allocation smaller than the CSS insets.
     pub fn get_frame_size_default(&self) -> Result<GdkRectangle, EntryError> {
-        Ok(self.frame_geometry()?.0)
+        self.widget().ensure_live()?;
+        if !self.widget().is_visible() {
+            return Ok(ENTRY_EMPTY_ALLOCATION);
+        }
+        let mut frame = self.frame_geometry()?.0;
+        frame.width = frame.width.max(0);
+        frame.height = frame.height.max(0);
+        Ok(frame)
     }
 
     pub fn get_text_area_size_default(&self) -> Result<GdkRectangle, EntryError> {

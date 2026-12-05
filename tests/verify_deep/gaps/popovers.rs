@@ -685,7 +685,12 @@ fn removing_or_destroying_the_anchor_takes_the_popover_out_of_the_window() {
         scene.popup(&anchored);
         let native = own_window(&anchored);
         scene.anchor.widget().destroy();
-        assert!(anchored.get_relative_to().is_none());
+        // relative-to keeps the destroyed anchor, as GTK (probe fin-last popanchor).
+        assert!(
+            anchored
+                .get_relative_to()
+                .is_some_and(|anchor| anchor.is_destroyed())
+        );
         assert!(anchored.widget().container_parent().is_none());
         assert!(!anchored.widget().get_realized());
         assert!(native.is_destroyed(), "its native window is destroyed");

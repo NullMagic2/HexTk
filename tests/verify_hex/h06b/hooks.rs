@@ -719,7 +719,6 @@ fn concrete_class_hooks_bind_weak_sources_and_registry_scoped_disconnection() {
 }
 
 #[test]
-#[ignore = "open bug: typed change registries of Label, Button, Entry, Window, HeaderBar, Switch, Separator, Expander, LevelBar, EventBox, Notebook and the base WidgetState policy registry keep builder hooks after destroy"]
 fn destroy_releases_every_builder_hook_of_the_destroyed_source() {
     let rows: Vec<Row> = label_rows()
         .into_iter()

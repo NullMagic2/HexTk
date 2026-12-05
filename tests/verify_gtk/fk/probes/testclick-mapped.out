@@ -1,0 +1,21 @@
+core|1
+event press button=1 state=0x0 x=150 y=17 send=1
+event release button=1 state=0x0 send=1
+mapped widget_click 1|ret=1 clicked=1 press=1 release=1
+event press button=3 state=0x1 x=150 y=17 send=1
+event release button=3 state=0x1 send=1
+mapped widget_click 3 shift|ret=1 clicked=0 press=1 release=1
+event press button=0 state=0x0 x=150 y=17 send=1
+event release button=0 state=0x0 send=1
+mapped widget_click 0|ret=1 clicked=0 press=1 release=1
+event key press keyval=0x61 state=0x0 send=1
+event key release keyval=0x61 state=0x0 send=1
+mapped send_key a|ret=1 keys=2 text=a
+event key press keyval=0x42 state=0x1 send=1
+event key release keyval=0x42 state=0x1 send=1
+mapped send_key shift B|ret=1 keys=2 text=aB
+mapped send_key voidsymbol|ret=0 keys=0 text=aB
+mapped spin_click 1 up|ret=1 value=3
+mapped spin_click 1 down|ret=1 value=2
+mapped spin_click 3 up|ret=1 value=10
+mapped spin_click at upper|ret=1 value=10

@@ -366,9 +366,10 @@ impl WidgetState {
         };
         let baselines = if axis == WidgetLayoutAxis::Vertical
             && self.vertical_alignment_with_baseline() == WidgetAlignment::Baseline
-            && baseline.minimum >= 0
-            && baseline.natural >= 0
+            && baseline.minimum != -1
+            && baseline.natural != -1
         {
+            // GTK adjusts any baseline pair without a -1 member, negative ones included.
             self.adjust_baseline_request(baseline)?
         } else {
             NO_BASELINES

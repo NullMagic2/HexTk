@@ -245,6 +245,10 @@ pub enum HeaderBarError {
     UnsupportedContextualMeasure,
     MissingDecoration,
     DecorationHasNoWindowAction,
+    /// A plan or layout capture of another header bar.
+    ForeignCapture,
+    /// The bar, its ancestry, a child or a builtin title label changed since the capture.
+    StaleCapture,
 }
 
 impl fmt::Display for HeaderBarError {
@@ -394,6 +398,15 @@ struct Inner {
     control_source: RefCell<Option<(Vec<HeaderBarDecorationItem>, HeaderBarIconSource)>>,
     translations: RefCell<crate::localization::TranslationContext>,
     window_hook: RefCell<Option<HeaderBarWindowHook>>,
+    /// Advances on every committed property or child change.
+    revision: Cell<u64>,
+}
+
+impl Inner {
+    fn state_mut(&self) -> std::cell::RefMut<'_, HeaderBarSnapshot> {
+        self.revision.set(self.revision.get().wrapping_add(1));
+        self.state.borrow_mut()
+    }
 }
 
 // Dropping the last handle releases parent claims that destruction did not clear.
@@ -543,6 +556,7 @@ impl HeaderBar {
                 control_source: RefCell::new(None),
                 translations: RefCell::new(crate::localization::TranslationContext::new()),
                 window_hook: RefCell::new(None),
+                revision: Cell::new(0),
             }),
         };
         *class.0.borrow_mut() = Rc::downgrade(&bar.inner);
@@ -887,7 +901,7 @@ impl HeaderBar {
             }
         };
         let (old_custom, old_builtin) = {
-            let mut state = self.inner.state.borrow_mut();
+            let mut state = self.inner.state_mut();
             (
                 std::mem::replace(&mut state.custom_title, custom),
                 std::mem::replace(&mut state.builtin_title, builtin),
@@ -921,10 +935,10 @@ impl HeaderBar {
         self.live()?;
         let text = text.map(Arc::from);
         let (kind, property) = if subtitle {
-            self.inner.state.borrow_mut().subtitle = text;
+            self.inner.state_mut().subtitle = text;
             (HeaderBarChangeKind::Subtitle, HeaderBarProperty::Subtitle)
         } else {
-            self.inner.state.borrow_mut().title = text;
+            self.inner.state_mut().title = text;
             (HeaderBarChangeKind::Title, HeaderBarProperty::Title)
         };
         let builtin = self.sync_builtin()?;
@@ -947,7 +961,7 @@ impl HeaderBar {
         if self.has_subtitle() == has_subtitle {
             return Ok(());
         }
-        self.inner.state.borrow_mut().has_subtitle = has_subtitle;
+        self.inner.state_mut().has_subtitle = has_subtitle;
         self.sync_builtin()?;
         self.publish(
             HeaderBarChangeKind::HasSubtitle,
@@ -963,7 +977,7 @@ impl HeaderBar {
             return Err(HeaderBarError::ArithmeticOverflow);
         }
         if self.spacing() != spacing {
-            self.inner.state.borrow_mut().spacing = spacing;
+            self.inner.state_mut().spacing = spacing;
             self.publish(
                 HeaderBarChangeKind::Spacing,
                 &[HeaderBarProperty::Spacing],
@@ -980,7 +994,7 @@ impl HeaderBar {
             return;
         }
         if self.show_close_button() != show {
-            self.inner.state.borrow_mut().show_close_button = show;
+            self.inner.state_mut().show_close_button = show;
             let _ = self.update_window_buttons();
             let property = HeaderBarProperty::ShowCloseButton;
             self.publish(HeaderBarChangeKind::ShowCloseButton, &[property], true);
@@ -994,7 +1008,7 @@ impl HeaderBar {
             return;
         }
         {
-            let mut state = self.inner.state.borrow_mut();
+            let mut state = self.inner.state_mut();
             state.decoration_layout_set = layout.is_some();
             state.decoration_layout = layout.map(Arc::from);
         }
@@ -1016,7 +1030,7 @@ impl HeaderBar {
             return;
         }
         if self.decoration_layout_set() != enabled {
-            self.inner.state.borrow_mut().decoration_layout_set = enabled;
+            self.inner.state_mut().decoration_layout_set = enabled;
             let property = HeaderBarProperty::DecorationLayoutSet;
             self.publish(HeaderBarChangeKind::DecorationLayoutSet, &[property], false);
         }
@@ -1025,7 +1039,7 @@ impl HeaderBar {
     /// Set resolved logical direction; RTL mirrors the source allocation coordinates.
     pub fn set_direction(&self, direction: WidgetLayoutDirection) {
         if self.inner.state.borrow().direction != direction {
-            self.inner.state.borrow_mut().direction = direction;
+            self.inner.state_mut().direction = direction;
             self.publish(HeaderBarChangeKind::Direction, &[], true);
         }
     }
@@ -1036,7 +1050,7 @@ impl HeaderBar {
         self.live()?;
         let index = self.side_index(id)?;
         let widget = {
-            let mut state = self.inner.state.borrow_mut();
+            let mut state = self.inner.state_mut();
             let target = usize::try_from(position)
                 .unwrap_or(usize::MAX)
                 .min(state.children.len() - 1);
@@ -1068,7 +1082,7 @@ impl HeaderBar {
             .widget
             .clone();
         if self.inner.state.borrow().children[index].pack != pack {
-            self.inner.state.borrow_mut().children[index].pack = pack;
+            self.inner.state_mut().children[index].pack = pack;
             self.publish(HeaderBarChangeKind::Packing(id), &[], true);
         }
         // The pack-type child property: child-notified even for an unchanged side.
@@ -1095,7 +1109,7 @@ impl HeaderBar {
 
     fn remove_body(&self, id: HeaderBarChildId) -> Result<OwnedWidget, HeaderBarError> {
         let (body, custom) = {
-            let mut state = self.inner.state.borrow_mut();
+            let mut state = self.inner.state_mut();
             let body = state.bodies().find(|body| body.id == id).cloned();
             let body = body.ok_or(HeaderBarError::MissingChild)?;
             let custom = match state.children.iter().position(|child| child.body.id == id) {
@@ -1124,7 +1138,7 @@ impl HeaderBar {
 
     fn destroy_bodies(&self) {
         let bodies: Vec<HeaderBarBodySnapshot> = {
-            let mut state = self.inner.state.borrow_mut();
+            let mut state = self.inner.state_mut();
             let bodies = state.bodies().cloned().collect();
             state.children.clear();
             state.custom_title = None;
@@ -1217,12 +1231,39 @@ impl HeaderBar {
             )
         };
         let items = decoration_items(&state, layout.as_deref(), context);
+        drop(state);
         HeaderBarDecorationPlan {
             context,
             layout_source,
             layout,
             items,
+            owner: Rc::downgrade(&self.inner),
+            revision: self.revision(),
+            guard: crate::widget_object::WidgetAncestryGuard::capture(&self.widget()).ok(),
         }
+    }
+
+    /// Advances on every committed property or child change of this bar.
+    pub fn revision(&self) -> u64 {
+        self.inner.revision.get()
+    }
+
+    // The plan must belong to this bar, which must be live, unchanged and in its captured
+    // ancestry.
+    fn admit_plan(&self, plan: &HeaderBarDecorationPlan) -> Result<(), HeaderBarError> {
+        let owner = plan.owner.upgrade().ok_or(HeaderBarError::StaleCapture)?;
+        if !Rc::ptr_eq(&owner, &self.inner) {
+            return Err(HeaderBarError::ForeignCapture);
+        }
+        self.widget().ensure_live()?;
+        let guarded = plan
+            .guard
+            .as_ref()
+            .is_some_and(|guard| guard.check(&self.widget()).is_ok());
+        if plan.revision != self.revision() || !guarded {
+            return Err(HeaderBarError::StaleCapture);
+        }
+        Ok(())
     }
 
     /// Dispatch a planned control through the request signal; icon/menu refuse (external
@@ -1232,6 +1273,7 @@ impl HeaderBar {
         plan: &HeaderBarDecorationPlan,
         index: usize,
     ) -> Result<(), HeaderBarError> {
+        self.admit_plan(plan)?;
         let item = *plan
             .items
             .get(index)
@@ -1245,10 +1287,27 @@ impl HeaderBar {
     /// Capture the current children for explicit provider-driven layout.
     pub fn capture_layout(&self) -> HeaderBarLayoutCapture {
         self.bind_sizing_services();
+        let snapshot = self.snapshot();
+        let mut latch = crate::widget_object::WidgetChangeLatch::new();
+        for body in snapshot.bodies() {
+            latch.watch(&body.widget);
+        }
+        if let Some(builtin) = &snapshot.builtin_title {
+            latch.watch(&builtin.sizing.widget_state());
+            for label in &builtin.labels {
+                latch.watch_label(label);
+            }
+        }
         HeaderBarLayoutCapture {
-            snapshot: self.snapshot(),
+            snapshot,
             owner_layout: self.widget().layout_properties(),
             drawable: self.widget().is_effectively_visible(),
+            guard: HeaderBarCaptureGuard {
+                owner: Rc::downgrade(&self.inner),
+                revision: self.revision(),
+                ancestry: crate::widget_object::WidgetAncestryGuard::capture(&self.widget()).ok(),
+                latch,
+            },
         }
     }
 }
@@ -1299,12 +1358,16 @@ fn sync_builtin(
     Ok(())
 }
 
-/// Desired-control plan with its layout source and caller context.
+/// Desired-control plan with its layout source and caller context. It holds its bar weakly
+/// with the bar revision and guarded ancestry; requests refuse it once either changed.
 pub struct HeaderBarDecorationPlan {
     context: HeaderBarDecorationContext,
     layout_source: HeaderBarDecorationLayoutSource,
     layout: Option<Arc<str>>,
     items: Vec<HeaderBarDecorationItem>,
+    owner: Weak<Inner>,
+    revision: u64,
+    guard: Option<crate::widget_object::WidgetAncestryGuard>,
 }
 
 impl HeaderBarDecorationPlan {
@@ -1460,11 +1523,69 @@ pub struct HeaderBarLayoutCapture {
     snapshot: HeaderBarSnapshot,
     owner_layout: WidgetLayoutProperties,
     drawable: bool,
+    guard: HeaderBarCaptureGuard,
+}
+
+// Bar revision and ancestry plus observers on every captured body and builtin title label
+// (presentation, visibility, no-show-all, reparenting); they disconnect with the capture.
+struct HeaderBarCaptureGuard {
+    owner: Weak<Inner>,
+    revision: u64,
+    ancestry: Option<crate::widget_object::WidgetAncestryGuard>,
+    latch: crate::widget_object::WidgetChangeLatch,
 }
 
 impl HeaderBarLayoutCapture {
     pub fn snapshot(&self) -> &HeaderBarSnapshot {
         &self.snapshot
+    }
+
+    /// Ok while this capture still describes the given bar: same bar, unchanged revision and
+    /// ancestry, and no captured body or builtin label changed, even transiently.
+    pub fn check_current(&self, bar: &HeaderBar) -> Result<(), HeaderBarError> {
+        let guard = &self.guard;
+        let owner = guard.owner.upgrade().ok_or(HeaderBarError::StaleCapture)?;
+        if !Rc::ptr_eq(&owner, &bar.inner) {
+            return Err(HeaderBarError::ForeignCapture);
+        }
+        bar.widget().ensure_live()?;
+        let ancestry = guard
+            .ancestry
+            .as_ref()
+            .is_some_and(|ancestry| ancestry.check(&bar.widget()).is_ok());
+        if guard.revision != bar.revision() || !ancestry || guard.latch.is_latched() {
+            return Err(HeaderBarError::StaleCapture);
+        }
+        Ok(())
+    }
+
+    /// allocate, admitted only while current before and after its providers run, so callback
+    /// policy changes invalidate the stale geometry instead of returning it.
+    pub fn allocate_current(
+        &self,
+        bar: &HeaderBar,
+        bounds: PixelRect,
+        expansion: &[HeaderBarExpand],
+        provider: impl FnMut(&HeaderBarMeasureQuery) -> Result<RequestedSize, HeaderBarError>,
+    ) -> Result<HeaderBarGeometry, HeaderBarError> {
+        self.check_current(bar)?;
+        let geometry = self.allocate(bounds, expansion, provider)?;
+        self.check_current(bar)?;
+        Ok(geometry)
+    }
+
+    /// measure under the same guard as allocate_current.
+    pub fn measure_current(
+        &self,
+        bar: &HeaderBar,
+        axis: WidgetLayoutAxis,
+        for_size: Option<u32>,
+        provider: impl FnMut(&HeaderBarMeasureQuery) -> Result<RequestedSize, HeaderBarError>,
+    ) -> Result<WidgetAxisSize, HeaderBarError> {
+        self.check_current(bar)?;
+        let request = self.measure(axis, for_size, provider)?;
+        self.check_current(bar)?;
+        Ok(request)
     }
 
     /// Source unconstrained sum/max or horizontal width-for-height (center spacing counted only

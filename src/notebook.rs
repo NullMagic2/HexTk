@@ -292,6 +292,9 @@ pub enum NotebookError {
     TransferDenied,
     /// Publishing a removed page's parent transition failed after the removal committed.
     Parent(crate::widget::WidgetParentError),
+    /// An allocation report no longer describes this notebook: another notebook, a committed
+    /// notebook or page change since its capture (also reverted), reparenting or destruction.
+    Stale(crate::widget_object::WidgetAncestryError),
 }
 
 impl fmt::Display for NotebookError {
@@ -1570,12 +1573,31 @@ impl Notebook {
         self.live()?;
         let mut snapshot = (*self.snapshot()).clone();
         snapshot.refresh();
+        let widgets: Vec<WidgetState> = snapshot
+            .pages
+            .iter()
+            .flat_map(|page| [page.content.widget.clone(), page.tab.widget.clone()])
+            .collect();
+        // A capture inside a destroyed ancestry still lays out; its report is never current.
+        let guard = crate::widget_object::WidgetCapture::new(&self.widget(), &widgets, ()).ok();
+        if let Some(guard) = &guard {
+            let weak = self.downgrade();
+            guard.connect_source(|latch| {
+                let handler = self.connect_changed(move |_| latch());
+                Box::new(move || {
+                    if let Some(notebook) = weak.upgrade() {
+                        notebook.disconnect_changed(handler);
+                    }
+                })
+            });
+        }
         Ok(NotebookLayoutCapture {
             snapshot: Arc::new(snapshot),
             boxes: self.gadget_boxes()?,
             origin: self.inner.scroll_origin.get(),
             drag: self.drag_position(),
             drawable: self.widget().is_effectively_visible(),
+            guard,
         })
     }
 }
@@ -3024,6 +3046,7 @@ pub struct NotebookLayoutCapture {
     origin: Option<NotebookPageId>,
     drag: Option<(NotebookPageId, i64)>,
     drawable: bool,
+    guard: Option<crate::widget_object::WidgetCapture<()>>,
 }
 
 /// One tab request: the tab node margin-box size and its label minimum.
@@ -3401,6 +3424,7 @@ impl NotebookLayoutCapture {
             }
         }
         Ok(NotebookAllocationReport {
+            guard: self.guard.clone(),
             geometry: Arc::new(NotebookGeometry {
                 bounds,
                 header: header_rect,
@@ -3623,6 +3647,7 @@ fn allocate_header_actions(
 pub struct NotebookAllocationReport {
     geometry: Arc<NotebookGeometry>,
     snapshot: Arc<NotebookSnapshot>,
+    guard: Option<crate::widget_object::WidgetCapture<()>>,
 }
 
 pub enum NotebookPointerOutcome {
@@ -3638,6 +3663,36 @@ impl NotebookAllocationReport {
 
     pub fn owned_geometry(&self) -> Arc<NotebookGeometry> {
         self.geometry.clone()
+    }
+
+    /// Ok while the report still describes this exact notebook: no notebook, page or tab
+    /// change since its capture (reverted ones included) and the same ancestry.
+    pub fn check_current(&self, owner: &Notebook) -> Result<(), NotebookError> {
+        let expired = crate::widget_object::WidgetAncestryError::Expired;
+        let guard = self.guard.as_ref().ok_or(NotebookError::Stale(expired))?;
+        guard.check(&owner.widget()).map_err(NotebookError::Stale)
+    }
+
+    /// tab_at, admitted only while the report is current.
+    pub fn current_tab_at(
+        &self,
+        owner: &Notebook,
+        x: i64,
+        y: i64,
+    ) -> Result<Option<NotebookPageId>, NotebookError> {
+        self.check_current(owner)?;
+        self.tab_at(owner, x, y)
+    }
+
+    /// activate_tab, admitted only while the report is current.
+    pub fn activate_current_tab(
+        &self,
+        owner: &Notebook,
+        x: i64,
+        y: i64,
+    ) -> Result<Option<NotebookPageId>, NotebookError> {
+        self.check_current(owner)?;
+        self.activate_tab(owner, x, y)
     }
 
     /// Pick an effectively interactive tab in its half-open slot.

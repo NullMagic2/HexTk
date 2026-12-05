@@ -684,8 +684,6 @@ impl Wake for PanickingWake {
 }
 
 #[test]
-#[ignore = "open bug: vector_scheduling.diagnosis promises guarded wake bodies, but a panicking \
-            waker unwinds the queue worker, closes admission and fails queued jobs"]
 fn a_panicking_waker_neither_closes_the_queue_nor_fails_queued_work() {
     let gate = Arc::new(Gate::default());
     let guard = GateGuard(Arc::clone(&gate));

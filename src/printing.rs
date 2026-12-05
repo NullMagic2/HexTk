@@ -1233,6 +1233,10 @@ impl PrintOperation {
             }
             state.action = action;
             state.run_unit = Some(state.properties.unit);
+            // GTK's run gives an operation without print settings an empty set, without notify.
+            if state.properties.print_settings.is_none() {
+                state.properties.print_settings = Some(PrintSettings::new());
+            }
         }
         if let Some(path) = export_filename.filter(|_| action == PrintAction::Export) {
             if let Err(error) = std::fs::File::create(path) {
@@ -1341,15 +1345,28 @@ impl PrintOperation {
                 } else {
                     None
                 };
+                let printer = |operation: &Self| {
+                    let properties = operation.properties();
+                    let settings = properties.print_settings.as_ref();
+                    settings.and_then(|settings| settings.get(PRINTER_SETTING).map(str::to_owned))
+                };
+                let preselected = printer(self);
                 if matches!(action, PrintAction::Print | PrintAction::PrintDialog) {
                     if let Some(backend) = &self.0.backend {
                         let dialog = action == PrintAction::PrintDialog;
                         if let (true, Some(widget)) = (dialog, &custom) {
                             backend.add_custom_tab(widget, &self.custom_tab_label_text())?;
                         }
-                        if let Some(settings) =
-                            backend.configure(&self.properties(), custom.as_ref())?
-                        {
+                        let configured = backend.configure(&self.properties(), custom.as_ref());
+                        // A dialog answered with Cancel ends the run: GTK destroys the dialog
+                        // with the custom widget and emits done(CANCEL), no apply.
+                        if dialog && matches!(configured, Err(PrintError::Cancelled)) {
+                            if let Some(widget) = &custom {
+                                widget.widget_state().destroy();
+                            }
+                            return self.finish(PrintResult::Cancel);
+                        }
+                        if let Some(settings) = configured? {
                             self.set_print_settings(Some(settings))?;
                         }
                         if dialog && self.properties().embed_page_setup {
@@ -1363,16 +1380,22 @@ impl PrintOperation {
                     let properties = self.properties();
                     let setup = properties.default_page_setup.unwrap_or_default();
                     let settings = properties.print_settings.unwrap_or_default();
-                    let event = (
-                        self.clone(),
-                        widget.clone(),
-                        setup.clone(),
-                        settings.clone(),
-                    );
-                    self.0.update.emit(&event);
-                    class.update_custom_widget(self, widget, &setup, &settings)?;
+                    // GTK updates the widget on notify::selected-printer only: a dialog that
+                    // keeps the preselected printer never emits update-custom-widget.
+                    if printer(self) != preselected {
+                        let event = (
+                            self.clone(),
+                            widget.clone(),
+                            setup.clone(),
+                            settings.clone(),
+                        );
+                        self.0.update.emit(&event);
+                        class.update_custom_widget(self, widget, &setup, &settings)?;
+                    }
                     self.0.apply.emit(&(self.clone(), widget.clone()));
                     class.custom_widget_apply(self, widget)?;
+                    // The dialog, and with it the custom widget, is destroyed before begin-print.
+                    widget.widget_state().destroy();
                 }
                 self.0.state.borrow_mut().custom = custom;
                 let context = self.context()?;
@@ -2048,9 +2071,14 @@ impl PrintOperationPreview {
         self.class().is_selected(self, page)
     }
 
+    /// GTK answers from the run's page selection, also after end_preview or a cancel; an
+    /// operation that never started a preview has no selection and is refused.
     pub fn is_selected_default(&self, page: i32) -> Result<bool, PrintError> {
-        self.ensure_active(false)?;
-        Ok(self.operation.0.state.borrow().pages.contains(&page))
+        let state = self.operation.0.state.borrow();
+        if state.action != PrintAction::Preview || state.preview_context.is_none() {
+            return Err(PrintError::WrongPhase);
+        }
+        Ok(state.pages.contains(&page))
     }
 
     pub fn render_page(&self, page: i32) -> Result<PrintPreviewRender, PrintError> {
@@ -2258,10 +2286,7 @@ impl PrintOperationPreview {
             context: self.context()?,
         };
         self.operation.0.preview_ready.emit(&event);
-        if self.operation.0.state.borrow().preview_ended {
-            return Ok(());
-        }
-        self.ensure_active(true)?;
+        // GTK's ready is RUN_LAST: the class handler runs even after a handler ended the preview.
         self.class().ready(&event)
     }
 
@@ -2674,6 +2699,8 @@ const TEMPORARY_FILE_ATTEMPTS: u32 = 16;
 
 const PAGE_SETUP_TITLE: &str = "Page Setup";
 const PAGE_SETUP_CANCEL_LABEL: &str = "_Cancel";
+/// The print-settings key naming the selected printer (GTK_PRINT_SETTINGS_PRINTER).
+const PRINTER_SETTING: &str = crate::print_settings::keys::PRINTER;
 const PAGE_SETUP_APPLY_LABEL: &str = "_Apply";
 const PAGE_SETUP_FORMAT_LABEL: &str = "_Format for:";
 const PAGE_SETUP_PAPER_LABEL: &str = "_Paper size:";

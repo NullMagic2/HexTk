@@ -20,6 +20,7 @@ const EXECUTABLE_BITS: u32 = 0o111;
 /// Selected-session helper names and their native roles. Installed hard links share the stable
 /// Rust image; child PATH selection redirects headless Xfce services without GTK bindings.
 pub const DESKTOP_COMPONENT_COMMANDS: &[(&str, &str)] = &[
+    ("xfwm4", "window-manager"),
     ("xfce4-display-settings", "settings"),
     ("xfce4-appearance-settings", "appearance"),
     ("xfce4-settings-manager", "settings-manager"),
@@ -250,12 +251,33 @@ impl DesktopComponentInstallation {
 
     fn check(&self) -> Result<bool, Error> {
         let receipt = read_regular(&self.receipt)?;
+        let mut owned_commands = std::collections::BTreeSet::new();
         let owned = if let Some(bytes) = receipt {
             let expected: serde_json::Value = serde_json::from_slice(&self.receipt_bytes()?)?;
             let actual: serde_json::Value = serde_json::from_slice(&bytes)?;
-            if actual != expected {
+            // D03 installations used the system WM. Their existing owned files stay valid;
+            // adding the native WM helper must still refuse a preexisting foreign command.
+            let mut previous = expected.clone();
+            if let Some(commands) = previous["commands"].as_array_mut() {
+                commands.retain(|path| {
+                    path.as_str().is_none_or(|value| {
+                        Path::new(value)
+                            .file_name()
+                            .is_none_or(|name| name != "xfwm4")
+                    })
+                });
+            }
+            if actual != expected && actual != previous {
                 return Err(Error::Invalid("foreign desktop installation receipt"));
             }
+            owned_commands.extend(
+                actual["commands"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| value.as_str())
+                    .map(PathBuf::from),
+            );
             true
         } else {
             false
@@ -280,8 +302,10 @@ impl DesktopComponentInstallation {
             }
         }
         for path in self.command_paths() {
-            match std::fs::symlink_metadata(path) {
-                Ok(metadata) if !metadata.file_type().is_file() || !owned => {
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata)
+                    if !metadata.file_type().is_file() || !owned_commands.contains(&path) =>
+                {
                     return Err(Error::Invalid("foreign desktop helper command"));
                 }
                 Ok(_) => (),

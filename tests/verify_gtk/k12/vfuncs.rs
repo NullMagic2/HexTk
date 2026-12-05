@@ -305,7 +305,13 @@ impl PrintBackend for RecordingBackend {
     ) -> Result<Option<PrintSettings>, PrintError> {
         self.log
             .push(format!("backend:configure:{}", custom.is_some()));
-        Ok(None)
+        // The dialog selects a printer: GTK updates the custom widget on notify::selected-printer
+        // only (V/probes/fake-gtk/printdlg.c, fake-gtk 2026-12-04).
+        Ok(custom.map(|_| {
+            let mut settings = PrintSettings::new();
+            settings.set("printer", Some("Print to File"));
+            settings
+        }))
     }
 
     fn add_custom_tab(&self, _: &OwnedWidget, label: &str) -> Result<(), PrintError> {

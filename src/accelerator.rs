@@ -3329,12 +3329,14 @@ struct ShortcutsShortcutState {
 
 struct ShortcutSizeBinding {
     group: SizeGroup,
-    member: crate::size_group::SizeGroupWidgetId,
+    members: Vec<crate::size_group::SizeGroupWidgetId>,
 }
 
 impl Drop for ShortcutSizeBinding {
     fn drop(&mut self) {
-        let _ = self.group.remove_widget(self.member);
+        for member in self.members.drain(..) {
+            let _ = self.group.remove_widget(member);
+        }
     }
 }
 
@@ -3709,10 +3711,14 @@ impl ShortcutsShortcut {
         accelerator: bool,
         group: Option<SizeGroup>,
     ) -> Result<(), ShortcutLabelError> {
-        let (widget, target) = if accelerator {
-            (self.0.shortcut.widget(), &self.0.accelerator_group)
+        // GTK sizes the gesture image and the accelerator label together, the title box alone.
+        let (widgets, target) = if accelerator {
+            (
+                vec![self.0.image.widget(), self.0.shortcut.widget()],
+                &self.0.accelerator_group,
+            )
         } else {
-            (self.0.text_body.widget(), &self.0.title_group)
+            (vec![self.0.text_body.widget()], &self.0.title_group)
         };
         let current = target.borrow().as_ref().map(|binding| binding.group.id());
         if current == group.as_ref().map(|group| group.id()) {
@@ -3720,8 +3726,15 @@ impl ShortcutsShortcut {
         }
         let replacement = match group {
             Some(group) => {
-                let member = group.add_widget(&widget).map_err(section_service)?;
-                Some(ShortcutSizeBinding { group, member })
+                let mut binding = ShortcutSizeBinding {
+                    group,
+                    members: Vec::new(),
+                };
+                for widget in &widgets {
+                    let member = binding.group.add_widget(widget).map_err(section_service)?;
+                    binding.members.push(member);
+                }
+                Some(binding)
             }
             None => None,
         };
@@ -4005,6 +4018,8 @@ impl ShortcutsGroup {
         name: &str,
         value: ShortcutsGroupValue,
     ) -> Result<(), ShortcutLabelError> {
+        // Terminal destroy: a destroyed group refuses every write and notifies nothing.
+        self.widget().ensure_live()?;
         match (name, value) {
             ("title", ShortcutsGroupValue::Title(title)) => {
                 self.0.title.set_text(title)?;
@@ -4026,6 +4041,13 @@ impl ShortcutsGroup {
             _ => return Err(ShortcutLabelError::WrongProperty),
         }
         self.widget().queue_resize()?;
+        // GObject notifies the readable title and view on every write; the size groups are
+        // write-only and notify nothing.
+        match name {
+            "title" => self.widget().notify_property("title"),
+            "view" => self.widget().notify_property("view"),
+            _ => {}
+        }
         self.0.changed.emit(self);
         Ok(())
     }
@@ -4436,6 +4458,8 @@ impl ShortcutsSection {
         value: ShortcutsSectionValue,
     ) -> Result<(), ShortcutLabelError> {
         use ShortcutsSectionValue as V;
+        // Terminal destroy: a destroyed section refuses every write and notifies nothing.
+        self.widget().ensure_live()?;
         let property = match (name, value) {
             ("title", V::Title(title)) => {
                 self.0.heading.set_text(title)?;
@@ -4758,6 +4782,11 @@ impl ShortcutsSection {
         if !matches!(offset, -1 | 1) {
             return Err(ShortcutLabelError::WrongProperty);
         }
+        // Terminal destroy: a destroyed section emits nothing, and a handler that destroys it
+        // ends the emission (dispose drops the pending handlers).
+        if self.widget().is_destroyed() {
+            return Ok(false);
+        }
         let request = ShortcutsSectionPageRequest {
             section: self.clone(),
             offset,
@@ -4765,7 +4794,7 @@ impl ShortcutsSection {
         };
         let normal = self.0.page.snapshot_ids();
         let after = self.0.page_after.snapshot_ids();
-        let stopped = || request.stopped.get();
+        let stopped = || request.stopped.get() || self.widget().is_destroyed();
         let mut handled = false;
         let record = |_, value| {
             handled = value;

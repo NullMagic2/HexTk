@@ -2448,6 +2448,8 @@ impl ColumnTreeStore {
         let mut row = self.empty_row();
         self.apply_values(&mut row, values)?;
         row.sort_on_change &= populated;
+        // gtk_tree_store_insert hands the position to g_node_insert: any negative appends.
+        let position = position.max(-1);
         let handle = self
             .tree()
             .insert(parent, position, row)

@@ -11,7 +11,9 @@ use hex_toolkit::accessibility::{Accessible, AccessibleRole};
 use hex_toolkit::box_layout::BoxOrientation;
 use hex_toolkit::builder::BuilderResources;
 use hex_toolkit::style_values::{StylePropertySpec, StyleValue};
-use hex_toolkit::widget::{Label, WidgetAccessibleError, WidgetStyleClass, WidgetStyleError};
+use hex_toolkit::widget::{
+    Label, WidgetAccessibleError, WidgetClass, WidgetState, WidgetStyleClass, WidgetStyleError,
+};
 use hex_toolkit::widget_box::WidgetBox;
 use hex_toolkit::widget_object::OwnedWidget;
 use hex_toolkit::widget_path::{
@@ -23,6 +25,11 @@ const STYLE_WIDTH: f64 = 2.0;
 const TEMPLATE_XML: &str = "<interface><template class=\"SmokeBox\" parent=\"GtkBox\">\
                             </template></interface>";
 const TEMPLATE_RESOURCE: &str = "/smoke/box.ui";
+
+/// A class with the base defaults, to instantiate a WidgetStyleClass.
+struct SmokeInstance;
+
+impl WidgetClass for SmokeInstance {}
 
 fn width_spec(name: &str) -> StylePropertySpec {
     StylePropertySpec {
@@ -39,10 +46,10 @@ fn widget_class_css_name_and_style_properties() {
     assert_eq!(class.get_type_name(), "SmokeWidget");
     class.set_css_name("smokebox").unwrap();
     assert_eq!(class.get_css_name(), "smokebox");
-    assert!(
-        class.set_css_name("").is_err(),
-        "an empty CSS name is invalid"
-    );
+    // GTK stores an empty CSS name (probe gtk3-s01 classes3 "css|child empty name").
+    class.set_css_name("").unwrap();
+    assert_eq!(class.get_css_name(), "");
+    class.set_css_name("smokebox").unwrap();
     assert_eq!(class.get_css_name(), "smokebox");
 
     let builtin = class.list_style_properties().len();
@@ -71,8 +78,14 @@ fn widget_class_css_name_and_style_properties() {
         child.find_style_property("smoke-width").is_some(),
         "subclasses inherit style properties"
     );
+    // GTK renames a class after a subclass exists (probe gtk3-s01 classes3); only a class with
+    // instances keeps its name.
+    class.set_css_name("late").unwrap();
+    assert_eq!(class.get_css_name(), "late");
+    assert_eq!(child.get_css_name(), "smokechild");
+    let _instance = WidgetState::with_style_class(Rc::new(SmokeInstance), child.clone());
     assert!(matches!(
-        class.set_css_name("late"),
+        child.set_css_name("later"),
         Err(WidgetStyleError::ClassFrozen)
     ));
     assert!(WidgetStyleClass::new(&types, "SmokeWidget", "dup", None).is_err());

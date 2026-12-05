@@ -13,7 +13,7 @@ use crate::layout::{LayoutError, MAX_PIXEL_COUNT, RequestedSize};
 use crate::signal::{HandlerId, Signal};
 use crate::widget::{WeakWidgetState, WidgetChange, WidgetError, WidgetState};
 use crate::widget_layout::{WidgetBaselines, WidgetLayoutAxis};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::rc::{Rc, Weak};
@@ -112,6 +112,9 @@ pub enum SizeGroupError {
     InvalidConstraint,
     /// Requested paired baselines are outside their matching nonzero requests.
     InvalidBaseline,
+    /// The registry, a peer or a peer ancestor changed while the providers ran (even if the
+    /// change was reverted); no measurement is returned.
+    Obsolete,
     Widget(WidgetError),
     Request(LayoutError),
     ProviderRejected(String),
@@ -175,6 +178,15 @@ struct RegistryState {
 
 struct RegistryInner {
     state: RefCell<RegistryState>,
+    /// Advances on every registry mutation (groups, modes, policies and memberships).
+    revision: Cell<u64>,
+}
+
+impl RegistryInner {
+    fn state_mut(&self) -> std::cell::RefMut<'_, RegistryState> {
+        self.revision.set(self.revision.get().wrapping_add(1));
+        self.state.borrow_mut()
+    }
 }
 
 impl RegistryState {
@@ -264,6 +276,7 @@ impl SizeGroupRegistry {
                     groups: BTreeMap::new(),
                     widgets: BTreeMap::new(),
                 }),
+                revision: Cell::new(0),
             }),
         }
     }
@@ -297,7 +310,7 @@ impl SizeGroupRegistry {
         &self,
         properties: SizeGroupProperties,
     ) -> Result<SizeGroup, SizeGroupError> {
-        let mut state = self.inner.state.borrow_mut();
+        let mut state = self.inner.state_mut();
         state.next_group += 1;
         let id = SizeGroupId {
             owner: state.owner,
@@ -360,7 +373,7 @@ impl SizeGroupRegistry {
                 return Err(error.into());
             }
         };
-        let mut state = self.inner.state.borrow_mut();
+        let mut state = self.inner.state_mut();
         state.next_widget = id.sequence;
         state.widgets.insert(
             id,
@@ -394,7 +407,7 @@ impl SizeGroupRegistry {
     /// Explicitly remove a group and all its edges, preserving weak widget registrations.
     pub fn remove_group(&self, id: SizeGroupId) -> Result<(), SizeGroupError> {
         let removed = {
-            let mut state = self.inner.state.borrow_mut();
+            let mut state = self.inner.state_mut();
             let removed = state
                 .groups
                 .remove(&id)
@@ -413,7 +426,7 @@ impl SizeGroupRegistry {
 
     fn retire_group(&self, id: SizeGroupId) {
         let removed = {
-            let mut state = self.inner.state.borrow_mut();
+            let mut state = self.inner.state_mut();
             let Some(removed) = state.groups.remove(&id) else {
                 return;
             };
@@ -425,7 +438,7 @@ impl SizeGroupRegistry {
 
     fn forget_widget(&self, id: SizeGroupWidgetId) -> Result<(), SizeGroupError> {
         let (removed, retained, pending, resize) = {
-            let mut state = self.inner.state.borrow_mut();
+            let mut state = self.inner.state_mut();
             let Some(removed) = state.widgets.remove(&id) else {
                 return Ok(());
             };
@@ -611,12 +624,7 @@ impl SizeGroup {
         if previous != SizeGroupMode::None {
             self.queue_members()?;
         }
-        self.registry
-            .inner
-            .state
-            .borrow_mut()
-            .group_mut(self.id)?
-            .mode = mode;
+        self.registry.inner.state_mut().group_mut(self.id)?.mode = mode;
         if mode != SizeGroupMode::None {
             self.queue_members()?;
         }
@@ -636,8 +644,7 @@ impl SizeGroup {
         }
         self.registry
             .inner
-            .state
-            .borrow_mut()
+            .state_mut()
             .group_mut(self.id)?
             .ignore_hidden = ignore;
         self.notify(
@@ -686,7 +693,7 @@ impl SizeGroup {
         let id = self.registry.register_widget(widget)?;
         widget.retain_size_group_membership(self)?;
         let changed = {
-            let mut state = self.registry.inner.state.borrow_mut();
+            let mut state = self.registry.inner.state_mut();
             if let Some(record) = state.widgets.get_mut(&id) {
                 record.groups.insert(0, self.id);
             }
@@ -703,7 +710,7 @@ impl SizeGroup {
     /// and then the removed member are queued for resize.
     pub fn remove_widget(&self, id: SizeGroupWidgetId) -> Result<(), SizeGroupError> {
         let changed = {
-            let mut state = self.registry.inner.state.borrow_mut();
+            let mut state = self.registry.inner.state_mut();
             state.widget(id)?;
             if !state.group(self.id)?.members.contains(&id) {
                 return Err(SizeGroupError::NotMember);
@@ -905,6 +912,34 @@ impl SizeGroupRegistry {
     ) -> Result<Vec<WeakWidgetState>, SizeGroupError> {
         let peers = self.collect_peers(origin, None)?;
         Ok(peers.peers.into_iter().map(|peer| peer.widget).collect())
+    }
+
+    /// Global registry revision; every group, policy or membership change advances it.
+    pub fn revision(&self) -> u64 {
+        self.inner.revision.get()
+    }
+
+    /// measure under a dirty guard: the registry revision and observers on every peer and its
+    /// ancestors refuse a result after any change during the providers, reverted or not.
+    pub fn measure_current(
+        &self,
+        origin: SizeGroupWidgetId,
+        axis: WidgetLayoutAxis,
+        for_size: Option<u32>,
+        provider: &mut impl FnMut(&SizeGroupMeasureQuery) -> Result<SizeGroupRequest, SizeGroupError>,
+    ) -> Result<SizeGroupMeasurement, SizeGroupError> {
+        let revision = self.revision();
+        let mut latch = crate::widget_object::WidgetChangeLatch::new();
+        for peer in self.peers(origin, axis)?.peers {
+            if let Some(widget) = peer.widget.upgrade() {
+                latch.watch_ancestry(&widget);
+            }
+        }
+        let measurement = self.measure(origin, axis, for_size, provider)?;
+        if latch.is_latched() || self.revision() != revision {
+            return Err(SizeGroupError::Obsolete);
+        }
+        Ok(measurement)
     }
 
     /// Axis closure of an origin; a hidden origin still appears, as in GTK.

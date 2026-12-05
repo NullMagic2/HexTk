@@ -380,7 +380,6 @@ fn status_icon_unembeds_and_gets_a_new_tray_window_when_its_manager_goes_like_gt
 }
 
 #[test]
-#[ignore = "open: GTK hides an invisible status icon by unrealizing its tray plug (embedded false, notified before visible) and re-docks when shown; HexTk only unmaps the plug through XEMBED_MAPPED, so embedded stays true (status_icon.rs)"]
 fn hidden_status_icon_unembeds_and_redocks_when_shown_like_gtk() {
     on_scenario_stack(|| {
         let table = ProbeTable::parse(TABLE, KEY_FIELDS);
@@ -409,7 +408,6 @@ fn hidden_status_icon_unembeds_and_redocks_when_shown_like_gtk() {
 }
 
 #[test]
-#[ignore = "open: GTK's rename unrealizes the tray plug (embedded false) and re-docks (embedded true) without a size change; HexTk re-docks but its new tray window reports the size twice (its own first allocation, then the socket's) (status_icon.rs)"]
 fn status_icon_rename_redocks_a_new_tray_window_with_the_new_class_like_gtk() {
     on_scenario_stack(|| {
         let table = ProbeTable::parse(TABLE, KEY_FIELDS);
@@ -791,7 +789,6 @@ fn status_icon_menu_is_placed_below_the_docked_icon_like_gtk() {
 }
 
 #[test]
-#[ignore = "open: GTK places the menu of an untrayed icon at its 1x1 plug (0,1); HexTk's unembedded tray window keeps its own allocation, so the menu goes below that window (status_icon.rs)"]
 fn untrayed_status_icon_menu_is_placed_below_its_one_pixel_plug_like_gtk() {
     on_scenario_stack(|| {
         let table = ProbeTable::parse(TABLE, KEY_FIELDS);

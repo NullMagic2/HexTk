@@ -1523,15 +1523,13 @@ impl CellEditable {
         Self::with_control(entry, body, CellEditorControl::Entry, path)
     }
 
-    // Activating the entry completes editing and removes the editor, like GtkEntry's
-    // cell-editable implementation.
     fn with_control(
         entry: Entry,
         body: crate::widget_object::OwnedWidget,
         control: CellEditorControl,
         path: &str,
     ) -> Self {
-        let editor = Self {
+        Self {
             inner: Rc::new(EditableInner {
                 entry,
                 body,
@@ -1544,17 +1542,22 @@ impl CellEditable {
                 done: Signal::new(),
                 remove: Signal::new(),
             }),
-        };
-        let weak = Rc::downgrade(&editor.inner);
-        editor.inner.entry.connect_activate(move |_| {
+        }
+    }
+
+    // gtk_entry_start_editing (and the combo's) connects the activate and key-press handlers
+    // on every call, so an unstarted editor ignores both and a second start doubles activate.
+    fn listen(&self) {
+        let weak = Rc::downgrade(&self.inner);
+        self.inner.entry.connect_activate(move |_| {
             if let Some(inner) = weak.upgrade() {
                 let editor = CellEditable { inner };
                 editor.editing_done();
                 editor.remove_widget();
             }
         });
-        let weak = Rc::downgrade(&editor.inner);
-        let _ = editor.inner.entry.widget().connect_specific_event(
+        let weak = Rc::downgrade(&self.inner);
+        let _ = self.inner.entry.widget().connect_specific_event(
             crate::widget::WidgetEventKind::KeyPress,
             move |event| {
                 let Some(inner) = weak.upgrade() else {
@@ -1563,7 +1566,6 @@ impl CellEditable {
                 CellEditable { inner }.key_press(event.event.get_keyval())
             },
         );
-        editor
     }
 
     // gtk_cell_editable_key_press_event of GtkEntry: Escape cancels and finishes, Up and Down
@@ -1571,7 +1573,8 @@ impl CellEditable {
     fn key_press(&self, keyval: Option<u32>) -> bool {
         let finishing = match keyval {
             Some(CELL_KEY_ESCAPE) => {
-                self.set_editing_canceled(true);
+                // GtkEntry sets its editing_canceled field directly here, without a notify.
+                self.inner.canceled.set(true);
                 true
             }
             Some(CELL_KEY_UP | CELL_KEY_DOWN) => {
@@ -1579,7 +1582,7 @@ impl CellEditable {
             }
             _ => false,
         };
-        if finishing && !self.inner.removed.get() {
+        if finishing {
             self.editing_done();
             self.remove_widget();
         }
@@ -1620,8 +1623,11 @@ impl CellEditable {
         self.inner.canceled.get()
     }
 
+    /// The editing-canceled property write: notifies on a change only, as GtkEntry's setter.
     pub fn set_editing_canceled(&self, canceled: bool) {
-        self.inner.canceled.set(canceled);
+        if self.inner.canceled.replace(canceled) != canceled {
+            self.widget().notify_property("editing-canceled");
+        }
     }
 
     pub fn start_editing(&self) -> Result<(), CellRendererError> {
@@ -1633,30 +1639,33 @@ impl CellEditable {
         &self,
         _event: Option<&crate::gdk_event::GdkEvent>,
     ) -> Result<(), CellRendererError> {
-        if self.inner.removed.get() || self.widget().is_destroyed() {
+        if self.widget().is_destroyed() {
             return Err(CellRendererError::InvalidValue);
         }
+        self.listen();
         self.inner.entry.editable().select_region_signed(0, -1);
         Ok(())
     }
 
-    /// Every call stops the owning renderer's editing, whichever editor it holds now, as the
-    /// renderer's editing-done handler does in GTK; a destroyed editor counts as canceled.
+    /// Every call stops the owning renderer's editing, as GTK's editing-done handler does; a
+    /// destroyed editor stops it as canceled, keeps its field and, handlers gone, emits nothing.
     pub fn editing_done(&self) {
         self.inner.completed.set(true);
-        if self.widget().is_destroyed() {
-            self.inner.canceled.set(true);
-        }
+        let destroyed = self.widget().is_destroyed();
         let renderer = self.inner.renderer.borrow().clone();
         if let Some(renderer) = renderer.and_then(|renderer| renderer.upgrade()) {
-            CellRenderer { inner: renderer }.stop_editing(self.inner.canceled.get());
+            CellRenderer { inner: renderer }.stop_editing(self.inner.canceled.get() || destroyed);
         }
-        self.inner.done.emit(self);
+        if !destroyed {
+            self.inner.done.emit(self);
+        }
     }
 
     pub fn remove_widget(&self) {
         self.inner.removed.set(true);
-        self.inner.remove.emit(self);
+        if !self.widget().is_destroyed() {
+            self.inner.remove.emit(self);
+        }
     }
 
     pub fn connect_editing_done(&self, callback: impl Fn(&CellEditable) + 'static) -> HandlerId {
@@ -4382,7 +4391,8 @@ impl AccelClass {
             modifiers,
             keycode: u32::from(key.keycode),
         };
-        editor.set_editing_canceled(cancel);
+        // GtkCellEditableEventBox stores editing_canceled directly, without a notify.
+        editor.inner.canceled.set(cancel);
         editor.editing_done();
         editor.remove_widget();
         if clear {
@@ -4422,11 +4432,13 @@ impl CellRendererClass for AccelClass {
         );
         editor.entry().set_has_frame(false);
         editor.entry().widget().set_visible(true).map_err(source)?;
+        // GtkCellEditableEventBox takes every key first; window key events reach the focus
+        // widget in the target phase only (never capture, as in GTK 3): the controller runs there.
         let controller = crate::event_controller::EventControllerKey::new(&editor.entry().widget())
             .map_err(source)?;
         controller
             .controller()
-            .set_propagation_phase(crate::event_controller::PropagationPhase::Capture)
+            .set_propagation_phase(crate::event_controller::PropagationPhase::Target)
             .map_err(source)?;
         let weak = self.weak.clone();
         let editor_weak = Rc::downgrade(&editor.inner);

@@ -151,8 +151,9 @@ fn popover_defaults_round_trips_and_popup() {
                 .get_relative_to()
                 .is_some_and(|relative| same_widget(&relative, &anchor.widget_state()))
         );
-        // gtk_popover_set_relative_to notifies relative-to twice for a change (gtk-k10 probe).
-        assert_eq!(log.count("relative-to"), 2);
+        // A first anchor notifies relative-to once; replacing one notifies twice (probes
+        // gtk2-r08 popedge and fin-last popanchor).
+        assert_eq!(log.count("relative-to"), 1);
         let closed = Rc::new(Cell::new(0));
         let counter = closed.clone();
         popover.connect_closed(move |_| counter.set(counter.get() + 1));
@@ -168,8 +169,10 @@ fn popover_defaults_round_trips_and_popup() {
 
         host.unmap_and_destroy(&anchor);
         assert!(
-            popover.get_relative_to().is_none(),
-            "a destroyed anchor is dropped"
+            popover
+                .get_relative_to()
+                .is_some_and(|anchor| anchor.is_destroyed()),
+            "GTK keeps a destroyed anchor (probe fin-last popanchor)"
         );
         popover.widget().destroy();
         assert!(popover.child().is_none(), "destroy drops the content");

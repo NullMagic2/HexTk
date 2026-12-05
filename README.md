@@ -15,7 +15,7 @@ coverage are still evolving. The current native desktop work targets X11.
 - **Styling and rendering:** CSS-based styling, fonts and text shaping, vector and image
   composition, CPU rendering and a Vulkan renderer.
 - **High DPI:** rational per-output scales, logical and physical coordinate handling,
-  density-aware assets, live scale changes and output hotplug.
+  density-aware assets, live scale changes, output hotplug and coordinated desktop policy ownership.
 - **Desktop integration:** native X11 windows and input, clipboard and drag-and-drop,
   D-Bus services, notifications and session integration.
 - **Desktop applications:** a display-scaling utility and a native component host for an
@@ -50,8 +50,8 @@ cargo run --locked --bin hextk-display-scaling -- --help
 cargo run --locked --bin hextk-desktop-session -- --help
 ```
 
-Native GUI applications need an X11 display. The selected Xfce session also uses `xfwm4`,
-`xfsettingsd` and `xfce4-session`. See the application guides for installation, session
+Native GUI applications need an X11 display. The selected Xfce session uses HexTk's native
+Rust window manager together with `xfsettingsd` and `xfce4-session`. See the application guides for installation, session
 selection and the boundaries of compatibility with other toolkits.
 
 ## Explore the project

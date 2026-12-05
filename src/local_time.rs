@@ -692,6 +692,18 @@ impl LocaleTime {
         }
     }
 
+    /// Whether setlocale(LC_ALL, "") would install the environment locale: every category's
+    /// locale (LC_ALL, the category variable, then LANG) is C, POSIX or loadable.
+    pub fn environment_locale_loads() -> bool {
+        let search = LocaleSearch::from_environment();
+        LOCALE_CATEGORIES.iter().all(|(category, name)| {
+            let locale = environment_locale(name);
+            locale == C_LOCALE
+                || locale == POSIX_LOCALE
+                || search.locate(*category, name, &locale).is_some()
+        })
+    }
+
     /// The LC_TIME that setlocale(LC_ALL, "") installs: LC_ALL, LC_TIME, then LANG, with the C
     /// locale when any category of the environment locale cannot be loaded.
     pub fn from_environment() -> Self {

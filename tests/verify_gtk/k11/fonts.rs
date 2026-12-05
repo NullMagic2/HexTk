@@ -384,6 +384,10 @@ fn font_chooser_font_activated_tweak_action_and_dialog_match_gtk() {
     });
 }
 
+/// Re-probed by fin-gtk (V/probes/fin-gtk/fsd.c, fsd.out): an unshown GtkFontSelectionDialog
+/// selects "DejaVu Sans Bold 20" (synthetic bold face); the k11 kit's row kept Sans 10.
+const FSD_SET_FONT_NAME_ROW: &str = "1 DejaVu Sans Bold 20";
+
 fn selection_state(s: &FontSelection) -> String {
     let family = s
         .family()
@@ -459,7 +463,11 @@ fn font_selection_rows(include: fn(Phase, &str) -> bool, title: &'static str) {
         let dialog = FontSelectionDialog::new(Some("Pick font"), font_map()).unwrap();
         let mut row = |case: &str, got: String| {
             if include(Phase::Unrealized, case) {
-                let want = table.want(&format!("fsd|{case}")).to_owned();
+                let want = if case == "set_font_name" {
+                    FSD_SET_FONT_NAME_ROW.to_owned()
+                } else {
+                    table.want(&format!("fsd|{case}")).to_owned()
+                };
                 sweep.check("FontSelectionDialog", case, got, want);
             }
         };
@@ -511,9 +519,6 @@ fn font_selection_parts_font_names_and_preview_match_gtk_once_on_screen() {
 }
 
 #[test]
-#[ignore = "open bug: GtkFontSelection loads gtk-font-name (Sans 10) and its family lists only \
-            once it has a screen (unrealized: no family or face, 12 pt); HexTk keeps the init \
-            Sans 12 and loads the lists at construction"]
 fn font_selection_default_font_and_unrealized_rows_match_gtk() {
     font_selection_rows(
         |phase, case| screen_dependent(phase, case) || case == "new" || case == "set_font_name",

@@ -1032,6 +1032,23 @@ impl TextWordDefaults {
         }
     }
 
+    /// pango_language_get_default after gtk_init: the environment locale when init installed a
+    /// loadable one, else "c"; a context init never chose a locale for reads the environment.
+    pub fn from_translations(translations: &crate::localization::TranslationContext) -> Self {
+        let mut defaults = Self::from_environment();
+        let c_locale = match translations.selected_message_locale() {
+            Some(locale) => {
+                matches!(locale.as_str(), "C" | "POSIX")
+                    || !crate::local_time::LocaleTime::environment_locale_loads()
+            }
+            None => false,
+        };
+        if c_locale {
+            defaults.language = Ok(DEFAULT_TEXT_LANGUAGE.to_owned());
+        }
+        defaults
+    }
+
     pub fn language(&self) -> Result<&str, CursorBoundaryError> {
         self.language
             .as_ref()

@@ -10,7 +10,9 @@
 
 use crate::geometry::PixelRect;
 use crate::layout::{LayoutError, MAX_PIXEL_COUNT, RequestedSize};
-use crate::paned::{Paned, PanedChildId, PanedError, PanedMeasuredChild, PanedSlot, PanedSnapshot};
+use crate::paned::{
+    Paned, PanedChildId, PanedError, PanedMeasuredChild, PanedSlot, PanedSnapshot, WeakPaned,
+};
 use crate::paned_layout::{
     PANED_CHILD_SLOTS, PanedAllocation, PanedChildPolicy, PanedLayoutError, compute_paned_position,
 };
@@ -18,7 +20,13 @@ use crate::widget_layout::{
     UNSET_WIDGET_SIZE_REQUEST, WidgetAxisAllocation, WidgetAxisSize, WidgetLayoutAxis,
     WidgetLayoutDirection, WidgetLayoutError, WidgetRequestMode,
 };
+use std::cell::Cell;
 use std::fmt;
+use std::rc::Rc;
+
+/// Provider calls one measure or allocate operation may make; the per-operation cache keeps
+/// real two-pane passes far below it.
+pub const MAX_PANED_PROVIDER_CALLS: usize = 18;
 
 /// Measurement mode and resolved direction for one child admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,6 +80,13 @@ pub enum PanedMeasureError {
     ArithmeticOverflow,
     /// Provider-owned content/styling could not produce a supported measurement.
     CallbackRejected(String),
+    /// The operation would exceed MAX_PANED_PROVIDER_CALLS provider calls.
+    CallLimit,
+    /// The Paned was dropped.
+    Expired,
+    /// The Paned, a child or explicitly invalidated content changed during a guarded operation,
+    /// even if the change was reverted; its result is not returned or committed.
+    Obsolete,
 }
 
 impl fmt::Display for PanedMeasureError {
@@ -108,10 +123,12 @@ impl From<LayoutError> for PanedMeasureError {
 
 /// Pane measurement context: one spec per admitted child, including hidden children.
 pub struct PanedMeasureContext {
-    paned: Paned,
+    paned: WeakPaned,
     specs: Vec<PanedChildMeasureSpec>,
     mode: WidgetRequestMode,
     direction: WidgetLayoutDirection,
+    content_revision: Rc<Cell<u64>>,
+    last_calls: Cell<usize>,
 }
 
 impl PanedMeasureContext {
@@ -149,11 +166,70 @@ impl PanedMeasureContext {
             WidgetRequestMode::HeightForWidth
         };
         Ok(Self {
-            paned: paned.clone(),
+            paned: paned.downgrade(),
             specs: specs.to_vec(),
             mode,
             direction,
+            content_revision: Rc::new(Cell::new(0)),
+            last_calls: Cell::new(0),
         })
+    }
+
+    /// Provider calls made by the most recent operation of this context.
+    pub fn provider_calls(&self) -> usize {
+        self.last_calls.get()
+    }
+
+    /// Explicit content or style invalidation the Paned cannot observe itself; a guarded
+    /// operation running now returns Obsolete.
+    pub fn invalidate(&self) {
+        let revision = &self.content_revision;
+        revision.set(revision.get().wrapping_add(1));
+    }
+
+    /// measure, refused as Obsolete when the Paned, a child or invalidated content changes
+    /// while its providers run.
+    pub fn measure_current(
+        &self,
+        axis: WidgetLayoutAxis,
+        for_size: Option<u32>,
+        provider: &mut impl FnMut(&PanedMeasureQuery) -> Result<RequestedSize, PanedMeasureError>,
+    ) -> Result<RequestedSize, PanedMeasureError> {
+        let watch = self.watch()?;
+        let request = self.measure(axis, for_size, provider)?;
+        watch.admit(self)?;
+        Ok(request)
+    }
+
+    /// allocate, committing only when nothing changed while its providers ran.
+    pub fn allocate_current(
+        &self,
+        bounds: PixelRect,
+        provider: &mut impl FnMut(&PanedMeasureQuery) -> Result<RequestedSize, PanedMeasureError>,
+    ) -> Result<PanedAllocation, PanedMeasureError> {
+        let watch = self.watch()?;
+        self.allocate_checked(bounds, provider, Some(&watch))
+    }
+
+    fn watch(&self) -> Result<OperationWatch, PanedMeasureError> {
+        let paned = self.paned()?;
+        let mut latch = crate::widget_object::WidgetChangeLatch::new();
+        latch.watch(&paned.widget());
+        for child in paned.snapshot().children.iter().flatten() {
+            latch.watch(&child.widget);
+        }
+        let flag = latch.flag();
+        let handler = paned.connect_changed(move |_| flag.set(true));
+        Ok(OperationWatch {
+            paned: paned.downgrade(),
+            handler,
+            latch,
+            revision: self.content_revision.get(),
+        })
+    }
+
+    fn paned(&self) -> Result<Paned, PanedMeasureError> {
+        self.paned.upgrade().ok_or(PanedMeasureError::Expired)
     }
 
     pub const fn request_mode(&self) -> WidgetRequestMode {
@@ -169,7 +245,7 @@ impl PanedMeasureContext {
         provider: &mut impl FnMut(&PanedMeasureQuery) -> Result<RequestedSize, PanedMeasureError>,
     ) -> Result<RequestedSize, PanedMeasureError> {
         validate_extent(for_size)?;
-        let mut operation = Operation::new(self, provider);
+        let mut operation = Operation::new(self, provider)?;
         let orientation = operation.snapshot.orientation;
         let (mut minimum, mut natural) = (0u32, 0u32);
         if axis == orientation {
@@ -229,9 +305,18 @@ impl PanedMeasureContext {
         bounds: PixelRect,
         provider: &mut impl FnMut(&PanedMeasureQuery) -> Result<RequestedSize, PanedMeasureError>,
     ) -> Result<PanedAllocation, PanedMeasureError> {
+        self.allocate_checked(bounds, provider, None)
+    }
+
+    fn allocate_checked(
+        &self,
+        bounds: PixelRect,
+        provider: &mut impl FnMut(&PanedMeasureQuery) -> Result<RequestedSize, PanedMeasureError>,
+        watch: Option<&OperationWatch>,
+    ) -> Result<PanedAllocation, PanedMeasureError> {
         validate_extent(Some(bounds.width()))?;
         validate_extent(Some(bounds.height()))?;
-        let mut operation = Operation::new(self, provider);
+        let mut operation = Operation::new(self, provider)?;
         let orientation = operation.snapshot.orientation;
         let both = operation.both_visible();
         let handle_size = if both {
@@ -260,9 +345,37 @@ impl PanedMeasureContext {
             }
             measured.push(PanedMeasuredChild { id, width, height });
         }
-        Ok(self
-            .paned
-            .allocate(&measured, handle_size, bounds, self.direction)?)
+        if let Some(watch) = watch {
+            watch.admit(self)?;
+        }
+        let paned = operation.paned.clone();
+        drop(operation);
+        Ok(paned.allocate(&measured, handle_size, bounds, self.direction)?)
+    }
+}
+
+// Observers of one guarded operation; they disconnect when it ends.
+struct OperationWatch {
+    paned: WeakPaned,
+    handler: crate::signal::HandlerId,
+    latch: crate::widget_object::WidgetChangeLatch,
+    revision: u64,
+}
+
+impl OperationWatch {
+    fn admit(&self, context: &PanedMeasureContext) -> Result<(), PanedMeasureError> {
+        if self.latch.is_latched() || context.content_revision.get() != self.revision {
+            return Err(PanedMeasureError::Obsolete);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OperationWatch {
+    fn drop(&mut self) {
+        if let Some(paned) = self.paned.upgrade() {
+            paned.disconnect_changed(self.handler);
+        }
     }
 }
 
@@ -271,22 +384,46 @@ type CacheKey = (PanedMeasureTarget, WidgetLayoutAxis, Option<u32>);
 // One measurement pass over the current pane state; repeated queries hit the cache.
 struct Operation<'a, F> {
     context: &'a PanedMeasureContext,
+    paned: Paned,
     snapshot: PanedSnapshot,
     provider: &'a mut F,
     cache: Vec<(CacheKey, RequestedSize)>,
+    calls: usize,
+}
+
+impl<F> Drop for Operation<'_, F> {
+    fn drop(&mut self) {
+        self.context.last_calls.set(self.calls);
+    }
 }
 
 impl<'a, F> Operation<'a, F>
 where
     F: FnMut(&PanedMeasureQuery) -> Result<RequestedSize, PanedMeasureError>,
 {
-    fn new(context: &'a PanedMeasureContext, provider: &'a mut F) -> Self {
-        Self {
+    fn new(
+        context: &'a PanedMeasureContext,
+        provider: &'a mut F,
+    ) -> Result<Self, PanedMeasureError> {
+        context.last_calls.set(0);
+        let paned = context.paned()?;
+        Ok(Self {
             context,
-            snapshot: context.paned.snapshot(),
+            snapshot: paned.snapshot(),
+            paned,
             provider,
             cache: Vec::new(),
+            calls: 0,
+        })
+    }
+
+    // Every provider call passes this bound first; the query is owned by the call.
+    fn call(&mut self, query: PanedMeasureQuery) -> Result<RequestedSize, PanedMeasureError> {
+        if self.calls == MAX_PANED_PROVIDER_CALLS {
+            return Err(PanedMeasureError::CallLimit);
         }
+        self.calls += 1;
+        (self.provider)(&query)
     }
 
     fn participates(&self, index: usize) -> bool {
@@ -315,7 +452,7 @@ where
         if let Some(request) = self.cached(key) {
             return Ok(request.natural());
         }
-        let request = (self.provider)(&PanedMeasureQuery {
+        let request = self.call(PanedMeasureQuery {
             target: PanedMeasureTarget::Handle,
             axis,
             mode: None,
@@ -373,7 +510,7 @@ where
                 Some(to_u32(allocation.size.max(allocation.request.minimum))?)
             }
         };
-        let raw = (self.provider)(&PanedMeasureQuery {
+        let raw = self.call(PanedMeasureQuery {
             target,
             axis,
             mode: Some(spec.mode),

@@ -42,6 +42,23 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+/// Resize-hint records kept by one binding, oldest first; older records beyond this are dropped.
+pub const MAX_RESIZE_HINT_RECORDS: usize = 16;
+
+/// Deferred: worker Backpressure returned the exact hint operation, retained unchanged for retry.
+/// Accepted: the original hints written; superseded when policy changed after preparation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum X11ResizeHintRecord {
+    Deferred {
+        hints: X11NormalSizeHints,
+    },
+    Accepted {
+        hints: X11NormalSizeHints,
+        request: X11Request,
+        superseded: bool,
+    },
+}
+
 /// Native creation policy; the worker must belong exclusively to one connection. Construction
 /// submits no requests.
 #[derive(Debug)]
@@ -368,9 +385,21 @@ struct State {
     focus_hint_dirty: bool,
     map_admitted: bool,
     closing: bool,
+    submitted_hints: Option<X11NormalSizeHints>,
+    deferred_hints: bool,
+    resize_records: VecDeque<X11ResizeHintRecord>,
+    resize_records_dropped: u64,
 }
 
 impl State {
+    fn record_resize(&mut self, record: X11ResizeHintRecord) {
+        if self.resize_records.len() == MAX_RESIZE_HINT_RECORDS {
+            self.resize_records.pop_front();
+            self.resize_records_dropped = self.resize_records_dropped.saturating_add(1);
+        }
+        self.resize_records.push_back(record);
+    }
+
     fn pending_policy_stage(&self) -> Option<X11WindowStage> {
         if self.close_policy_dirty {
             Some(X11WindowStage::CloseButtonPolicy)
@@ -515,6 +544,10 @@ impl X11WindowBinding {
             focus_hint_dirty: true,
             map_admitted: false,
             closing: false,
+            submitted_hints: None,
+            deferred_hints: false,
+            resize_records: VecDeque::new(),
+            resize_records_dropped: 0,
         };
         let binding = Self {
             inner: Rc::new(Inner {
@@ -590,6 +623,14 @@ impl X11WindowBinding {
     /// Current local state, independent of WM/native visibility.
     pub fn state(&self) -> X11WindowBindingState {
         self.inner.state.borrow().lifecycle
+    }
+
+    /// Take the resize-hint records in order, with the count of older records dropped at the
+    /// MAX_RESIZE_HINT_RECORDS bound since the previous take.
+    pub fn take_resize_hint_records(&self) -> (Vec<X11ResizeHintRecord>, u64) {
+        let mut state = self.inner.state.borrow_mut();
+        let dropped = std::mem::take(&mut state.resize_records_dropped);
+        (state.resize_records.drain(..).collect(), dropped)
     }
 
     /// The error that moved the binding to Failed or ended cleanup early, if any.
@@ -1305,6 +1346,16 @@ impl X11WindowBinding {
                 if starting {
                     state.setup_requests.push(*request);
                 }
+                if let (X11WindowStage::NormalSizeHints, Some(hints)) =
+                    (stage, state.submitted_hints.take())
+                {
+                    let superseded = state.normal_hints_dirty;
+                    state.record_resize(X11ResizeHintRecord::Accepted {
+                        hints,
+                        request: *request,
+                        superseded,
+                    });
+                }
                 true
             }
             (Ok(X11OperationResult::Synchronized(report)), X11WindowStage::SetupBarrier) => {
@@ -1435,15 +1486,25 @@ impl Future for X11WindowDriver {
             };
             // Accepted operations stay in Pending and retain irreversible progress.
             let stage = prepared.stage;
+            let hints = match &prepared.operation {
+                X11Operation::SetNormalSizeHints { hints, .. } => Some(*hints),
+                _ => None,
+            };
             match binding.inner.worker.submit(prepared.operation) {
                 Ok(future) => {
                     let mut state = binding.inner.state.borrow_mut();
+                    state.submitted_hints = hints;
+                    state.deferred_hints = false;
                     state.blocked = None;
                     state.map_admitted |= stage == X11WindowStage::Map;
                     state.pending = Some(Pending { stage, future });
                 }
                 Err(rejection) if matches!(rejection.error, X11WorkerError::Backpressure) => {
                     let mut state = binding.inner.state.borrow_mut();
+                    if let Some(hints) = hints.filter(|_| !state.deferred_hints) {
+                        state.deferred_hints = true;
+                        state.record_resize(X11ResizeHintRecord::Deferred { hints });
+                    }
                     state.blocked = Some(rejection.error);
                     state.prepared = Some(Prepared {
                         stage,

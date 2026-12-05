@@ -313,6 +313,9 @@ pub(super) struct WidgetStyleClassInner {
     pub(super) css_name: RefCell<String>,
     pub(super) registry: crate::style_values::StylePropertyRegistry,
     pub(super) frozen: Cell<bool>,
+    /// Set once an instance uses the class; GTK's later CSS renames reach only new instances,
+    /// so a used class keeps its name (a subclass alone does not stop a rename).
+    pub(super) instantiated: Cell<bool>,
     pub(super) accessible_type: RefCell<crate::accessibility::AccessibleType>,
     pub(super) accessible_role: Cell<crate::accessibility::AccessibleRole>,
     pub(super) template: RefCell<Option<WidgetTemplateDefinition>>,
@@ -422,12 +425,18 @@ impl WidgetStyleClass {
                 })?;
             }
         }
+        if parent.is_none() {
+            for property in gtk_widget_style_properties() {
+                registry.register_property(property)?;
+            }
+        }
         Ok(Self(Rc::new(WidgetStyleClassInner {
             parent: parent.cloned(),
             type_,
             css_name: RefCell::new(css_name.to_owned()),
             registry,
             frozen: Cell::new(false),
+            instantiated: Cell::new(false),
             accessible_type: RefCell::new(
                 parent
                     .map(|parent| parent.0.accessible_type.borrow().clone())
@@ -472,12 +481,15 @@ impl WidgetStyleClass {
         self.0.css_name.borrow().clone()
     }
 
+    /// gtk_widget_class_set_css_name stores any name, the empty one included.
     pub fn set_css_name(&self, name: &str) -> Result<(), WidgetStyleError> {
-        if self.0.frozen.get() {
+        if self.0.instantiated.get() {
             return Err(WidgetStyleError::ClassFrozen);
         }
-        crate::css::CssNode::new(name, None, &[], crate::css::CssState::default())
-            .map_err(crate::style_context::StyleContextError::Css)?;
+        if !name.is_empty() {
+            crate::css::CssNode::new(name, None, &[], crate::css::CssState::default())
+                .map_err(crate::style_context::StyleContextError::Css)?;
+        }
         *self.0.css_name.borrow_mut() = name.to_owned();
         Ok(())
     }
@@ -511,6 +523,56 @@ impl WidgetStyleClass {
     pub fn list_style_properties(&self) -> Vec<crate::style_values::StylePropertySpec> {
         self.0.registry.list_properties()
     }
+
+    /// The class that installed a style property (its GType name, which names the CSS
+    /// property -Owner-name), the specification and its parser.
+    pub(crate) fn style_property_owner(
+        &self,
+        name: &str,
+    ) -> Option<(
+        String,
+        crate::style_values::StylePropertySpec,
+        Option<crate::style_values::StylePropertyParser>,
+    )> {
+        let mut current = Some(self.clone());
+        while let Some(class) = current {
+            if let Some((spec, parser)) = class.0.registry.local_property_with_parser(name) {
+                return Some((class.0.type_.name().to_owned(), spec, parser));
+            }
+            current = class.0.parent.clone();
+        }
+        None
+    }
+}
+
+/// GtkWidget's own style properties that the paint registry does not already hold
+/// (gtk_widget_class_init installs these with these defaults in GTK 3.24).
+fn gtk_widget_style_properties() -> Vec<crate::style_values::StylePropertySpec> {
+    use crate::style_values::{StyleObject, StylePropertySpec, StyleValue};
+    let no_color = || StyleValue::Object(StyleObject::new(None::<crate::gdk_values::GdkColor>));
+    [
+        (
+            "focus-line-pattern",
+            StyleValue::Text("\u{1}\u{1}".to_owned()),
+        ),
+        ("focus-line-width", StyleValue::Number(1.0)),
+        ("focus-padding", StyleValue::Number(1.0)),
+        ("interior-focus", StyleValue::Bool(true)),
+        ("link-color", no_color()),
+        ("scroll-arrow-hlength", StyleValue::Number(16.0)),
+        ("scroll-arrow-vlength", StyleValue::Number(16.0)),
+        ("separator-height", StyleValue::Number(0.0)),
+        ("separator-width", StyleValue::Number(0.0)),
+        ("visited-link-color", no_color()),
+        ("wide-separators", StyleValue::Bool(false)),
+        ("window-dragging", StyleValue::Bool(false)),
+    ]
+    .into_iter()
+    .map(|(name, default)| StylePropertySpec {
+        name: name.to_owned(),
+        default,
+    })
+    .collect()
 }
 
 // Composite CSS order is independent of layout order. The owning class retires
@@ -1492,7 +1554,10 @@ pub(super) struct WidgetStyling {
     frame_validation_depth: Cell<usize>,
     last_updated_style: RefCell<Option<WidgetValidatedStyle>>,
     pub(super) changed: Signal<WidgetState>,
-    set: Signal<Option<crate::legacy_style::LegacyStyle>>,
+    pub(super) set: Signal<Option<crate::legacy_style::LegacyStyle>>,
+    /// A style change applied by a lookup outside a frame: GTK computes the style there and
+    /// emits style-set/style-updated only when the frame validates the widget.
+    deferred_delivery: Cell<bool>,
     pub(super) error: RefCell<Option<WidgetStyleError>>,
 }
 
@@ -1762,6 +1827,7 @@ impl WidgetState {
 
     pub fn with_style_class(class: Rc<dyn WidgetClass>, metadata: WidgetStyleClass) -> Self {
         metadata.0.frozen.set(true);
+        metadata.0.instantiated.set(true);
         let widget = Self::with_class(class);
         *widget.inner.styling.class.borrow_mut() = Some(metadata);
         widget.inner.styling.builtin_class.set(false);
@@ -1777,6 +1843,7 @@ impl WidgetState {
             .expect("fixed base CSS identity");
         class.0.type_.mark_builtin_nominal();
         class.0.frozen.set(true);
+        class.0.instantiated.set(true);
         *self.inner.styling.class.borrow_mut() = Some(class.clone());
         self.inner.styling.builtin_class.set(true);
         class
@@ -2091,7 +2158,20 @@ impl WidgetState {
         Ok(())
     }
 
+    /// gtk_widget_ensure_style: the initial default style becomes NULL with style-set(NULL),
+    /// for a widget without legacy defaults too (GTK's default style is process-wide).
     pub fn ensure_style(&self) -> Result<(), WidgetStyleError> {
+        self.ensure_live()?;
+        if !self.inner.styling.legacy_initialized.get() && self.legacy_style_defaults()?.is_none() {
+            self.inner.styling.legacy_initialized.set(true);
+            self.dispatch_style_set(None);
+            return Ok(());
+        }
+        self.drop_default_style()
+    }
+
+    // Internal style preparation leaves a lone widget's implicit default style alone.
+    fn drop_default_style(&self) -> Result<(), WidgetStyleError> {
         self.ensure_live()?;
         self.initialize_legacy_style()?;
         let Some(defaults) = self.legacy_style_defaults()? else {
@@ -2114,7 +2194,7 @@ impl WidgetState {
 
     pub(crate) fn ensure_computed_style(&self) -> Result<(), WidgetStyleError> {
         self.validate_pending_style()?;
-        self.ensure_style()?;
+        self.drop_default_style()?;
         self.get_style_context()?.capture()?;
         Ok(())
     }
@@ -2123,9 +2203,31 @@ impl WidgetState {
     /// context; the measuring class captures what it needs, so no ancestry capture is taken.
     pub(crate) fn prepare_style_for_request(&self) -> Result<(), WidgetStyleError> {
         self.validate_pending_style()?;
-        self.ensure_style()?;
+        self.drop_default_style()?;
         let context = self.get_style_context()?;
-        self.synchronize_owned_style(&context)
+        self.synchronize_owned_style(&context)?;
+        self.record_style_baseline(&context)
+    }
+
+    // The first measured style is the one later updates compare with, so a change that leaves
+    // the computed style as it was emits nothing (GTK: a class without rules, a reset).
+    fn record_style_baseline(
+        &self,
+        context: &crate::style_context::StyleContext,
+    ) -> Result<(), WidgetStyleError> {
+        if self.inner.styling.last_updated_style.borrow().is_some() {
+            return Ok(());
+        }
+        let (font, capture) = context.font_and_capture(context.get_state(), false)?;
+        let signature = WidgetValidatedStyle {
+            css: capture.validation_snapshot()?,
+            font,
+        };
+        self.inner
+            .styling
+            .last_updated_style
+            .replace(Some(signature));
+        Ok(())
     }
 
     /// Applies a queued style update outside the frame style pass; a changed style queues the
@@ -2172,7 +2274,7 @@ impl WidgetState {
         self.inner.styling.pending_update.set(None);
         self.inner.styling.validating_update.set(true);
         let _validating = WidgetStyleCreation(&self.inner.styling.validating_update);
-        let result = self.apply_style_update();
+        let result = self.apply_style_update(expected.is_some());
         if result.is_err() && !self.is_destroyed() {
             if self.inner.styling.pending_update.get().is_none() {
                 self.inner.styling.pending_update.set(Some(request));
@@ -2186,9 +2288,10 @@ impl WidgetState {
         result
     }
 
-    // Compares computed CSS and font with the last delivered style and reports what changed.
-    fn apply_style_update(&self) -> Result<bool, WidgetStyleError> {
-        self.ensure_style()?;
+    // Compares computed CSS and font with the last style; a lookup (deliver false) applies it
+    // silently and the frame validating the widget emits the signals (GTK's CSS widget node).
+    fn apply_style_update(&self, deliver: bool) -> Result<bool, WidgetStyleError> {
+        self.drop_default_style()?;
         let context = self.get_style_context()?;
         let (font, capture) = context.font_and_capture(context.get_state(), false)?;
         let (changed, effects) = match self.inner.styling.last_updated_style.borrow().as_ref() {
@@ -2210,13 +2313,19 @@ impl WidgetState {
             css: capture.validation_snapshot()?,
             font,
         };
-        if changed {
-            self.style_updated(effects)?;
-        }
         self.inner
             .styling
             .last_updated_style
             .replace(Some(signature));
+        if deliver && (changed || self.inner.styling.deferred_delivery.get()) {
+            self.inner.styling.deferred_delivery.set(false);
+            self.style_updated(effects.filter(|_| changed))?;
+        } else if changed {
+            // Builtin classes refresh their cached style values at once; the signals wait.
+            self.apply_style_effects(effects)?;
+            self.inner.class.style_updated(self);
+            self.defer_style_delivery()?;
+        }
         Ok(changed)
     }
 
@@ -2284,7 +2393,26 @@ impl WidgetState {
         Ok(())
     }
 
+    // Keeps the deferred signals for the next frame validation of this widget.
+    fn defer_style_delivery(&self) -> Result<(), WidgetStyleError> {
+        self.inner.styling.deferred_delivery.set(true);
+        if self.inner.styling.pending_update.get().is_none() {
+            self.inner.styling.pending_update.set(Some(OwnerId::new()));
+            self.request_widget_phase(crate::frame_pacing::GdkFramePhase::Layout)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn style_updated(
+        &self,
+        effects: Option<crate::css::CssStyleChange>,
+    ) -> Result<(), WidgetStyleError> {
+        self.apply_style_effects(effects)?;
+        self.deliver_style_signals()
+    }
+
+    // The text context, resize and redraw a style change needs.
+    fn apply_style_effects(
         &self,
         effects: Option<crate::css::CssStyleChange>,
     ) -> Result<(), WidgetStyleError> {
@@ -2303,6 +2431,10 @@ impl WidgetState {
                 Some(_) => {}
             }
         }
+        Ok(())
+    }
+
+    fn deliver_style_signals(&self) -> Result<(), WidgetStyleError> {
         let current = self.inner.styling.legacy.borrow().clone();
         if let Some(style) = current {
             let is_default = self
@@ -2328,11 +2460,12 @@ impl WidgetState {
         if let Some(style) = self.inner.styling.legacy.borrow().clone() {
             return Ok(style);
         }
-        // gtk_widget_get_style creates the context-backed style lazily without style-set.
         let context = self.get_style_context()?;
         let style = crate::legacy_style::LegacyStyle::with_context(&context);
         self.inner.styling.legacy.replace(Some(style.clone()));
         self.inner.styling.legacy_initialized.set(true);
+        // GTK announces the style it creates here with style-set (probe legacy_style).
+        self.dispatch_style_set(Some(style.clone()));
         Ok(style)
     }
 
@@ -2390,13 +2523,15 @@ impl WidgetState {
         name: &str,
     ) -> Result<crate::style_values::StyleValue, WidgetStyleError> {
         self.ensure_live()?;
-        let property = self
-            .style_class()
-            .find_style_property(name)
-            .ok_or_else(|| {
-                crate::style_values::StyleValueError::UnknownProperty(name.to_owned())
-            })?;
-        Ok(self.get_style_context()?.style_property_for_spec(&property))
+        let (owner, property, parser) =
+            self.style_class()
+                .style_property_owner(name)
+                .ok_or_else(|| {
+                    crate::style_values::StyleValueError::UnknownProperty(name.to_owned())
+                })?;
+        Ok(self
+            .get_style_context()?
+            .widget_style_property(&owner, &property, parser.as_ref()))
     }
 
     pub fn style_get(
@@ -2414,6 +2549,25 @@ impl WidgetState {
         names: &[&str],
     ) -> Result<Vec<crate::style_values::StyleValue>, WidgetStyleError> {
         self.style_get(names)
+    }
+
+    /// gtk_widget_style_get(_valist) as GTK runs it: names are read in order and the first
+    /// failing one stops the walk (GTK warns), so the values before it are still returned.
+    pub fn style_get_partial(
+        &self,
+        names: &[&str],
+    ) -> (
+        Vec<crate::style_values::StyleValue>,
+        Option<WidgetStyleError>,
+    ) {
+        let mut values = Vec::new();
+        for name in names {
+            match self.style_get_property(name) {
+                Ok(value) => values.push(value),
+                Err(error) => return (values, Some(error)),
+            }
+        }
+        (values, None)
     }
 
     pub fn override_color(

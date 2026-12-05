@@ -85,6 +85,18 @@ impl ScaleFactor {
         self.inverse().snap_edge(physical)
     }
 
+    /// Convert physical geometry between densities in one rounding step. The original
+    /// physical value and its source ratio retain fractional logical detail.
+    pub fn rescale_edge(self, physical: i64, target: Self) -> Result<i64, ScalingError> {
+        let product =
+            i128::from(physical) * i128::from(target.numerator) * i128::from(self.denominator);
+        let divisor = i128::from(target.denominator) * i128::from(self.numerator);
+        let floor = product.div_euclid(divisor);
+        let remainder = product.rem_euclid(divisor);
+        i64::try_from(floor + i128::from(remainder >= divisor - remainder))
+            .map_err(|_| ScalingError::GeometryOverflow)
+    }
+
     /// Map one shared edge to its nearest pixel; exact ties go toward positive infinity.
     /// Applying this to adjacent edges produces no rounding gaps or overlaps.
     pub fn snap_edge(self, logical: i64) -> Result<i64, ScalingError> {

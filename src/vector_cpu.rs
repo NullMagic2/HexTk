@@ -910,12 +910,15 @@ impl std::error::Error for CpuIccVectorError {
     }
 }
 
-/// CPU final ICC output: LinearSamples transforms unclipped resolved RGB (including transparent
-/// background) before encoding; QuantizedLayers converts its rounded working composition.
+/// CPU final ICC: LinearSamples converts unclipped resolved RGB, QuantizedLayers its rounded
+/// composition; every pixel's inverse work is admitted before any storage or worker exists.
 pub fn render_vector_cpu_with_icc(
     scene: &VectorScene,
     output_profile: Arc<IccProfile>,
 ) -> Result<CpuSurface, CpuIccVectorError> {
+    output_profile
+        .admit_inverse_work(scene.dimensions().pixel_count())
+        .map_err(CpuIccVectorError::Profile)?;
     let matrix = linear_to_xyz_d50_matrix(scene.output_profile());
     let channel = |value: f64| (value.clamp(0.0, 1.0) * f64::from(MAX_COLOR_CHANNEL)).round() as u8;
     render_pixels::<CpuIccVectorError, _>(scene, |prepared, x, y, samples, candidates| {

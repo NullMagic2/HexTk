@@ -6,7 +6,8 @@
 //! with GTK 3.24's. ProbeTable reads a C probe's output (key fields then values, '|' separated)
 //! so the expected rows stay exactly as GTK printed them; Sweep collects every mismatching row
 //! and fails once with the full list. Scene opens the xvfb-run display through gtk_init and
-//! places a widget in a Phase inside a native toplevel; Notes records notify names in order.
+//! places a widget in a Phase inside a native toplevel; dropping it closes its displays and runs
+//! queued work so no X connection outlives the test. Notes records notify names in order.
 
 use crate::fixture::{NameLog, bind_text_services, open_runtime_display};
 use hex_toolkit::application::ApplicationRuntime;
@@ -20,6 +21,8 @@ use std::time::{Duration, Instant};
 /// Upper bound of one settle loop.
 pub const SETTLE_DEADLINE: Duration = Duration::from_secs(5);
 const PUMP_STEP: Duration = Duration::from_millis(2);
+/// Upper bound of the work a scene's closing displays leave on its context.
+const CLOSE_DEADLINE: Duration = Duration::from_secs(2);
 const PROGRAM_NAME: &str = "verify_gtk";
 /// The default size of every scene toplevel, as the probes' gtk_window_set_default_size.
 pub const SCENE_WIDTH: i32 = 100;
@@ -262,6 +265,31 @@ impl Scene {
         }
         Placed {
             window: Some(window),
+        }
+    }
+}
+
+impl Drop for Scene {
+    /// Destroys live toplevels, closes the displays, then runs queued tasks (clipboard releases
+    /// on their own connection; an unrun task holds its context and keeps that connection open).
+    fn drop(&mut self) {
+        let unwinding = std::thread::panicking();
+        if !unwinding {
+            for window in self.runtime.window_environment().list_toplevels() {
+                window.widget().destroy();
+            }
+        }
+        for display in self.runtime.display_manager().list_displays() {
+            display.close();
+        }
+        if unwinding {
+            return;
+        }
+        let context = self.runtime.context();
+        let start = Instant::now();
+        while context.pending_tasks() > 0 && start.elapsed() < CLOSE_DEADLINE {
+            let _ = context.iteration();
+            std::thread::sleep(PUMP_STEP);
         }
     }
 }

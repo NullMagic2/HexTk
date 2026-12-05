@@ -6,6 +6,7 @@
 //! blocks outside sample processing; no native device or deadline guarantee.
 //! Ring transfers never acquire pool management locks.
 use crate::audio::{ChannelPosition, MAX_PCM_FRAMES, SoundMode};
+use crate::identity::OwnerId;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -366,14 +367,17 @@ impl fmt::Display for PcmFramePoolError {
 
 impl std::error::Error for PcmFramePoolError {}
 
-/// Slots hold available storage; a slot whose lease dropped while its buffer was away (or
-/// returned a different Vec) stays empty and never acquires replacement storage.
+/// Slots hold storage and the last generation; a detached, foreign-storage or exhausted slot
+/// is retired: it stays empty and never acquires replacement storage.
 struct PoolState {
     slots: Vec<Option<Vec<f32>>>,
+    generations: Vec<u64>,
+    retired: Vec<bool>,
     closed: bool,
 }
 
 struct FramePoolShared {
+    owner: OwnerId,
     channels: Vec<ChannelPosition>,
     capacity_frames: usize,
     state: Mutex<PoolState>,
@@ -412,10 +416,13 @@ impl PcmFramePool {
         let slots = (0..blocks).map(|_| Some(vec![0.0; samples])).collect();
         let state = Mutex::new(PoolState {
             slots,
+            generations: vec![0; blocks],
+            retired: vec![false; blocks],
             closed: false,
         });
         Ok(Self {
             shared: Arc::new(FramePoolShared {
+                owner: OwnerId::new(),
                 channels: channels.to_vec(),
                 capacity_frames,
                 state,
@@ -443,6 +450,15 @@ impl PcmFramePool {
         pool_lock(&self.shared).closed = true;
     }
 
+    /// Slots permanently retired by detached, foreign-storage or exhausted generations.
+    pub fn retired_blocks(&self) -> usize {
+        pool_lock(&self.shared)
+            .retired
+            .iter()
+            .filter(|retired| **retired)
+            .count()
+    }
+
     /// Requested extent is independent of block capacity; selected samples stay initialized.
     /// The reused prefix keeps old values and growth zeros new ones.
     pub fn acquire(&self, requested_frames: usize) -> Result<PcmFrameLease, PcmFramePoolError> {
@@ -453,17 +469,27 @@ impl PcmFramePool {
         if state.closed {
             return Err(PcmFramePoolError::Closed);
         }
-        let (slot, buffer) = state
-            .slots
-            .iter_mut()
-            .enumerate()
-            .find_map(|(index, slot)| slot.take().map(|buffer| (index, buffer)))
-            .ok_or(PcmFramePoolError::Unavailable)?;
+        let (slot, generation, buffer) = loop {
+            let slot = state
+                .slots
+                .iter()
+                .position(Option::is_some)
+                .ok_or(PcmFramePoolError::Unavailable)?;
+            let buffer = state.slots[slot].take();
+            match (state.generations[slot].checked_add(1), buffer) {
+                (Some(generation), Some(buffer)) => {
+                    state.generations[slot] = generation;
+                    break (slot, generation, buffer);
+                }
+                _ => state.retired[slot] = true,
+            }
+        };
         let mut buffer = buffer;
         buffer.resize(requested_frames * self.shared.channels.len(), 0.0);
         Ok(PcmFrameLease {
             shared: self.shared.clone(),
             slot,
+            generation,
             requested_frames,
             address: buffer.as_ptr() as usize,
             capacity: buffer.capacity(),
@@ -483,6 +509,7 @@ impl Drop for PcmFramePool {
 pub struct PcmFrameLease {
     shared: Arc<FramePoolShared>,
     slot: usize,
+    generation: u64,
     requested_frames: usize,
     address: usize,
     capacity: usize,
@@ -494,6 +521,7 @@ impl fmt::Debug for PcmFrameLease {
         formatter
             .debug_struct("PcmFrameLease")
             .field("slot", &self.slot)
+            .field("generation", &self.generation)
             .field("requested_frames", &self.requested_frames)
             .field("local", &self.buffer.is_some())
             .finish()
@@ -521,6 +549,39 @@ impl PcmFrameLease {
         self.buffer.as_deref_mut()
     }
 
+    /// Sealed pool owner, slot and the slot's nonreused generation for this acquisition.
+    pub fn identity(&self) -> PcmFrameLeaseIdentity {
+        PcmFrameLeaseIdentity {
+            owner: self.shared.owner,
+            slot: self.slot,
+            generation: self.generation,
+        }
+    }
+
+    /// True while a pooled native request owns the storage; dropping a detached lease retires
+    /// its slot instead of recycling.
+    pub fn is_detached(&self) -> bool {
+        self.buffer.is_none()
+    }
+
+    pub(crate) fn take_buffer(&mut self) -> Option<Vec<f32>> {
+        self.buffer.take()
+    }
+
+    /// True for exactly this lease's pointer, capacity and requested extent.
+    pub(crate) fn accepts(&self, buffer: &Vec<f32>) -> bool {
+        self.buffer.is_none() && self.accepts_buffer(buffer)
+    }
+
+    /// Reattach the original storage; any other Vec is handed back unchanged.
+    pub(crate) fn restore_buffer(&mut self, buffer: Vec<f32>) -> Result<(), Vec<f32>> {
+        if !self.accepts(&buffer) {
+            return Err(buffer);
+        }
+        self.buffer = Some(buffer);
+        Ok(())
+    }
+
     pub fn recycle(self) -> Result<(), Self> {
         if self.buffer.is_none() {
             return Err(self);
@@ -542,6 +603,31 @@ impl Drop for PcmFrameLease {
             .buffer
             .take()
             .filter(|buffer| self.accepts_buffer(buffer));
-        pool_lock(&self.shared).slots[self.slot] = buffer;
+        let mut state = pool_lock(&self.shared);
+        state.retired[self.slot] |= buffer.is_none();
+        state.slots[self.slot] = buffer;
+    }
+}
+
+/// Lease identity: equal only for the same pool owner, slot and generation, so a recycled slot
+/// never matches an earlier acquisition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PcmFrameLeaseIdentity {
+    owner: OwnerId,
+    slot: usize,
+    generation: u64,
+}
+
+impl PcmFrameLeaseIdentity {
+    pub const fn slot(&self) -> usize {
+        self.slot
+    }
+
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn same_pool(&self, other: &Self) -> bool {
+        self.owner == other.owner
     }
 }

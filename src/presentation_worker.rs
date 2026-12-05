@@ -14,6 +14,7 @@ use crate::frame_pacing::{
 use crate::frame_queue::{FrameQueueMode, FrameStatus};
 use crate::geometry::PixelDimensions;
 use crate::surface::RgbaPixel;
+use crate::vector_queue::{SchedulingFault, register_waker, retire_waker, waker_hook};
 use crate::vector_render::VectorScene;
 use crate::vulkan::presentation::{
     MAX_PENDING_PRESENTATION_TIMINGS, NATIVE_VECTOR_FRAME_SLOTS, NativeIccOutputInfo,
@@ -395,6 +396,13 @@ struct Completion {
     status: FrameStatus,
     result: Option<WorkerResult>,
     waker: Option<Waker>,
+    scheduling_fault: bool,
+}
+
+impl SchedulingFault for Completion {
+    fn set_fault(&mut self) {
+        self.scheduling_fault = true;
+    }
 }
 
 type CompletionCell = Arc<Mutex<Completion>>;
@@ -497,9 +505,7 @@ fn complete(completion: &Mutex<Completion>, result: WorkerResult) {
         guard.result = Some(result);
         guard.waker.take()
     };
-    if let Some(waker) = waker {
-        waker.wake();
-    }
+    retire_waker(completion, waker, true);
 }
 
 fn terminate(shared: &Shared, cause: &Terminal) {
@@ -1011,6 +1017,7 @@ impl PresentationWorker {
             status: FrameStatus::Queued,
             result: None,
             waker: None,
+            scheduling_fault: false,
         }));
         let superseded = if replacing {
             state.queued.pop_back()
@@ -1070,7 +1077,7 @@ impl PresentationWorker {
 }
 
 /// Once-owned result observer with weak queue ownership; dropping it cancels only queued work,
-/// never an accepted Close. Wakers run outside locks.
+/// never an accepted Close. Waker hooks run outside locks and unwinds set scheduling_fault.
 pub struct PresentationOperationFuture {
     id: u64,
     terminal: bool,
@@ -1082,6 +1089,12 @@ impl PresentationOperationFuture {
     /// Host scheduling state; Running does not identify a graphics/display stage.
     pub fn status(&self) -> FrameStatus {
         lock(&self.completion).status
+    }
+
+    /// Sticky one-bit diagnosis: a waker hook of this request (clone, wake, replaced or final
+    /// disposal) unwound and was contained; it outlives the taken result and the worker.
+    pub fn scheduling_fault(&self) -> bool {
+        lock(&self.completion).scheduling_fault
     }
 
     /// Suppress queued ordinary work only. False for Close, started or completed
@@ -1102,9 +1115,7 @@ impl PresentationOperationFuture {
         if let Some(shared) = self.shared.upgrade() {
             lock(&shared.state).queued.retain(|job| job.id != self.id);
         }
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        retire_waker(&self.completion, waker, true);
         true
     }
 }
@@ -1113,31 +1124,58 @@ impl Future for PresentationOperationFuture {
     type Output = WorkerResult;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let unregistered = {
+            let completion = lock(&self.completion);
+            matches!(
+                completion.status,
+                FrameStatus::Queued | FrameStatus::Running
+            ) && completion
+                .waker
+                .as_ref()
+                .is_none_or(|waker| !waker.will_wake(context.waker()))
+        };
+        let cloned = unregistered.then(|| waker_hook(|| context.waker().clone()));
         let mut completion = lock(&self.completion);
-        match completion.status {
-            FrameStatus::Taken => Poll::Ready(Err(PresentationWorkerError::AlreadyTaken)),
+        let (poll, retired) = match completion.status {
+            FrameStatus::Taken => (
+                Poll::Ready(Err(PresentationWorkerError::AlreadyTaken)),
+                [cloned.flatten(), None],
+            ),
             FrameStatus::Completed => {
                 completion.status = FrameStatus::Taken;
-                completion.waker = None;
-                Poll::Ready(completion.result.take().expect("completed result"))
+                let result = completion.result.take().expect("completed result");
+                (
+                    Poll::Ready(result),
+                    [completion.waker.take(), cloned.flatten()],
+                )
             }
             FrameStatus::Queued | FrameStatus::Running => {
-                if completion
-                    .waker
-                    .as_ref()
-                    .is_none_or(|waker| !waker.will_wake(context.waker()))
-                {
-                    completion.waker = Some(context.waker().clone());
-                }
-                Poll::Pending
+                let stale = match cloned {
+                    Some(cloned) => {
+                        let Completion {
+                            waker,
+                            scheduling_fault,
+                            ..
+                        } = &mut *completion;
+                        register_waker(scheduling_fault, waker, cloned)
+                    }
+                    None => None,
+                };
+                (Poll::Pending, [stale, None])
             }
+        };
+        drop(completion);
+        for waker in retired {
+            retire_waker(&self.completion, waker, false);
         }
+        poll
     }
 }
 
 impl Drop for PresentationOperationFuture {
     fn drop(&mut self) {
-        lock(&self.completion).waker = None;
+        let waker = lock(&self.completion).waker.take();
+        retire_waker(&self.completion, waker, false);
         self.cancel();
     }
 }

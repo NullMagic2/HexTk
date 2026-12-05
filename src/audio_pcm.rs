@@ -4,6 +4,7 @@
 //! Architecture: Safe explicit stream configuration/lifecycle delegates to private
 //! Linux UAPI; nonblocking whole-frame transfers allocate no buffers or callbacks.
 mod linux_uapi;
+mod observation;
 use crate::audio::{ChannelPosition, MAX_PCM_FRAMES};
 use crate::audio_channel_map::AudioChannelMapPosition;
 use crate::audio_device::{
@@ -18,6 +19,18 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::os::fd::BorrowedFd;
+use std::time::Instant;
+
+pub use observation::{
+    AudioPcmChannelLayoutObservation, AudioPcmChannelMapWriteReport, AudioPcmCommandEffect,
+    AudioPcmCommandReport, AudioPcmDelayObservation, AudioPcmHostWindow, AudioPcmNativeCall,
+    AudioPcmNominalDelay, AudioPcmNominalDelayError, AudioPcmNominalRate,
+    AudioPcmObservationIdentity, AudioPcmObservationOwner, AudioPcmObservationScope,
+    AudioPcmPauseReport, AudioPcmPointerMoveEffect, AudioPcmPointerMoveReport,
+    AudioPcmPointerObservation, AudioPcmPointerRecord, AudioPcmResetReport,
+    AudioPcmTimestampObservation, AudioPcmTimingBreaks, AudioPcmTimingGap, AudioPcmTimingIntervals,
+    AudioPcmTimingRejection, AudioPcmTimingReport, AudioPcmTimingTracker,
+};
 /// Maximum ALSA card index accepted by the shared explicit device-path policy.
 pub const MAX_AUDIO_PCM_CARD_INDEX: u32 = MAX_AUDIO_CONTROL_CARD_INDEX;
 /// Maximum PCM device index accepted by the bounded native-node policy.
@@ -1215,6 +1228,8 @@ pub enum AudioPcmError {
         operation: &'static str,
         source: io::Error,
     },
+    /// The checked local observation sequence or lifecycle epoch cannot advance further.
+    ObservationIdentityExhausted,
 }
 
 impl fmt::Display for AudioPcmError {
@@ -1425,7 +1440,11 @@ impl AudioPcmDevice {
         clock: Option<AudioPcmTimestampClock>,
     ) -> Result<AudioPcmStream, AudioPcmError> {
         let (inner, config) = self.inner.configure(request, access, clock)?;
-        Ok(AudioPcmStream { inner, config })
+        Ok(AudioPcmStream {
+            inner,
+            config,
+            counters: observation::ObservationCounters::new(),
+        })
     }
 }
 
@@ -1438,6 +1457,7 @@ fn valid_float(sample: &f32) -> bool {
 pub struct AudioPcmStream {
     inner: linux_uapi::PcmHandle,
     config: AudioPcmAcceptedConfig,
+    counters: observation::ObservationCounters,
 }
 
 impl AudioPcmStream {
@@ -1491,21 +1511,25 @@ impl AudioPcmStream {
     /// Explicitly prepare/reset native buffer state, including xrun recovery.
     /// Previously buffered samples may be discarded; no automatic recovery occurs.
     pub fn prepare(&mut self) -> Result<(), AudioPcmError> {
+        self.counters.advance_epoch()?;
         self.inner.prepare()
     }
 
     /// Explicitly start capture, or playback after caller-selected prefill.
     pub fn start(&mut self) -> Result<(), AudioPcmError> {
+        self.counters.advance_epoch()?;
         self.inner.start()
     }
 
     /// Explicitly stop and discard native queued data, retaining configuration.
     pub fn drop_stream(&mut self) -> Result<(), AudioPcmError> {
+        self.counters.advance_epoch()?;
         self.inner.drop_stream()
     }
 
     /// Resets native pointers in Running/Prepared/Paused/Suspended; RESET may discard samples.
     pub fn reset_position(&mut self) -> Result<(), AudioPcmError> {
+        self.counters.advance_epoch()?;
         self.inner.reset_position()
     }
 
@@ -1515,6 +1539,7 @@ impl AudioPcmStream {
         kind: AudioPcmPointerMoveKind,
         frames: usize,
     ) -> Result<usize, AudioPcmError> {
+        self.counters.advance_epoch()?;
         self.inner.move_application_pointer(kind, frames)
     }
 
@@ -1524,6 +1549,7 @@ impl AudioPcmStream {
         &mut self,
         request: AudioPcmSoftwareThresholds,
     ) -> Result<(), AudioPcmError> {
+        self.counters.advance_epoch()?;
         self.inner.set_software_thresholds(&self.config, request)
     }
 
@@ -1550,6 +1576,7 @@ impl AudioPcmStream {
 
     /// One native DELAY call; it may refresh the hardware pointer.
     pub fn delay(&mut self) -> Result<AudioPcmDelayOutcome, AudioPcmError> {
+        self.counters.next_sequence()?;
         self.inner.delay()
     }
 
@@ -1558,23 +1585,131 @@ impl AudioPcmStream {
         &mut self,
         request: AudioPcmTimestampRequest,
     ) -> Result<AudioPcmTimestampOutcome, AudioPcmError> {
+        self.counters.next_sequence()?;
         self.inner.status_ext(request)
     }
 
     /// Drains only Running/Draining streams in nonblocking mode; other states return their
     /// observed outcome. At most one command; no retry.
     pub fn drain_nonblocking(&mut self) -> Result<AudioPcmDrainOutcome, AudioPcmError> {
+        self.counters.advance_epoch()?;
         self.inner.drain_nonblocking()
     }
 
     /// Resumes suspension when advertised, possibly restoring Running without extra start.
     pub fn resume(&mut self) -> Result<AudioPcmResumeOutcome, AudioPcmError> {
+        self.counters.advance_epoch()?;
         self.inner.resume()
     }
 
     /// Hardware pause/release, dispatched only for Running/Paused on capable hardware.
     pub fn pause(&mut self, paused: bool) -> Result<AudioPcmPauseOutcome, AudioPcmError> {
+        self.counters.advance_epoch()?;
         self.inner.pause(paused)
+    }
+
+    /// Exact scope of this stream's observations; the owner is never reused.
+    pub fn observation_scope(&self) -> AudioPcmObservationScope {
+        AudioPcmObservationScope {
+            owner: self.counters.owner(),
+            endpoint: self.info().endpoint,
+            subdevice: self.info().subdevice,
+            clock: self.inner.timestamp_clock(),
+        }
+    }
+
+    /// Current local lifecycle-attempt epoch; every prepare, start, drop, reset, pointer move,
+    /// threshold update, drain, resume, pause and channel-map write attempt advances it first.
+    pub fn lifecycle_epoch(&self) -> u64 {
+        self.counters.epoch()
+    }
+
+    fn next_identity(&mut self) -> Result<AudioPcmObservationIdentity, AudioPcmError> {
+        let sequence = self.counters.next_sequence()?;
+        Ok(AudioPcmObservationIdentity {
+            scope: self.observation_scope(),
+            sequence,
+            lifecycle_epoch: self.counters.epoch(),
+        })
+    }
+
+    /// Nominal rate for conversions: the reported rational rate, else the accepted rate over one.
+    pub fn nominal_rate(&self) -> AudioPcmNominalRate {
+        match self.config.rate_ratio {
+            Some(ratio) => AudioPcmNominalRate {
+                numerator: ratio.numerator,
+                denominator: ratio.denominator,
+            },
+            None => AudioPcmNominalRate {
+                numerator: self.config.rate,
+                denominator: 1,
+            },
+        }
+    }
+
+    /// One explicit DELAY call bracketed by host instants; Err only when the checked sequence is
+    /// exhausted, every native result stays inside the observation.
+    pub fn observe_delay(&mut self) -> Result<AudioPcmDelayObservation, AudioPcmError> {
+        let identity = self.next_identity()?;
+        let before = Instant::now();
+        let result = self.inner.delay();
+        let after = Instant::now();
+        Ok(AudioPcmDelayObservation {
+            identity,
+            host: AudioPcmHostWindow { before, after },
+            rate: self.nominal_rate(),
+            result,
+        })
+    }
+
+    /// One STATUS_EXT query on the DELAY sequence; host is None when no native call is made.
+    pub fn observe_status_ext(
+        &mut self,
+        request: AudioPcmTimestampRequest,
+    ) -> Result<AudioPcmTimestampObservation, AudioPcmError> {
+        let identity = self.next_identity()?;
+        let dispatched = self.inner.timestamps_dispatch();
+        let before = Instant::now();
+        let result = self.inner.status_ext(request);
+        let after = Instant::now();
+        Ok(AudioPcmTimestampObservation {
+            identity,
+            host: dispatched.then_some(AudioPcmHostWindow { before, after }),
+            result,
+        })
+    }
+
+    /// One SYNC_PTR query retaining the literal copyback or errno beside its qualification.
+    pub fn observe_pointers(&mut self, query: AudioPcmPointerQuery) -> AudioPcmPointerObservation {
+        self.inner.observe_pointers(query)
+    }
+
+    /// One CHANNEL_INFO query retaining the literal record or errno beside its qualification.
+    pub fn observe_channel_layout(&mut self, channel: u32) -> AudioPcmChannelLayoutObservation {
+        self.inner.observe_channel_layout(channel)
+    }
+
+    /// STATUS, RESET only for Running/Prepared/Paused/Suspended, then one follow-up STATUS. The
+    /// epoch advances even when the attempt is refused; Err only for epoch exhaustion.
+    pub fn reset_position_report(&mut self) -> Result<AudioPcmResetReport, AudioPcmError> {
+        let epoch = self.counters.advance_epoch()?;
+        Ok(self.inner.reset_report(epoch))
+    }
+
+    /// Pure validation, STATUS, one REWIND/FORWARD and a follow-up STATUS, with the raw scalar.
+    pub fn move_application_pointer_report(
+        &mut self,
+        kind: AudioPcmPointerMoveKind,
+        frames: usize,
+    ) -> Result<AudioPcmPointerMoveReport, AudioPcmError> {
+        let epoch = self.counters.advance_epoch()?;
+        Ok(self.inner.move_pointer_report(epoch, kind, frames))
+    }
+
+    /// pause() with bounded observations: at most two STATUS calls and one PAUSE.
+    pub fn pause_report(&mut self, paused: bool) -> Result<AudioPcmPauseReport, AudioPcmError> {
+        let epoch = self.counters.advance_epoch()?;
+        Ok(self.inner.pause_report(epoch, paused))
     }
 
     /// Writes the native channel map of this Prepared PCM through its paired control descriptor
@@ -1586,6 +1721,9 @@ impl AudioPcmStream {
         control_subdevice: u32,
         positions: &[AudioChannelMapPosition],
     ) -> Result<AudioControlCurrentChannelMap, AudioPcmChannelMapWriteError> {
+        self.counters
+            .advance_epoch()
+            .map_err(AudioPcmChannelMapWriteError::Pcm)?;
         if positions.len() != self.config.channels || positions.is_empty() {
             return Err(AudioPcmChannelMapWriteError::ChannelCount {
                 accepted: self.config.channels,
@@ -1608,6 +1746,58 @@ impl AudioPcmStream {
             }
             Ok(())
         })
+    }
+
+    /// set_channel_map as one owned history report (epoch first, readback even after a failed
+    /// write); Err only for epoch exhaustion.
+    pub fn set_channel_map_report(
+        &mut self,
+        control: &mut AudioControlDevice,
+        id: &AudioControlId,
+        control_subdevice: u32,
+        positions: &[AudioChannelMapPosition],
+    ) -> Result<AudioPcmChannelMapWriteReport, AudioPcmError> {
+        let lifecycle_epoch = self.counters.advance_epoch()?;
+        let mut report = AudioPcmChannelMapWriteReport {
+            lifecycle_epoch,
+            before: None,
+            prewrite_status: None,
+            attempted: false,
+            acknowledged: false,
+            after: None,
+            primary_error: None,
+            secondary_error: None,
+        };
+        if positions.len() != self.config.channels || positions.is_empty() {
+            report.primary_error = Some(AudioPcmChannelMapWriteError::ChannelCount {
+                accepted: self.config.channels,
+                requested: positions.len(),
+            });
+            return Ok(report);
+        }
+        let association = AudioControlPcmAssociation::from_pcm_info(self.info(), control_subdevice);
+        let mut prewrite = None;
+        let history = control.write_pcm_channel_map_history(id, association, positions, || {
+            let status = self.status().map_err(AudioPcmChannelMapWriteError::Pcm)?;
+            prewrite = Some(status);
+            if status.state != AudioPcmState::Prepared {
+                return Err(AudioPcmChannelMapWriteError::Pcm(
+                    AudioPcmError::InvalidState {
+                        operation: "write PCM channel map",
+                        state: status.state,
+                    },
+                ));
+            }
+            Ok(())
+        });
+        report.before = history.before;
+        report.prewrite_status = prewrite;
+        report.attempted = history.attempted;
+        report.acknowledged = history.acknowledged;
+        report.after = history.after;
+        report.primary_error = history.primary;
+        report.secondary_error = history.secondary;
+        Ok(report)
     }
 
     fn check_captured_floats(

@@ -518,6 +518,148 @@ pub enum AudioControlEventRead {
     Disconnected,
 }
 
+/// Ordered discovery history: ENOENT-absent directions stay probes, distinct from the stop
+/// error (removal, malformed response or another failure) that ended enumeration early.
+#[derive(Debug)]
+pub struct AudioControlPcmDiscoveryHistory {
+    pub probes: Vec<AudioControlPcmProbe>,
+    pub enumeration_attempts: usize,
+    pub probe_attempts: usize,
+    pub end_marker: bool,
+    pub stop: Option<AudioDeviceError>,
+}
+
+/// Raw TLV read result and its independent typed qualification (None only after a failed read).
+#[derive(Debug)]
+pub struct AudioControlAssociatedTlvReport {
+    pub raw: Result<AudioControlTlv, AudioDeviceError>,
+    pub qualification: Option<Result<(), AudioDeviceError>>,
+}
+
+impl AudioControlAssociatedTlvReport {
+    /// The raw TLV only when its qualification succeeded.
+    pub fn qualified(&self) -> Option<&AudioControlTlv> {
+        match (&self.raw, &self.qualification) {
+            (Ok(tlv), Some(Ok(()))) => Some(tlv),
+            _ => None,
+        }
+    }
+}
+
+/// Raw bytes of one bounded event read: MAX_AUDIO_CONTROL_EVENTS whole records.
+pub const MAX_AUDIO_CONTROL_EVENT_BYTES: usize =
+    MAX_AUDIO_CONTROL_EVENTS * AUDIO_CONTROL_EVENT_RECORD_BYTES;
+
+/// One delivered whole record at its byte offset, with the literal type, mask and raw bytes;
+/// decoded fails independently, so a malformed record never erases later records.
+#[derive(Debug)]
+pub struct AudioControlEventRecord {
+    pub offset: usize,
+    pub event_type: i32,
+    pub raw_mask: u32,
+    pub bytes: [u8; AUDIO_CONTROL_EVENT_RECORD_BYTES],
+    pub decoded: Result<AudioControlEvent, AudioDeviceError>,
+}
+
+impl AudioControlEventRecord {
+    /// Removal, addition, info, TLV, unknown bits or types and decode failures need a rescan;
+    /// value-only changes need fresh value reads instead.
+    pub fn requires_rescan(&self) -> bool {
+        match &self.decoded {
+            Ok(AudioControlEvent::Element { changes, .. }) => {
+                changes.info || changes.added || changes.tlv || changes.unknown_mask != 0
+            }
+            Ok(AudioControlEvent::Removed { .. } | AudioControlEvent::Unknown { .. }) | Err(_) => {
+                true
+            }
+        }
+    }
+}
+
+/// One nonblocking event read: Delivered keeps byte count, whole records and trailing bytes;
+/// Oversized exceeds the buffer; Disconnected keeps any errno; Failed is untouched.
+#[derive(Debug)]
+pub enum AudioControlEventReadOutcome {
+    Delivered {
+        reported_bytes: usize,
+        records: Vec<AudioControlEventRecord>,
+        trailing_bytes: usize,
+    },
+    Oversized {
+        reported_bytes: usize,
+    },
+    WouldBlock,
+    Interrupted,
+    Disconnected(Option<io::Error>),
+    Failed(io::Error),
+}
+
+/// Why a borrowed event report was refused before any record was iterated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AudioControlEventAdmissionError {
+    ForeignSource,
+    RequestedRecords,
+    RecordCount,
+    RetainedCapacity,
+}
+
+/// Once-owned event read with the sealed local descriptor source, present even for empty or
+/// failed outcomes. It is not a lossless log and proves no live value or physical identity.
+#[derive(Debug)]
+pub struct AudioControlEventReport {
+    pub source: AudioControlEventSource,
+    pub requested_records: usize,
+    pub outcome: AudioControlEventReadOutcome,
+}
+
+impl AudioControlEventReport {
+    pub fn records(&self) -> &[AudioControlEventRecord] {
+        match &self.outcome {
+            AudioControlEventReadOutcome::Delivered { records, .. } => records,
+            _ => &[],
+        }
+    }
+
+    /// A delivered record needing a rescan, incomplete trailing data or an oversized count.
+    pub fn requires_rescan(&self) -> bool {
+        match &self.outcome {
+            AudioControlEventReadOutcome::Delivered {
+                records,
+                trailing_bytes,
+                ..
+            } => {
+                *trailing_bytes != 0 || records.iter().any(AudioControlEventRecord::requires_rescan)
+            }
+            AudioControlEventReadOutcome::Oversized { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Admission before any record is inspected: exact sealed source, bounded request, records
+    /// within the request and retained capacity within MAX_AUDIO_CONTROL_EVENT_BYTES.
+    pub fn admit_for(
+        &self,
+        expected: AudioControlEventSource,
+    ) -> Result<(), AudioControlEventAdmissionError> {
+        if self.source != expected {
+            return Err(AudioControlEventAdmissionError::ForeignSource);
+        }
+        if self.requested_records == 0 || self.requested_records > MAX_AUDIO_CONTROL_EVENTS {
+            return Err(AudioControlEventAdmissionError::RequestedRecords);
+        }
+        if let AudioControlEventReadOutcome::Delivered { records, .. } = &self.outcome {
+            if records.len() > self.requested_records {
+                return Err(AudioControlEventAdmissionError::RecordCount);
+            }
+            if records.capacity() * AUDIO_CONTROL_EVENT_RECORD_BYTES > MAX_AUDIO_CONTROL_EVENT_BYTES
+            {
+                return Err(AudioControlEventAdmissionError::RetainedCapacity);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Local descriptor identity for event reads and observations. Numeric card indices do not
 /// identify persistent hardware or hotplug generations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1140,6 +1282,12 @@ impl AudioControlDevice {
         self.inner.list_pcm_endpoints()
     }
 
+    /// Discovery that keeps every probe gathered before a stop, the attempted NEXT_DEVICE and
+    /// INFO counts, the native end marker and the original stop error (at most 769 ioctls).
+    pub fn pcm_discovery_history(&mut self) -> AudioControlPcmDiscoveryHistory {
+        self.inner.pcm_discovery_history()
+    }
+
     /// Query one subdevice with a sealed owner token; a changed identity is returned in
     /// PcmEndpointChanged. A later PCM open may pick another subdevice.
     pub fn pcm_endpoint_info(
@@ -1216,12 +1364,38 @@ impl AudioControlDevice {
         self.inner.read_events(limit)
     }
 
+    /// read_events as an owned report (source, counts, offsets, masks, raw records, I/O errors);
+    /// Err only for an invalid limit or missing subscription, before any read.
+    pub fn read_event_report(
+        &mut self,
+        limit: usize,
+    ) -> Result<AudioControlEventReport, AudioDeviceError> {
+        self.inner.read_event_report(limit)
+    }
+
     /// Read TLV metadata of a readable mixer Integer control.
     pub fn read_control_tlv(
         &mut self,
         id: &AudioControlId,
     ) -> Result<AudioControlTlv, AudioDeviceError> {
         self.inner.read_control_tlv(id)
+    }
+
+    /// Channel-map TLV read plus the shared post-read PCM qualification; a failed qualification
+    /// keeps the raw TLV, and qualification is None only after a failed read.
+    pub fn read_associated_channel_map_tlv_report(
+        &mut self,
+        id: &AudioControlId,
+        association: AudioControlPcmAssociation,
+        accepted_channels: usize,
+    ) -> AudioControlAssociatedTlvReport {
+        let source = self.event_source();
+        let raw = self.read_channel_map_tlv(id);
+        let qualification = raw
+            .as_ref()
+            .ok()
+            .map(|tlv| tlv.qualify_pcm_association(source, id, association, accepted_channels));
+        AudioControlAssociatedTlvReport { raw, qualification }
     }
 
     /// Read available-map TLV words from one PCM channel-map Integer control. Callers must
@@ -1261,6 +1435,17 @@ impl AudioControlDevice {
 
     /// Write positions (remaining slots UNKNOWN) to a PCM channel-map control after
     /// before_write admits the PCM state, then return the readback.
+    pub(crate) fn write_pcm_channel_map_history<E: From<AudioDeviceError>>(
+        &mut self,
+        id: &AudioControlId,
+        association: AudioControlPcmAssociation,
+        positions: &[AudioChannelMapPosition],
+        before_write: impl FnOnce() -> Result<(), E>,
+    ) -> AudioControlChannelMapWriteHistory<E> {
+        self.inner
+            .write_pcm_channel_map_history(id, association, positions, before_write)
+    }
+
     pub(crate) fn write_pcm_channel_map<E: From<AudioDeviceError>>(
         &mut self,
         id: &AudioControlId,
@@ -1271,6 +1456,16 @@ impl AudioControlDevice {
         self.inner
             .write_pcm_channel_map(id, association, positions, before_write)
     }
+}
+
+/// Every step of one paired channel-map write; AudioPcmStream turns it into its owned report.
+pub(crate) struct AudioControlChannelMapWriteHistory<E> {
+    pub(crate) before: Option<AudioControlCurrentChannelMap>,
+    pub(crate) attempted: bool,
+    pub(crate) acknowledged: bool,
+    pub(crate) after: Option<AudioControlCurrentChannelMap>,
+    pub(crate) primary: Option<E>,
+    pub(crate) secondary: Option<AudioDeviceError>,
 }
 
 /// Kernel-observed identity of a connected Unix-stream peer at connection time; it does not

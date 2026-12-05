@@ -9,6 +9,7 @@
 //! GTK Team, Peter Mattis, Spencer Kimball and Josh MacDonald, LGPL-2.0-or-later.
 
 use crate::entry::{Entry, EntryError};
+use crate::identity::OwnerId;
 use crate::signal::{HandledSignal, HandlerId, Signal};
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -18,6 +19,104 @@ use std::rc::{Rc, Weak};
 pub const MAX_EDITABLE_BYTES: usize = u16::MAX as usize - 1;
 /// Maximum configurable character limit, corresponding to GTK's unsigned-short cap.
 pub const MAX_EDITABLE_CHARACTERS: usize = u16::MAX as usize;
+/// Live models one buffer admits; dropped, retired or detached models are pruned first.
+pub const MAX_EDITABLE_ATTACHMENTS: usize = 256;
+
+/// Sealed model identity: issued once per model, never reused and comparable only for equality.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EditableOwnerId(OwnerId);
+
+/// Checked effective-state revision of one model. It advances only when text, endpoints, the
+/// editing flag or the maximum length really change; effective no-ops keep it.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct EditableRevision(u64);
+
+impl EditableRevision {
+    pub const INITIAL: Self = Self(0);
+    pub const MAX: Self = Self(u64::MAX);
+
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+
+    fn checked_next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+}
+
+/// Owner and revision together identify one committed model state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EditableIdentity {
+    pub owner: EditableOwnerId,
+    pub revision: EditableRevision,
+}
+
+/// Model operations whose refusal is retained for callers of infallible signatures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EditableOperation {
+    Text,
+    Endpoints,
+    EditingPolicy,
+    MaximumLength,
+    BufferReplacement,
+    /// A change relayed from the shared buffer that this model could not mirror.
+    BufferMirror,
+}
+
+/// Typed refusal kept after a commit refused, with the identity that stayed current.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EditableRefusal {
+    pub operation: EditableOperation,
+    pub error: EditableError,
+    pub identity: EditableIdentity,
+}
+
+/// GTK's signed character count over Rust text: negative selects all of it, zero nothing and a
+/// positive count the first scalars; scanning stops after the chosen prefix.
+pub fn select_scalar_prefix(text: &str, count: i32) -> &str {
+    let Ok(limit) = usize::try_from(count) else {
+        return text;
+    };
+    let end = text
+        .char_indices()
+        .nth(limit)
+        .map_or(text.len(), |(byte, _)| byte);
+    &text[..end]
+}
+
+/// Owned result of a counted two-phase replacement: only the selected requested text is kept,
+/// with the deleted and inserted scalar counts the existing gates admitted.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EditableBufferReplacement {
+    pub requested: String,
+    pub deleted: usize,
+    pub inserted: usize,
+}
+
+/// Phases of one signed maximum-length change (clamped to 0..=65535): the truncating deletion
+/// commits first and stays even when the later policy phase refuses.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EditableMaxLengthHistory {
+    pub requested: i32,
+    pub limit: usize,
+    pub previous: usize,
+    pub deleted: Option<EditableBufferDeletedText>,
+    /// Ok(true) when the limit was assigned, Ok(false) for an equal limit.
+    pub policy: Result<bool, EditableError>,
+    pub ending: EditableIdentity,
+}
+
+/// Report of one buffer acquisition or replacement: the requested buffer, what this call
+/// installed, acquisitions nested in its callbacks and the nonforcing buffer at the end.
+#[derive(Clone, Debug)]
+pub struct EditableBufferAcquisition {
+    pub requested: Option<EditableBuffer>,
+    pub previous: Option<EditableBuffer>,
+    pub installed: Option<EditableBuffer>,
+    pub nested: usize,
+    pub ending: Option<EditableBuffer>,
+    pub outcome: Result<(), EditableError>,
+}
 
 /// Sorted half-open Unicode scalar selection. Equal endpoints represent no selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,6 +195,14 @@ pub enum EditableError {
     InvalidPosition,
     /// The owning widget was destroyed: terminal destroy refuses every later write.
     Destroyed,
+    /// The model's revision cannot advance; the commit was refused before publication.
+    RevisionExhausted,
+    /// The buffer already has MAX_EDITABLE_ATTACHMENTS live models.
+    AttachmentLimit,
+    /// The model's buffer attachment changed since the operation captured it.
+    AttachmentChanged,
+    /// A continued revision sequence may not move backwards.
+    RevisionRegression,
 }
 
 impl fmt::Display for EditableError {
@@ -200,6 +307,7 @@ struct BufferInner {
     property_notify: Signal<EditableBufferProperty>,
     inserted: Signal<EditableBufferInsertedText>,
     deleted: Signal<EditableBufferDeletedText>,
+    attachments: RefCell<Vec<Weak<Inner>>>,
 }
 
 /// Shared text and limit owner. Models retain it but it retains no model, so observers
@@ -251,8 +359,92 @@ impl EditableBuffer {
                 property_notify: Signal::new(),
                 inserted: Signal::new(),
                 deleted: Signal::new(),
+                attachments: RefCell::new(Vec::new()),
             }),
         })
+    }
+
+    /// gtk_entry_buffer_new(text, count): None makes an empty buffer whatever the count, else
+    /// the selected prefix is validated and clipped like new(); no observer runs.
+    pub fn new_counted(text: Option<&str>, count: i32) -> Result<Self, EditableError> {
+        Self::new(text.map_or("", |text| select_scalar_prefix(text, count)))
+    }
+
+    /// Counted insertion: only the selected prefix is validated, then it passes the same
+    /// character-limit and byte gates as insert_text.
+    pub fn insert_text_counted(
+        &self,
+        position: usize,
+        text: &str,
+        count: i32,
+    ) -> Result<usize, EditableError> {
+        self.insert_text(position, select_scalar_prefix(text, count))
+    }
+
+    /// Counted set_text: deletion then insertion of the selected prefix with notifications
+    /// coalesced; the report owns only the selected text.
+    pub fn set_text_counted(
+        &self,
+        text: &str,
+        count: i32,
+    ) -> Result<EditableBufferReplacement, EditableError> {
+        let requested = select_scalar_prefix(text, count);
+        validate_text(requested)?;
+        self.inner
+            .notify_freezes
+            .set(self.inner.notify_freezes.get() + 1);
+        let deleted = self.delete_text(0, None);
+        let inserted = self.insert_validated(0, requested);
+        self.thaw_notify();
+        Ok(EditableBufferReplacement {
+            requested: requested.to_owned(),
+            deleted: deleted?,
+            inserted,
+        })
+    }
+
+    /// Live models attached to this buffer; direct buffer edits never take a slot.
+    pub fn attachment_count(&self) -> usize {
+        self.prune_attachments();
+        self.inner.attachments.borrow().len()
+    }
+
+    fn prune_attachments(&self) {
+        let this = Rc::as_ptr(&self.inner);
+        self.inner.attachments.borrow_mut().retain(|model| {
+            model.upgrade().is_some_and(|model| {
+                let attached = model.buffer.try_borrow().map_or(true, |buffer| {
+                    buffer
+                        .as_ref()
+                        .is_some_and(|buffer| Rc::as_ptr(&buffer.inner) == this)
+                });
+                attached && !model.retired.get()
+            })
+        });
+    }
+
+    fn admit_attachment(&self, model: &Rc<Inner>) -> Result<(), EditableError> {
+        self.prune_attachments();
+        let mut attachments = self.inner.attachments.borrow_mut();
+        if attachments
+            .iter()
+            .any(|weak| weak.as_ptr() == Rc::as_ptr(model))
+        {
+            return Ok(());
+        }
+        if attachments.len() >= MAX_EDITABLE_ATTACHMENTS {
+            return Err(EditableError::AttachmentLimit);
+        }
+        attachments.push(Rc::downgrade(model));
+        Ok(())
+    }
+
+    fn release_attachment(&self, model: &Rc<Inner>) {
+        let model = Rc::as_ptr(model);
+        self.inner
+            .attachments
+            .borrow_mut()
+            .retain(|weak| weak.as_ptr() != model);
     }
 
     pub fn text(&self) -> String {
@@ -366,6 +558,11 @@ impl EditableBuffer {
             // The clipped range cannot be reversed.
             let _ = self.delete_text(maximum, None);
         }
+        self.assign_max_length(maximum);
+    }
+
+    // The policy phase of a limit change: assign and notify, without truncating.
+    fn assign_max_length(&self, maximum: usize) {
         self.inner.max_length.set(maximum);
         self.notify(EditableBufferProperty::MaxLength);
     }
@@ -403,6 +600,36 @@ impl EditableBuffer {
 
     pub fn disconnect_property_notify(&self, handler: HandlerId) -> bool {
         self.inner.property_notify.disconnect(handler)
+    }
+
+    /// gtk_entry_buffer_emit_inserted_text: the inserted-text emission (class text and length
+    /// notifications, then handlers) with this payload as given; the stored text is unchanged.
+    pub fn emit_inserted_text(
+        &self,
+        position: usize,
+        text: &str,
+        characters: usize,
+    ) -> Result<(), EditableError> {
+        validate_text(text)?;
+        self.notify(EditableBufferProperty::Text);
+        self.notify(EditableBufferProperty::Length);
+        self.inner.inserted.emit(&EditableBufferInsertedText {
+            position,
+            characters,
+            text: text.to_owned(),
+        });
+        Ok(())
+    }
+
+    /// gtk_entry_buffer_emit_deleted_text: the deleted-text emission with this payload as given;
+    /// the stored text is unchanged.
+    pub fn emit_deleted_text(&self, position: usize, characters: usize) {
+        self.notify(EditableBufferProperty::Text);
+        self.notify(EditableBufferProperty::Length);
+        self.inner.deleted.emit(&EditableBufferDeletedText {
+            position,
+            characters,
+        });
     }
 
     /// Observers share connection order with the attached models' endpoint handlers.
@@ -468,6 +695,10 @@ pub trait EditableClass {
     fn set_editable(&self, model: &EditableModel, editable: bool) {
         model.set_editable_default(editable);
     }
+
+    /// The "changed" class slot: it runs after ordinary handlers and before after handlers;
+    /// GTK's own editables leave it empty.
+    fn changed(&self, _model: &EditableModel) {}
 }
 
 struct DefaultEditableClass;
@@ -492,8 +723,17 @@ struct Inner {
     text_change_pending: Cell<bool>,
     canonical_delivery: Cell<bool>,
     editable_property_delivery: Cell<bool>,
+    /// Set when the owner's dispose releases the changed handlers; the class slot stops too.
+    changed_retired: Cell<bool>,
     /// Set after the owner's dispose; every public write then refuses (terminal destroy).
     retired: Cell<bool>,
+    owner: EditableOwnerId,
+    revision: Cell<EditableRevision>,
+    refusal: Cell<Option<EditableRefusal>>,
+    /// Advances on every attach, so a reattached equal buffer is still a new attachment.
+    attachment_generation: Cell<u64>,
+    acquisition_depth: Cell<usize>,
+    nested_acquisitions: Cell<usize>,
 }
 
 impl Drop for Inner {
@@ -577,7 +817,7 @@ impl EditableModel {
     /// Shares the buffer with endpoints at zero and editing enabled; no callbacks run.
     pub fn new_with_buffer(buffer: &EditableBuffer) -> Result<Self, EditableError> {
         let model = Self::new_without_buffer();
-        model.attach(Some(buffer));
+        model.attach(Some(buffer))?;
         Ok(model)
     }
 
@@ -604,8 +844,68 @@ impl EditableModel {
                 text_change_pending: Cell::new(false),
                 canonical_delivery: Cell::new(false),
                 editable_property_delivery: Cell::new(false),
+                changed_retired: Cell::new(false),
                 retired: Cell::new(false),
+                owner: EditableOwnerId(OwnerId::new()),
+                revision: Cell::new(EditableRevision::INITIAL),
+                refusal: Cell::new(None),
+                attachment_generation: Cell::new(0),
+                acquisition_depth: Cell::new(0),
+                nested_acquisitions: Cell::new(0),
             }),
+        }
+    }
+
+    pub fn identity(&self) -> EditableIdentity {
+        EditableIdentity {
+            owner: self.inner.owner,
+            revision: self.inner.revision.get(),
+        }
+    }
+
+    /// Continue a revision sequence persisted elsewhere; it may only move forward, and an
+    /// exhausted sequence makes every later effective commit refuse.
+    pub fn continue_revisions(&self, from: EditableRevision) -> Result<(), EditableError> {
+        if from < self.inner.revision.get() {
+            return Err(EditableError::RevisionRegression);
+        }
+        self.inner.revision.set(from);
+        Ok(())
+    }
+
+    /// The refusal most recently retained by any commit of this model; taking it clears it.
+    pub fn take_refusal(&self) -> Option<EditableRefusal> {
+        self.inner.refusal.take()
+    }
+
+    /// Generation of the current buffer attachment (zero before the first one).
+    pub fn attachment_generation(&self) -> u64 {
+        self.inner.attachment_generation.get()
+    }
+
+    fn refuse(&self, operation: EditableOperation, error: EditableError) -> EditableError {
+        self.inner.refusal.set(Some(EditableRefusal {
+            operation,
+            error,
+            identity: self.identity(),
+        }));
+        error
+    }
+
+    // Commits check headroom before any state change, so a refusal publishes nothing.
+    fn revision_headroom(&self, operation: EditableOperation) -> Result<(), EditableError> {
+        match self.inner.revision.get().checked_next() {
+            Some(_) => Ok(()),
+            None => Err(self.refuse(operation, EditableError::RevisionExhausted)),
+        }
+    }
+
+    fn advance_revision(&self, before: &EditableSnapshot) {
+        if *self.inner.state.borrow() == *before {
+            return;
+        }
+        if let Some(next) = self.inner.revision.get().checked_next() {
+            self.inner.revision.set(next);
         }
     }
 
@@ -617,19 +917,37 @@ impl EditableModel {
 
     /// Replaces the buffer and its observers, mirroring its text and clipping endpoints; no
     /// change publication happens here.
-    fn attach(&self, buffer: Option<&EditableBuffer>) {
-        if let (Some(old), Some(ids)) = (self.peek_buffer(), self.inner.observers.take()) {
-            disconnect_observers(&old, ids);
+    fn attach(&self, buffer: Option<&EditableBuffer>) -> Result<(), EditableError> {
+        if let Some(buffer) = buffer {
+            buffer.admit_attachment(&self.inner)?;
         }
+        let previous = self.peek_buffer();
+        if let (Some(old), Some(ids)) = (previous.as_ref(), self.inner.observers.take()) {
+            disconnect_observers(old, ids);
+        }
+        if let Some(old) = previous.filter(|old| Some(old) != buffer) {
+            old.release_attachment(&self.inner);
+        }
+        let generation = &self.inner.attachment_generation;
+        generation.set(generation.get().wrapping_add(1));
         let observers = buffer.map(|buffer| self.observe(buffer));
         self.inner.observers.set(observers);
         *self.inner.buffer.borrow_mut() = buffer.cloned();
-        let mut state = self.inner.state.borrow_mut();
+        let mirrored = self.mirrored(buffer);
+        *self.inner.state.borrow_mut() = mirrored;
+        Ok(())
+    }
+
+    // The state attaching this buffer (or none) would leave: its text and limits, clipped
+    // endpoints and the unchanged editing flag.
+    fn mirrored(&self, buffer: Option<&EditableBuffer>) -> EditableSnapshot {
+        let mut state = self.snapshot();
         state.text = buffer.map_or_else(String::new, EditableBuffer::text);
         state.character_count = buffer.map_or(0, EditableBuffer::length);
         state.max_length = buffer.map_or(0, EditableBuffer::get_max_length);
         state.cursor = state.cursor.min(state.character_count);
         state.selection_anchor = state.selection_anchor.min(state.character_count);
+        state
     }
 
     fn observe(&self, buffer: &EditableBuffer) -> [HandlerId; 3] {
@@ -646,7 +964,7 @@ impl EditableModel {
         let weak = self.downgrade();
         let deleted = buffer.inner.deleted.connect(move |event| {
             if let Some(model) = weak.upgrade() {
-                let end = event.position + event.characters;
+                let end = event.position.saturating_add(event.characters);
                 let kind = EditableChangeKind::Deleted(TextSelection {
                     start: event.position,
                     end,
@@ -681,17 +999,24 @@ impl EditableModel {
         deleted: usize,
         inserted: usize,
     ) {
+        if self
+            .revision_headroom(EditableOperation::BufferMirror)
+            .is_err()
+        {
+            return;
+        }
         let before = self.snapshot();
         self.mirror_buffer();
         {
             let state = &mut *self.inner.state.borrow_mut();
             for endpoint in [&mut state.cursor, &mut state.selection_anchor] {
-                *endpoint = shifted_after_delete(*endpoint, start, start + deleted);
+                *endpoint = shifted_after_delete(*endpoint, start, start.saturating_add(deleted));
                 if *endpoint > start {
-                    *endpoint += inserted;
+                    *endpoint = endpoint.saturating_add(inserted);
                 }
             }
         }
+        self.advance_revision(&before);
         let event = EditableChange {
             kind,
             before,
@@ -705,8 +1030,15 @@ impl EditableModel {
     }
 
     fn follow_property(&self, property: EditableBufferProperty) {
+        if self
+            .revision_headroom(EditableOperation::BufferMirror)
+            .is_err()
+        {
+            return;
+        }
         let before = self.snapshot();
         self.mirror_buffer();
+        self.advance_revision(&before);
         let kind = if property == EditableBufferProperty::MaxLength {
             EditableChangeKind::MaximumLengthChanged
         } else {
@@ -753,7 +1085,7 @@ impl EditableModel {
         let depth = self.inner.text_change_freezes.get() - 1;
         self.inner.text_change_freezes.set(depth);
         if depth == 0 && self.inner.text_change_pending.get() {
-            self.inner.text_changed.emit(&self.snapshot());
+            self.dispatch_text_changed(&self.snapshot());
             // GTK clears real_changed after emission, including reentrant groups.
             self.inner.text_change_pending.set(false);
         }
@@ -763,8 +1095,20 @@ impl EditableModel {
         if self.inner.text_change_freezes.get() != 0 {
             self.inner.text_change_pending.set(true);
         } else {
-            self.inner.text_changed.emit(snapshot);
+            self.dispatch_text_changed(snapshot);
         }
+    }
+
+    // RUN_LAST "changed" over the membership at its start: ordinary handlers, the class slot,
+    // then after handlers. A disposed owner's model runs neither handlers nor the slot.
+    fn dispatch_text_changed(&self, snapshot: &EditableSnapshot) {
+        let signal = &self.inner.text_changed;
+        let (ordinary, after) = (signal.phase_ids(false), signal.phase_ids(true));
+        signal.emit_in(snapshot, &ordinary, |_, ()| false, || false);
+        if !self.inner.changed_retired.get() {
+            self.class().changed(self);
+        }
+        signal.emit_in(snapshot, &after, |_, ()| false, || false);
     }
 
     pub(crate) fn block_text_changed(&self, handler: HandlerId) -> Option<EditableTextChangeBlock> {
@@ -803,6 +1147,7 @@ impl EditableModel {
     /// The owner's dispose: GObject destroys every handler of the insert-text, delete-text
     /// and changed signals, so none runs for edits after destruction.
     pub(crate) fn retire_signal_handlers(&self) {
+        self.inner.changed_retired.set(true);
         self.inner.insert_request.disconnect_all();
         self.inner.delete_request.disconnect_all();
         self.inner.text_changed.disconnect_all();
@@ -827,8 +1172,9 @@ impl EditableModel {
         }
     }
 
-    /// The installed interface implementation, so a subclass can chain to it.
-    pub(crate) fn class(&self) -> Rc<dyn EditableClass> {
+    /// The installed interface implementation (the default one when none is set), so a
+    /// replacement class can chain to it.
+    pub fn class(&self) -> Rc<dyn EditableClass> {
         self.inner
             .class
             .borrow()
@@ -901,6 +1247,7 @@ impl EditableModel {
     pub fn insert_text(&self, position: usize, text: &str) -> Result<usize, EditableError> {
         self.ensure_owner_live()?;
         validate_text(text)?;
+        self.revision_headroom(EditableOperation::Text)?;
         let request = EditableInsertRequest {
             text: text.to_owned(),
             position: Cell::new(position),
@@ -921,6 +1268,7 @@ impl EditableModel {
     /// handlers with the same range.
     pub fn delete_text(&self, start: usize, end: Option<usize>) -> Result<(), EditableError> {
         self.ensure_owner_live()?;
+        self.revision_headroom(EditableOperation::Text)?;
         let request = EditableDeleteRequest { start, end };
         let signal = &self.inner.delete_request;
         if signal.emit_phase_handled(&request, false) {
@@ -1062,11 +1410,15 @@ impl EditableModel {
             return Err(EditableError::InvalidPosition);
         }
         let before = self.snapshot();
+        if before.cursor != cursor || before.selection_anchor != anchor {
+            self.revision_headroom(EditableOperation::Endpoints)?;
+        }
         {
             let mut state = self.inner.state.borrow_mut();
             state.cursor = cursor;
             state.selection_anchor = anchor;
         }
+        self.advance_revision(&before);
         self.publish_local(&EditableChange {
             kind: EditableChangeKind::SelectionChanged,
             before,
@@ -1095,7 +1447,11 @@ impl EditableModel {
     pub(crate) fn commit_editable(&self, editable: bool) -> Result<EditableChange, EditableError> {
         self.ensure_owner_live()?;
         let before = self.snapshot();
+        if before.editable != editable {
+            self.revision_headroom(EditableOperation::EditingPolicy)?;
+        }
         self.inner.state.borrow_mut().editable = editable;
+        self.advance_revision(&before);
         Ok(EditableChange {
             kind: EditableChangeKind::EditableChanged,
             before,
@@ -1113,14 +1469,70 @@ impl EditableModel {
         self.publish_local(event);
     }
 
-    /// Sets the buffer's character limit (zero means none) with GTK's truncation order.
+    /// Sets the buffer's character limit (zero means none) with GTK's truncation order; a
+    /// refused policy phase is returned after the committed truncation.
     pub fn set_max_length(&self, max_length: usize) -> Result<(), EditableError> {
         self.ensure_owner_live()?;
         if max_length > MAX_EDITABLE_CHARACTERS {
             return Err(EditableError::MaximumLengthTooLarge);
         }
-        self.buffer()?.set_max_length_clamped(max_length as i32);
-        Ok(())
+        self.set_max_length_signed(max_length as i32)?
+            .policy
+            .map(drop)
+    }
+
+    /// gtk_entry_buffer_set_max_length in two phases: truncation commits first; the limit follows
+    /// only for a live model on the same attachment with revision headroom, else it refuses.
+    pub fn set_max_length_signed(
+        &self,
+        requested: i32,
+    ) -> Result<EditableMaxLengthHistory, EditableError> {
+        self.ensure_owner_live()?;
+        self.revision_headroom(EditableOperation::MaximumLength)?;
+        let buffer = self.buffer()?;
+        let generation = self.attachment_generation();
+        let limit = requested.clamp(0, MAX_EDITABLE_CHARACTERS as i32) as usize;
+        let previous = buffer.get_max_length();
+        let mut history = EditableMaxLengthHistory {
+            requested,
+            limit,
+            previous,
+            deleted: None,
+            policy: Ok(false),
+            ending: self.identity(),
+        };
+        if limit == previous {
+            return Ok(history);
+        }
+        if limit != 0 && buffer.length() > limit {
+            let characters = buffer.delete_text(limit, None)?;
+            history.deleted = Some(EditableBufferDeletedText {
+                position: limit,
+                characters,
+            });
+        }
+        history.policy = self.admit_policy_phase(&buffer, generation).map(|()| {
+            buffer.assign_max_length(limit);
+            true
+        });
+        history.ending = self.identity();
+        Ok(history)
+    }
+
+    fn admit_policy_phase(
+        &self,
+        buffer: &EditableBuffer,
+        generation: u64,
+    ) -> Result<(), EditableError> {
+        let operation = EditableOperation::MaximumLength;
+        if self.inner.retired.get() {
+            return Err(self.refuse(operation, EditableError::Destroyed));
+        }
+        let attached = self.peek_buffer().as_ref() == Some(buffer);
+        if !attached || self.attachment_generation() != generation {
+            return Err(self.refuse(operation, EditableError::AttachmentChanged));
+        }
+        self.revision_headroom(operation)
     }
 
     /// Application replacement through the buffer, grouped into one text-changed emission;
@@ -1128,6 +1540,7 @@ impl EditableModel {
     pub fn set_text(&self, text: &str) -> Result<(), EditableError> {
         self.ensure_owner_live()?;
         validate_text(text)?;
+        self.revision_headroom(EditableOperation::Text)?;
         let buffer = self.buffer()?;
         let _batch = self.freeze_text_changed();
         buffer.set_text(text)
@@ -1141,6 +1554,7 @@ impl EditableModel {
         if !self.get_editable() {
             return Err(EditableError::ReadOnly);
         }
+        self.revision_headroom(EditableOperation::Text)?;
         let buffer = self.buffer()?;
         let position = self.get_position().min(buffer.length());
         let _batch = self.freeze_text_changed();
@@ -1220,6 +1634,10 @@ impl EditableModel {
 
     /// Returns the buffer, attaching a new empty one when none is set.
     pub fn buffer(&self) -> Result<EditableBuffer, EditableError> {
+        if self.inner.acquisition_depth.get() != 0 {
+            let nested = &self.inner.nested_acquisitions;
+            nested.set(nested.get() + 1);
+        }
         if let Some(buffer) = self.peek_buffer() {
             return Ok(buffer);
         }
@@ -1235,22 +1653,91 @@ impl EditableModel {
         buffer: Option<&EditableBuffer>,
     ) -> Result<(), EditableError> {
         self.ensure_owner_live()?;
-        if self.replace_buffer(buffer).is_some() {
+        if self.replace_buffer_checked(buffer)?.is_some() {
             self.buffer()?;
             self.set_position(Some(0));
         }
         Ok(())
     }
 
+    /// Lazy acquisition with a report: an existing buffer is returned untouched, else one is
+    /// created and installed; nested acquisitions in its callbacks are counted.
+    pub fn acquire_buffer(&self) -> EditableBufferAcquisition {
+        let previous = self.peek_buffer();
+        self.reported_acquisition(None, previous.clone(), || match previous {
+            Some(_) => Ok(None),
+            None => {
+                let buffer = EditableBuffer::new("")?;
+                self.set_buffer_optional(Some(&buffer))?;
+                Ok(Some(buffer))
+            }
+        })
+    }
+
+    /// set_buffer_optional with a report. None installs nothing itself; the cursor reset then
+    /// acquires a fresh buffer lazily, counted as a nested acquisition.
+    pub fn set_buffer_reported(
+        &self,
+        buffer: Option<&EditableBuffer>,
+    ) -> EditableBufferAcquisition {
+        let previous = self.peek_buffer();
+        self.reported_acquisition(buffer.cloned(), previous, || {
+            self.set_buffer_optional(buffer)?;
+            Ok(buffer.cloned())
+        })
+    }
+
+    fn reported_acquisition(
+        &self,
+        requested: Option<EditableBuffer>,
+        previous: Option<EditableBuffer>,
+        acquire: impl FnOnce() -> Result<Option<EditableBuffer>, EditableError>,
+    ) -> EditableBufferAcquisition {
+        let depth = &self.inner.acquisition_depth;
+        let nested_before = self.inner.nested_acquisitions.replace(0);
+        depth.set(depth.get() + 1);
+        let result = acquire();
+        depth.set(depth.get() - 1);
+        let nested = self.inner.nested_acquisitions.get();
+        let outer = depth.get() != 0;
+        let carried = nested_before + if outer { nested + 1 } else { 0 };
+        self.inner.nested_acquisitions.set(carried);
+        let (installed, outcome) = match result {
+            Ok(installed) => (installed, Ok(())),
+            Err(error) => (None, Err(error)),
+        };
+        EditableBufferAcquisition {
+            requested,
+            previous,
+            installed,
+            nested,
+            ending: self.peek_buffer(),
+            outcome,
+        }
+    }
+
     /// Adopt the buffer and publish the replacement without moving the cursor; returns the
     /// previous buffer. A retired model keeps its buffer and returns None.
     pub fn replace_buffer(&self, buffer: Option<&EditableBuffer>) -> Option<EditableBuffer> {
-        if self.ensure_owner_live().is_err() {
-            return None;
-        }
+        self.replace_buffer_checked(buffer).unwrap_or(None)
+    }
+
+    /// replace_buffer with refusals as errors: a destroyed owner, a full buffer membership
+    /// or an exhausted revision change nothing.
+    pub fn replace_buffer_checked(
+        &self,
+        buffer: Option<&EditableBuffer>,
+    ) -> Result<Option<EditableBuffer>, EditableError> {
+        self.ensure_owner_live()?;
         let previous = self.peek_buffer();
         let before = self.snapshot();
-        self.attach(buffer);
+        let operation = EditableOperation::BufferReplacement;
+        if self.mirrored(buffer) != before {
+            self.revision_headroom(operation)?;
+        }
+        self.attach(buffer)
+            .map_err(|error| self.refuse(operation, error))?;
+        self.advance_revision(&before);
         self.publish_local(&EditableChange {
             kind: EditableChangeKind::BufferReplaced,
             before,
@@ -1262,7 +1749,7 @@ impl EditableModel {
                 previous: previous.clone(),
                 current: buffer.cloned(),
             });
-        previous
+        Ok(previous)
     }
 
     pub fn connect_buffer_replaced(
@@ -1305,8 +1792,21 @@ impl EditableModel {
         self.inner.text_changed.connect(callback)
     }
 
+    /// g_signal_connect_after on "changed": runs after the class changed slot.
+    pub fn connect_text_changed_after(
+        &self,
+        callback: impl Fn(&EditableSnapshot) + 'static,
+    ) -> HandlerId {
+        self.inner.text_changed.connect_after(callback)
+    }
+
     pub fn disconnect_text_changed(&self, id: HandlerId) -> bool {
         self.inner.text_changed.disconnect(id)
+    }
+
+    /// g_signal_handler_block or unblock of a "changed" handler; false when it is absent.
+    pub fn set_text_changed_blocked(&self, id: HandlerId, blocked: bool) -> bool {
+        self.inner.text_changed.set_blocked(id, blocked)
     }
 }
 

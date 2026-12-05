@@ -1267,11 +1267,15 @@ fn placement_error(error: crate::widget::WidgetClassError) -> PopoverError {
     PopoverError::Placement(Box::new(error))
 }
 
-// The identity names the owner of this anchoring (see set_relative_owned). The anchor's
-// destroy, hierarchy-changed, unmap and size-allocate drive the popover as in gtkpopover.c.
+// The identity names the owner of this anchoring (see set_relative_owned). The observers of a
+// live anchor drive the popover as in gtkpopover.c; a widget destroyed when anchored has none.
 struct Anchor {
     identity: OwnerId,
     widget: WeakWidgetState,
+    observers: Option<AnchorObservers>,
+}
+
+struct AnchorObservers {
     handler: HandlerId,
     hierarchy: HandlerId,
     mapping: HandlerId,
@@ -1280,14 +1284,14 @@ struct Anchor {
 
 impl Drop for Anchor {
     fn drop(&mut self) {
-        if let Some(widget) = self.widget.upgrade() {
-            widget.disconnect_changed(self.handler);
+        if let (Some(widget), Some(observers)) = (self.widget.upgrade(), self.observers.as_ref()) {
+            widget.disconnect_changed(observers.handler);
             widget.disconnect_parent_lifecycle(
                 WidgetParentLifecycleKind::HierarchyChanged,
-                self.hierarchy,
+                observers.hierarchy,
             );
-            widget.disconnect_mapping_changed(self.mapping);
-            widget.disconnect_size_allocate(self.allocated);
+            widget.disconnect_mapping_changed(observers.mapping);
+            widget.disconnect_size_allocate(observers.allocated);
         }
     }
 }
@@ -2303,10 +2307,16 @@ impl Popover {
         });
     }
 
+    /// gtk_popover_get_relative_to: the anchor as set, kept after it is destroyed (probe
+    /// fin-last popanchor); internal placement uses only a live anchor.
     pub fn get_relative_to(&self) -> Option<WidgetState> {
         let state = self.0.state.borrow();
-        let anchor = state.relative.as_ref()?.widget.upgrade();
-        anchor.filter(|widget| !widget.is_destroyed())
+        state.relative.as_ref()?.widget.upgrade()
+    }
+
+    fn live_relative(&self) -> Option<WidgetState> {
+        self.get_relative_to()
+            .filter(|widget| !widget.is_destroyed())
     }
 
     pub fn set_relative_to(&self, relative: Option<&WidgetState>) -> Result<(), PopoverError> {
@@ -2338,12 +2348,13 @@ impl Popover {
             }
             return Ok(());
         }
-        if let Some(relative) = relative {
-            relative.ensure_live()?;
+        // GTK accepts a destroyed widget as anchor; it is stored without observers or window.
+        if let Some(relative) = relative.filter(|relative| !relative.is_destroyed()) {
             if relative.shares_state_with(&self.widget()) || relative.is_ancestor(&self.widget())? {
                 return Err(WidgetError::ParentCycle.into());
             }
         }
+        let had_anchor = self.0.state.borrow().relative.is_some();
         // Unparenting unmaps/unrealizes the native child without closing the logical popup.
         // Retire old window observers before restoring focus so that restoration cannot hide it.
         drop(self.0.window_watch.borrow_mut().take());
@@ -2353,6 +2364,15 @@ impl Popover {
         drop(self.0.state.borrow_mut().relative.take());
         let mut published = removed.map(publish_parent).transpose().map(drop);
         match relative {
+            Some(relative) if relative.is_destroyed() => {
+                self.0.state.borrow_mut().relative = Some(Anchor {
+                    identity,
+                    widget: relative.downgrade(),
+                    observers: None,
+                });
+                self.update_scrollable();
+                self.widget().set_action_parent(None)?
+            }
             Some(relative) => {
                 let anchor = self.connect_anchor(relative, identity)?;
                 self.0.state.borrow_mut().relative = Some(anchor);
@@ -2370,9 +2390,12 @@ impl Popover {
                 published = published.and(self.apply_modality(true));
             }
         }
-        // gtk_popover_set_relative_to notifies once in update_relative_to and once more itself.
+        // gtk_popover_set_relative_to notifies once in update_relative_to, and once more when it
+        // replaces or clears an earlier anchor (probes gtk2-r08 popedge, fin-last popanchor).
         self.notify(PopoverProperty::RelativeTo);
-        self.notify(PopoverProperty::RelativeTo);
+        if had_anchor {
+            self.notify(PopoverProperty::RelativeTo);
+        }
         published
     }
 
@@ -2422,10 +2445,12 @@ impl Popover {
             return Ok(Anchor {
                 identity,
                 widget: relative.downgrade(),
-                handler: *handler,
-                hierarchy: *hierarchy,
-                mapping: *mapping,
-                allocated: *allocated,
+                observers: Some(AnchorObservers {
+                    handler: *handler,
+                    hierarchy: *hierarchy,
+                    mapping: *mapping,
+                    allocated: *allocated,
+                }),
             });
         }
         // A dead anchor refuses connections; undo the ones that were made.
@@ -2480,7 +2505,7 @@ impl Popover {
     // _gtk_popover_parent_hierarchy_changed: a popover whose anchor moved to another window (or
     // out of any) releases its grab and moves along.
     fn relative_hierarchy_changed(&self) -> Result<(), PopoverError> {
-        let Some(relative) = self.get_relative_to() else {
+        let Some(relative) = self.live_relative() else {
             return Ok(());
         };
         self.update_scrollable();
@@ -2524,7 +2549,7 @@ impl Popover {
     }
 
     // GTK hides the popover (closed, modality released) when its relative widget unmaps during
-    // destroy, then the window drops it; the dead anchor is released and the popover unparented.
+    // destroy and the window drops it; relative-to keeps the dead anchor without a notify.
     fn relative_destroyed(&self) -> Result<(), PopoverError> {
         if self.0.state.borrow().relative.is_none() {
             return Ok(());
@@ -2539,7 +2564,6 @@ impl Popover {
             self.0.closed.emit(self);
         }
         let removed = self.leave_window();
-        let retired = self.0.state.borrow_mut().relative.take();
         self.update_scrollable();
         let unparented = removed.and_then(|removed| removed.map(publish_parent).transpose());
         let refocus = previous
@@ -2547,9 +2571,7 @@ impl Popover {
             .and_then(|widget| widget.upgrade())
             .filter(WidgetState::is_drawable)
             .map_or(Ok(()), |widget| widget.grab_focus().map(drop));
-        drop(retired);
         let detached = self.widget().set_action_parent(None);
-        self.notify(PopoverProperty::RelativeTo);
         hidden
             .and(unparented.map(drop))
             .and(refocus.map_err(PopoverError::from))
@@ -3173,7 +3195,7 @@ impl Popover {
                 popover.window_active_changed(&flag);
             }
         });
-        let relative = self.get_relative_to();
+        let relative = self.live_relative();
         let grab_notify = match &relative {
             Some(relative) => {
                 let weak = self.downgrade();
@@ -3302,7 +3324,7 @@ impl Popover {
         height: u32,
     ) -> Result<PopoverAllocation, PopoverError> {
         self.live()?;
-        self.get_relative_to().ok_or(PopoverError::MissingAnchor)?;
+        self.live_relative().ok_or(PopoverError::MissingAnchor)?;
         if width == 0 || height == 0 {
             return Err(PopoverError::InvalidGeometry);
         }
@@ -3435,7 +3457,7 @@ impl Popover {
         if !widget.is_visible() || !window.has_popover(&widget) {
             return Ok(());
         }
-        let Some(relative) = self.get_relative_to() else {
+        let Some(relative) = self.live_relative() else {
             return Ok(());
         };
         self.set_final_position(self.get_position());
@@ -3598,7 +3620,7 @@ impl Popover {
     /// The pointed rectangle (the whole anchor without pointing-to) in popover window
     /// coordinates; None without an anchor inside the popover's window.
     fn pointing_in_popover(&self) -> Option<GdkRectangle> {
-        let relative = self.get_relative_to()?;
+        let relative = self.live_relative()?;
         let window = self.home_window()?;
         let allocation = relative.allocation();
         let mut rect = self.get_pointing_to().unwrap_or(GdkRectangle {
@@ -3764,7 +3786,7 @@ impl Popover {
     /// gtk_popover_update_scrollable: the anchor's nearest GtkScrollable ancestor; scrolling it
     /// places a shown popover again, hiding it while the pointed rectangle is scrolled away.
     fn update_scrollable(&self) {
-        let found = self.get_relative_to().and_then(|relative| {
+        let found = self.live_relative().and_then(|relative| {
             let mut current = Some(relative);
             while let Some(widget) = current {
                 if let Some(body) = widget.owned_body() {
@@ -3835,7 +3857,7 @@ impl Popover {
                 .and_then(|watch| watch.scrollable.upgrade())
         };
         let parent = scrollable.and_then(|widget| widget.checked_container_parent().ok().flatten());
-        let (Some(parent), Some(relative)) = (parent, self.get_relative_to()) else {
+        let (Some(parent), Some(relative)) = (parent, self.live_relative()) else {
             return self.set_child_visible(true);
         };
         let allocation = relative.allocation();

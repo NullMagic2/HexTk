@@ -7,6 +7,8 @@
 //! Created: 2026-11-23
 //! Architecture: probes/css_provider.out (V/probes/gtk-k07/css_provider.c). GtkCssProvider
 //! error codes: 1 syntax, 2 import, 3 name; HexTk's CssError maps to them as below.
+//! The probe prints each section inside its parsing-error handler, where GTK's still-open
+//! sections end at the error, so the sections are read there too.
 
 use crate::gtk_k07_support::{KEY_FIELDS, Rows};
 use crate::sweep::{ProbeTable, Sweep};
@@ -97,10 +99,12 @@ fn escaped(text: &str) -> String {
         .replace('"', "\\\"")
 }
 
-fn error_rows(rows: &mut Rows, step: &str, errors: &[CssParsingError]) {
-    for (index, error) in errors.iter().enumerate() {
-        let section = &error.section;
-        let file = if section.get_file().is_some() {
+/// An emitted error with the spans of its section and parent chain as read in the handler.
+type Seen = (CssParsingError, Vec<String>);
+
+fn error_rows(rows: &mut Rows, step: &str, errors: &[Seen]) {
+    for (index, (error, spans)) in errors.iter().enumerate() {
+        let file = if error.section.get_file().is_some() {
             "file"
         } else {
             "null"
@@ -108,26 +112,30 @@ fn error_rows(rows: &mut Rows, step: &str, errors: &[CssParsingError]) {
         rows.push(
             "parsing-error",
             &format!("{step} {index}"),
-            format!("{} file={file} code={}", span(section), code(&error.error)),
+            format!("{} file={file} code={}", spans[0], code(&error.error)),
         );
-        let mut parent = section.get_parent();
-        let mut depth = 0;
-        while let Some(current) = parent {
-            depth += 1;
+        for (depth, span) in spans.iter().enumerate().skip(1) {
             rows.push(
                 "parsing-error",
                 &format!("{step} {index} parent {depth}"),
-                span(&current),
+                span.clone(),
             );
-            parent = current.get_parent();
         }
     }
 }
 
-fn recorder(provider: &CssProvider) -> Rc<RefCell<Vec<CssParsingError>>> {
+fn recorder(provider: &CssProvider) -> Rc<RefCell<Vec<Seen>>> {
     let errors = Rc::new(RefCell::new(Vec::new()));
     let sink = errors.clone();
-    provider.connect_parsing_error(move |error| sink.borrow_mut().push(error.clone()));
+    provider.connect_parsing_error(move |error| {
+        let mut spans = vec![span(&error.section)];
+        let mut parent = error.section.get_parent();
+        while let Some(current) = parent {
+            spans.push(span(&current));
+            parent = current.get_parent();
+        }
+        sink.borrow_mut().push((error.clone(), spans));
+    });
     errors
 }
 
@@ -235,7 +243,6 @@ fn loads_return_reset_and_report_like_gtk() {
 }
 
 #[test]
-#[ignore = "open bug: parse-error sections nest differently (GTK: value in declaration in ruleset in document, spans of the bad token; HexTk: declaration or selector directly in the document) and a bad selector reports two errors (GTK one)"]
 fn syntax_error_sections_nest_like_gtk() {
     let table = ProbeTable::parse(TABLE, KEY_FIELDS);
     let mut sweep = Sweep::new("CssProvider error sections");

@@ -1501,8 +1501,9 @@ impl ToolItem {
     }
 
     /// Emit create-menu-proxy; when no handler claims it, the class default builds the proxy.
+    /// Terminal destroy: a destroyed item emits nothing and answers its last proxy.
     pub fn retrieve_proxy_menu_item(&self) -> Result<Option<MenuItem>, ToolError> {
-        if self.0.create_proxy.emit_handled(self).is_none() {
+        if !self.widget().is_destroyed() && self.0.create_proxy.emit_handled(self).is_none() {
             self.0.class.create_menu_proxy(self)?;
         }
         Ok(self
@@ -2829,8 +2830,10 @@ impl MenuToolButton {
         }
     }
 
-    /// Emit show-menu: the class handler runs first, then connected handlers.
+    /// Emit show-menu: the class handler runs first, then connected handlers. Terminal destroy:
+    /// a destroyed button emits nothing.
     pub fn show_menu(&self) -> Result<Option<Menu>, ToolError> {
+        self.0.widget().ensure_live()?;
         self.0.0.class.show_menu(self)?;
         self.0.0.show_menu.emit(self);
         Ok(self.get_menu().filter(|menu| !menu.widget().is_destroyed()))
@@ -4125,7 +4128,7 @@ impl Toolbar {
         if let Some(cached) = cached {
             return Ok(cached);
         }
-        let available = item.retrieve_proxy_menu_item()?.is_some();
+        let available = !item.widget().is_destroyed() && item.retrieve_proxy_menu_item()?.is_some();
         if let Some(content) = self
             .0
             .state
@@ -4187,6 +4190,7 @@ impl Toolbar {
         for content in self.contents() {
             if content.placeholder
                 || content.layout.placement.get() != ToolbarItemPlacement::Overflown
+                || content.item.widget().is_destroyed()
             {
                 continue;
             }
@@ -5871,8 +5875,12 @@ impl ToolItemGroup {
         self.0.toolbar.get_item_index(item)
     }
 
+    /// GTK refuses positions below -1 (g_return_if_fail); -1 and positions past the end append.
     pub fn insert(&self, item: &ToolItem, position: i32) -> Result<(), ToolError> {
         self.widget().ensure_live()?;
+        if position < -1 {
+            return Err(ToolError::WrongPropertyValue);
+        }
         self.0.toolbar.insert(item, position)?;
         self.update_header()?;
         match self.palette() {
@@ -6525,6 +6533,10 @@ impl ToolPalette {
             .iter()
             .map(|entry| (entry.group.clone(), entry.expand))
             .collect();
+        // gtk_tool_palette_size_allocate shows every group with items and hides empty ones.
+        for (group, _) in &entries {
+            group.widget().set_visible(group.get_n_items() > 0)?;
+        }
         let mut remaining = i64::from(bounds.height);
         let mut sizes = Vec::with_capacity(entries.len());
         let mut expanders = 0;
@@ -6732,19 +6744,22 @@ impl ToolPalette {
         position: i32,
     ) -> Result<(), ToolError> {
         self.widget().ensure_live()?;
+        let count = self.0.groups.borrow().len();
+        // gtk_tool_palette_set_group_position guards -1 <= position < groups, then sorts the
+        // groups by positions it set to their current indexes: GTK 3.24 never reorders.
+        let position = match position {
+            -1 => count.saturating_sub(1),
+            _ => usize::try_from(position)
+                .ok()
+                .filter(|position| *position < count)
+                .ok_or(ToolError::MissingItem)?,
+        };
         let current = self
             .get_group_position(group)
             .ok_or(ToolError::MissingItem)?;
-        let last = self.0.groups.borrow().len() - 1;
-        let position = usize::try_from(position).map_or(last, |position| position.min(last));
-        if current == position {
-            return Ok(());
+        if current != position {
+            self.widget().queue_resize()?;
         }
-        let id = self.0.groups.borrow()[current].id;
-        self.0.body.reorder_child(id, position as i32)?;
-        let mut groups = self.0.groups.borrow_mut();
-        let entry = groups.remove(current);
-        groups.insert(position, entry);
         Ok(())
     }
 
@@ -7034,10 +7049,14 @@ impl ToolPalette {
         request.set_data(data).map_err(ToolError::Selection)
     }
 
+    /// Terminal destroy: a destroyed palette resolves no payload (GTK's finalized one is gone).
     pub fn get_drag_item(
         &self,
         data: &crate::selection_data::SelectionData,
     ) -> Option<ToolPaletteDragItem> {
+        if self.widget().is_destroyed() {
+            return None;
+        }
         if data.format() != Some(crate::selection_data::SelectionFormat::Bits8) {
             return None;
         }

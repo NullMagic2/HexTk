@@ -34,6 +34,7 @@ mod vector;
 pub use vector::{
     NATIVE_VECTOR_FRAME_SLOTS, NativeGpuTimestampCapability, NativeGpuTimestampMeasurement,
     NativeVectorFlightState, NativeVectorPresentReport, NativeVectorTicket,
+    NativeVectorUploadDiagnostic,
 };
 pub(super) mod color;
 use color::PackedIccOutput;

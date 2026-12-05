@@ -338,6 +338,39 @@ fn input_models_select_exact_input_hint_and_take_focus_while_preserving_unrelate
         owner.configure_wm_input_model(bare, X11WmInputModel::Passive),
         Err(X11Error::Invalid(_))
     ));
+    // Hint records are bounded at 64 words: a full record keeps its future words, a longer one
+    // is refused before WM_HINTS or WM_PROTOCOLS is written.
+    let mut full: Vec<u32> = (0..64).map(|word| 0x100 + word).collect();
+    full[0] = 0;
+    owner
+        .change_property(bare, hints, hints, &words_data(&full))
+        .unwrap();
+    owner.configure_accept_focus(bare, true).unwrap();
+    owner.synchronize().unwrap();
+    let mut accepted = full.clone();
+    accepted[0] = INPUT_HINT_FLAG;
+    accepted[1] = 1;
+    assert_eq!(
+        property_words(&mut observer, bare.id(), "WM_HINTS"),
+        accepted
+    );
+    let mut over = accepted.clone();
+    over.push(0x200);
+    owner
+        .change_property(bare, hints, hints, &words_data(&over))
+        .unwrap();
+    owner.synchronize().unwrap();
+    assert!(matches!(
+        owner.configure_accept_focus(bare, false),
+        Err(X11Error::Limit("window-manager hint words"))
+    ));
+    assert!(matches!(
+        owner.configure_wm_input_model(bare, X11WmInputModel::LocallyActive),
+        Err(X11Error::Limit("window-manager hint words"))
+    ));
+    assert!(owner.synchronize().unwrap().errors.is_empty());
+    assert_eq!(property_words(&mut observer, bare.id(), "WM_HINTS"), over);
+    assert!(property_words(&mut observer, bare.id(), WM_PROTOCOLS).is_empty());
     owner.destroy_window(bare).unwrap();
     assert!(matches!(
         owner.configure_accept_focus(bare, true),

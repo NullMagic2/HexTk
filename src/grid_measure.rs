@@ -77,6 +77,9 @@ pub enum GridMeasureError {
     ArithmeticOverflow,
     /// Application-owned measurement declined a query without fabricating a size.
     CallbackRejected(String),
+    /// The grid structure or a child's policy changed since the capture (even transiently,
+    /// even inside a provider); a guarded operation returns no result.
+    Obsolete,
 }
 
 impl fmt::Display for GridMeasureError {
@@ -148,6 +151,23 @@ pub struct GridMeasureContext {
     children: Vec<CapturedChild>,
     mode: GridRequestMode,
     direction: GridLayoutDirection,
+    watch: GridWatch,
+}
+
+// Dirty latch installed at capture: grid structure changes and any child or grid widget
+// change, destruction or reparent latch it; the grid itself is only held weakly.
+struct GridWatch {
+    grid: crate::grid::WeakGrid,
+    handler: Option<crate::signal::HandlerId>,
+    latch: crate::widget_object::WidgetChangeLatch,
+}
+
+impl Drop for GridWatch {
+    fn drop(&mut self) {
+        if let (Some(grid), Some(handler)) = (self.grid.upgrade(), self.handler) {
+            grid.disconnect_changed(handler);
+        }
+    }
 }
 
 impl GridMeasureContext {
@@ -191,12 +211,65 @@ impl GridMeasureContext {
         } else {
             GridRequestMode::HeightForWidth
         };
+        let mut latch = crate::widget_object::WidgetChangeLatch::new();
+        latch.watch(&grid.widget());
+        for child in &snapshot.children {
+            latch.watch(&child.widget);
+        }
+        let flag = latch.flag();
+        let handler = grid.connect_changed(move |_| flag.set(true));
         Ok(Self {
             snapshot,
             children,
             mode,
             direction,
+            watch: GridWatch {
+                grid: grid.downgrade(),
+                handler: Some(handler),
+                latch,
+            },
         })
+    }
+
+    /// True once the grid or a captured child changed after this capture, even if the change
+    /// was reverted.
+    pub fn is_obsolete(&self) -> bool {
+        self.watch.latch.is_latched() || self.watch.grid.upgrade().is_none()
+    }
+
+    /// measure, refused before and after its providers if the capture is obsolete.
+    pub fn measure_current(
+        &self,
+        axis: GridAxis,
+        for_size: Option<u32>,
+        allocated_baseline: Option<u32>,
+        callback: &mut impl FnMut(&GridMeasureQuery) -> Result<GridChildMeasurement, GridMeasureError>,
+    ) -> Result<GridAxisMeasurement, GridMeasureError> {
+        self.admit()?;
+        let measurement = self.measure(axis, for_size, allocated_baseline, callback)?;
+        self.admit()?;
+        Ok(measurement)
+    }
+
+    /// allocate under the same guard.
+    pub fn allocate_current(
+        &self,
+        bounds: PixelRect,
+        baseline: Option<u32>,
+        callback: &mut impl FnMut(&GridMeasureQuery) -> Result<GridChildMeasurement, GridMeasureError>,
+    ) -> Result<GridMeasuredAllocation, GridMeasureError> {
+        self.admit()?;
+        let allocation = self.allocate(bounds, baseline, callback)?;
+        self.admit()?;
+        Ok(allocation)
+    }
+
+    fn admit(&self) -> Result<(), GridMeasureError> {
+        if self.is_obsolete() {
+            Err(GridMeasureError::Obsolete)
+        } else {
+            Ok(())
+        }
     }
 
     pub(crate) fn child_widget(&self, id: GridChildId) -> Result<WidgetState, GridMeasureError> {

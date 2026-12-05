@@ -12,15 +12,18 @@ use crate::audio_device::{
     AudioControlType, AudioControlValues, AudioDeviceCard, MAX_AUDIO_CONTROL_VALUES,
 };
 use crate::audio_pcm::{AudioPcmAccess, AudioPcmEndpoint, AudioPcmRequest};
-use crate::audio_pcm_worker::{AudioPcmWorkerReply, AudioPcmWorkerRequest};
+use crate::audio_pcm_worker::{AudioPcmWorkerError, AudioPcmWorkerReply, AudioPcmWorkerRequest};
 use crate::audio_session::{
     AudioSession, AudioSessionError, AudioSessionPcmFailure, AudioSessionProposal,
 };
+use crate::identity::OwnerId;
 use crate::native_mixer::{
-    NativeMixerApplyReport, NativeMixerBinding, NativeMixerControlRole, NativeMixerGain,
-    NativeMixerUpdate,
+    NativeMixerApplyReport, NativeMixerBinding, NativeMixerControlRole, NativeMixerError,
+    NativeMixerGain, NativeMixerUpdate,
 };
-use crate::native_routes::{NativeRouteBinding, NativeRouteFailure, NativeRouteSelection};
+use crate::native_routes::{
+    NativeRouteBinding, NativeRouteError, NativeRouteFailure, NativeRouteSelection,
+};
 use std::error::Error;
 use std::fmt;
 
@@ -222,6 +225,17 @@ pub enum AudioRoutePlanError {
     InvalidState,
     /// The outcome belongs to a different stage than the issued one.
     WrongStage,
+    /// The ticket was issued by another plan.
+    ForeignTicket,
+    /// The ticket is not the one currently in flight (replayed, completed or superseded).
+    StaleTicket,
+    /// A reply or recovered request owns raw sample vectors; plan metadata never retains them.
+    RawSamplePayload,
+    /// Paired route transport/read-only causes or session route-only errors are not standalone
+    /// write-route evidence.
+    PairedRouteEvidence,
+    /// Paired mixer transport, reply or read-only causes are not standalone mixer evidence.
+    PairedMixerEvidence,
 }
 
 impl fmt::Display for AudioRoutePlanError {
@@ -239,8 +253,53 @@ pub struct AudioRoutePlanCompletionRejection {
     pub reason: AudioRoutePlanError,
 }
 
+/// Opaque issued-action ticket: the issuing plan's owner, the issue revision and the stage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AudioRoutePlanTicket {
+    owner: OwnerId,
+    revision: u64,
+    stage: AudioRoutePlanStage,
+}
+
+impl AudioRoutePlanTicket {
+    pub const fn stage(&self) -> AudioRoutePlanStage {
+        self.stage
+    }
+
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+/// Rejected ticketed completion: the unchanged ticket and the complete original outcome.
+#[derive(Debug)]
+pub struct AudioRoutePlanTicketRejection {
+    pub ticket: AudioRoutePlanTicket,
+    pub outcome: AudioRoutePlanOutcome,
+    pub reason: AudioRoutePlanError,
+}
+
+/// Which side owns the failure of the last retained failed outcome.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AudioRoutePlanFailureOwner {
+    /// Paired control factory or descriptor association failed before PCM dispatch.
+    ControlInitialization,
+    /// PCM worker, admission or device failure.
+    Pcm,
+    /// Standalone route selection failure.
+    Route,
+    /// Session, mixer or channel-map observation failure.
+    Session,
+    /// Caller abandoned the issued action.
+    Caller,
+}
+
 /// Pure ordered plan and owned outcome list for an explicit executor.
 pub struct AudioRoutePlan {
+    owner: OwnerId,
+    ticket_revision: u64,
+    issued: Option<u64>,
+    revision: u64,
     specification: AudioRoutePlanSpecification,
     steps: Vec<AudioRoutePlanStage>,
     index: usize,
@@ -292,6 +351,10 @@ impl AudioRoutePlan {
             }
         }
         Ok(Self {
+            owner: OwnerId::new(),
+            ticket_revision: 0,
+            issued: None,
+            revision: 0,
             specification,
             steps,
             index: 0,
@@ -341,7 +404,7 @@ impl AudioRoutePlan {
         self.outcomes
     }
 
-    /// Issues exactly the next owned action; no IO is dispatched.
+    /// Issues exactly the next owned action; no IO is dispatched. Any earlier ticket is stale.
     pub fn begin(&mut self) -> Result<AudioRoutePlanAction, AudioRoutePlanError> {
         let stage = self
             .stage()
@@ -349,7 +412,104 @@ impl AudioRoutePlan {
             .ok_or(AudioRoutePlanError::InvalidState)?;
         let action = self.action(stage)?;
         self.state = AudioRoutePlanState::InFlight;
+        self.issued = None;
         Ok(action)
+    }
+
+    /// Ledger revision: the number of accepted (retained) outcomes.
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// begin plus an opaque ticket that complete_ticketed requires; tickets never repeat.
+    pub fn begin_ticketed(
+        &mut self,
+    ) -> Result<(AudioRoutePlanTicket, AudioRoutePlanAction), AudioRoutePlanError> {
+        let revision = self
+            .ticket_revision
+            .checked_add(1)
+            .ok_or(AudioRoutePlanError::InvalidState)?;
+        let action = self.begin()?;
+        self.ticket_revision = revision;
+        self.issued = Some(revision);
+        let ticket = AudioRoutePlanTicket {
+            owner: self.owner,
+            revision,
+            stage: action_stage(&action),
+        };
+        Ok((ticket, action))
+    }
+
+    /// complete for the in-flight ticket only; foreign, stale, replayed, wrong-stage or refused
+    /// evidence returns ticket and outcome before any revision, receipt or target change.
+    pub fn complete_ticketed(
+        &mut self,
+        ticket: AudioRoutePlanTicket,
+        outcome: AudioRoutePlanOutcome,
+    ) -> Result<AudioRoutePlanState, AudioRoutePlanTicketRejection> {
+        let reason = if ticket.owner != self.owner {
+            Some(AudioRoutePlanError::ForeignTicket)
+        } else if self.issued != Some(ticket.revision) {
+            Some(AudioRoutePlanError::StaleTicket)
+        } else if outcome.stage() != ticket.stage {
+            Some(AudioRoutePlanError::WrongStage)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(AudioRoutePlanTicketRejection {
+                ticket,
+                outcome,
+                reason,
+            });
+        }
+        self.complete(outcome)
+            .map_err(|rejection| AudioRoutePlanTicketRejection {
+                ticket,
+                outcome: rejection.outcome,
+                reason: rejection.reason,
+            })
+    }
+
+    /// Bounded evidence admission by variant only: raw sample payloads, paired route causes
+    /// (also inside item qualification), session route-only errors and paired mixer causes.
+    pub fn admit_outcome(outcome: &AudioRoutePlanOutcome) -> Result<(), AudioRoutePlanError> {
+        use AudioRoutePlanOutcome as Outcome;
+        match outcome {
+            Outcome::SourceStopped(result) | Outcome::TargetPrepared(result) => match result {
+                Ok(reply) if reply.carries_samples() => Err(AudioRoutePlanError::RawSamplePayload),
+                Err(failure) if failure_carries_samples(failure) => {
+                    Err(AudioRoutePlanError::RawSamplePayload)
+                }
+                _ => Ok(()),
+            },
+            Outcome::RouteSelected(Err(failure)) if paired_route_cause(&failure.cause) => {
+                Err(AudioRoutePlanError::PairedRouteEvidence)
+            }
+            Outcome::TargetConfigured(Err(error))
+            | Outcome::ChannelMapObserved(Err(error))
+            | Outcome::MixerBound(Err(error))
+            | Outcome::MixerApplied(Err(error)) => session_evidence(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Owner of the last retained failure; None while no failed outcome stopped the plan.
+    pub fn failure_owner(&self) -> Option<AudioRoutePlanFailureOwner> {
+        use AudioRoutePlanOutcome as Outcome;
+        self.stop_reason?;
+        Some(match self.outcomes.last()? {
+            Outcome::SourceStopped(Err(failure)) | Outcome::TargetPrepared(Err(failure)) => {
+                pcm_failure_owner(failure)
+            }
+            Outcome::RouteSelected(Err(_)) => AudioRoutePlanFailureOwner::Route,
+            Outcome::TargetConfigured(Err(error))
+            | Outcome::ChannelMapObserved(Err(error))
+            | Outcome::MixerBound(Err(error))
+            | Outcome::MixerApplied(Err(error)) => session_failure_owner(error),
+            Outcome::Abandoned { .. } => AudioRoutePlanFailureOwner::Caller,
+            _ => AudioRoutePlanFailureOwner::Session,
+        })
     }
 
     fn action(
@@ -422,9 +582,11 @@ impl AudioRoutePlan {
         } else {
             None
         };
-        if let Some(reason) = reason {
+        if let Some(reason) = reason.or_else(|| Self::admit_outcome(&outcome).err()) {
             return Err(AudioRoutePlanCompletionRejection { outcome, reason });
         }
+        self.issued = None;
+        self.revision += 1;
         self.stop_reason = self.confirmation(&outcome);
         if let AudioRoutePlanOutcome::TargetConfigured(Ok(session)) = &outcome {
             if self.stop_reason.is_none() {
@@ -567,6 +729,92 @@ impl AudioRoutePlan {
                         .iter()
                         .any(|earlier| earlier.control == confirmed.control)
                 })
+    }
+}
+
+fn action_stage(action: &AudioRoutePlanAction) -> AudioRoutePlanStage {
+    match action {
+        AudioRoutePlanAction::StopSource { .. } => AudioRoutePlanStage::StopSource,
+        AudioRoutePlanAction::CallerReleaseSource { .. } => {
+            AudioRoutePlanStage::CallerReleaseSource
+        }
+        AudioRoutePlanAction::SelectRoute { .. } => AudioRoutePlanStage::SelectRoute,
+        AudioRoutePlanAction::ConfigureTarget { .. } => AudioRoutePlanStage::ConfigureTarget,
+        AudioRoutePlanAction::PrepareTarget { .. } => AudioRoutePlanStage::PrepareTarget,
+        AudioRoutePlanAction::ObserveCurrentMap { .. } => AudioRoutePlanStage::ObserveCurrentMap,
+        AudioRoutePlanAction::BindMixer { .. } => AudioRoutePlanStage::BindMixer,
+        AudioRoutePlanAction::ApplyMixer { .. } => AudioRoutePlanStage::ApplyMixer,
+    }
+}
+
+fn failure_carries_samples(failure: &AudioSessionPcmFailure) -> bool {
+    let request = match failure {
+        AudioSessionPcmFailure::Preflight { request, .. }
+        | AudioSessionPcmFailure::CancelledBeforeAdmission { request } => Some(request),
+        AudioSessionPcmFailure::Submission(error) => Some(error.request()),
+        AudioSessionPcmFailure::Worker(error) => error.request(),
+        AudioSessionPcmFailure::AlreadyTaken => None,
+    };
+    request.is_some_and(AudioPcmWorkerRequest::carries_samples)
+}
+
+// The six paired route transport/read-only causes, also inside enumerated-item qualification.
+fn paired_route_cause(cause: &NativeRouteError) -> bool {
+    match cause {
+        NativeRouteError::PairedSubmission(_)
+        | NativeRouteError::PairedWorker(_)
+        | NativeRouteError::PairedControlOperation { .. }
+        | NativeRouteError::UnexpectedPairedReply(_)
+        | NativeRouteError::ReadOnlyPairedAttachment { .. }
+        | NativeRouteError::UnsupportedPairedRequest { .. } => true,
+        NativeRouteError::EnumeratedItemQualification { source, .. } => paired_route_cause(source),
+        _ => false,
+    }
+}
+
+fn paired_mixer_cause(cause: &NativeMixerError) -> bool {
+    matches!(
+        cause,
+        NativeMixerError::PairedSubmission(_)
+            | NativeMixerError::PairedWorker(_)
+            | NativeMixerError::UnexpectedPairedReply(_)
+            | NativeMixerError::ReadOnlyPairedAttachment { .. }
+            | NativeMixerError::UnsupportedPairedRequest { .. }
+            | NativeMixerError::PairedControlWrite { .. }
+    )
+}
+
+fn session_evidence(error: &AudioSessionError) -> Result<(), AudioRoutePlanError> {
+    match error {
+        AudioSessionError::Route(_)
+        | AudioSessionError::RoutesNotBound
+        | AudioSessionError::InvalidRouteBinding => Err(AudioRoutePlanError::PairedRouteEvidence),
+        AudioSessionError::Mixer(failure) if paired_mixer_cause(&failure.cause) => {
+            Err(AudioRoutePlanError::PairedMixerEvidence)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn pcm_failure_owner(failure: &AudioSessionPcmFailure) -> AudioRoutePlanFailureOwner {
+    match failure {
+        AudioSessionPcmFailure::Worker(AudioPcmWorkerError::ControlInitializationFailed {
+            ..
+        }) => AudioRoutePlanFailureOwner::ControlInitialization,
+        _ => AudioRoutePlanFailureOwner::Pcm,
+    }
+}
+
+fn session_failure_owner(error: &AudioSessionError) -> AudioRoutePlanFailureOwner {
+    match error {
+        AudioSessionError::PcmWorker(AudioPcmWorkerError::ControlInitializationFailed {
+            ..
+        }) => AudioRoutePlanFailureOwner::ControlInitialization,
+        AudioSessionError::Pcm(_)
+        | AudioSessionError::PcmWorkerCreate(_)
+        | AudioSessionError::PcmSubmission(_)
+        | AudioSessionError::PcmWorker(_) => AudioRoutePlanFailureOwner::Pcm,
+        _ => AudioRoutePlanFailureOwner::Session,
     }
 }
 

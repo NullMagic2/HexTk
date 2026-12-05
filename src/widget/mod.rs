@@ -112,6 +112,8 @@ pub enum WidgetError {
     Destroyed,
     Hidden,
     Insensitive,
+    /// A checked widget revision or epoch cannot advance; nothing was changed.
+    RevisionExhausted,
 }
 
 impl std::fmt::Display for WidgetError {
@@ -126,12 +128,70 @@ impl std::fmt::Display for WidgetError {
             Self::Destroyed => "widget destruction is terminal",
             Self::Hidden => "widget or concrete ancestor is concealed",
             Self::Insensitive => "widget or concrete ancestor is insensitive",
+            Self::RevisionExhausted => "widget revision or epoch cannot advance",
         };
         formatter.write_str(message)
     }
 }
 
 impl std::error::Error for WidgetError {}
+
+// Epoch steps a claim needs: its own and its later release.
+const PARENT_EPOCH_CLAIM_STEPS: u64 = 2;
+
+/// Why a parent capture no longer matches its widget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WidgetParentEpochError {
+    Foreign,
+    /// The widget was dropped or destroyed.
+    Expired,
+    /// A container claimed or released the widget since the capture, even back to the same parent.
+    Reparented,
+}
+
+/// A widget's container parent and parent epoch at one moment. Checking compares epochs, so a
+/// transient remove and re-add is detected with no observer or callback.
+#[derive(Clone)]
+pub struct WidgetParentCapture {
+    widget: WeakWidgetState,
+    parent: Option<WeakWidgetState>,
+    epoch: u64,
+}
+
+impl WidgetParentCapture {
+    pub fn capture(widget: &WidgetState) -> Self {
+        Self {
+            widget: widget.downgrade(),
+            parent: widget.container_parent().map(|parent| parent.downgrade()),
+            epoch: widget.parent_epoch(),
+        }
+    }
+
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn parent(&self) -> Option<WidgetState> {
+        self.parent.as_ref().and_then(WeakWidgetState::upgrade)
+    }
+
+    pub fn check(&self, widget: &WidgetState) -> Result<(), WidgetParentEpochError> {
+        let owner = self
+            .widget
+            .upgrade()
+            .ok_or(WidgetParentEpochError::Expired)?;
+        if !owner.shares_state_with(widget) {
+            return Err(WidgetParentEpochError::Foreign);
+        }
+        if owner.is_destroyed() {
+            return Err(WidgetParentEpochError::Expired);
+        }
+        if owner.parent_epoch() != self.epoch {
+            return Err(WidgetParentEpochError::Reparented);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum WidgetEventKind {
@@ -751,6 +811,7 @@ struct WidgetInner {
     window_body: RefCell<Option<crate::window::WeakWindow>>,
     parent_lifecycle: WidgetParentLifecycleState,
     container_parent: RefCell<Option<ContainerParent>>,
+    parent_epoch: Cell<u64>,
     container_children: RefCell<Vec<WeakWidgetState>>,
     direct_child_owner: OwnerId,
     visible: Cell<bool>,
@@ -1041,6 +1102,7 @@ impl WidgetState {
             owner,
             parent: parent.downgrade(),
         });
+        self.advance_parent_epoch();
         if let Some(item) = self.inner.menu_item.borrow().as_ref() {
             item.parent_changed(parent.has_style_type("GtkMenuBar"));
         }
@@ -1055,6 +1117,15 @@ impl WidgetState {
         }
         if self.has_container_parent() {
             return Err(WidgetError::AlreadyParented);
+        }
+        if self
+            .inner
+            .parent_epoch
+            .get()
+            .checked_add(PARENT_EPOCH_CLAIM_STEPS)
+            .is_none()
+        {
+            return Err(WidgetError::RevisionExhausted);
         }
         let mut ancestor = Some(parent.clone());
         while let Some(candidate) = ancestor {
@@ -1082,6 +1153,7 @@ impl WidgetState {
             .borrow_mut()
             .take()
             .and_then(|claim| claim.parent.upgrade());
+        self.advance_parent_epoch();
         // Detaching silently restores child visibility before the parent capture retires.
         self.inner.child_visible.set(true);
         if let Some(item) = self.inner.menu_item.borrow().as_ref() {
@@ -1264,6 +1336,27 @@ impl WidgetState {
         self.inner.container_parent.borrow().is_some()
     }
 
+    // A claim is admitted only with headroom for its own release, so this never overflows.
+    fn advance_parent_epoch(&self) {
+        let epoch = self.inner.parent_epoch.get();
+        self.inner.parent_epoch.set(epoch.saturating_add(1));
+    }
+
+    /// Checked count of container claims and releases of this widget; it starts at zero.
+    pub fn parent_epoch(&self) -> u64 {
+        self.inner.parent_epoch.get()
+    }
+
+    /// Continue the parent epoch from a value persisted elsewhere; it may only move forward.
+    /// Returns whether it was accepted.
+    pub fn continue_parent_epochs(&self, from: u64) -> bool {
+        if from < self.inner.parent_epoch.get() {
+            return false;
+        }
+        self.inner.parent_epoch.set(from);
+        true
+    }
+
     /// Upgrade the current weak container-parent state, without retaining a cycle.
     /// The owning container releases this claim when removing/dropping the child.
     pub fn container_parent(&self) -> Option<WidgetState> {
@@ -1325,6 +1418,7 @@ impl WidgetState {
                 window_body: RefCell::new(None),
                 parent_lifecycle: WidgetParentLifecycleState::default(),
                 container_parent: RefCell::new(None),
+                parent_epoch: Cell::new(0),
                 container_children: RefCell::new(Vec::new()),
                 direct_child_owner: OwnerId::new(),
                 visible: Cell::new(false),
@@ -1465,6 +1559,9 @@ impl WidgetState {
         self.inner.frame.state_changed_after.disconnect_all();
         self.inner.frame.flags_changed.disconnect_all();
         self.inner.frame.flags_changed_after.disconnect_all();
+        self.inner.styling.changed.disconnect_all();
+        self.inner.styling.set.disconnect_all();
+        self.inner.query_tooltip.disconnect_all();
         let activation = self.inner.activation.replace(None);
         self.inner.activation_is_class.set(false);
         drop(activation);
@@ -1966,6 +2063,7 @@ impl WidgetState {
         }
         let metadata = parent.expect("builtin GTK widget ancestry");
         metadata.0.frozen.set(true);
+        metadata.0.instantiated.set(true);
         self.inner.styling.class.replace(Some(metadata));
         self.inner.styling.builtin_class.set(true);
     }

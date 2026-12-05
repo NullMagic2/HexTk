@@ -299,7 +299,11 @@ impl GlArea {
         }
     }
 
+    /// Terminal destroy: a destroyed area keeps its last error.
     pub fn set_error(&self, error: Option<Rc<GlAreaError>>) {
+        if self.0.widget.is_destroyed() {
+            return;
+        }
         let retired = self.0.error.replace(error);
         drop(retired);
     }
@@ -325,6 +329,7 @@ impl GlArea {
     }
 
     pub fn set_required_version(&self, major: i32, minor: i32) -> Result<(), GlAreaError> {
+        self.0.widget.ensure_live()?;
         if self.0.widget.get_realized() {
             return Err(GlAreaError::AlreadyRealized);
         }
@@ -337,6 +342,7 @@ impl GlArea {
     }
 
     pub fn set_use_es(&self, use_es: bool) -> Result<(), GlAreaError> {
+        self.0.widget.ensure_live()?;
         if self.0.widget.get_realized() {
             return Err(GlAreaError::AlreadyRealized);
         }
@@ -662,8 +668,9 @@ impl GlArea {
     }
 
     // Stores the value and notifies; returns whether it changed.
+    // Terminal destroy: a destroyed area keeps its last values and notifies nothing.
     fn set_boolean(&self, property: GlAreaProperty, slot: &Cell<bool>, value: bool) -> bool {
-        if slot.replace(value) == value {
+        if self.0.widget.is_destroyed() || slot.replace(value) == value {
             return false;
         }
         self.0.widget.notify_property(property.name());
@@ -784,13 +791,16 @@ impl WidgetClass for AreaWidgetClass {
         })
     }
 
+    // GTK hides the event window without iterating the main loop; here the hide awaits, so
+    // the widget unmaps first and no frame draws (and renders) it in between.
     fn unmap<'a>(&'a self, widget: &'a WidgetState) -> WidgetNativeClassFuture<'a> {
         Box::pin(async move {
+            let unmapped = widget.unmap_default().await?;
             let hidden = match self.area().and_then(|area| area.event_window()) {
                 Some(window) => Some(window.hide().await?),
                 None => None,
             };
-            Ok(hidden.or(widget.unmap_default().await?))
+            Ok(hidden.or(unmapped))
         })
     }
 

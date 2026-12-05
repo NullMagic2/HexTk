@@ -57,6 +57,20 @@ pub enum EventBoxError {
     Native(WidgetNativeError),
     Occupied,
     MissingChild,
+    /// The provider returned an inconsistent request or baseline pair.
+    InvalidRequest,
+    /// The EventBox or its child changed while the provider ran (also transiently).
+    Stale(crate::widget_object::WidgetAncestryError),
+}
+
+/// One forwarded child request: the signed counterpart constraint (-1 unconstrained), the
+/// child's request and its explicit baseline pair (-1 each when absent).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EventBoxRequest {
+    pub axis: WidgetLayoutAxis,
+    pub for_size: i32,
+    pub size: WidgetAxisSize,
+    pub baselines: WidgetBaselines,
 }
 
 impl From<WidgetNativeError> for EventBoxError {
@@ -617,6 +631,72 @@ impl EventBox {
         });
         self.emit(kind);
         Ok(())
+    }
+
+    /// Explicit class request: a visible child's request comes from one provider call outside
+    /// borrows (empty or hidden: zero, no call); a change during the call refuses the result.
+    pub fn measure(
+        &self,
+        axis: WidgetLayoutAxis,
+        for_size: i32,
+        provider: impl FnOnce(
+            &OwnedWidget,
+            WidgetLayoutAxis,
+            i32,
+        ) -> Result<(WidgetAxisSize, WidgetBaselines), EventBoxError>,
+    ) -> Result<EventBoxRequest, EventBoxError> {
+        self.widget().ensure_live()?;
+        if for_size < crate::widget_layout::UNSET_WIDGET_SIZE_REQUEST {
+            return Err(EventBoxError::InvalidRequest);
+        }
+        let zero = EventBoxRequest {
+            axis,
+            for_size,
+            size: WidgetAxisSize {
+                minimum: 0,
+                natural: 0,
+            },
+            baselines: NO_BASELINES,
+        };
+        let Some(child) = self.child() else {
+            return Ok(zero);
+        };
+        let state = child.widget_state();
+        if !state.is_visible() {
+            return Ok(zero);
+        }
+        let capture = crate::widget_object::WidgetCapture::new(&self.widget(), [&state], ())
+            .map_err(EventBoxError::Stale)?;
+        let weak = self.downgrade();
+        capture.connect_source(|latch| {
+            let handler = self.connect_changed(move |_| latch());
+            Box::new(move || {
+                if let Some(owner) = weak.upgrade() {
+                    owner.disconnect_changed(handler);
+                }
+            })
+        });
+        let (size, baselines) = provider(&child, axis, for_size)?;
+        capture
+            .check(&self.widget())
+            .map_err(EventBoxError::Stale)?;
+        let baseline_valid = |baseline: i32, extent: i32| {
+            baseline == NO_WIDGET_BASELINE || (0..=extent).contains(&baseline)
+        };
+        if size.minimum < 0
+            || size.natural < size.minimum
+            || !baseline_valid(baselines.minimum, size.minimum)
+            || !baseline_valid(baselines.natural, size.natural)
+            || (axis == WidgetLayoutAxis::Horizontal && baselines != NO_BASELINES)
+        {
+            return Err(EventBoxError::InvalidRequest);
+        }
+        Ok(EventBoxRequest {
+            axis,
+            for_size,
+            size,
+            baselines,
+        })
     }
 
     pub fn connect_changed(&self, callback: impl Fn(&EventBoxChange) + 'static) -> HandlerId {

@@ -73,6 +73,11 @@ pub enum TreeFilterError {
     WrongColumnType,
     ConstructOnly,
     UnknownProperty,
+    /// A refilter or projection read from inside a visibility predicate.
+    Reentrant,
+    /// A predicate changed or removed the row it evaluated, or unwound; its work was rejected
+    /// and only a complete refilter publishes live mappings again.
+    Interrupted,
 }
 
 impl From<TreeModelError> for TreeFilterError {
@@ -327,8 +332,27 @@ struct Inner<T> {
     levels: RefCell<TreeLevelCache>,
     source_handler: Cell<Option<HandlerId>>,
     source_error: Cell<Option<TreeFilterError>>,
+    predicate_depth: Cell<usize>,
+    interrupted: Cell<bool>,
     changed: Signal<TreeFilterChange<T>>,
     row_signals: Signal<TreeRowSignal<TreeFilterRowHandle>>,
+}
+
+// Marks a running visibility predicate; unwinding through it interrupts the projection.
+struct PredicateGuard<'a> {
+    depth: &'a Cell<usize>,
+    interrupted: &'a Cell<bool>,
+    stale: &'a Cell<bool>,
+}
+
+impl Drop for PredicateGuard<'_> {
+    fn drop(&mut self) {
+        self.depth.set(self.depth.get().saturating_sub(1));
+        if std::thread::panicking() {
+            self.interrupted.set(true);
+            self.stale.set(true);
+        }
+    }
 }
 
 impl<T> Drop for Inner<T> {
@@ -431,6 +455,8 @@ impl<T: 'static> TreeModelFilter<T> {
                 levels: RefCell::new(TreeLevelCache::default()),
                 source_handler: Cell::new(None),
                 source_error: Cell::new(None),
+                predicate_depth: Cell::new(0),
+                interrupted: Cell::new(false),
                 changed: Signal::new(),
                 row_signals: Signal::new(),
             }),
@@ -726,7 +752,48 @@ impl<T: 'static> TreeModelFilter<T> {
     /// Whether the installed projection matches the present source and row visibility.
     pub fn is_current(&self) -> bool {
         !self.inner.stale.get()
+            && !self.inner.interrupted.get()
             && self.inner.projection.borrow().source_revision == self.inner.source.revision()
+    }
+
+    /// Whether rejected predicate work awaits a complete refilter.
+    pub fn is_interrupted(&self) -> bool {
+        self.inner.interrupted.get()
+    }
+
+    // Projection reads and refilters are refused inside a predicate and after an interruption.
+    fn admit_projection(&self) -> Result<(), TreeFilterError> {
+        if self.inner.predicate_depth.get() > 0 {
+            return Err(TreeFilterError::Reentrant);
+        }
+        if self.inner.interrupted.get() {
+            return Err(TreeFilterError::Interrupted);
+        }
+        Ok(())
+    }
+
+    // One predicate call; a change or removal of the evaluated row, or an unwind, meanwhile makes
+    // its result obsolete. Mutations of other rows reach the filter through the source observer.
+    fn evaluate_row(&self, row: &TreeRowSnapshot<T>) -> Result<bool, TreeFilterError> {
+        self.inner
+            .predicate_depth
+            .set(self.inner.predicate_depth.get() + 1);
+        let guard = PredicateGuard {
+            depth: &self.inner.predicate_depth,
+            interrupted: &self.inner.interrupted,
+            stale: &self.inner.stale,
+        };
+        let visible = self.visible(row);
+        drop(guard);
+        let current = self.inner.source.get(row.handle);
+        if !current.is_ok_and(|current| Rc::ptr_eq(&current.value, &row.value)) {
+            self.inner.interrupted.set(true);
+            self.inner.stale.set(true);
+        }
+        if self.inner.interrupted.get() {
+            return Err(TreeFilterError::Interrupted);
+        }
+        Ok(visible)
     }
 
     pub fn last_source_error(&self) -> Option<TreeFilterError> {
@@ -743,6 +810,7 @@ impl<T: 'static> TreeModelFilter<T> {
     /// Current projection without calling the predicate; the deferred first evaluation runs
     /// here. Like any GTK iterator access this builds the top level.
     pub fn snapshot(&self) -> Result<TreeFilterSnapshot<T>, TreeFilterError> {
+        self.admit_projection()?;
         if !self.inner.evaluated.get() {
             self.evaluate()?;
         }
@@ -901,6 +969,10 @@ impl<T: 'static> TreeModelFilter<T> {
     /// gtk_tree_model_filter_refilter: the row-changed handler for every source row in preorder;
     /// a refilter from a row-signal handler recurses, and the outer pass skips vanished rows.
     pub fn refilter(&self) -> Result<(), TreeFilterError> {
+        if self.inner.predicate_depth.get() > 0 {
+            return Err(TreeFilterError::Reentrant);
+        }
+        self.inner.interrupted.set(false);
         let before = self.inner.projection.borrow().clone();
         self.inner.evaluated.set(true);
         let result = if self.inner.root_missing.get() {
@@ -984,7 +1056,7 @@ impl<T: 'static> TreeModelFilter<T> {
         let mut pending = vec![root];
         while let Some(parent) = pending.pop() {
             for row in self.inner.source.children(parent)? {
-                let visible = self.visible(&row);
+                let visible = self.evaluate_row(&row)?;
                 self.set_visible(row.handle, visible);
                 pending.push(Some(row.handle));
             }
@@ -1150,7 +1222,7 @@ impl<T: 'static> TreeModelFilter<T> {
         self.inner.levels.borrow_mut().build(root);
         let mut any = false;
         for row in self.inner.source.children(root)? {
-            let visible = self.visible(&row);
+            let visible = self.evaluate_row(&row)?;
             self.set_visible(row.handle, visible);
             if !visible {
                 continue;
@@ -1261,7 +1333,7 @@ impl<T: 'static> TreeModelFilter<T> {
         }
         for ancestor in self.ancestors_below_root(row)? {
             let snapshot = self.inner.source.get(ancestor)?;
-            let requested = self.visible(&snapshot);
+            let requested = self.evaluate_row(&snapshot)?;
             match (self.is_visible_row(ancestor), requested) {
                 (false, false) => return Ok(()),
                 (false, true) => {
@@ -1284,7 +1356,7 @@ impl<T: 'static> TreeModelFilter<T> {
             return Ok(());
         }
         let snapshot = self.inner.source.get(row)?;
-        let requested = self.visible(&snapshot);
+        let requested = self.evaluate_row(&snapshot)?;
         let level = snapshot.parent;
         let current = self.is_built(level) && self.is_visible_row(row);
         match (current, requested) {
@@ -1318,7 +1390,7 @@ impl<T: 'static> TreeModelFilter<T> {
             return Ok(());
         }
         let snapshot = self.inner.source.get(row)?;
-        let visible = self.visible(&snapshot);
+        let visible = self.evaluate_row(&snapshot)?;
         self.set_visible(row, visible);
         let root = self.inner.virtual_root;
         let emit = if self.is_built(root) {
@@ -1356,7 +1428,7 @@ impl<T: 'static> TreeModelFilter<T> {
         if !self.is_built(level) {
             return Ok(());
         }
-        let requested = self.visible(&snapshot);
+        let requested = self.evaluate_row(&snapshot)?;
         match (self.is_visible_row(row), requested) {
             (false, false) => return Ok(()),
             (true, false) => return self.remove_elt(row, level),

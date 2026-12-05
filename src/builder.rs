@@ -61,7 +61,7 @@ use crate::switch::{Switch, SwitchChange, SwitchChangeKind, SwitchSnapshot};
 use crate::widget::{
     Button, ButtonAlignmentAxis, ButtonAlignmentChange, ButtonImagePosition, ButtonRelief,
     ButtonReliefChange, Label, LabelChange, LabelJustification, LabelWrapMode, PropertyChange,
-    ToggleButton, WidgetState,
+    ToggleButton, WidgetChange, WidgetState,
 };
 use crate::widget_box::{WidgetBox, WidgetBoxPack, WidgetBoxPacking};
 use crate::widget_object::{OwnedWidget, WeakOwnedWidget, WidgetObject};
@@ -1086,13 +1086,14 @@ fn typed<W: WidgetObject, C: Connected>(
 ) -> Result<BuilderConnection, BuilderError> {
     let handler = connect(object.downcast_ref::<W>().expect("admitted signal class")).handler()?;
     let source = object.downgrade();
-    Ok(BuilderConnection(Box::new(move || {
+    let release = move || {
         source.upgrade().is_some_and(|object| {
             object
                 .downcast_ref::<W>()
                 .is_some_and(|body| disconnect(body, handler))
         })
-    })))
+    };
+    Ok(released_on_destroy(&object.widget_state(), release))
 }
 
 /// Base widget policies keep weak WidgetState access even when the class body expires.
@@ -1104,10 +1105,34 @@ fn on_widget<C: Connected>(
     let widget = object.widget_state();
     let handler = connect(&widget).handler()?;
     let weak = widget.downgrade();
-    Ok(BuilderConnection(Box::new(move || {
+    let release = move || {
         weak.upgrade()
             .is_some_and(|widget| disconnect(&widget, handler))
-    })))
+    };
+    Ok(released_on_destroy(&widget, release))
+}
+
+/// GTK disposes the handlers of a destroyed source: destruction removes the hook from its class
+/// registry, so a later disconnect finds nothing. Explicit disconnection also drops the watcher.
+fn released_on_destroy(
+    widget: &WidgetState,
+    release: impl Fn() -> bool + 'static,
+) -> BuilderConnection {
+    let release = Rc::new(release);
+    let on_destroy = Rc::clone(&release);
+    let watcher = widget.connect_retained_changed(move |change| {
+        if matches!(change, WidgetChange::Destroyed) {
+            on_destroy();
+        }
+    });
+    let weak = widget.downgrade();
+    BuilderConnection(Box::new(move || {
+        let removed = release();
+        if let Some(widget) = weak.upgrade() {
+            widget.disconnect_changed(watcher);
+        }
+        removed
+    }))
 }
 
 struct State {
@@ -1457,13 +1482,38 @@ impl Builder {
         Ok(object)
     }
 
-    /// gtk_widget_new: new_object for a widget class.
+    /// gtk_widget_new: properties apply in order and a repeated name keeps its last value; the
+    /// first property the class refuses ends the list (GObject warns), the widget is still made.
     pub fn new_widget(
         &self,
         class: &BuilderClass,
         properties: &[(&str, &str)],
     ) -> Result<OwnedWidget, BuilderError> {
-        self.new_object(class, properties)?
+        let mut accepted: Vec<(String, String)> = Vec::new();
+        for (name, value) in properties {
+            if valid_name(name).is_err() {
+                break;
+            }
+            let name = name.replace('_', "-");
+            let mut trial = accepted.clone();
+            match trial.iter_mut().find(|(existing, _)| *existing == name) {
+                Some(entry) => entry.1 = (*value).to_owned(),
+                None => trial.push((name, (*value).to_owned())),
+            }
+            let pairs: Vec<(&str, &str)> = trial
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            if self.new_object(class, &pairs).is_err() {
+                break;
+            }
+            accepted = trial;
+        }
+        let pairs: Vec<(&str, &str)> = accepted
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        self.new_object(class, &pairs)?
             .widget()
             .cloned()
             .ok_or_else(|| invalid("not a widget class", class.name()))
@@ -6120,9 +6170,15 @@ impl Builder {
                 "template class or parent mismatch".into(),
             ));
         }
-        if let Some(class) = parent
-            .as_deref()
-            .and_then(|name| self.get_type_from_name(name))
+        // The instance keeps its own class when the builder knows it (GTK applies the template
+        // to the instance); an unknown template type is served by its parent class.
+        if let Some(class) = self
+            .get_type_from_name(&template_type.get_type_name())
+            .or_else(|| {
+                parent
+                    .as_deref()
+                    .and_then(|name| self.get_type_from_name(name))
+            })
         {
             object.set_class(class);
         }

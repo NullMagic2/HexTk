@@ -585,9 +585,15 @@ impl WidgetState {
         }
         let allowed =
             WidgetStateFlags::MASK & !(WidgetStateFlags::DIR_LTR.0 | WidgetStateFlags::DIR_RTL.0);
+        // Clearing unsets only the flags that are set, so a local write never walks the
+        // inherited ones (a destroyed widget still takes local flags, as GTK).
         self.update_state_flags(
             flags.0 & allowed,
-            if clear { !flags.0 & allowed } else { 0 },
+            if clear {
+                current.0 & !flags.0 & allowed
+            } else {
+                0
+            },
         )
     }
 

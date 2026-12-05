@@ -6,17 +6,19 @@
 #![allow(unsafe_code)]
 use super::{
     AUDIO_CONTROL_ENUMERATED_NAME_BYTES, AUDIO_CONTROL_EVENT_PAYLOAD_BYTES,
-    AUDIO_CONTROL_EVENT_RECORD_BYTES, AUDIO_KERNEL_EVENT_BYTES, AudioControlCharacterNode,
-    AudioControlCurrentChannelMap, AudioControlEldObservation, AudioControlEnumeratedItem,
-    AudioControlEvent, AudioControlEventChanges, AudioControlEventRead, AudioControlEventSource,
-    AudioControlId, AudioControlInfo, AudioControlIntegerRange, AudioControlInterface,
-    AudioControlJackObservation, AudioControlLockAction, AudioControlNode, AudioControlOpenMode,
-    AudioControlPcmAssociation, AudioControlPcmEndpointId, AudioControlPcmEndpointInfo,
-    AudioControlPcmProbe, AudioControlProtocol, AudioControlTlv, AudioControlType,
-    AudioControlValues, AudioDeviceCard, AudioDeviceError, AudioKernelEventDatagram,
-    AudioPeerCredentials, MAX_AUDIO_CONTROL_CARD_INDEX, MAX_AUDIO_CONTROL_EVENTS,
-    MAX_AUDIO_CONTROL_TLV_BYTES, MAX_AUDIO_CONTROL_VALUES, validate_channel_map_association,
-    validate_channel_map_info, validate_eld_association, validate_readable,
+    AUDIO_CONTROL_EVENT_RECORD_BYTES, AUDIO_KERNEL_EVENT_BYTES, AudioControlChannelMapWriteHistory,
+    AudioControlCharacterNode, AudioControlCurrentChannelMap, AudioControlEldObservation,
+    AudioControlEnumeratedItem, AudioControlEvent, AudioControlEventChanges, AudioControlEventRead,
+    AudioControlEventReadOutcome, AudioControlEventRecord, AudioControlEventReport,
+    AudioControlEventSource, AudioControlId, AudioControlInfo, AudioControlIntegerRange,
+    AudioControlInterface, AudioControlJackObservation, AudioControlLockAction, AudioControlNode,
+    AudioControlOpenMode, AudioControlPcmAssociation, AudioControlPcmDiscoveryHistory,
+    AudioControlPcmEndpointId, AudioControlPcmEndpointInfo, AudioControlPcmProbe,
+    AudioControlProtocol, AudioControlTlv, AudioControlType, AudioControlValues, AudioDeviceCard,
+    AudioDeviceError, AudioKernelEventDatagram, AudioPeerCredentials, MAX_AUDIO_CONTROL_CARD_INDEX,
+    MAX_AUDIO_CONTROL_EVENTS, MAX_AUDIO_CONTROL_TLV_BYTES, MAX_AUDIO_CONTROL_VALUES,
+    validate_channel_map_association, validate_channel_map_info, validate_eld_association,
+    validate_readable,
 };
 use crate::audio_channel_map::AudioChannelMapPosition;
 use crate::audio_inventory::AudioNodeMetadata;
@@ -1029,6 +1031,60 @@ impl ControlHandle {
         }
     }
 
+    /// list_pcm_endpoints keeping probes, attempt counts, end marker and stop error; increasing
+    /// device numbers bound it to 256 devices and 512 probes.
+    pub(super) fn pcm_discovery_history(&mut self) -> AudioControlPcmDiscoveryHistory {
+        let mut history = AudioControlPcmDiscoveryHistory {
+            probes: Vec::new(),
+            enumeration_attempts: 0,
+            probe_attempts: 0,
+            end_marker: false,
+            stop: None,
+        };
+        let mut previous = PCM_NO_MORE_DEVICES;
+        loop {
+            let mut next = previous;
+            history.enumeration_attempts += 1;
+            if let Err(error) = driver_ioctl(
+                &mut self.descriptor,
+                IOC_READ,
+                OP_PCM_NEXT_DEVICE,
+                &mut next,
+                "enumerate PCM devices",
+            ) {
+                history.stop = Some(error);
+                return history;
+            }
+            if next == PCM_NO_MORE_DEVICES {
+                history.end_marker = true;
+                return history;
+            }
+            if next <= previous || next as u32 > MAX_AUDIO_PCM_DEVICE_INDEX {
+                history.stop = Some(AudioDeviceError::MalformedResponse);
+                return history;
+            }
+            previous = next;
+            for direction in [AudioPcmDirection::Playback, AudioPcmDirection::Capture] {
+                let endpoint = AudioPcmEndpoint {
+                    card_index: self.card.card_index,
+                    device_index: next as u32,
+                    direction,
+                };
+                history.probe_attempts += 1;
+                match self.read_pcm_info(endpoint, 0) {
+                    Ok(info) => history.probes.push(AudioControlPcmProbe::Present(info)),
+                    Err(source) if is_errno(&source, ERRNO_NO_ENTRY) => history
+                        .probes
+                        .push(AudioControlPcmProbe::Absent { endpoint, source }),
+                    Err(source) => {
+                        history.stop = Some(source);
+                        return history;
+                    }
+                }
+            }
+        }
+    }
+
     /// ELEM_LIST over this descriptor; a native call points the record at ids (null when empty),
     /// a node gets the pointer-free record and ids as bytes.
     fn element_list(
@@ -1440,6 +1496,74 @@ impl ControlHandle {
         ))
     }
 
+    /// read_events as an owned report: source, byte count, whole records with offset, type,
+    /// literal mask, raw bytes and own decode result, trailing bytes and untouched errors.
+    pub(super) fn read_event_report(
+        &mut self,
+        limit: usize,
+    ) -> Result<AudioControlEventReport, AudioDeviceError> {
+        if limit == 0 || limit > MAX_AUDIO_CONTROL_EVENTS {
+            return Err(AudioDeviceError::InvalidEventLimit);
+        }
+        if !self.events_subscribed {
+            return Err(AudioDeviceError::EventsNotSubscribed);
+        }
+        let mut bytes = [0; EVENT_BUFFER_BYTES];
+        let buffer = &mut bytes[..limit * EVENT_RECORD_BYTES];
+        let read = match &mut self.descriptor {
+            ControlDescriptor::Native(file) => file.read(buffer),
+            ControlDescriptor::Node(node) => node.read(buffer),
+        };
+        let outcome = match read {
+            Ok(0) => AudioControlEventReadOutcome::Disconnected(None),
+            Ok(count) if count > limit * EVENT_RECORD_BYTES => {
+                AudioControlEventReadOutcome::Oversized {
+                    reported_bytes: count,
+                }
+            }
+            Ok(count) => {
+                let whole = count / EVENT_RECORD_BYTES;
+                let mut records = Vec::with_capacity(whole);
+                for (index, chunk) in bytes[..whole * EVENT_RECORD_BYTES]
+                    .chunks_exact(EVENT_RECORD_BYTES)
+                    .enumerate()
+                {
+                    let mut raw = [0; EVENT_RECORD_BYTES];
+                    raw.copy_from_slice(chunk);
+                    records.push(AudioControlEventRecord {
+                        offset: index * EVENT_RECORD_BYTES,
+                        event_type: read_u32(chunk, EVENT_TYPE_OFFSET) as i32,
+                        raw_mask: read_u32(chunk, EVENT_MASK_OFFSET),
+                        bytes: raw,
+                        decoded: parse_event(chunk, self.owner),
+                    });
+                }
+                AudioControlEventReadOutcome::Delivered {
+                    reported_bytes: count,
+                    records,
+                    trailing_bytes: count % EVENT_RECORD_BYTES,
+                }
+            }
+            Err(error) => match error.kind() {
+                io::ErrorKind::WouldBlock => AudioControlEventReadOutcome::WouldBlock,
+                io::ErrorKind::Interrupted => AudioControlEventReadOutcome::Interrupted,
+                _ if matches!(
+                    error.raw_os_error(),
+                    Some(ERRNO_NO_DEVICE | ERRNO_NO_DEVICE_ADDRESS)
+                ) =>
+                {
+                    AudioControlEventReadOutcome::Disconnected(Some(error))
+                }
+                _ => AudioControlEventReadOutcome::Failed(error),
+            },
+        };
+        Ok(AudioControlEventReport {
+            source: self.event_source(),
+            requested_records: limit,
+            outcome,
+        })
+    }
+
     fn read_eld_bytes(
         &mut self,
         id: &AudioControlId,
@@ -1608,6 +1732,89 @@ impl ControlHandle {
             return Err(AudioDeviceError::MetadataChanged.into());
         }
         Ok(after)
+    }
+
+    /// write_pcm_channel_map keeping each step (map before, flags, readback even after a failed
+    /// write, first and secondary errors); at most one write is dispatched.
+    pub(super) fn write_pcm_channel_map_history<E: From<AudioDeviceError>>(
+        &mut self,
+        id: &AudioControlId,
+        association: AudioControlPcmAssociation,
+        positions: &[AudioChannelMapPosition],
+        before_write: impl FnOnce() -> Result<(), E>,
+    ) -> AudioControlChannelMapWriteHistory<E> {
+        let mut history = AudioControlChannelMapWriteHistory {
+            before: None,
+            attempted: false,
+            acknowledged: false,
+            after: None,
+            primary: None,
+            secondary: None,
+        };
+        if self.mode != AudioControlOpenMode::ReadWrite {
+            history.primary = Some(AudioDeviceError::NotWritable.into());
+            return history;
+        }
+        let before = match self.read_channel_map(id, association) {
+            Ok(before) => before,
+            Err(error) => {
+                history.primary = Some(error.into());
+                return history;
+            }
+        };
+        let value_count = before.info.value_count;
+        let writable = before.info.is_writable();
+        let before_info = before.info.clone();
+        history.before = Some(before);
+        if !writable {
+            history.primary = Some(AudioDeviceError::NotWritable.into());
+            return history;
+        }
+        if positions.is_empty() || positions.len() > value_count {
+            history.primary = Some(
+                AudioDeviceError::ChannelMapCapacityMismatch {
+                    channels: positions.len(),
+                    value_count,
+                }
+                .into(),
+            );
+            return history;
+        }
+        let mut raw = RawElementValue::for_id(id.raw);
+        for (slot, position) in raw.value.iter_mut().zip(positions) {
+            *slot = position.raw() as c_long;
+        }
+        if let Err(error) = before_write() {
+            history.primary = Some(error);
+            return history;
+        }
+        history.attempted = true;
+        let written = self.ioctl(OP_ELEMENT_WRITE, &mut raw, "write prepared PCM channel map");
+        history.acknowledged = written.is_ok();
+        let write_error = match written {
+            Ok(_) if !raw.id.same_key(&id.raw) => Some(AudioDeviceError::StaleControl),
+            Ok(_) => None,
+            Err(error) => Some(error),
+        };
+        let readback = self.read_channel_map(id, association);
+        match (write_error, readback) {
+            (Some(primary), Ok(after)) => {
+                history.primary = Some(primary.into());
+                history.after = Some(after);
+            }
+            (Some(primary), Err(secondary)) => {
+                history.primary = Some(primary.into());
+                history.secondary = Some(secondary);
+            }
+            (None, Ok(after)) => {
+                if after.info != before_info {
+                    history.primary = Some(AudioDeviceError::MetadataChanged.into());
+                }
+                history.after = Some(after);
+            }
+            (None, Err(error)) => history.primary = Some(error.into()),
+        }
+        history
     }
 
     // Each public path validates its own interface/type/count before using this transport.

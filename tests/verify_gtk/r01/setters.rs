@@ -29,8 +29,8 @@ const DESTROYED_REFUSED_EDGE: [&str; 1] = ["can_focus"];
 /// Open deviation (ignored test baseline_halign_is_stored_and_read_as_fill_like_gtk): GTK
 /// stores a BASELINE halign and reads it as FILL; HexTk refuses it with InvalidAlignment.
 const OPEN_ROWS: [(&str, &str); 1] = [("halign", "edge")];
-/// Question (ignored test destroyed_widgets_keep_local_state_flag_writes_like_gtk): HexTk applies
-/// PRELIGHT on a destroyed widget, where GTK's table keeps it unset; these rows wait for it.
+/// Destroyed-widget flag rows, compared by destroyed_widgets_keep_local_state_flag_writes_like_gtk
+/// (state flags) rather than the generic destroyed sweep.
 const DESTROYED_FLAG_ROWS: [(&str, &str); 5] = [
     ("state_flags", "set"),
     ("state_flags", "same"),
@@ -326,7 +326,6 @@ fn baseline_halign_is_stored_and_read_as_fill_like_gtk() {
 }
 
 #[test]
-#[ignore = "question: HexTk applies PRELIGHT to a destroyed widget; GTK's table keeps it unset there"]
 fn destroyed_widgets_keep_local_state_flag_writes_like_gtk() {
     on_scenario_stack(|| {
         let table = ProbeTable::parse(TABLE, KEY_FIELDS);

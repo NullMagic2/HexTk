@@ -838,6 +838,10 @@ pub struct EntryPaintSnapshot {
     pub max_width_chars: i32,
     pub has_frame: bool,
     pub progress: EntryProgressSnapshot,
+    /// Sealed editable owner and revision copied at capture; historical, not a live check.
+    pub editable: crate::editable::EditableIdentity,
+    /// The Entry's display-policy (visibility, mask, truncation) epoch at capture.
+    pub display_revision: u64,
 }
 
 impl EntryPaintSnapshot {
@@ -1965,6 +1969,8 @@ impl WidgetPaintSnapshot {
             max_width_chars: source.policy.max_width_chars,
             has_frame: source.policy.has_frame,
             progress: entry.progress_snapshot(),
+            editable: entry.editable().identity(),
+            display_revision: entry.presentation_epoch(),
         };
         let mut snapshot = Self::capture(
             WidgetPaintKind::Entry,
@@ -2629,6 +2635,7 @@ impl WidgetPaintSnapshot {
             }
         }
         let mut text_fill_start = fills.len();
+        let mut mnemonic_report = None;
         let text_layout = if self.text.is_empty() && self.entry.is_none() {
             if let Some(source) = &button_source {
                 let direction = self.button.as_ref().expect("captured Button").direction;
@@ -2987,10 +2994,10 @@ impl WidgetPaintSnapshot {
                     clip,
                     flatten,
                     palette.text,
-                )?
-                .fills;
-                if !underlines.is_empty() {
-                    push_clipped(&mut fills, &mut clips, underlines, clip);
+                )?;
+                mnemonic_report = Some((fills.len(), underlines.report));
+                if !underlines.fills.is_empty() {
+                    push_clipped(&mut fills, &mut clips, underlines.fills, clip);
                 }
             }
             Some(layout)
@@ -2999,6 +3006,7 @@ impl WidgetPaintSnapshot {
         paint.text_layout = text_layout;
         paint.text_content = Some(content);
         paint.text_fill_start = text_fill_start;
+        paint.mnemonic_report = mnemonic_report.map(Arc::new);
         paint.entry_progress_fill = entry_progress_fill;
         paint.linear_samples = linear_samples;
         Ok(paint)
@@ -4204,6 +4212,61 @@ pub struct WidgetPaint {
     selection_painted: bool,
     /// Raster runs and selection fragments need per-sample LinearSamples compositing.
     linear_samples: bool,
+    /// First pre-selection fill of the mnemonic underlines and their mark report.
+    mnemonic_report: Option<Arc<(usize, crate::text_layout::TextUnderlineReport)>>,
+    selection_history: Option<Arc<WidgetSelectionPaintHistory>>,
+}
+
+/// How a selection paint treated one original text fill.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WidgetSelectionFragmentPolicy {
+    /// Background-only selection: the fill moved unchanged.
+    Unchanged,
+    /// A foreground piece inside the selected regions, recolored.
+    Selected,
+    /// A foreground piece outside them, keeping its original color.
+    Unselected,
+}
+
+/// One final fill produced from one original text fill; pieces share the original path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WidgetSelectionFragment {
+    pub original_fill: usize,
+    pub fill: usize,
+    pub policy: WidgetSelectionFragmentPolicy,
+}
+
+/// Owned record of the one selection paint: the selected display bytes, the final indices of
+/// the region background fills and every text fill fragment. Fills before the text keep theirs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WidgetSelectionPaintHistory {
+    pub display_bytes: Range<usize>,
+    pub background_fills: Range<usize>,
+    pub text_fill_start: usize,
+    pub fragments: Vec<WidgetSelectionFragment>,
+}
+
+impl WidgetSelectionPaintHistory {
+    /// Final fill indices produced from one original fill index.
+    pub fn final_fills(&self, original: usize) -> Vec<usize> {
+        if original < self.text_fill_start {
+            return vec![original];
+        }
+        self.fragments
+            .iter()
+            .filter(|fragment| fragment.original_fill == original)
+            .map(|fragment| fragment.fill)
+            .collect()
+    }
+}
+
+/// One painted mnemonic mark: its pre-selection report and original fill indices, plus the final
+/// fills after any selection partition. Duplicate marks share their underline fills.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WidgetMnemonicMarkHistory {
+    pub mark: crate::text_layout::TextUnderlineMark,
+    pub original_fills: Range<usize>,
+    pub final_fills: Vec<usize>,
 }
 
 impl WidgetPaint {
@@ -4225,7 +4288,41 @@ impl WidgetPaint {
             entry_progress_fill: None,
             selection_painted: false,
             linear_samples: false,
+            mnemonic_report: None,
+            selection_history: None,
         }
+    }
+
+    /// The applied selection paint, if any selection was painted.
+    pub fn selection_history(&self) -> Option<&WidgetSelectionPaintHistory> {
+        self.selection_history.as_deref()
+    }
+
+    /// Mnemonic mark histories of a Label or Button caption paint; empty without marks.
+    pub fn mnemonic_history(&self) -> Vec<WidgetMnemonicMarkHistory> {
+        let Some(report) = self.mnemonic_report.as_deref() else {
+            return Vec::new();
+        };
+        let (offset, report) = report;
+        report
+            .marks
+            .iter()
+            .map(|mark| {
+                let original_fills = offset + mark.fills.start..offset + mark.fills.end;
+                let final_fills = match self.selection_history.as_deref() {
+                    Some(history) => original_fills
+                        .clone()
+                        .flat_map(|index| history.final_fills(index))
+                        .collect(),
+                    None => original_fills.clone().collect(),
+                };
+                WidgetMnemonicMarkHistory {
+                    mark: mark.clone(),
+                    original_fills,
+                    final_fills,
+                }
+            })
+            .collect()
     }
 
     fn clip(&self, index: usize) -> Option<VectorClipRect> {
@@ -4249,6 +4346,32 @@ impl WidgetPaint {
         self,
         style: Option<&crate::css::CssComputedStyle>,
     ) -> Result<WidgetBackgroundPaint, WidgetPaintError> {
+        self.try_with_background_image(style)
+            .map_err(|refusal| refusal.error)
+    }
+
+    /// with_background_image that hands the unchanged paint back with a refusal.
+    pub fn try_with_background_image(
+        self,
+        style: Option<&crate::css::CssComputedStyle>,
+    ) -> Result<WidgetBackgroundPaint, WidgetBackgroundRefusal> {
+        match self.background_parts(style) {
+            Ok((paints, original_fill_indices, image_fill)) => Ok(WidgetBackgroundPaint {
+                image: style.and_then(|style| style.background_image.clone()),
+                source: self,
+                paints,
+                original_fill_indices,
+                image_fill,
+            }),
+            Err(error) => Err(WidgetBackgroundRefusal { error, paint: self }),
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn background_parts(
+        &self,
+        style: Option<&crate::css::CssComputedStyle>,
+    ) -> Result<(Vec<VectorClippedPaintFill>, Vec<usize>, Option<usize>), WidgetPaintError> {
         let style = style.filter(|style| style.background_image.is_some());
         if style.is_some()
             && !matches!(
@@ -4316,13 +4439,7 @@ impl WidgetPaint {
         if images.iter().any(|(index, _)| *index >= self.fills.len()) {
             return Err(WidgetPaintError::BackgroundImageUnsupported);
         }
-        Ok(WidgetBackgroundPaint {
-            image: style.and_then(|style| style.background_image.clone()),
-            source: self,
-            paints,
-            original_fill_indices,
-            image_fill,
-        })
+        Ok((paints, original_fill_indices, image_fill))
     }
 
     // Build untrimmed decoration geometry before scroll translation; its clip is the fixed Entry
@@ -4625,15 +4742,23 @@ impl WidgetPaint {
         let mut clips: Vec<_> = (0..self.text_fill_start)
             .map(|index| self.clip(index))
             .collect();
+        let mut fragments = Vec::new();
         // With foreground recoloring, background samples match the selected ink mask exactly,
         // including shared line boundaries where winding alone admits both path edges.
         for region in &regions {
             fills.push(selection_rectangle(*region, background, flatten)?);
             clips.push(Some(if foreground.is_some() { *region } else { clip }));
         }
+        let background_fills = self.text_fill_start..fills.len();
+        let mut linear_samples = self.linear_samples;
         for (index, fill) in self.fills.iter().enumerate().skip(self.text_fill_start) {
             match foreground {
                 None => {
+                    fragments.push(WidgetSelectionFragment {
+                        original_fill: index,
+                        fill: fills.len(),
+                        policy: WidgetSelectionFragmentPolicy::Unchanged,
+                    });
                     fills.push(fill.clone());
                     clips.push(self.clip(index));
                 }
@@ -4641,19 +4766,39 @@ impl WidgetPaint {
                     let local = merge_clip(self.clip(index), Some(clip)).expect("content clip");
                     for (piece, selected) in partition_clip(local, &regions)? {
                         let color = if selected { foreground } else { fill.color };
+                        let policy = if selected {
+                            WidgetSelectionFragmentPolicy::Selected
+                        } else {
+                            WidgetSelectionFragmentPolicy::Unselected
+                        };
+                        fragments.push(WidgetSelectionFragment {
+                            original_fill: index,
+                            fill: fills.len(),
+                            policy,
+                        });
                         fills.push(VectorFill {
                             path: Arc::clone(&fill.path),
                             color,
                             rule: fill.rule,
                         });
                         clips.push(Some(piece));
-                        self.linear_samples = true;
+                        linear_samples = true;
                     }
                 }
             }
         }
+        // The whole partitioned paint must stay within one scene's job and edge admission; a
+        // refusal publishes nothing (the paint is consumed by this once-only operation).
+        admit_fill_work(&fills)?;
+        self.linear_samples = linear_samples;
         self.fills = fills;
         self.clips = Some(clips);
+        self.selection_history = Some(Arc::new(WidgetSelectionPaintHistory {
+            display_bytes: bytes,
+            background_fills,
+            text_fill_start: self.text_fill_start,
+            fragments,
+        }));
         Ok(self)
     }
 
@@ -4763,6 +4908,21 @@ impl WidgetPaint {
     }
 }
 
+/// A refused background construction with the consumed paint returned unchanged.
+pub struct WidgetBackgroundRefusal {
+    pub error: WidgetPaintError,
+    pub paint: WidgetPaint,
+}
+
+impl fmt::Debug for WidgetBackgroundRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WidgetBackgroundRefusal")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Ordered mixed paint keeping the original WidgetPaint; original_fill_indices maps each source
 /// fill to its paint index and image_fill locates the first main box image layer.
 pub struct WidgetBackgroundPaint {
@@ -4801,6 +4961,35 @@ pub struct WidgetPaintBatch {
     fills: Vec<VectorFill>,
     clips: Vec<Option<VectorClipRect>>,
     requires_linear_samples: bool,
+    items: Vec<WidgetPaintBatchItem>,
+    edges: usize,
+    gradient_stops: usize,
+}
+
+/// One append: its batch paint range, where each source (or original) fill landed, the first
+/// main image layer, its sample policy and the explicit transform and destination clip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WidgetPaintBatchItem {
+    pub paints: Range<usize>,
+    pub source_fills: Vec<usize>,
+    pub image_fill: Option<usize>,
+    pub linear_samples: bool,
+    pub transform: Option<VectorTransform>,
+    pub clip: Option<VectorClipRect>,
+}
+
+// Aggregate scene work of paints: path edges and gradient stops.
+fn paint_work(paints: &[VectorClippedPaintFill]) -> (usize, usize) {
+    let mut work = (0, 0);
+    for paint in paints {
+        work.0 += paint.fill.path.fill_edge_count();
+        match &paint.fill.paint {
+            VectorPaint::LinearGradient(gradient) => work.1 += gradient.stops().len(),
+            VectorPaint::RadialGradient(gradient) => work.1 += gradient.stops().len(),
+            VectorPaint::Image(_) | VectorPaint::Solid(_) => {}
+        }
+    }
+    work
 }
 
 impl WidgetPaintBatch {
@@ -4809,7 +4998,8 @@ impl WidgetPaintBatch {
     }
 
     pub fn append(&mut self, paint: &WidgetPaint) -> Result<(), WidgetPaintError> {
-        self.push(paint.clipped_paints(), paint.linear_samples, None, None)
+        let source = BatchSource::paint(paint);
+        self.push(paint.clipped_paints(), source, None, None)
     }
 
     pub fn append_clipped(
@@ -4817,12 +5007,8 @@ impl WidgetPaintBatch {
         paint: &WidgetPaint,
         clip: VectorClipRect,
     ) -> Result<(), WidgetPaintError> {
-        self.push(
-            paint.clipped_paints(),
-            paint.linear_samples,
-            None,
-            Some(clip),
-        )
+        let source = BatchSource::paint(paint);
+        self.push(paint.clipped_paints(), source, None, Some(clip))
     }
 
     /// Paths, gradient fields and intrinsic half-open clips move together before the destination
@@ -4833,24 +5019,16 @@ impl WidgetPaintBatch {
         transform: VectorTransform,
         clip: VectorClipRect,
     ) -> Result<(), WidgetPaintError> {
-        self.push(
-            paint.clipped_paints(),
-            paint.linear_samples,
-            Some(transform),
-            Some(clip),
-        )
+        let source = BatchSource::paint(paint);
+        self.push(paint.clipped_paints(), source, Some(transform), Some(clip))
     }
 
     pub fn append_background(
         &mut self,
         paint: &WidgetBackgroundPaint,
     ) -> Result<(), WidgetPaintError> {
-        self.push(
-            paint.paints.clone(),
-            paint.requires_linear_samples(),
-            None,
-            None,
-        )
+        let source = BatchSource::background(paint);
+        self.push(paint.paints.clone(), source, None, None)
     }
 
     pub fn append_background_clipped(
@@ -4858,12 +5036,8 @@ impl WidgetPaintBatch {
         paint: &WidgetBackgroundPaint,
         clip: VectorClipRect,
     ) -> Result<(), WidgetPaintError> {
-        self.push(
-            paint.paints.clone(),
-            paint.requires_linear_samples(),
-            None,
-            Some(clip),
-        )
+        let source = BatchSource::background(paint);
+        self.push(paint.paints.clone(), source, None, Some(clip))
     }
 
     pub fn append_background_transformed_clipped(
@@ -4872,18 +5046,25 @@ impl WidgetPaintBatch {
         transform: VectorTransform,
         clip: VectorClipRect,
     ) -> Result<(), WidgetPaintError> {
-        let linear = paint.requires_linear_samples();
-        self.push(paint.paints.clone(), linear, Some(transform), Some(clip))
+        let source = BatchSource::background(paint);
+        self.push(paint.paints.clone(), source, Some(transform), Some(clip))
     }
 
-    // Transform every paint before publishing any, so a refused transform leaves the batch intact.
+    /// Per-append records in append order.
+    pub fn items(&self) -> &[WidgetPaintBatchItem] {
+        &self.items
+    }
+
+    // Transform and admit every paint (jobs, edges and gradient stops against one scene's
+    // limits) before publishing any, so a refusal leaves the batch intact.
     fn push(
         &mut self,
         paints: Vec<VectorClippedPaintFill>,
-        linear_samples: bool,
+        source: BatchSource,
         transform: Option<VectorTransform>,
         clip: Option<VectorClipRect>,
     ) -> Result<(), WidgetPaintError> {
+        let linear_samples = source.linear_samples;
         let paints = paints
             .into_iter()
             .map(|paint| {
@@ -4895,6 +5076,31 @@ impl WidgetPaintBatch {
                 Ok(paint)
             })
             .collect::<Result<Vec<_>, WidgetPaintError>>()?;
+        let (edges, stops) = paint_work(&paints);
+        let (edges, stops) = (self.edges + edges, self.gradient_stops + stops);
+        let refusal =
+            if self.paints.len() + paints.len() > crate::vector_render::MAX_VECTOR_FILL_JOBS {
+                Some(VectorRenderError::JobLimit)
+            } else if edges > crate::vector_render::MAX_VECTOR_GPU_EDGES {
+                Some(VectorRenderError::EdgeLimit)
+            } else if stops > crate::vector_render::MAX_VECTOR_SCENE_GRADIENT_STOPS {
+                Some(VectorRenderError::GradientStopLimit)
+            } else {
+                None
+            };
+        if let Some(refusal) = refusal {
+            return Err(WidgetPaintError::WorkLimit(refusal));
+        }
+        let start = self.paints.len();
+        self.items.push(WidgetPaintBatchItem {
+            paints: start..start + paints.len(),
+            source_fills: source.fills.iter().map(|index| start + index).collect(),
+            image_fill: source.image_fill.map(|index| start + index),
+            linear_samples,
+            transform,
+            clip,
+        });
+        (self.edges, self.gradient_stops) = (edges, stops);
         for paint in paints {
             if let VectorPaint::Solid(color) = &paint.fill.paint {
                 self.fills.push(VectorFill {
@@ -4941,6 +5147,31 @@ impl WidgetPaintBatch {
     }
 
     scene_methods!();
+}
+
+// The source-side facts one append records: original fill positions within its paints.
+struct BatchSource {
+    fills: Vec<usize>,
+    image_fill: Option<usize>,
+    linear_samples: bool,
+}
+
+impl BatchSource {
+    fn paint(paint: &WidgetPaint) -> Self {
+        Self {
+            fills: (0..paint.fills.len()).collect(),
+            image_fill: None,
+            linear_samples: paint.linear_samples,
+        }
+    }
+
+    fn background(paint: &WidgetBackgroundPaint) -> Self {
+        Self {
+            fills: paint.original_fill_indices.clone(),
+            image_fill: paint.image_fill,
+            linear_samples: paint.requires_linear_samples(),
+        }
+    }
 }
 
 struct SceneTarget {
@@ -5091,6 +5322,8 @@ pub enum WidgetPaintError {
     TextLayout(TextLayoutError),
     CursorGeometry(crate::text_layout::TextClipError),
     Transform(VectorTransformError),
+    /// Aggregate job, edge, gradient-stop or texel admission refused before publication.
+    WorkLimit(VectorRenderError),
 }
 
 impl fmt::Display for WidgetPaintError {
@@ -5534,6 +5767,17 @@ fn framed_box(
 }
 
 // Append fills sharing one intrinsic clip; earlier unclipped fills get explicit None entries.
+fn admit_fill_work(fills: &[VectorFill]) -> Result<(), WidgetPaintError> {
+    if fills.len() > crate::vector_render::MAX_VECTOR_FILL_JOBS {
+        return Err(WidgetPaintError::WorkLimit(VectorRenderError::JobLimit));
+    }
+    let edges: usize = fills.iter().map(|fill| fill.path.fill_edge_count()).sum();
+    if edges > crate::vector_render::MAX_VECTOR_GPU_EDGES {
+        return Err(WidgetPaintError::WorkLimit(VectorRenderError::EdgeLimit));
+    }
+    Ok(())
+}
+
 fn push_clipped(
     fills: &mut Vec<VectorFill>,
     clips: &mut Option<Vec<Option<VectorClipRect>>>,

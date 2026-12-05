@@ -829,7 +829,8 @@ impl FilterMimeDatabase {
             format!("{media}-x-generic")
         }));
         let mut names: Vec<String> = Vec::with_capacity(6);
-        for name in initial {
+        // An empty MIME type (a recent item's empty mime-type) yields no empty icon name.
+        for name in initial.into_iter().filter(|name| !name.is_empty()) {
             let base = name.strip_suffix("-symbolic").unwrap_or(&name);
             if !names.iter().any(|other| other == base) {
                 names.push(name);

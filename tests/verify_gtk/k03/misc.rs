@@ -312,8 +312,6 @@ fn search_entry_construction_acts_like_gtk_in_every_phase() {
 }
 
 #[test]
-#[ignore = "open: a forwarded key notifies the cursor before the clear icon (GTK: icon first), \
-            and an unrealized search entry realizes for it (GTK only creates its lazy buffer)"]
 fn search_entry_handle_event_forwards_keys_like_gtk_in_every_phase() {
     sweep_classes("search entry events", &["search events"]);
 }

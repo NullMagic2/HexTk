@@ -114,6 +114,7 @@ pub type X11ObservedMessagePollReport = X11MessagePollReport<crate::x11::X11Obse
 /// They borrow no UI objects and establish no automatic event subscriptions.
 #[derive(Debug)]
 pub enum X11Operation {
+    ScalePolicy(crate::x11::scale_policy::ScalePolicyCommand),
     ConfigureCursorPolicy(crate::x11::X11CursorPolicy),
     QueryCursorCapabilities,
     CreateCursor(crate::x11::X11CursorImage),
@@ -462,6 +463,7 @@ pub enum X11Operation {
 /// Owned typed output. Sent window requests are distinct from server acceptance.
 #[derive(Debug)]
 pub enum X11OperationResult {
+    ScalePolicy(crate::x11::scale_policy::ScalePolicyReport),
     CursorCapabilities(crate::x11::X11CursorCapabilities),
     CursorPolicyChanged {
         previous: crate::x11::X11CursorPolicy,
@@ -1015,9 +1017,13 @@ fn execute(
             root,
             keys,
             pointer_input,
-        } => connection
-            .acquire_drag_grab(window, root, keys, pointer_input)
-            .map(|report| R::DragGrabAcquired(Arc::new(report))),
+        } => {
+            // A toolkit drag begun while another is active supersedes it, as in GDK.
+            connection.supersede_drag_lease();
+            connection
+                .acquire_drag_grab(window, root, keys, pointer_input)
+                .map(|report| R::DragGrabAcquired(Arc::new(report)))
+        }
         X11Operation::RetireDragGrab(lease) => {
             connection.retire_drag_grab(lease).map(R::DragGrabReleased)
         }
@@ -1054,6 +1060,9 @@ fn execute(
             .window_hint_operation(window, operation)
             .map(|()| R::WindowHintSet),
         X11Operation::Desktop(operation) => connection.desktop_operation(operation).map(R::Desktop),
+        X11Operation::ScalePolicy(operation) => connection
+            .scale_policy_operation(operation)
+            .map(R::ScalePolicy),
         X11Operation::WindowCore { window, operation } => connection
             .window_core_operation(window, operation)
             .map(R::WindowCore),

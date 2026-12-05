@@ -26,6 +26,9 @@ pub use cursor::{
 pub mod outputs;
 #[path = "x11_pixel.rs"]
 mod pixel;
+pub mod report;
+pub mod scale_policy;
+pub mod wm;
 pub mod xsettings;
 use crate::geometry::{PixelDimensions, PixelRect};
 use crate::icc::{IccError, IccProfile};
@@ -43,8 +46,9 @@ use crate::x11_keyboard::{
 use pixel::ImagePlan;
 pub use pixel::{
     MAX_X11_IMAGE_READBACK_BYTES, MAX_X11_IMAGE_REQUEST_BYTES, X11ImageFormat, X11ImagePosition,
-    X11ImageReadback, X11ImageReadbackError, X11ImageTarget,
+    X11ImageReadback, X11ImageReadbackError, X11ImageTarget, X11ImageUploadProgress,
 };
+use report::X11HintRequest;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -65,6 +69,12 @@ pub const MAX_X11_IO_TIMEOUT: Duration = Duration::from_secs(60);
 /// Largest explicit authority file read; real files hold a few short records, and the bound
 /// keeps a hostile or device path from growing memory without limit.
 pub const MAX_X11_AUTHORITY_BYTES: usize = 1024 * 1024;
+/// Prior core errors one completed focus query or barrier keeps; later ones are only counted.
+pub const MAX_X11_BARRIER_ERRORS: usize = 256;
+/// WM_PROTOCOLS writes retained until a completed core query qualifies them.
+pub const MAX_X11_PROTOCOL_EPOCHS: usize = 256;
+/// WM_PROTOCOLS atoms the protocol editor reads or writes; longer lists are refused unwritten.
+pub const MAX_X11_WM_PROTOCOL_ATOMS: usize = 64;
 #[cfg(target_os = "linux")]
 const DRI3_PIXMAP_FROM_BUFFERS_OPCODE: u8 = 7;
 #[cfg(target_os = "linux")]
@@ -309,6 +319,7 @@ const EVENT_TYPE_MASK: u8 = 0x7f;
 /// Failure at an explicit local transport, policy, authentication or protocol boundary.
 #[derive(Debug)]
 pub enum X11Error {
+    ScalePolicy(String),
     /// Socket/file I/O failed. Connected I/O errors, including timeouts, are terminal.
     Io(io::Error),
     /// A supported representation is malformed. Messages never include cookie data.
@@ -346,6 +357,7 @@ pub enum X11Error {
 impl fmt::Display for X11Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ScalePolicy(error) => write!(formatter, "desktop scale policy: {error}"),
             Self::Io(error) => write!(formatter, "X11 I/O failed: {error}"),
             Self::Invalid(reason) => write!(formatter, "invalid X11 representation: {reason}"),
             Self::Limit(reason) => write!(formatter, "X11 limit exceeded: {reason}"),
@@ -1203,6 +1215,39 @@ struct WmProtocolState {
     delete_window: Option<X11Atom>,
     take_focus: Option<X11Atom>,
 }
+
+// One EWMH client message to the root: the support atoms it requires, its payload and the
+// time of the core grab release that must precede it.
+struct WindowControlPlan {
+    root: X11PeerWindow,
+    message_type: X11Atom,
+    required: Vec<X11Atom>,
+    payload: [u32; 5],
+    release_time: Option<X11FocusTime>,
+    support_only: bool,
+}
+
+/// Path that wrote WM_PROTOCOLS: the protocol editor, a direct owned-window property write
+/// (which supersedes the classified list) or a write to a peer window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum X11ProtocolWriteKind {
+    Protocols,
+    Owned,
+    Peer,
+}
+
+/// Retained WM_PROTOCOLS write: kept past later writes until a completed core query; its low
+/// sequence blocks aliasing property writes, and an aliasing ChangeProperty error is kept here.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct X11ProtocolEpoch {
+    pub window: X11PeerWindow,
+    pub request: X11Request,
+    pub kind: X11ProtocolWriteKind,
+    /// Complete atom list written by the protocol editor; None for raw property writes.
+    pub protocols: Option<Vec<u32>>,
+    pub rejection: Option<X11RequestError>,
+}
+
 struct DeferredEvent {
     event: X11Event,
     serial: Option<X11EventSerial>,
@@ -2294,9 +2339,35 @@ impl X11ObservedMessage {
 pub struct X11SyncReport {
     /// Local barrier sequence; preceding requests have been processed by the server.
     pub request: X11Request,
-    /// Errors observed while waiting, including deferred errors from atom reply waits.
-    /// Errors already returned through read_message are not replayed.
+    /// Errors observed while waiting, including deferred errors from atom reply waits, in
+    /// server order and at most MAX_X11_BARRIER_ERRORS. Errors already read are not replayed.
     pub errors: Vec<X11RequestError>,
+    /// Errors past the bound: counted, not kept.
+    pub omitted: usize,
+}
+
+/// Step of an explicit reported operation: local validation before I/O, the preflight core
+/// barrier, reading server state, writing requests, or the final core barrier or reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum X11ReportStage {
+    Validation,
+    Preflight,
+    Read,
+    Write,
+    Query,
+}
+
+/// The error that ended a reported operation and the stage it ended in.
+#[derive(Debug)]
+pub struct X11ReportFailure {
+    pub stage: X11ReportStage,
+    pub error: X11Error,
+}
+
+impl X11ReportFailure {
+    pub fn new(stage: X11ReportStage, error: X11Error) -> Self {
+        Self { stage, error }
+    }
 }
 
 /// Safe single-owner protocol connection. Drop closes the socket without blocking; destroy requests
@@ -2323,6 +2394,7 @@ pub struct X11Connection {
     atoms: BTreeMap<X11AtomName, X11Atom>,
     screen_icc_observer: Option<ScreenIccObserver>,
     output_watch: Option<outputs::OutputWatchState>,
+    scale_policy: Option<scale_policy::PolicyOwner>,
     class_frozen: BTreeSet<u32>,
     composites: BTreeMap<u32, composite::CompositeRecord>,
     drag_grab: Option<drag_grab::DragGrabRecord>,
@@ -2332,6 +2404,7 @@ pub struct X11Connection {
     xkb_event_base: Option<u8>,
     xfixes_event_base: Option<u8>,
     wm_protocols: BTreeMap<u32, WmProtocolState>,
+    protocol_epochs: VecDeque<X11ProtocolEpoch>,
     present_opcode: Option<u8>,
     dri3_negotiation: Option<(u8, X11GpuProtocolVersion)>,
     present_selections: Vec<X11PresentSelection>,
@@ -2443,6 +2516,7 @@ impl X11Connection {
             atoms: BTreeMap::new(),
             screen_icc_observer: None,
             output_watch: None,
+            scale_policy: None,
             class_frozen: BTreeSet::new(),
             composites: BTreeMap::new(),
             drag_grab: None,
@@ -2452,6 +2526,7 @@ impl X11Connection {
             xkb_event_base: None,
             xfixes_event_base: None,
             wm_protocols: BTreeMap::new(),
+            protocol_epochs: VecDeque::new(),
             present_opcode: None,
             dri3_negotiation: None,
             present_selections: Vec::new(),
@@ -2548,9 +2623,14 @@ impl X11Connection {
     ) -> Result<(X11Window, X11Request, X11Screen), X11Error> {
         self.check_peer(parent)?;
         geometry.validate()?;
+        // A foreign parent (an XEMBED socket of another client) is on the screen offering the
+        // visual, as GDK creates a plug inside its socket.
         let (index, screen) = self
             .setup_root_screen(parent.id)
-            .ok_or(X11Error::Unsupported("visual output requires setup root"))?;
+            .or_else(|| self.visual_screen(visual))
+            .ok_or(X11Error::Unsupported(
+                "visual output requires a screen visual",
+            ))?;
         if !self.setup.screen_metadata[index].visuals.contains(&visual) {
             return Err(X11Error::Invalid("output visual not on selected screen"));
         }
@@ -2583,6 +2663,15 @@ impl X11Connection {
             Some((visual, colormap)),
         )?;
         Ok((window, request, screen))
+    }
+
+    fn visual_screen(&self, visual: X11Visual) -> Option<(usize, X11Screen)> {
+        let index = self
+            .setup
+            .screen_metadata
+            .iter()
+            .position(|metadata| metadata.visuals.contains(&visual))?;
+        Some((index, *self.setup.screens.get(index)?))
     }
 
     /// An unmapped InputOutput child inherits its owned parent's depth, visual
@@ -2633,7 +2722,7 @@ impl X11Connection {
         } else {
             self.setup_root_screen(parent).map(|(_, screen)| screen)
         };
-        if !input_only && screen.is_none() && !self.windows.contains(&parent) {
+        if !input_only && screen.is_none() && visual.is_none() && !self.windows.contains(&parent) {
             return Err(X11Error::Unsupported(
                 "InputOutput creation requires a setup root or owned parent",
             ));
@@ -2882,9 +2971,17 @@ impl X11Connection {
     fn query_input_focus(&mut self) -> Result<(X11FocusState, X11SyncReport), X11Error> {
         let token = self.send(&request(OPCODE_GET_INPUT_FOCUS, 0, WORD_BYTES))?;
         let mut errors = Vec::new();
+        let mut omitted = 0;
+        let mut keep = |error, errors: &mut Vec<X11RequestError>| {
+            if errors.len() < MAX_X11_BARRIER_ERRORS {
+                errors.push(error);
+            } else {
+                omitted += 1;
+            }
+        };
         for message in std::mem::take(&mut self.queued) {
             match message {
-                DeferredMessage::Error(error) => errors.push(error),
+                DeferredMessage::Error(error) => keep(error, &mut errors),
                 event => self.queued.push_back(event),
             }
         }
@@ -2913,16 +3010,18 @@ impl X11Connection {
                     self.pending_creates.clear();
                     self.pending_graphics_contexts.clear();
                     self.pending_colormaps.clear();
+                    self.protocol_epochs.clear();
                     let barrier = X11SyncReport {
                         request: token,
                         errors,
+                        omitted,
                     };
                     return Ok((X11FocusState { focus, revert_to }, barrier));
                 }
                 X11ServerMessage::Error(error) if error.is_for(token) => {
                     return self.close_with(X11Error::ServerRequest(error));
                 }
-                X11ServerMessage::Error(error) => errors.push(error),
+                X11ServerMessage::Error(error) => keep(error, &mut errors),
                 X11ServerMessage::Event(event) => self.defer_event(event),
             }
         }
@@ -3068,26 +3167,65 @@ impl X11Connection {
         surface: &CpuSurface,
         position: X11ImagePosition,
     ) -> Result<Option<X11Request>, X11Error> {
+        let progress = self.upload_surface_reported(window, context, surface, position);
+        match progress.failure {
+            Some(failure) => Err(failure.error),
+            None => Ok(progress.last),
+        }
+    }
+
+    /// Upload like upload_surface but report the plan and exact progress of fully written tiles.
+    /// A write failure may leave a partial tile on the wire and closes transport.
+    pub fn upload_surface_reported(
+        &mut self,
+        window: X11Window,
+        context: X11GraphicsContext,
+        surface: &CpuSurface,
+        position: X11ImagePosition,
+    ) -> X11ImageUploadProgress {
+        let mut progress = X11ImageUploadProgress::default();
+        let plan = match self.upload_plan(window, context, surface, position) {
+            Ok(plan) => plan,
+            Err(error) => {
+                progress.failure = Some(X11ReportFailure::new(X11ReportStage::Validation, error));
+                return progress;
+            }
+        };
+        progress.planned_requests = plan.requests;
+        let mut scratch = Vec::with_capacity(plan.maximum_request_bytes);
+        for index in 0..plan.requests {
+            let tile = plan.tile(index);
+            plan.encode(&mut scratch, surface, window.id, context.id, &tile);
+            match self.send(&scratch) {
+                Ok(request) => progress.record(request, &tile, scratch.len()),
+                Err(error) => {
+                    progress.failure = Some(X11ReportFailure::new(X11ReportStage::Write, error));
+                    break;
+                }
+            }
+        }
+        progress
+    }
+
+    fn upload_plan(
+        &mut self,
+        window: X11Window,
+        context: X11GraphicsContext,
+        surface: &CpuSurface,
+        position: X11ImagePosition,
+    ) -> Result<ImagePlan, X11Error> {
         self.check_window(window)?;
         self.check_graphics_context(context)?;
         let target = self.image_target_format(self.peer_window(window.id)?)?;
         if context.root != target.root || context.depth != target.depth {
             return Err(X11Error::InvalidGraphicsContext);
         }
-        let plan = ImagePlan::new(
+        ImagePlan::new(
             target.format,
             surface,
             position,
             self.setup.maximum_request_words,
-        )?;
-        let mut scratch = Vec::with_capacity(plan.maximum_request_bytes);
-        let mut last = None;
-        for index in 0..plan.requests {
-            let tile = plan.tile(index);
-            plan.encode(&mut scratch, surface, window.id, context.id, &tile);
-            last = Some(self.send(&scratch)?);
-        }
-        Ok(last)
+        )
     }
 
     fn check_graphics_context(&self, context: X11GraphicsContext) -> Result<(), X11Error> {
@@ -3271,90 +3409,27 @@ impl X11Connection {
         protocol: X11GpuProtocol,
         offered: X11GpuProtocolVersion,
     ) -> Result<Option<X11GpuProtocolVersion>, X11Error> {
-        offered.validate()?;
-        match protocol {
-            X11GpuProtocol::Present => self.present_opcode = None,
-            X11GpuProtocol::Dri3 => self.dri3_negotiation = None,
+        let report = self.query_gpu_protocol_reported(protocol, offered);
+        match report.failure {
+            Some(failure) => Err(failure.error),
+            None => Ok(report.negotiated),
         }
-        let Some((opcode, _, _)) = self.query_extension(protocol.name())? else {
-            return Ok(None);
-        };
-        let mut bytes = request(
-            opcode,
-            GPU_QUERY_VERSION_MINOR_OPCODE,
-            GPU_QUERY_VERSION_BYTES,
-        );
-        put_u32(&mut bytes, offered.major);
-        put_u32(&mut bytes, offered.minor);
-        let token = self.send(&bytes)?;
-        let reply = self.await_reply(token, Some(u16::from(GPU_QUERY_VERSION_MINOR_OPCODE)))?;
-        if !reply.additional.is_empty() {
-            return self.close_with(X11Error::Invalid("GPU protocol version reply length"));
-        }
-        let mut fields = Cursor::new(&reply.header);
-        fields.skip(GPU_VERSION_MAJOR_OFFSET)?;
-        let version = X11GpuProtocolVersion {
-            major: fields.u32()?,
-            minor: fields.u32()?,
-        };
-        if version.major != offered.major || version.minor > offered.minor {
-            return self.close_with(X11Error::Invalid("GPU protocol version exceeds offer"));
-        }
-        match protocol {
-            X11GpuProtocol::Present => self.present_opcode = Some(opcode),
-            X11GpuProtocol::Dri3 => self.dri3_negotiation = Some((opcode, version)),
-        }
-        Ok(Some(version))
     }
 
     /// Query DRI3 1.2+ modifier lists for an owned window and setup-advertised depth/bpp pair.
-    /// Malformed counts close transport. Worker only; no import.
+    /// Malformed counts close transport; over-long lists refuse and leave it open. No import.
     pub fn query_dri3_modifiers(
         &mut self,
         window: X11Window,
         depth: u8,
         bits_per_pixel: u8,
     ) -> Result<X11Dri3Modifiers, X11Error> {
-        self.check_window(window)?;
-        let opcode = self.dri3_opcode()?;
-        if depth == 0
-            || depth > bits_per_pixel
-            || !self
-                .setup
-                .formats
-                .iter()
-                .any(|format| format.depth == depth && format.bits_per_pixel == bits_per_pixel)
-        {
-            return Err(X11Error::Unsupported(
-                "DRI3 depth/bpp pair absent from setup",
-            ));
+        let report = self.query_dri3_modifiers_reported(window, depth, bits_per_pixel);
+        match (report.modifiers, report.failure) {
+            (_, Some(failure)) => Err(failure.error),
+            (Some(modifiers), None) => Ok(modifiers),
+            (None, None) => Err(X11Error::Invalid("DRI3 modifier report")),
         }
-        let mut bytes = request(opcode, DRI3_GET_MODIFIERS_OPCODE, DRI3_GET_MODIFIERS_BYTES);
-        put_u32(&mut bytes, window.id);
-        bytes.extend([depth, bits_per_pixel, 0, 0]);
-        let token = self.send(&bytes)?;
-        let reply = self.await_reply(token, Some(u16::from(DRI3_GET_MODIFIERS_OPCODE)))?;
-        let mut fields = Cursor::new(&reply.header);
-        fields.skip(DRI3_WINDOW_MODIFIER_COUNT_OFFSET)?;
-        let window_count = fields.u32()? as usize;
-        let screen_count = fields.u32()? as usize;
-        let expected = window_count
-            .checked_add(screen_count)
-            .and_then(|count| count.checked_mul(DRI3_MODIFIER_BYTES));
-        if expected != Some(reply.additional.len()) {
-            return self.close_with(X11Error::Invalid(
-                "DRI3 modifier counts and reply length disagree",
-            ));
-        }
-        let mut cursor = Cursor::new(&reply.additional);
-        let mut read = |count| {
-            (0..count)
-                .map(|_| cursor.u64())
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let window = read(window_count)?;
-        let screen = read(screen_count)?;
-        Ok(X11Dri3Modifiers { window, screen })
     }
 
     fn dri3_opcode(&self) -> Result<u8, X11Error> {
@@ -3803,6 +3878,13 @@ impl X11Connection {
     ) -> Result<X11Request, X11Error> {
         self.check_atom(property)?;
         self.check_atom(property_type)?;
+        let protocols = X11AtomName::new(NAME_WM_PROTOCOLS.to_vec())
+            .ok()
+            .and_then(|name| self.atoms.get(&name).copied())
+            .is_some_and(|atom| atom == property);
+        if protocols && self.protocol_epochs.len() >= MAX_X11_PROTOCOL_EPOCHS {
+            return Err(X11Error::Limit("unqualified WM_PROTOCOLS writes"));
+        }
         let length = CHANGE_PROPERTY_FIXED_BYTES + data.bytes.len() + padding(data.bytes.len());
         let mut bytes = request(OPCODE_CHANGE_PROPERTY, mode as u8, length);
         for value in [window, property.id, property_type.id] {
@@ -3812,7 +3894,25 @@ impl X11Connection {
         put_u32(&mut bytes, data.units);
         bytes.extend(&data.bytes);
         pad(&mut bytes);
-        self.send(&bytes)
+        let token = self.send(&bytes)?;
+        if protocols {
+            let kind = if self.windows.contains(&window) {
+                X11ProtocolWriteKind::Owned
+            } else {
+                X11ProtocolWriteKind::Peer
+            };
+            self.protocol_epochs.push_back(X11ProtocolEpoch {
+                window: X11PeerWindow {
+                    owner: self.owner,
+                    id: window,
+                },
+                request: token,
+                kind,
+                protocols: None,
+                rejection: None,
+            });
+        }
+        Ok(token)
     }
 
     /// Bind an observed nonzero raw atom to this connection; X11 requests still check server
@@ -4285,26 +4385,49 @@ impl X11Connection {
     }
 
     /// Read-modify-write a format-32 property of an owned window: an absent property starts as
-    /// minimum_words zeros, a present one must already hold that many. Other writers can race.
+    /// minimum_words zeros, a present one must already hold that many. A record over maximum_words
+    /// is refused unwritten. Other writers can race.
     fn edit_window_words(
         &mut self,
         window: X11Window,
         property: X11Atom,
         property_type: X11Atom,
-        minimum_words: usize,
+        (minimum_words, maximum_words): (usize, usize),
         edit: impl FnOnce(&mut Vec<u32>),
     ) -> Result<X11Request, X11Error> {
         self.check_window(window)?;
         let mut words =
             self.read_peer_words(self.peer_window(window.id)?, property, property_type)?;
+        if words.len() > maximum_words {
+            return Err(X11Error::Limit("window-manager hint words"));
+        }
         if words.is_empty() {
             words.resize(minimum_words, 0);
         } else if words.len() < minimum_words {
             return Err(X11Error::Invalid("window-manager property word count"));
         }
         edit(&mut words);
+        if words.len() > maximum_words {
+            return Err(X11Error::Limit("window-manager hint words"));
+        }
         let data = X11PropertyData::from_words(words)?;
         self.change_property(window, property, property_type, &data)
+    }
+
+    fn edit_window_hint(
+        &mut self,
+        window: X11Window,
+        hint: X11HintRequest,
+    ) -> Result<X11Request, X11Error> {
+        self.check_window(window)?;
+        let target = self.hint_target(hint)?;
+        self.edit_window_words(
+            window,
+            target.property,
+            target.property_type,
+            (target.minimum_words, report::MAX_X11_REPORTED_HINT_WORDS),
+            |words| hint.apply(words),
+        )
     }
 
     /// Merge minimum/maximum advice into WM_NORMAL_HINTS, preserving other fields.
@@ -4313,15 +4436,7 @@ impl X11Connection {
         window: X11Window,
         hints: X11NormalSizeHints,
     ) -> Result<X11Request, X11Error> {
-        let property = self.resolve_atom(NAME_WM_NORMAL_HINTS)?;
-        let property_type = self.resolve_atom(NAME_WM_SIZE_HINTS)?;
-        self.edit_window_words(
-            window,
-            property,
-            property_type,
-            X11_NORMAL_SIZE_HINT_WORDS,
-            |words| hints.apply(words),
-        )
+        self.edit_window_hint(window, X11HintRequest::NormalSize(hints))
     }
 
     /// Request client or default server decoration, preserving other Motif words.
@@ -4330,22 +4445,7 @@ impl X11Connection {
         window: X11Window,
         policy: X11ClientDecoration,
     ) -> Result<X11Request, X11Error> {
-        let property = self.resolve_atom(NAME_MOTIF_HINTS)?;
-        self.edit_window_words(
-            window,
-            property,
-            property,
-            MOTIF_MINIMUM_WORDS,
-            |words| match policy {
-                X11ClientDecoration::Client => {
-                    words[MOTIF_FLAGS_INDEX] |= MOTIF_DECORATIONS_FLAG;
-                    words[MOTIF_DECORATIONS_INDEX] = 0;
-                }
-                X11ClientDecoration::ServerDefault => {
-                    words[MOTIF_FLAGS_INDEX] &= !MOTIF_DECORATIONS_FLAG
-                }
-            },
-        )
+        self.edit_window_hint(window, X11HintRequest::Decoration(policy))
     }
 
     /// Replace only the Motif functions word with GTK3 ALL or ALL|CLOSE, preserving other words.
@@ -4354,14 +4454,7 @@ impl X11Connection {
         window: X11Window,
         policy: X11CloseButtonPolicy,
     ) -> Result<X11Request, X11Error> {
-        let property = self.resolve_atom(NAME_MOTIF_HINTS)?;
-        self.edit_window_words(window, property, property, MOTIF_MINIMUM_WORDS, |words| {
-            words[MOTIF_FLAGS_INDEX] |= MOTIF_FUNCTIONS_FLAG;
-            words[MOTIF_FUNCTIONS_INDEX] = match policy {
-                X11CloseButtonPolicy::Enabled => MOTIF_FUNCTION_ALL,
-                X11CloseButtonPolicy::Disabled => MOTIF_FUNCTION_ALL | MOTIF_FUNCTION_CLOSE,
-            };
-        })
+        self.edit_window_hint(window, X11HintRequest::CloseButton(policy))
     }
 
     /// Advise the WM; false means _NET_SUPPORTED lacks the EWMH action and nothing was sent.
@@ -4371,6 +4464,29 @@ impl X11Connection {
         window: X11Window,
         action: X11WindowControl,
     ) -> Result<bool, X11Error> {
+        let plan = self.plan_window_control(window, action)?;
+        if !self.window_control_supported(&plan)? {
+            return Ok(false);
+        }
+        if plan.support_only {
+            return Ok(true);
+        }
+        if let Some(time) = plan.release_time {
+            for opcode in [OPCODE_UNGRAB_POINTER, OPCODE_UNGRAB_KEYBOARD] {
+                self.release_control_grab(opcode, time)?;
+            }
+        }
+        self.send_window_control(window, &plan)?;
+        Ok(true)
+    }
+
+    // Validate the window and resolve the EWMH message, its required root support atoms and
+    // the grab release time, without writing anything but atom interning.
+    fn plan_window_control(
+        &mut self,
+        window: X11Window,
+        action: X11WindowControl,
+    ) -> Result<WindowControlPlan, X11Error> {
         self.check_window(window)?;
         let root = match action {
             X11WindowControl::WindowMenu { root, .. }
@@ -4503,16 +4619,6 @@ impl X11Connection {
                 (atom, vec![atom], [0, 0, EWMH_MOVE_CANCEL, 0, source])
             }
         };
-        if !required.is_empty() {
-            let supported = self.resolve_atom(NAME_NET_SUPPORTED)?;
-            let words = self.read_peer_words(root, supported, self.predefined(PREDEFINED_ATOM))?;
-            if !required.iter().all(|atom| words.contains(&atom.id)) {
-                return Ok(false);
-            }
-        }
-        if matches!(action, X11WindowControl::WindowMenuSupport { .. }) {
-            return Ok(true);
-        }
         let release_time = match action {
             X11WindowControl::Move { time, .. } | X11WindowControl::Resize { time, .. } => {
                 Some(time)
@@ -4520,24 +4626,51 @@ impl X11Connection {
             X11WindowControl::WindowMenu { .. } => Some(X11FocusTime::current_time()),
             _ => None,
         };
-        if let Some(time) = release_time {
-            for opcode in [OPCODE_UNGRAB_POINTER, OPCODE_UNGRAB_KEYBOARD] {
-                let mut bytes = request(opcode, 0, RESOURCE_REQUEST_BYTES);
-                put_u32(&mut bytes, time.value());
-                self.send(&bytes)?;
-            }
+        Ok(WindowControlPlan {
+            root,
+            message_type,
+            required,
+            payload,
+            release_time,
+            support_only: matches!(action, X11WindowControl::WindowMenuSupport { .. }),
+        })
+    }
+
+    fn window_control_supported(&mut self, plan: &WindowControlPlan) -> Result<bool, X11Error> {
+        if plan.required.is_empty() {
+            return Ok(true);
         }
+        let supported = self.resolve_atom(NAME_NET_SUPPORTED)?;
+        let atom_type = self.predefined(PREDEFINED_ATOM);
+        let words = self.read_peer_words(plan.root, supported, atom_type)?;
+        Ok(plan.required.iter().all(|atom| words.contains(&atom.id)))
+    }
+
+    fn release_control_grab(
+        &mut self,
+        opcode: u8,
+        time: X11FocusTime,
+    ) -> Result<X11Request, X11Error> {
+        let mut bytes = request(opcode, 0, RESOURCE_REQUEST_BYTES);
+        put_u32(&mut bytes, time.value());
+        self.send(&bytes)
+    }
+
+    fn send_window_control(
+        &mut self,
+        window: X11Window,
+        plan: &WindowControlPlan,
+    ) -> Result<X11Request, X11Error> {
         let mut bytes = request(OPCODE_SEND_EVENT, 0, SEND_EVENT_BYTES);
-        put_u32(&mut bytes, root.id);
+        put_u32(&mut bytes, plan.root.id);
         put_u32(&mut bytes, ROOT_WM_EVENT_MASK);
         bytes.extend([EVENT_CLIENT_MESSAGE, PROPERTY_FORMAT_WORDS, 0, 0]);
         put_u32(&mut bytes, window.id);
-        put_u32(&mut bytes, message_type.id);
-        for value in payload {
+        put_u32(&mut bytes, plan.message_type.id);
+        for value in plan.payload {
             put_u32(&mut bytes, value);
         }
-        self.send(&bytes)?;
-        Ok(true)
+        self.send(&bytes)
     }
 
     /// Send WM_PROTOCOLS/WM_DELETE_WINDOW at CurrentTime to the window itself with no event mask,
@@ -4574,11 +4707,7 @@ impl X11Connection {
         window: X11Window,
         accept_focus: bool,
     ) -> Result<X11Request, X11Error> {
-        let hints = self.predefined(PREDEFINED_WM_HINTS);
-        self.edit_window_words(window, hints, hints, WM_HINT_MINIMUM_WORDS, |words| {
-            words[WM_HINT_FLAGS_INDEX] |= WM_HINT_INPUT_FLAG;
-            words[WM_HINT_INPUT_INDEX] = u32::from(accept_focus);
-        })
+        self.edit_window_hint(window, X11HintRequest::AcceptFocus(accept_focus))
     }
 
     /// Configure an ICCCM model: the InputHint word plus WM_TAKE_FOCUS membership, preserving
@@ -4588,36 +4717,71 @@ impl X11Connection {
         window: X11Window,
         model: X11WmInputModel,
     ) -> Result<(), X11Error> {
-        self.configure_accept_focus(window, model.input_hint())?;
         let take_focus = self.resolve_atom(NAME_WM_TAKE_FOCUS)?;
-        self.edit_wm_protocols(window, |words| {
+        // The protocol list is planned first so a refused list leaves WM_HINTS unwritten too.
+        let words = self.plan_wm_protocols(window, |words| {
             if !model.takes_focus() {
                 words.retain(|word| *word != take_focus.id);
             } else if !words.contains(&take_focus.id) {
                 words.push(take_focus.id);
             }
         })?;
+        self.configure_accept_focus(window, model.input_hint())?;
+        self.write_wm_protocols(window, words)?;
         Ok(())
     }
 
-    // Replaced protocol lists are classified locally so incoming WM messages map to typed events.
     fn edit_wm_protocols(
         &mut self,
         window: X11Window,
         edit: impl FnOnce(&mut Vec<u32>),
     ) -> Result<X11Request, X11Error> {
+        let words = self.plan_wm_protocols(window, edit)?;
+        self.write_wm_protocols(window, words)
+    }
+
+    // Read and edit a protocol list, refusing over-long lists and a full epoch log unwritten.
+    fn plan_wm_protocols(
+        &mut self,
+        window: X11Window,
+        edit: impl FnOnce(&mut Vec<u32>),
+    ) -> Result<Vec<u32>, X11Error> {
         self.check_window(window)?;
         let protocols = self.resolve_atom(NAME_WM_PROTOCOLS)?;
-        let delete_window = self.resolve_atom(NAME_WM_DELETE_WINDOW)?;
-        let take_focus = self.resolve_atom(NAME_WM_TAKE_FOCUS)?;
         let atom_type = self.predefined(PREDEFINED_ATOM);
         let mut words = self.read_peer_words(self.peer_window(window.id)?, protocols, atom_type)?;
         if words.contains(&0) {
             return Err(X11Error::Invalid("zero WM_PROTOCOLS atom"));
         }
+        if words.len() > MAX_X11_WM_PROTOCOL_ATOMS {
+            return Err(X11Error::Limit("WM_PROTOCOLS atoms"));
+        }
         edit(&mut words);
+        if words.len() > MAX_X11_WM_PROTOCOL_ATOMS {
+            return Err(X11Error::Limit("WM_PROTOCOLS atoms"));
+        }
+        if self.protocol_epochs.len() >= MAX_X11_PROTOCOL_EPOCHS {
+            return Err(X11Error::Limit("unqualified WM_PROTOCOLS writes"));
+        }
+        Ok(words)
+    }
+
+    // Replaced protocol lists are classified locally so incoming WM messages map to typed events.
+    fn write_wm_protocols(
+        &mut self,
+        window: X11Window,
+        words: Vec<u32>,
+    ) -> Result<X11Request, X11Error> {
+        let protocols = self.resolve_atom(NAME_WM_PROTOCOLS)?;
+        let delete_window = self.resolve_atom(NAME_WM_DELETE_WINDOW)?;
+        let take_focus = self.resolve_atom(NAME_WM_TAKE_FOCUS)?;
+        let atom_type = self.predefined(PREDEFINED_ATOM);
         let data = X11PropertyData::from_words(words.clone())?;
         let request = self.change_property(window, protocols, atom_type, &data)?;
+        if let Some(epoch) = self.protocol_epochs.back_mut() {
+            epoch.kind = X11ProtocolWriteKind::Protocols;
+            epoch.protocols = Some(words.clone());
+        }
         let listed = |atom: X11Atom| words.contains(&atom.id).then_some(atom);
         self.wm_protocols.insert(
             window.id,
@@ -4808,8 +4972,31 @@ impl X11Connection {
             sequence: self.sequence + 1,
             opcode: bytes[0],
         };
+        if request.opcode == OPCODE_CHANGE_PROPERTY && self.property_write_aliases(request) {
+            return Err(X11Error::Limit(
+                "property write would alias a retained protocol write",
+            ));
+        }
         self.trap_request_budget(request.sequence)?;
         Ok(request)
+    }
+
+    // A retained protocol write or a queued ChangeProperty error with the same low sixteen
+    // sequence bits would make a later error for this request ambiguous.
+    fn property_write_aliases(&self, request: X11Request) -> bool {
+        let low = request.sequence as u16;
+        self.protocol_epochs
+            .iter()
+            .any(|epoch| epoch.request.sequence as u16 == low)
+            || self.queued.iter().any(|message| {
+                matches!(message, DeferredMessage::Error(error)
+                    if error.major_opcode == OPCODE_CHANGE_PROPERTY && error.sequence == low)
+            })
+    }
+
+    /// WM_PROTOCOLS writes not yet qualified by a completed core query, oldest first.
+    pub fn retained_protocol_epochs(&self) -> Vec<X11ProtocolEpoch> {
+        self.protocol_epochs.iter().cloned().collect()
     }
 
     fn send(&mut self, bytes: &[u8]) -> Result<X11Request, X11Error> {
@@ -4890,6 +5077,16 @@ impl X11Connection {
                 _ => {}
             },
             Ok(X11ServerMessage::Error(error)) => match error.major_opcode {
+                OPCODE_CHANGE_PROPERTY => {
+                    if let Some(epoch) = self
+                        .protocol_epochs
+                        .iter_mut()
+                        .rev()
+                        .find(|epoch| epoch.request.sequence as u16 == error.sequence)
+                    {
+                        epoch.rejection = Some(*error);
+                    }
+                }
                 OPCODE_CREATE_COLORMAP => {
                     if let Some(key) = self.pending_colormaps.remove(&error.sequence) {
                         self.visual_colormaps.remove(&key);
@@ -6686,7 +6883,8 @@ impl X11Connection {
                 }
                 let property = self.resolve_atom(name.as_bytes())?;
                 let property_type = self.resolve_atom(property_type.as_bytes())?;
-                self.edit_window_words(window, property, property_type, minimum_words, |words| {
+                let bounds = (minimum_words, report::MAX_X11_REPORTED_HINT_WORDS);
+                self.edit_window_words(window, property, property_type, bounds, |words| {
                     words[0] = (words[0] & !clear_flags) | flags;
                     for (index, value) in edits {
                         words[index] = value;
@@ -6701,7 +6899,8 @@ impl X11Connection {
                 let property = self.resolve_atom(name.as_bytes())?;
                 let atom = self.resolve_atom(atom.as_bytes())?;
                 let atom_type = self.predefined(PREDEFINED_ATOM);
-                self.edit_window_words(window, property, atom_type, 0, |words| {
+                let bounds = (0, MAX_X11_PROPERTY_BYTES / WORD_BYTES);
+                self.edit_window_words(window, property, atom_type, bounds, |words| {
                     if !enabled {
                         words.retain(|word| *word != atom.id);
                     } else if !words.contains(&atom.id) {

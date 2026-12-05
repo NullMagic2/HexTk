@@ -1,0 +1,43 @@
+own org.freedesktop.portal.Desktop 1
+own org.hextk.FakeControl 1
+ready
+call client org.freedesktop.portal.OpenURI.OpenURI ('', 'hextk-probe://open/a', {'activation_token': <'showuri-2-HOST-(null)-0_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 0 path=/org/freedesktop/portal/desktop/request/1_1/fake1
+call client org.freedesktop.portal.OpenURI.OpenURI ('x11:0', 'hextk-probe://open/b', {'handle_token': <'gio391170459'>, 'activation_token': <'showuri-2-HOST-(null)-1_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 0 path=/org/freedesktop/portal/desktop/request/1_2/gio391170459
+call client org.freedesktop.portal.OpenURI.OpenURI ('x11:200006', 'hextk-probe://open/c', {'handle_token': <'gio569681416'>, 'activation_token': <'showuri-2-HOST-(null)-2_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 0 path=/org/freedesktop/portal/desktop/request/1_3/gio569681416
+call client org.freedesktop.portal.OpenURI.OpenURI ('x11:200006', 'hextk-probe://open/d', {'handle_token': <'gio1888291778'>, 'activation_token': <'showuri-2-HOST-(null)-3_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 0 path=/org/freedesktop/portal/desktop/request/1_4/gio1888291778
+call client org.freedesktop.portal.OpenURI.OpenURI ('', '', {'activation_token': <'showuri-2-HOST-(null)-4_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 0 path=/org/freedesktop/portal/desktop/request/1_5/fake2
+call client org.freedesktop.portal.OpenURI.OpenURI ('', 'no scheme here', {'activation_token': <'showuri-2-HOST-(null)-5_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 0 path=/org/freedesktop/portal/desktop/request/1_6/fake3
+call client org.freedesktop.portal.OpenURI.OpenURI ('', 'hextk-probe://refused', {'activation_token': <'showuri-2-HOST-(null)-6_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 2 path=/org/freedesktop/portal/desktop/request/1_7/fake4
+call client org.freedesktop.portal.OpenURI.OpenURI ('', 'hextk-probe://cancelled', {'activation_token': <'showuri-2-HOST-(null)-7_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 1 path=/org/freedesktop/portal/desktop/request/1_7/fake5
+call client org.freedesktop.portal.OpenURI.OpenURI ('x11:0', 'hextk-probe://open/e', {'handle_token': <'gio2102240975'>, 'activation_token': <'showuri-2-HOST-(null)-8_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 0 path=/org/freedesktop/portal/desktop/request/1_7/gio2102240975
+call client org.freedesktop.portal.OpenURI.OpenURI ('', 'hextk-probe://screen/a', {'activation_token': <'showuri-2-HOST-(null)-9_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 0 path=/org/freedesktop/portal/desktop/request/1_7/fake6
+call client org.freedesktop.portal.OpenURI.OpenURI ('', '', {'activation_token': <'showuri-2-HOST-(null)-10_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 0 path=/org/freedesktop/portal/desktop/request/1_7/fake7
+call client org.freedesktop.portal.OpenURI.OpenURI ('', 'no scheme here', {'activation_token': <'showuri-2-HOST-(null)-11_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 0 path=/org/freedesktop/portal/desktop/request/1_7/fake8
+call client org.freedesktop.portal.OpenURI.OpenURI ('x11:0', 'hextk-probe://unrealized', {'handle_token': <'gio456204735'>, 'activation_token': <'showuri-2-HOST-(null)-12_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 0 path=/org/freedesktop/portal/desktop/request/1_7/gio456204735
+call client org.freedesktop.portal.OpenURI.OpenURI ('x11:20001c', 'hextk-probe://mapped', {'handle_token': <'gio1033320894'>, 'activation_token': <'showuri-2-HOST-(null)-13_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 0 path=/org/freedesktop/portal/desktop/request/1_7/gio1033320894
+call client org.freedesktop.portal.OpenURI.OpenURI ('x11:20001c', '', {'handle_token': <'gio592302119'>, 'activation_token': <'showuri-2-HOST-(null)-14_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 0 path=/org/freedesktop/portal/desktop/request/1_7/gio592302119
+call client org.freedesktop.portal.OpenURI.OpenURI ('x11:0', 'hextk-probe://destroyed', {'handle_token': <'gio1610472546'>, 'activation_token': <'showuri-2-HOST-(null)-15_TIME0'>}) path=/org/freedesktop/portal/desktop
+response 0 path=/org/freedesktop/portal/desktop/request/1_7/gio1610472546
+== names
+      string "org.freedesktop.DBus"
+      string ":1.8"
+      string ":1.0"
+      string "org.hextk.FakeControl"
+      string "org.freedesktop.portal.Desktop"
+== activatable
+      string "org.freedesktop.DBus"

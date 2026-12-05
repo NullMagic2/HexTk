@@ -48,7 +48,6 @@ const ICON_VIEW_STYLE_CLASS: &str = "view";
 const ICON_RUBBER_BAND_NODE: &str = "rubberband";
 const ICON_DROP_MARKER_WIDTH: u32 = 2;
 const ICON_DROP_MARKER_OVERHANG: i64 = 1;
-const ICON_DRAG_ICON_BORDER: u32 = 1;
 const ICON_DROP_REGION_PARTS: i64 = 4;
 const ICON_DROP_FAR_PART: i64 = 3;
 const ICON_SCROLL_STEP_FRACTION: f64 = 0.1;
@@ -3027,8 +3026,8 @@ impl IconView {
         Ok(())
     }
 
-    /// GTK's drag icon: the padded item area plus a one-pixel ring, filled with the view
-    /// background, the item painted inside without focus outlines and the ring in black.
+    /// GTK's drag icon: the padded item area filled with the view background and the item
+    /// painted inside without focus outlines (no frame; probe gtk2-r04 drag_icons).
     pub fn create_drag_icon(
         &self,
         path: &TreePath,
@@ -3037,29 +3036,20 @@ impl IconView {
         output_profile: crate::color::RgbProfile,
         coverage: crate::vector_render::VectorCoverage,
     ) -> Result<crate::renderer::VectorRenderedFrame, IconViewError> {
-        let item = self.item(path)?;
+        // gtk_icon_view_create_drag_icon looks the item up by the path's first index.
+        let item = self.item_at_first_index(path)?;
         let laid_out = self.laid_out_item(item.iter)?;
         let (allocated, row_context, _) = laid_out.ok_or(IconViewError::MissingAllocation)?;
         let mut host = context.clone();
         host.widget = self.widget();
         let style = self.widget().get_style_context().map_err(source)?;
-        let background = allocated.background;
-        let ring = ICON_DRAG_ICON_BORDER;
-        let outer = PixelRect::new(
-            background.x() - i64::from(ring),
-            background.y() - i64::from(ring),
-            background.width() + 2 * ring,
-            background.height() + 2 * ring,
-        )
-        .map_err(source)?;
+        let outer = allocated.background;
         let outer_clip = crate::vector_render::VectorClipRect::from_rect(outer).map_err(source)?;
         let mut request = StyleRenderRequest::new(host.clone(), outer);
         request.clip = Some(outer_clip);
         let mut paint = request
             .paint_default(StylePrimitive::Background, Some(&style))
             .map_err(source)?;
-        let inner_clip =
-            crate::vector_render::VectorClipRect::from_rect(background).map_err(source)?;
         let focused = self.widget().has_focus() && self.0.state.borrow().cursor == Some(item.iter);
         let painted = IconPaintItem {
             allocated: &allocated,
@@ -3067,26 +3057,10 @@ impl IconView {
             focused,
             draw_focus: false,
         };
-        let inside = self.paint_item(&painted, &host, &style, inner_clip)?;
+        let inside = self.paint_item(&painted, &host, &style, outer_clip)?;
         paint.clipped_fills.extend(inside.clipped_fills);
-        let black = crate::color::ProfiledColor::from_pixel(
-            crate::surface::RgbaPixel::BLACK,
-            crate::color::RgbProfile::default(),
-        );
-        let (x, y, right, bottom) = (outer.x(), outer.y(), outer.right(), outer.bottom());
+        let (x, y) = (outer.x(), outer.y());
         let (width, height) = (outer.width(), outer.height());
-        for (left, top, edge_width, edge_height) in [
-            (x, y, width, ring),
-            (x, bottom - i64::from(ring), width, ring),
-            (x, y, ring, height),
-            (right - i64::from(ring), y, ring, height),
-        ] {
-            let edge = PixelRect::new(left, top, edge_width, edge_height).map_err(source)?;
-            let fill = crate::widget_paint::rectangle_fill(edge, black, host.flatten);
-            paint
-                .clipped_fills
-                .push(fill.map_err(source)?.with_clip(outer_clip).into());
-        }
         let transform =
             crate::vector_transform::VectorTransform::translation(-(x as f64), -(y as f64))
                 .map_err(source)?;

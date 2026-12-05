@@ -369,6 +369,105 @@ pub enum ViewportError {
     InvalidScrollValue,
     /// A scroll-event controller belongs to a different widget body.
     ForeignScrollController,
+    /// A scroll observation refused its scroll or its result; committed values stay.
+    ObservationRejected(ViewportObservationFault),
+}
+
+/// Why a scroll observation refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ViewportObservationFault {
+    /// The viewport was dropped.
+    Expired,
+    /// A scroll through the observation started while another one was running.
+    Reentrant,
+    /// The observed axis source was replaced since the observation began, even if back.
+    SourceReplaced,
+    /// The scroll produced a parameter change or a value other than the expected one.
+    UnexpectedChange,
+}
+
+/// Values the observed axis committed during one observed scroll that a report keeps.
+pub const MAX_VIEWPORT_OBSERVED_VALUES: usize = 64;
+
+/// One observed scroll: the value before, the clamped expected value, the value after and the
+/// bounded value-only history committed in between (callbacks may add values).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewportScrollReport {
+    pub before: f64,
+    pub expected: f64,
+    pub after: f64,
+    pub history: Vec<f64>,
+}
+
+struct ObservationState {
+    replaced: Cell<bool>,
+    active: Cell<bool>,
+    unexpected: Cell<bool>,
+    history: RefCell<Vec<f64>>,
+}
+
+/// Reusable weak observation of one viewport axis. It latches source replacement for its whole
+/// life and admits only value changes during its own scrolls; disconnects on drop.
+pub struct ViewportScrollObservation {
+    viewport: WeakViewport,
+    axis: WidgetLayoutAxis,
+    handler: HandlerId,
+    state: Rc<ObservationState>,
+}
+
+impl Drop for ViewportScrollObservation {
+    fn drop(&mut self) {
+        if let Some(viewport) = self.viewport.upgrade() {
+            viewport.disconnect_changed(self.handler);
+        }
+    }
+}
+
+impl ViewportScrollObservation {
+    /// scroll_to through the observation. A refused result keeps the committed value.
+    pub fn scroll_to(&self, position: f64) -> Result<ViewportScrollReport, ViewportError> {
+        let rejected = ViewportError::ObservationRejected;
+        let viewport = self
+            .viewport
+            .upgrade()
+            .ok_or(rejected(ViewportObservationFault::Expired))?;
+        if self.state.replaced.get() {
+            return Err(rejected(ViewportObservationFault::SourceReplaced));
+        }
+        if self.state.active.get() {
+            return Err(rejected(ViewportObservationFault::Reentrant));
+        }
+        let source = viewport.inner.ranges[axis_index(self.axis)].adjustment();
+        let numbers = source.snapshot();
+        let expected = position
+            .min(numbers.upper - numbers.page_size)
+            .max(numbers.lower);
+        self.state.unexpected.set(false);
+        self.state.history.borrow_mut().clear();
+        self.state.active.set(true);
+        let result = viewport.scroll_to(self.axis, position);
+        self.state.active.set(false);
+        result?;
+        let after = viewport.inner.ranges[axis_index(self.axis)]
+            .adjustment()
+            .get_value();
+        if self.state.replaced.get() {
+            return Err(rejected(ViewportObservationFault::SourceReplaced));
+        }
+        if self.state.unexpected.get() || after != expected {
+            return Err(rejected(ViewportObservationFault::UnexpectedChange));
+        }
+        Ok(ViewportScrollReport {
+            before: numbers.value,
+            expected,
+            after,
+            history: self.state.history.borrow().clone(),
+        })
+    }
+
+    pub fn axis(&self) -> WidgetLayoutAxis {
+        self.axis
+    }
 }
 
 impl fmt::Display for ViewportError {
@@ -1870,6 +1969,60 @@ impl Viewport {
             consumed |= self.inner.ranges[axis_index(axis)].adjustment().get_value() != before;
         }
         consumed
+    }
+
+    /// Start a reusable scroll observation of one axis.
+    pub fn observe_scrolls(
+        &self,
+        axis: WidgetLayoutAxis,
+    ) -> Result<ViewportScrollObservation, ViewportError> {
+        self.inner.widget.ensure_live()?;
+        let state = Rc::new(ObservationState {
+            replaced: Cell::new(false),
+            active: Cell::new(false),
+            unexpected: Cell::new(false),
+            history: RefCell::new(Vec::new()),
+        });
+        let observed = state.clone();
+        let viewport = self.downgrade();
+        let handler = self.connect_changed(move |change| {
+            let ViewportChangeKind::Axis {
+                axis: changed,
+                kind,
+            } = *change
+            else {
+                return;
+            };
+            if changed != axis {
+                return;
+            }
+            match kind {
+                ViewportAxisChangeKind::Replaced => observed.replaced.set(true),
+                ViewportAxisChangeKind::Parameters if observed.active.get() => {
+                    observed.unexpected.set(true)
+                }
+                ViewportAxisChangeKind::Value if observed.active.get() => {
+                    let value = viewport.upgrade().map(|viewport| {
+                        viewport.inner.ranges[axis_index(axis)]
+                            .adjustment()
+                            .get_value()
+                    });
+                    let mut history = observed.history.borrow_mut();
+                    if let (Some(value), true) =
+                        (value, history.len() < MAX_VIEWPORT_OBSERVED_VALUES)
+                    {
+                        history.push(value);
+                    }
+                }
+                _ => {}
+            }
+        });
+        Ok(ViewportScrollObservation {
+            viewport: self.downgrade(),
+            axis,
+            handler,
+            state,
+        })
     }
 
     /// Observe committed changes; use WeakViewport in self-referencing callbacks.

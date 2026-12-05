@@ -12,7 +12,7 @@ use crate::frame_pacing::NANOSECONDS_PER_SECOND;
 use crate::kinetic_scroll::MAX_KINETIC_VELOCITY;
 use crate::signal::{HandledSignal, HandlerId, Signal};
 use crate::widget::{WeakWidgetState, WidgetError, WidgetState};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::{Rc, Weak};
 
@@ -20,6 +20,8 @@ use std::rc::{Rc, Weak};
 pub const MAX_SCROLL_EVENT_VELOCITY: f64 = MAX_KINETIC_VELOCITY;
 /// Source recent history capture window, in explicit caller nanoseconds.
 pub const SCROLL_EVENT_HISTORY_WINDOW_NS: u64 = 150_000_000;
+/// Inline recent-history capacity; the oldest sample is dropped when a newer one arrives.
+pub const SCROLL_EVENT_HISTORY_CAPACITY: usize = 64;
 const VERTICAL_BIT: u8 = 1 << 0;
 const HORIZONTAL_BIT: u8 = 1 << 1;
 const DISCRETE_BIT: u8 = 1 << 2;
@@ -146,6 +148,44 @@ impl fmt::Display for ScrollEventError {
 
 impl std::error::Error for ScrollEventError {}
 
+/// Kinetic history: current samples, and lifetime counts of window-expired and capacity-dropped
+/// samples (begin/stop/reset clears count in neither); later events must not precede last time.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScrollHistoryReport {
+    pub samples: usize,
+    pub expired: u64,
+    pub capacity_dropped: u64,
+    pub last_timestamp_ns: Option<u64>,
+}
+
+/// Callback stages of one handled event, in dispatch order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScrollStage {
+    Begin,
+    Scroll,
+    End,
+    Decelerate,
+}
+
+/// Why later stages were suppressed: a reset or nested handle inside a stage, lost interactivity
+/// (destroyed, hidden, insensitive or detached ancestry), or a callback panic unwinding handle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScrollSuppression {
+    Reset,
+    Reentered,
+    Ineligible,
+    Panicked,
+}
+
+/// Outcome of the last outermost or nested handle: the last stage whose callbacks completed and
+/// the stage that did not run, with its cause. State committed before a suppressed stage stays.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScrollDispatchReport {
+    pub timestamp_ns: u64,
+    pub completed: Option<ScrollStage>,
+    pub suppressed: Option<(ScrollStage, ScrollSuppression)>,
+}
+
 impl From<WidgetError> for ScrollEventError {
     fn from(error: WidgetError) -> Self {
         Self::Widget(error)
@@ -165,6 +205,8 @@ struct State {
     timestamp: Option<u64>,
     remainder: [f64; 2],
     history: Vec<HistorySample>,
+    expired: u64,
+    capacity_dropped: u64,
 }
 
 impl State {
@@ -172,7 +214,15 @@ impl State {
         let cutoff = sample
             .timestamp_ns
             .saturating_sub(SCROLL_EVENT_HISTORY_WINDOW_NS);
+        let before = self.history.len();
         self.history.retain(|item| item.timestamp_ns >= cutoff);
+        self.expired = self
+            .expired
+            .saturating_add((before - self.history.len()) as u64);
+        if self.history.len() == SCROLL_EVENT_HISTORY_CAPACITY {
+            self.history.remove(0);
+            self.capacity_dropped = self.capacity_dropped.saturating_add(1);
+        }
         self.history.push(sample);
     }
 
@@ -204,6 +254,9 @@ impl State {
 struct Inner {
     widget: WeakWidgetState,
     state: RefCell<State>,
+    dispatches: Cell<u64>,
+    resets: Cell<u64>,
+    report: Cell<Option<ScrollDispatchReport>>,
     begin: Signal<()>,
     scroll: Signal<ScrollDelta>,
     consumer: HandledSignal<ScrollDelta>,
@@ -242,12 +295,17 @@ impl ScrollEventController {
             phase: ScrollEventPhase::Idle,
             timestamp: None,
             remainder: [0.0; 2],
-            history: Vec::new(),
+            history: Vec::with_capacity(SCROLL_EVENT_HISTORY_CAPACITY),
+            expired: 0,
+            capacity_dropped: 0,
         };
         Ok(Self {
             inner: Rc::new(Inner {
                 widget: widget.downgrade(),
                 state: RefCell::new(state),
+                dispatches: Cell::new(0),
+                resets: Cell::new(0),
+                report: Cell::new(None),
                 begin: Signal::new(),
                 scroll: Signal::new(),
                 consumer: HandledSignal::new(),
@@ -275,6 +333,22 @@ impl ScrollEventController {
         self.inner.state.borrow().phase
     }
 
+    pub fn history_report(&self) -> ScrollHistoryReport {
+        let state = self.inner.state.borrow();
+        ScrollHistoryReport {
+            samples: state.history.len(),
+            expired: state.expired,
+            capacity_dropped: state.capacity_dropped,
+            last_timestamp_ns: state.timestamp,
+        }
+    }
+
+    /// Report of the most recently finished handle call that reached its stages (nested calls
+    /// finish first); None before any such call.
+    pub fn last_dispatch(&self) -> Option<ScrollDispatchReport> {
+        self.inner.report.get()
+    }
+
     /// Replace flags without clearing fractions or history, as GTK does.
     pub fn set_flags(&self, flags: ScrollEventFlags) {
         self.inner.state.borrow_mut().flags = flags;
@@ -283,14 +357,17 @@ impl ScrollEventController {
     /// Cancel sequence/fractions/history without end/deceleration callbacks. The last
     /// timestamp is kept so time cannot go backwards.
     pub fn reset(&self) {
+        self.inner
+            .resets
+            .set(self.inner.resets.get().wrapping_add(1));
         let mut state = self.inner.state.borrow_mut();
         state.phase = ScrollEventPhase::Idle;
         state.remainder = [0.0; 2];
         state.history.clear();
     }
 
-    /// Run begin, scroll/consumer, end and decelerate stages; state commits before each
-    /// stage's callbacks. Returns whether an axis is enabled; disabled events change nothing.
+    /// Run begin, scroll/consumer, end, decelerate; state commits before each stage. Returns
+    /// whether an axis is enabled. A ScrollSuppression cause after a stage skips later stages.
     pub fn handle(&self, event: ScrollEvent) -> Result<bool, ScrollEventError> {
         if let ScrollInput::Smooth { dx, dy, .. } = event.input {
             if !dx.is_finite() || !dy.is_finite() {
@@ -312,6 +389,7 @@ impl ScrollEventController {
         if flags.0 & ScrollEventFlags::BOTH_AXES.0 == 0 {
             return Ok(false);
         }
+        let mut guard = StageGuard::new(&self.inner, &widget, event.timestamp_ns);
         let (smooth, capable, stop, mut dx, mut dy) = normalized(event.input);
         let begins = {
             let mut state = self.inner.state.borrow_mut();
@@ -324,7 +402,10 @@ impl ScrollEventController {
             begins
         };
         if begins {
-            self.inner.begin.emit(&());
+            guard.run(ScrollStage::Begin, || self.inner.begin.emit(&()));
+            if !guard.proceed(ScrollStage::Scroll) {
+                return Ok(true);
+            }
         }
         if !flags.contains(ScrollEventFlags::HORIZONTAL) {
             dx = 0.0;
@@ -349,14 +430,18 @@ impl ScrollEventController {
         }
         if dx != 0.0 || dy != 0.0 {
             let delta = ScrollDelta { event, dx, dy };
-            self.inner.scroll.emit(&delta);
-            self.inner.consumer.emit_handled(&delta);
+            guard.run(ScrollStage::Scroll, || {
+                self.inner.scroll.emit(&delta);
+                self.inner.consumer.emit_handled(&delta);
+            });
+        }
+        let active = self.inner.state.borrow().phase == ScrollEventPhase::Active;
+        let ends = smooth && stop && (active || guard.reset_seen());
+        if !ends || !guard.proceed(ScrollStage::End) {
+            return Ok(true);
         }
         let velocity = {
             let mut state = self.inner.state.borrow_mut();
-            if !(smooth && stop && state.phase == ScrollEventPhase::Active) {
-                return Ok(true);
-            }
             state.phase = ScrollEventPhase::Idle;
             let velocity = flags
                 .contains(ScrollEventFlags::KINETIC)
@@ -366,9 +451,13 @@ impl ScrollEventController {
             }
             velocity
         };
-        self.inner.end.emit(&());
+        guard.run(ScrollStage::End, || self.inner.end.emit(&()));
         if let Some(velocity) = velocity {
-            self.inner.decelerate.emit(&velocity);
+            if guard.proceed(ScrollStage::Decelerate) {
+                guard.run(ScrollStage::Decelerate, || {
+                    self.inner.decelerate.emit(&velocity)
+                });
+            }
         }
         Ok(true)
     }
@@ -413,6 +502,75 @@ impl ScrollEventController {
 
     pub fn disconnect_decelerate(&self, id: HandlerId) -> bool {
         self.inner.decelerate.disconnect(id)
+    }
+}
+
+/// One handle call's stages: compares entry reset/dispatch counters and interactivity between
+/// stages; drop publishes the report, noting a stage that unwinds (nothing is caught).
+struct StageGuard<'a> {
+    inner: &'a Inner,
+    widget: WidgetState,
+    dispatch: u64,
+    resets: u64,
+    report: ScrollDispatchReport,
+    running: Option<ScrollStage>,
+}
+
+impl<'a> StageGuard<'a> {
+    fn new(inner: &'a Inner, widget: &WidgetState, timestamp_ns: u64) -> Self {
+        let dispatch = inner.dispatches.get().wrapping_add(1);
+        inner.dispatches.set(dispatch);
+        Self {
+            inner,
+            widget: widget.clone(),
+            dispatch,
+            resets: inner.resets.get(),
+            report: ScrollDispatchReport {
+                timestamp_ns,
+                completed: None,
+                suppressed: None,
+            },
+            running: None,
+        }
+    }
+
+    fn run(&mut self, stage: ScrollStage, emit: impl FnOnce()) {
+        self.running = Some(stage);
+        emit();
+        self.running = None;
+        self.report.completed = Some(stage);
+    }
+
+    fn reset_seen(&self) -> bool {
+        self.inner.resets.get() != self.resets
+    }
+
+    // Returns whether the next stage may run, recording the first suppression cause otherwise.
+    fn proceed(&mut self, next: ScrollStage) -> bool {
+        let cause = if self.reset_seen() {
+            Some(ScrollSuppression::Reset)
+        } else if self.inner.dispatches.get() != self.dispatch {
+            Some(ScrollSuppression::Reentered)
+        } else if self.widget.ensure_interactive().is_err() {
+            Some(ScrollSuppression::Ineligible)
+        } else {
+            None
+        };
+        if let Some(cause) = cause {
+            self.report.suppressed = Some((next, cause));
+        }
+        cause.is_none()
+    }
+}
+
+impl Drop for StageGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(stage) = self.running {
+            if std::thread::panicking() {
+                self.report.suppressed = Some((stage, ScrollSuppression::Panicked));
+            }
+        }
+        self.inner.report.set(Some(self.report));
     }
 }
 

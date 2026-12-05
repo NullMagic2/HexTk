@@ -9,8 +9,8 @@
 #![deny(unsafe_code)]
 
 use super::{
-    X11Error, X11GeometryObservation, X11PeerWindow, X11PixmapFormat, X11Request, X11Screen,
-    X11Setup, X11Visual, X11WindowAttributes, X11WindowGeometry,
+    X11Error, X11GeometryObservation, X11PeerWindow, X11PixmapFormat, X11ReportFailure, X11Request,
+    X11Screen, X11Setup, X11Visual, X11WindowAttributes, X11WindowGeometry,
 };
 use crate::geometry::PixelDimensions;
 use crate::surface::{CpuSurface, RgbaPixel, SurfaceError};
@@ -379,6 +379,32 @@ pub struct X11ImageReadback {
 impl X11ImageReadback {
     pub fn is_complete(&self) -> bool {
         self.request.is_some() && self.surface.is_some() && self.failure.is_none()
+    }
+}
+
+/// Progress of one tiled upload: the planned PutImage count and exact requests, pixels and
+/// bytes fully written. A failed write may leave part of a tile sent; no server drawing claimed.
+#[derive(Debug, Default)]
+pub struct X11ImageUploadProgress {
+    pub planned_requests: u32,
+    pub completed_requests: u32,
+    pub pixels: u64,
+    pub bytes: u64,
+    pub last: Option<X11Request>,
+    pub failure: Option<X11ReportFailure>,
+}
+
+impl X11ImageUploadProgress {
+    pub(super) fn record(&mut self, request: X11Request, tile: &ImageTile, bytes: usize) {
+        self.completed_requests += 1;
+        self.pixels += u64::from(tile.width) * u64::from(tile.height);
+        self.bytes += bytes as u64;
+        self.last = Some(request);
+    }
+
+    /// Every planned tile was fully written; says nothing about server acceptance.
+    pub fn is_complete(&self) -> bool {
+        self.failure.is_none() && self.completed_requests == self.planned_requests
     }
 }
 

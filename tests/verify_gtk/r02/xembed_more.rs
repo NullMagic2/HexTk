@@ -272,7 +272,6 @@ fn socket_destroyed_in_plug_removed_or_by_its_class_ends_like_gtk() {
 }
 
 #[test]
-#[ignore = "open: a plug constructed for a socket of another X client reads embedded at once but never realizes inside it (get_id 0, the socket sees no plug) and outlives the socket, which GTK's plug does not (xembed.rs)"]
 fn plug_embedded_handlers_class_and_notify_run_once_and_the_plug_ends_with_its_socket_like_gtk() {
     on_scenario_stack(|| {
         let table = ProbeTable::parse(TABLE, KEY_FIELDS);

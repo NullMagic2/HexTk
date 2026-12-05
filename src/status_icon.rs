@@ -275,6 +275,8 @@ struct Inner {
     /// The tray window create_tray_window made; the icon owns and destroys it, as GTK
     /// destroys its tray plug when the status icon is finalized.
     owned_tray: RefCell<Option<crate::window::Window>>,
+    /// The tray window a hide unrealized (GTK unrealizes its tray plug), rebound when shown.
+    hidden_tray: RefCell<Option<(crate::window::Window, TrayBindingParts)>>,
     notify: Signal<StatusIconNotification>,
     events: Signal<StatusIconEvent, bool>,
 }
@@ -341,6 +343,7 @@ impl StatusIcon {
             xembed: RefCell::new(None),
             default_screen: RefCell::new(None),
             owned_tray: RefCell::new(None),
+            hidden_tray: RefCell::new(None),
             notify: Signal::new(),
             events: Signal::new(),
         })))
@@ -505,18 +508,21 @@ impl StatusIcon {
         self.change_source(StatusIconSource::Stock(stock.to_owned()))
     }
 
-    /// gtk_status_icon_set_image (frozen): storage-type and the old source's property, then the
-    /// new source's property and storage-type, each name once, in first-queued order.
+    /// gtk_status_icon_set_image (frozen) queues the old source's property, storage-type, then
+    /// the new source's property, each once; GObject's thaw emits the queue newest first.
     fn change_source(&self, source: StatusIconSource) -> Result<(), StatusIconError> {
+        let old = source_property(&self.0.state.borrow().source);
         let mut names: Vec<&'static str> = Vec::new();
-        if let Some(old) = source_property(&self.0.state.borrow().source) {
-            names.extend(["storage-type", old]);
-        }
-        for name in source_property(&source).into_iter().chain(["storage-type"]) {
+        for name in old
+            .into_iter()
+            .chain(["storage-type"])
+            .chain(source_property(&source))
+        {
             if !names.contains(&name) {
                 names.push(name);
             }
         }
+        names.reverse();
         self.change(&names, |state| state.source = source)
     }
 
@@ -622,11 +628,19 @@ impl StatusIcon {
                 .map_err(StatusIconError::Body);
         }
         let (window, parts) = self.release_binding(binding)?;
+        // GTK re-realizes the tray plug keeping its allocation; the socket's size becomes the
+        // default, so the window is never allocated smaller first (probe r02 status_tray).
+        let kept = widget.allocation();
         widget.hide().map_err(lifecycle)?;
         widget.unrealize().await.map_err(lifecycle)?;
         window
             .set_wmclass(Some(name), Some(name))
             .map_err(StatusIconError::Body)?;
+        if kept.width > 0 && kept.height > 0 {
+            window
+                .set_default_size(kept.width, kept.height)
+                .map_err(StatusIconError::Body)?;
+        }
         widget.show().map_err(lifecycle)?;
         self.bind_parts(&window, parts).await.map(drop)
     }
@@ -635,11 +649,46 @@ impl StatusIcon {
         self.0.state.borrow().visible
     }
 
+    /// gtk_status_icon_set_visible: hiding unrealizes the tray plug (embedded notifies before
+    /// visible); showing realizes it and docks again (embedded after visible).
     pub fn set_visible(&self, visible: bool) -> Result<(), StatusIconError> {
         if visible == self.get_visible() {
             return Ok(());
         }
-        self.change(&["visible"], |state| state.visible = visible)
+        if !visible {
+            let binding = self.0.xembed.borrow().clone();
+            let realized =
+                binding.filter(|binding| binding.0.native.owner().widget().get_realized());
+            if let Some(binding) = realized {
+                let (window, parts) = self.release_binding(binding)?;
+                window.widget().hide().map_err(lifecycle)?;
+                if let Some(context) = parts.context.upgrade() {
+                    let weak = self.downgrade();
+                    let hidden = window.clone();
+                    context.spawn_local(async move {
+                        let still_hidden = weak.upgrade().is_some_and(|icon| !icon.get_visible());
+                        if still_hidden {
+                            let _ = hidden.widget().unrealize().await;
+                        }
+                    });
+                }
+                self.0.hidden_tray.replace(Some((window, parts)));
+            }
+            return self.change(&["visible"], |state| state.visible = false);
+        }
+        self.change(&["visible"], |state| state.visible = true)?;
+        let hidden = self.0.hidden_tray.take();
+        if let Some((window, parts)) = hidden {
+            window.widget().show().map_err(lifecycle)?;
+            let context = parts.context.upgrade().ok_or(StatusIconError::Destroyed)?;
+            let weak = self.downgrade();
+            context.spawn_local(async move {
+                if let Some(icon) = weak.upgrade() {
+                    let _ = icon.bind_parts(&window, parts).await;
+                }
+            });
+        }
+        Ok(())
     }
 
     pub fn get_has_tooltip(&self) -> bool {
@@ -779,12 +828,17 @@ impl StatusIcon {
         }
     }
 
+    /// The last embedded size; a tray plug that left the tray (hidden, renamed) keeps it, as
+    /// GTK's status icon keeps its size until the tray allocates it again.
     pub fn get_size(&self) -> i32 {
         let state = self.0.state.borrow();
         if self.0.xembed.borrow().is_some() {
             return state.native_size;
         }
-        state.geometry.as_ref().map_or(0, |geometry| geometry.size)
+        state
+            .geometry
+            .as_ref()
+            .map_or(state.native_size, |geometry| geometry.size)
     }
 
     /// gtk_status_icon_get_x11_window_id: the tray window is realized first; when that creates a
@@ -803,6 +857,20 @@ impl StatusIcon {
                 self.queue_rebind(&binding);
             }
             return Some(id);
+        }
+        let hidden = self
+            .0
+            .hidden_tray
+            .borrow()
+            .as_ref()
+            .map(|(window, _)| window.clone());
+        if let Some(window) = hidden {
+            // GTK realizes the hidden tray plug to answer its XID.
+            if !window.widget().get_realized() {
+                window.widget().realize().ok()?;
+            }
+            let native = window.native_adapter()?;
+            return Some(native.native_window().native_window().id());
         }
         self.0
             .state
@@ -1006,6 +1074,16 @@ impl StatusIcon {
             .borrow()
             .as_ref()
             .and_then(|native| native.0.native.owner().get_screen())
+            .or_else(|| {
+                // A hidden icon keeps its unrealized tray window and that window's screen.
+                let hidden = self.0.hidden_tray.borrow();
+                let (window, parts) = hidden.as_ref()?;
+                Some(
+                    window
+                        .get_screen()
+                        .unwrap_or_else(|| parts.display.get_default_screen()),
+                )
+            })
             .map(|screen| screen.identity())
             .or_else(|| self.0.default_screen.borrow().clone())
     }
@@ -1558,7 +1636,12 @@ impl StatusIconXEmbed {
                 Ok(value as i32)
             }
         };
-        let allocation = self.0.native.owner().widget().allocation();
+        // Only the tray's socket allocates GTK's plug: unembedded, it keeps its initial 1x1.
+        let allocation = if self.0.plug.get_embedded() {
+            self.0.native.owner().widget().allocation()
+        } else {
+            UNEMBEDDED_TRAY_ALLOCATION
+        };
         Ok(StatusIconGeometry {
             display_name: self.0.native.get_screen().make_display_name(),
             rectangle: GdkRectangle {
@@ -1840,6 +1923,14 @@ impl StatusIcon {
 }
 
 /// What a released tray binding hands to the next binding of the same tray window.
+/// GTK's never-allocated widget allocation, the geometry of a tray plug no tray embedded.
+const UNEMBEDDED_TRAY_ALLOCATION: GdkRectangle = GdkRectangle {
+    x: -1,
+    y: -1,
+    width: 1,
+    height: 1,
+};
+
 struct TrayBindingParts {
     display: crate::gdk_desktop::GdkNativeDisplay,
     context: crate::context::WeakMainContext,

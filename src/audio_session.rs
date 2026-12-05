@@ -4,11 +4,13 @@
 //! Architecture: Owned PCM workers refine/configure one explicit descriptor and
 //! forward lifecycle/sample operations. Bound mixer and route attachments run their
 //! own sequential native writes without physical-routing or cross-descriptor atomicity
-//! claims; failures keep the original native errors.
+//! claims; failures keep the original native errors. The ledger submodule versions
+//! every polled operation, caches genuine observations and keeps effect histories.
 use crate::audio::{ChannelPosition, SoundMode};
 use crate::audio_device::{
     AudioControlCurrentChannelMap, AudioControlEnumeratedItem, AudioControlEventSource,
-    AudioControlId, AudioControlPcmAssociation, AudioDeviceCard, AudioDeviceError,
+    AudioControlId, AudioControlPcmAssociation, AudioControlValues, AudioDeviceCard,
+    AudioDeviceError,
 };
 use crate::audio_device_worker::{
     AudioDeviceReply, AudioDeviceRequest, AudioDeviceSubmissionError, AudioDeviceWorker,
@@ -41,6 +43,18 @@ use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
+mod ledger;
+use ledger::{Admission, Ledger, MapQualification, Plan, RequestFacts, Store, Terminal};
+pub use ledger::{
+    AudioSessionEffect, AudioSessionEffectHistory, AudioSessionEffectRecord, AudioSessionObserved,
+    AudioSessionOperationReport, AudioSessionOwner, AudioSessionRefusal, AudioSessionRevision,
+    AudioSessionSnapshot,
+};
+
+/// Recovery workflows run Status, Resume, Prepare and Status at most once each.
+pub const MAX_AUDIO_SESSION_RECOVERY_STAGES: usize = 4;
+
+type ReportSlot = Arc<Mutex<Option<AudioSessionOperationReport>>>;
 
 /// Opening-time refinement and paired control owner captured on the worker thread.
 #[derive(Default)]
@@ -252,6 +266,7 @@ impl AudioSessionProposal {
                 configuration,
                 mixer: Mutex::new(None),
                 routes: Mutex::new(None),
+                ledger: Ledger::new(),
             }),
         })
     }
@@ -392,6 +407,8 @@ pub enum AudioSessionError {
     ChannelMapChanged,
     UnexpectedReply,
     AlreadyTaken,
+    /// The session guard refused before admission; nothing was submitted.
+    Refused(AudioSessionRefusal),
     Pcm(AudioPcmError),
     PcmWorkerCreate(AudioPcmWorkerCreateError),
     PcmSubmission(AudioPcmSubmissionError),
@@ -455,14 +472,87 @@ impl Error for AudioSessionError {
 /// the queued worker request and later stages; dispatched work is never reversed.
 pub struct AudioSessionFuture<T> {
     operation: Option<Pin<Box<dyn Future<Output = Result<T, AudioSessionError>> + Send>>>,
+    report: ReportSlot,
 }
 
 impl<T> AudioSessionFuture<T> {
     fn new(operation: impl Future<Output = Result<T, AudioSessionError>> + Send + 'static) -> Self {
+        Self::with_report(ReportSlot::default(), operation)
+    }
+
+    fn with_report(
+        report: ReportSlot,
+        operation: impl Future<Output = Result<T, AudioSessionError>> + Send + 'static,
+    ) -> Self {
         Self {
             operation: Some(Box::pin(operation)),
+            report,
         }
     }
+
+    /// Ledger bookkeeping of a finished session-bound operation; None while running, for
+    /// opening futures and for the separate-descriptor map observation.
+    pub fn report(&self) -> Option<AudioSessionOperationReport> {
+        lock(&self.report).clone()
+    }
+}
+
+/// One admitted bound mixer, route or attachment operation; dropping it before finish ends
+/// the admission as dropped, so dispatched writes leave a Lost effect.
+struct TrackedOperation {
+    inner: Arc<SessionInner>,
+    admission: Option<Admission>,
+    report: ReportSlot,
+}
+
+impl TrackedOperation {
+    fn admit(
+        inner: &Arc<SessionInner>,
+        plan: Plan,
+        report: &ReportSlot,
+    ) -> Result<Self, AudioSessionError> {
+        let mut ledger = inner.ledger.lock();
+        if let Err(refusal) = ledger.check(plan, None) {
+            *lock(report) = Some(ledger.refusal_report(refusal, inner.routes_tainted()));
+            return Err(AudioSessionError::Refused(refusal));
+        }
+        Ok(Self {
+            inner: inner.clone(),
+            admission: Some(ledger.admit(plan, None)),
+            report: report.clone(),
+        })
+    }
+
+    fn finish(mut self, terminal: Terminal) {
+        if let Some(admission) = self.admission.take() {
+            self.end(admission, terminal);
+        }
+    }
+
+    fn end(&self, admission: Admission, terminal: Terminal) {
+        let mut ledger = self.inner.ledger.lock();
+        let report = ledger.finish(admission, terminal, self.inner.routes_tainted());
+        *lock(&self.report) = Some(report);
+    }
+}
+
+impl Drop for TrackedOperation {
+    fn drop(&mut self) {
+        if let Some(admission) = self.admission.take() {
+            self.end(admission, Terminal::Dropped);
+        }
+    }
+}
+
+/// Record a local refusal before admission at one terminal revision and return its error.
+fn refuse<T>(
+    inner: &SessionInner,
+    report: &ReportSlot,
+    error: AudioSessionError,
+) -> Result<T, AudioSessionError> {
+    let mut ledger = inner.ledger.lock();
+    *lock(report) = Some(ledger.refused(Plan::ReadOnly, inner.routes_tainted()));
+    Err(error)
 }
 
 impl<T> Future for AudioSessionFuture<T> {
@@ -485,20 +575,23 @@ enum PcmFutureState {
     Unsubmitted {
         inner: Arc<SessionInner>,
         request: AudioPcmWorkerRequest,
+        expected: Option<AudioSessionRevision>,
     },
-    /// The event limit is kept so a returned event report can taint bound routes.
+    /// The admission is kept so completion, failure or drop ends it at one terminal revision.
     Submitted {
         inner: Arc<SessionInner>,
         active: AudioPcmFuture,
-        events_limit: Option<usize>,
+        facts: RequestFacts,
+        admission: Admission,
     },
     Cancelled(AudioPcmWorkerRequest),
 }
 
-/// Owned lazy PCM forwarding future: the first poll runs worker preflight, then submits;
-/// the original reply/error and sample storage transfer once.
+/// Owned lazy PCM forwarding future: the first poll runs the session guard and worker
+/// preflight, then submits; the original reply/error and sample storage transfer once.
 pub struct AudioSessionPcmFuture {
     state: Option<PcmFutureState>,
+    report: Option<AudioSessionOperationReport>,
 }
 
 impl AudioSessionPcmFuture {
@@ -517,6 +610,45 @@ impl AudioSessionPcmFuture {
             _ => false,
         }
     }
+
+    /// Terminal ledger bookkeeping captured with the result; None before completion and
+    /// for a cancellation that happened before the first poll.
+    pub fn report(&self) -> Option<&AudioSessionOperationReport> {
+        self.report.as_ref()
+    }
+
+    /// Guard, preflight, admit and submit under the ledger guard so revision order is the
+    /// worker FIFO order; refusals end with their report and the intact request.
+    fn submit(
+        &mut self,
+        inner: Arc<SessionInner>,
+        request: AudioPcmWorkerRequest,
+        expected: Option<AudioSessionRevision>,
+    ) -> Result<(Arc<SessionInner>, AudioPcmFuture, RequestFacts, Admission), AudioSessionPcmFailure>
+    {
+        let facts = RequestFacts::of(&request);
+        let mut ledger = inner.ledger.lock();
+        let tainted = inner.routes_tainted();
+        if let Err(refusal) = ledger.check(facts.plan, expected) {
+            self.report = Some(ledger.refusal_report(refusal, tainted));
+            return Err(AudioSessionPcmFailure::CancelledBeforeAdmission { request });
+        }
+        if let Err(reason) = inner.worker.validate_request(&request) {
+            self.report = Some(ledger.refused(facts.plan, tainted));
+            return Err(AudioSessionPcmFailure::Preflight { request, reason });
+        }
+        let admission = ledger.admit(facts.plan, Some(facts.discriminant));
+        match inner.worker.submit(request) {
+            Ok(active) => {
+                drop(ledger);
+                Ok((inner, active, facts, admission))
+            }
+            Err(source) => {
+                self.report = Some(ledger.finish(admission, Terminal::NotDispatched, tainted));
+                Err(AudioSessionPcmFailure::Submission(source))
+            }
+        }
+    }
 }
 
 impl Future for AudioSessionPcmFuture {
@@ -524,7 +656,7 @@ impl Future for AudioSessionPcmFuture {
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let (inner, mut active, events_limit) = match this.state.take() {
+        let (inner, mut active, facts, admission) = match this.state.take() {
             None => return Poll::Ready(Err(AudioSessionPcmFailure::AlreadyTaken)),
             Some(PcmFutureState::Cancelled(request)) => {
                 return Poll::Ready(Err(AudioSessionPcmFailure::CancelledBeforeAdmission {
@@ -534,46 +666,71 @@ impl Future for AudioSessionPcmFuture {
             Some(PcmFutureState::Submitted {
                 inner,
                 active,
-                events_limit,
-            }) => (inner, active, events_limit),
-            Some(PcmFutureState::Unsubmitted { inner, request }) => {
-                if let Err(reason) = inner.worker.validate_request(&request) {
-                    return Poll::Ready(Err(AudioSessionPcmFailure::Preflight { request, reason }));
-                }
-                let events_limit = match &request {
-                    AudioPcmWorkerRequest::ReadEvents { limit } => Some(*limit),
-                    _ => None,
-                };
-                match inner.worker.submit(request) {
-                    Ok(active) => (inner, active, events_limit),
-                    Err(source) => {
-                        return Poll::Ready(Err(AudioSessionPcmFailure::Submission(source)));
-                    }
-                }
-            }
+                facts,
+                admission,
+            }) => (inner, active, facts, admission),
+            Some(PcmFutureState::Unsubmitted {
+                inner,
+                request,
+                expected,
+            }) => match this.submit(inner, request, expected) {
+                Ok(submitted) => submitted,
+                Err(failure) => return Poll::Ready(Err(failure)),
+            },
         };
-        match Pin::new(&mut active).poll(context) {
+        let result = match Pin::new(&mut active).poll(context) {
             Poll::Pending => {
                 this.state = Some(PcmFutureState::Submitted {
                     inner,
                     active,
-                    events_limit,
+                    facts,
+                    admission,
                 });
-                Poll::Pending
+                return Poll::Pending;
             }
-            Poll::Ready(Ok(reply)) => {
+            Poll::Ready(result) => result,
+        };
+        let terminal = match &result {
+            Ok(reply) => {
                 if let (Some(expected), AudioPcmWorkerReply::EventsRead { limit, outcome }) =
-                    (events_limit, &reply)
+                    (facts.events_limit(), reply)
                 {
                     let routes = lock(&inner.routes).clone();
                     if let Some(routes) = routes.filter(|_| *limit == expected) {
                         let _ = routes.observe_control_events(outcome);
                     }
                 }
-                Poll::Ready(Ok(reply))
+                ledger::reply_terminal(facts, reply, inner.map_qualification())
             }
-            Poll::Ready(Err(source)) => Poll::Ready(Err(AudioSessionPcmFailure::Worker(source))),
-        }
+            Err(source) => ledger::worker_error_terminal(facts.plan, source),
+        };
+        let mut ledger = inner.ledger.lock();
+        this.report = Some(ledger.finish(admission, terminal, inner.routes_tainted()));
+        Poll::Ready(result.map_err(AudioSessionPcmFailure::Worker))
+    }
+}
+
+impl Drop for AudioSessionPcmFuture {
+    /// A queued request the worker removes is proven unexecuted; anything else is dropped
+    /// with possible dispatch.
+    fn drop(&mut self) {
+        let Some(PcmFutureState::Submitted {
+            inner,
+            active,
+            admission,
+            ..
+        }) = self.state.take()
+        else {
+            return;
+        };
+        let terminal = if active.cancel() {
+            Terminal::NotDispatched
+        } else {
+            Terminal::Dropped
+        };
+        drop(active);
+        let mut ledger = inner.ledger.lock();
+        let _ = ledger.finish(admission, terminal, inner.routes_tainted());
     }
 }
 
@@ -613,22 +770,56 @@ pub enum AudioSessionRecoveryOutcome {
     Disconnected,
     UnexpectedReply,
     Cancelled,
+    /// Another session operation ended between two stages; the later stage was not admitted.
+    Stale,
 }
 
-/// Lazy Status/Resume/Prepare/Status sequence; no Start request is ever submitted and no
-/// samples are replayed. A failed stage returns its original PCM failure.
-pub struct AudioSessionRecoveryFuture {
+/// One recovery stage: the original reply or failure and its ledger report.
+#[derive(Debug)]
+pub struct AudioSessionRecoveryStageRecord {
+    pub stage: AudioSessionRecoveryStage,
+    pub result: Result<AudioPcmWorkerReply, AudioSessionPcmFailure>,
+    pub report: Option<AudioSessionOperationReport>,
+}
+
+/// Bounded recovery history: at most MAX_AUDIO_SESSION_RECOVERY_STAGES records, the policy, the
+/// outcome (None after a failed stage), sticky uncertainty and the final ledger snapshot.
+#[derive(Debug)]
+pub struct AudioSessionRecoveryReport {
+    pub policy: AudioSessionRecoveryPolicy,
+    pub stages: Vec<AudioSessionRecoveryStageRecord>,
+    pub outcome: Option<AudioSessionRecoveryOutcome>,
+    pub uncertain: bool,
+    pub final_snapshot: AudioSessionSnapshot,
+}
+
+/// Shared recovery state machine. Every stage after the initial Status is admitted only at
+/// the terminal revision of the stage before it, and every stage must run exclusively.
+struct RecoveryRun {
     session: AudioSession,
     policy: AudioSessionRecoveryPolicy,
     stage: AudioSessionRecoveryStage,
     active: AudioSessionPcmFuture,
     cancel_requested: bool,
+    stages: Vec<AudioSessionRecoveryStageRecord>,
+    finished: bool,
 }
 
-impl AudioSessionRecoveryFuture {
-    /// Latch a stop intent once; the current child's result is still collected and
-    /// no later stage starts. True does not prove child cancellation.
-    pub fn cancel(&mut self) -> bool {
+impl RecoveryRun {
+    fn new(session: &AudioSession, policy: AudioSessionRecoveryPolicy) -> Self {
+        let stage = AudioSessionRecoveryStage::InitialStatus;
+        Self {
+            session: session.clone(),
+            policy,
+            stage,
+            active: session.pcm_operation(recovery_request(stage)),
+            cancel_requested: false,
+            stages: Vec::with_capacity(MAX_AUDIO_SESSION_RECOVERY_STAGES),
+            finished: false,
+        }
+    }
+
+    fn cancel(&mut self) -> bool {
         if self.cancel_requested {
             return false;
         }
@@ -636,29 +827,155 @@ impl AudioSessionRecoveryFuture {
         let _ = self.active.cancel();
         true
     }
+
+    fn poll_report(&mut self, context: &mut Context<'_>) -> Poll<AudioSessionRecoveryReport> {
+        if self.finished {
+            return Poll::Ready(self.finish(None, None));
+        }
+        loop {
+            let result = match Pin::new(&mut self.active).poll(context) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(result) => result,
+            };
+            let report = self.active.report().cloned();
+            if report.as_ref().is_some_and(|report| {
+                matches!(
+                    report.refusal,
+                    Some(AudioSessionRefusal::StaleRevision { .. })
+                )
+            }) {
+                let stale = Some(AudioSessionRecoveryOutcome::Stale);
+                return Poll::Ready(self.finish(stale, report));
+            }
+            let step = match &result {
+                Err(_) => None,
+                Ok(_) if self.cancel_requested => {
+                    Some(ControlFlow::Break(AudioSessionRecoveryOutcome::Cancelled))
+                }
+                Ok(_) if !report.as_ref().is_some_and(stage_was_exclusive) => {
+                    Some(ControlFlow::Break(AudioSessionRecoveryOutcome::Stale))
+                }
+                Ok(reply) if self.stages.len() + 1 < MAX_AUDIO_SESSION_RECOVERY_STAGES => {
+                    Some(recovery_step(self.policy, self.stage, reply))
+                }
+                Ok(reply) => Some(match recovery_step(self.policy, self.stage, reply) {
+                    ControlFlow::Continue(_) => {
+                        ControlFlow::Break(AudioSessionRecoveryOutcome::UnexpectedReply)
+                    }
+                    other => other,
+                }),
+            };
+            let terminal = report.as_ref().map(|report| report.terminal);
+            self.stages.push(AudioSessionRecoveryStageRecord {
+                stage: self.stage,
+                result,
+                report,
+            });
+            match step {
+                None => return Poll::Ready(self.finish(None, None)),
+                Some(ControlFlow::Break(outcome)) => {
+                    return Poll::Ready(self.finish(Some(outcome), None));
+                }
+                Some(ControlFlow::Continue(stage)) => {
+                    self.stage = stage;
+                    let request = recovery_request(stage);
+                    self.active = match terminal {
+                        Some(revision) => self.session.pcm_operation_if_current(request, revision),
+                        None => self.session.pcm_operation(request),
+                    };
+                }
+            }
+        }
+    }
+
+    fn finish(
+        &mut self,
+        outcome: Option<AudioSessionRecoveryOutcome>,
+        refusal: Option<AudioSessionOperationReport>,
+    ) -> AudioSessionRecoveryReport {
+        self.finished = true;
+        let stages = std::mem::take(&mut self.stages);
+        let uncertain = stages.iter().any(|record| {
+            record
+                .report
+                .as_ref()
+                .and_then(|report| report.effect)
+                .is_some_and(AudioSessionEffect::is_uncertain)
+        });
+        let final_snapshot = refusal
+            .or_else(|| stages.last().and_then(|record| record.report.clone()))
+            .map_or_else(|| self.session.snapshot(), |report| report.snapshot);
+        AudioSessionRecoveryReport {
+            policy: self.policy,
+            stages,
+            outcome,
+            uncertain,
+            final_snapshot,
+        }
+    }
+}
+
+/// A stage qualifies only when no other session operation was admitted or ended while it ran.
+fn stage_was_exclusive(report: &AudioSessionOperationReport) -> bool {
+    report
+        .pending
+        .map(AudioSessionRevision::get)
+        .and_then(|pending| pending.checked_add(1))
+        == Some(report.terminal.get())
+}
+
+/// Lazy Status/Resume/Prepare/Status sequence; no Start request is ever submitted and no
+/// samples are replayed. A failed stage returns its original PCM failure.
+pub struct AudioSessionRecoveryFuture {
+    run: RecoveryRun,
+}
+
+impl AudioSessionRecoveryFuture {
+    /// Latch a stop intent once; the current child's result is still collected and
+    /// no later stage starts. True does not prove child cancellation.
+    pub fn cancel(&mut self) -> bool {
+        self.run.cancel()
+    }
 }
 
 impl Future for AudioSessionRecoveryFuture {
     type Output = Result<AudioSessionRecoveryOutcome, AudioSessionPcmFailure>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        loop {
-            let reply = match Pin::new(&mut this.active).poll(context) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(result) => result?,
-            };
-            if this.cancel_requested {
-                return Poll::Ready(Ok(AudioSessionRecoveryOutcome::Cancelled));
-            }
-            match recovery_step(this.policy, this.stage, &reply) {
-                ControlFlow::Continue(stage) => {
-                    this.stage = stage;
-                    this.active = this.session.pcm_operation(recovery_request(stage));
-                }
-                ControlFlow::Break(outcome) => return Poll::Ready(Ok(outcome)),
-            }
-        }
+        let report = match self.get_mut().run.poll_report(context) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(report) => report,
+        };
+        Poll::Ready(match report.outcome {
+            Some(outcome) => Ok(outcome),
+            None => Err(report
+                .stages
+                .into_iter()
+                .last()
+                .and_then(|record| record.result.err())
+                .unwrap_or(AudioSessionPcmFailure::AlreadyTaken)),
+        })
+    }
+}
+
+/// The same recovery returning its whole bounded stage history once; later polls return an
+/// empty history without an outcome.
+pub struct AudioSessionRecoveryHistoryFuture {
+    run: RecoveryRun,
+}
+
+impl AudioSessionRecoveryHistoryFuture {
+    /// Latch a stop intent exactly like AudioSessionRecoveryFuture::cancel.
+    pub fn cancel(&mut self) -> bool {
+        self.run.cancel()
+    }
+}
+
+impl Future for AudioSessionRecoveryHistoryFuture {
+    type Output = AudioSessionRecoveryReport;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        self.get_mut().run.poll_report(context)
     }
 }
 
@@ -735,11 +1052,46 @@ fn recovery_step(
     }
 }
 
+/// Lock order: the ledger guard may be held while reading the routes slot, never the reverse.
 struct SessionInner {
     worker: AudioPcmWorker,
     configuration: AudioSessionConfiguration,
     mixer: Mutex<Option<NativeMixer>>,
     routes: Mutex<Option<NativeRoutes>>,
+    ledger: Ledger,
+}
+
+impl SessionInner {
+    fn routes_tainted(&self) -> bool {
+        lock(&self.routes)
+            .as_ref()
+            .is_some_and(NativeRoutes::is_baseline_invalidated)
+    }
+
+    fn map_qualification(&self) -> MapQualification<'_> {
+        MapQualification {
+            info: &self.configuration.info,
+            accepted: &self.configuration.accepted,
+            source: self.configuration.control_source,
+        }
+    }
+
+    /// Replace a bound attachment slot and clear its cached observation at one terminal revision.
+    fn replace_attachment(
+        &self,
+        store: Store,
+        install: impl FnOnce(),
+    ) -> Result<(), AudioSessionError> {
+        let mut ledger = self.ledger.lock();
+        ledger
+            .check(Plan::ReadOnly, None)
+            .map_err(AudioSessionError::Refused)?;
+        install();
+        let tainted = self.routes_tainted();
+        ledger
+            .replace(store, tainted)
+            .map_err(AudioSessionError::Refused)
+    }
 }
 
 /// Shared coordination of one configured PCM worker; clones share the worker and the bound
@@ -791,13 +1143,26 @@ impl AudioSession {
     }
 
     pub fn routes_baseline_invalidated(&self) -> bool {
-        lock(&self.inner.routes)
-            .as_ref()
-            .is_some_and(NativeRoutes::is_baseline_invalidated)
+        self.inner.routes_tainted()
+    }
+
+    /// Nonreused local owner shared by every clone of this opened session.
+    pub fn owner(&self) -> AudioSessionOwner {
+        self.inner.ledger.owner()
+    }
+
+    pub fn revision(&self) -> AudioSessionRevision {
+        self.inner.ledger.lock().revision()
+    }
+
+    /// Consistent ledger copy taken under the shared guard; no native request occurs.
+    pub fn snapshot(&self) -> AudioSessionSnapshot {
+        let ledger = self.inner.ledger.lock();
+        ledger.snapshot(self.inner.routes_tainted())
     }
 
     /// Bind a caller-created mixer naming this card and only declared positions, without
-    /// native IO; it replaces any earlier mixer.
+    /// native IO; it replaces any earlier mixer and its cached snapshot.
     pub fn bind_mixer(&self, mixer: &NativeMixer) -> Result<(), AudioSessionError> {
         let inner = &self.inner;
         let configuration = &inner.configuration;
@@ -813,12 +1178,13 @@ impl AudioSession {
         {
             return Err(AudioSessionError::InvalidMixerBinding);
         }
-        *lock(&inner.mixer) = Some(mixer.clone());
-        Ok(())
+        inner.replace_attachment(Store::ReplaceMixer, || {
+            *lock(&inner.mixer) = Some(mixer.clone());
+        })
     }
 
     /// Lazily attach mixer bindings through this session's paired worker and bind them; writable
-    /// opts into later explicit apply_mixer writes.
+    /// opts into later explicit apply_mixer writes. Success replaces the cached snapshot.
     pub fn attach_paired_mixer(
         &self,
         card: AudioDeviceCard,
@@ -826,11 +1192,13 @@ impl AudioSession {
         writable: bool,
     ) -> AudioSessionFuture<()> {
         let inner = self.inner.clone();
-        AudioSessionFuture::new(async move {
+        let report = ReportSlot::default();
+        let slot = report.clone();
+        AudioSessionFuture::with_report(report, async move {
             let configuration = &inner.configuration;
-            let source = configuration
-                .control_source
-                .ok_or(AudioSessionError::InvalidMixerBinding)?;
+            let Some(source) = configuration.control_source else {
+                return refuse(&inner, &slot, AudioSessionError::InvalidMixerBinding);
+            };
             if bindings.is_empty()
                 || card.card_index != configuration.info.endpoint.card_index
                 || bindings.iter().any(|binding| {
@@ -838,15 +1206,23 @@ impl AudioSession {
                         || !binding.supports_positions(&configuration.accepted.positions)
                 })
             {
-                return Err(AudioSessionError::InvalidMixerBinding);
+                return refuse(&inner, &slot, AudioSessionError::InvalidMixerBinding);
             }
+            let tracked = TrackedOperation::admit(&inner, Plan::ReadOnly, &slot)?;
             let attachment = if writable {
                 NativeMixer::attach_paired_writable(inner.worker.clone(), source, card, bindings)
             } else {
                 NativeMixer::attach_paired(inner.worker.clone(), source, card, bindings)
             };
-            let mixer = attachment.await.map_err(AudioSessionError::Mixer)?;
+            let mixer = match attachment.await {
+                Ok(mixer) => mixer,
+                Err(failure) => {
+                    tracked.finish(completed(None, Store::Nothing));
+                    return Err(AudioSessionError::Mixer(failure));
+                }
+            };
             *lock(&inner.mixer) = Some(mixer);
+            tracked.finish(completed(None, Store::ReplaceMixer));
             Ok(())
         })
     }
@@ -865,8 +1241,9 @@ impl AudioSession {
         {
             return Err(AudioSessionError::InvalidRouteBinding);
         }
-        *lock(&inner.routes) = Some(routes.clone());
-        Ok(())
+        inner.replace_attachment(Store::ReplaceRoutes, || {
+            *lock(&inner.routes) = Some(routes.clone());
+        })
     }
 
     /// Lazily create and bind routes on this paired descriptor; attachment reads no selected
@@ -878,23 +1255,32 @@ impl AudioSession {
         writable: bool,
     ) -> AudioSessionFuture<()> {
         let inner = self.inner.clone();
-        AudioSessionFuture::new(async move {
-            let source = inner
-                .configuration
-                .control_source
-                .ok_or(AudioSessionError::InvalidRouteBinding)?;
+        let report = ReportSlot::default();
+        let slot = report.clone();
+        AudioSessionFuture::with_report(report, async move {
+            let Some(source) = inner.configuration.control_source else {
+                return refuse(&inner, &slot, AudioSessionError::InvalidRouteBinding);
+            };
             if card.card_index != inner.configuration.info.endpoint.card_index
                 || !source.owns(binding.control_info().id())
             {
-                return Err(AudioSessionError::InvalidRouteBinding);
+                return refuse(&inner, &slot, AudioSessionError::InvalidRouteBinding);
             }
+            let tracked = TrackedOperation::admit(&inner, Plan::ReadOnly, &slot)?;
             let operation = if writable {
                 NativeRoutes::attach_paired_writable(inner.worker.clone(), source, card, binding)
             } else {
                 NativeRoutes::attach_paired(inner.worker.clone(), source, card, binding)
             };
-            let routes = operation.await.map_err(AudioSessionError::Route)?;
+            let routes = match operation.await {
+                Ok(routes) => routes,
+                Err(failure) => {
+                    tracked.finish(completed(None, Store::Nothing));
+                    return Err(AudioSessionError::Route(failure));
+                }
+            };
             *lock(&inner.routes) = Some(routes);
+            tracked.finish(completed(None, Store::ReplaceRoutes));
             Ok(())
         })
     }
@@ -911,30 +1297,55 @@ impl AudioSession {
             .ok_or(AudioSessionError::MixerNotBound)
     }
 
-    /// Return the bound selector's full native values.
+    /// Return the bound selector's full native values; success caches the observation.
     pub fn observe_routes(&self) -> AudioSessionFuture<NativeRouteObservation> {
-        let routes = self.bound_routes();
-        AudioSessionFuture::new(
-            async move { routes?.read().await.map_err(AudioSessionError::Route) },
-        )
+        let (inner, routes) = (self.inner.clone(), self.bound_routes());
+        let report = ReportSlot::default();
+        let slot = report.clone();
+        AudioSessionFuture::with_report(report, async move {
+            let routes = match routes {
+                Ok(routes) => routes,
+                Err(error) => return refuse(&inner, &slot, error),
+            };
+            let tracked = TrackedOperation::admit(&inner, Plan::ReadOnly, &slot)?;
+            let result = routes.read().await;
+            let store = match &result {
+                Ok(observation) => Store::Routes(observation.clone()),
+                Err(_) => Store::Nothing,
+            };
+            tracked.finish(completed(None, store));
+            result.map_err(AudioSessionError::Route)
+        })
     }
 
     /// Return one caller-selected native label without mapping it to a mode.
     pub fn observe_route_item(&self, index: u32) -> AudioSessionFuture<AudioControlEnumeratedItem> {
-        let routes = self.bound_routes();
-        AudioSessionFuture::new(async move {
-            routes?
-                .enumerated_item(index)
-                .await
-                .map_err(AudioSessionError::Route)
+        let (inner, routes) = (self.inner.clone(), self.bound_routes());
+        let report = ReportSlot::default();
+        let slot = report.clone();
+        AudioSessionFuture::with_report(report, async move {
+            let routes = match routes {
+                Ok(routes) => routes,
+                Err(error) => return refuse(&inner, &slot, error),
+            };
+            let tracked = TrackedOperation::admit(&inner, Plan::ReadOnly, &slot)?;
+            let result = routes.enumerated_item(index).await;
+            tracked.finish(completed(None, Store::Nothing));
+            result.map_err(AudioSessionError::Route)
         })
     }
 
-    /// Select an explicitly mapped mode; refusals precede dispatch.
+    /// Select an explicitly mapped mode; refusals precede admission and dispatch. Admission
+    /// takes the cached route observation; the route history records the effect.
     pub fn select_route(&self, mode: SoundMode) -> AudioSessionFuture<NativeRouteSelection> {
-        let routes = self.bound_routes();
-        AudioSessionFuture::new(async move {
-            let routes = routes?;
+        let (inner, routes) = (self.inner.clone(), self.bound_routes());
+        let report = ReportSlot::default();
+        let slot = report.clone();
+        AudioSessionFuture::with_report(report, async move {
+            let routes = match routes {
+                Ok(routes) => routes,
+                Err(error) => return refuse(&inner, &slot, error),
+            };
             let refusal = if routes.is_read_only() {
                 Some(NativeRouteError::ReadOnlyPairedAttachment { requested: mode })
             } else if routes.is_baseline_invalidated() {
@@ -950,9 +1361,13 @@ impl AudioSession {
                 None
             };
             if let Some(cause) = refusal {
-                return Err(AudioSessionError::Route(cause.into()));
+                return refuse(&inner, &slot, AudioSessionError::Route(cause.into()));
             }
-            routes.select(mode).await.map_err(AudioSessionError::Route)
+            let plan = Plan::Mutation(ledger::EffectDomain::Route, ledger::ROUTES_ONLY);
+            let tracked = TrackedOperation::admit(&inner, plan, &slot)?;
+            let result = routes.select(mode).await;
+            tracked.finish(ledger::route_terminal(&result));
+            result.map_err(AudioSessionError::Route)
         })
     }
 
@@ -988,58 +1403,142 @@ impl AudioSession {
         })
     }
 
-    /// Read the bound mixer with its fresh native validation.
+    /// Read the bound mixer with its fresh native validation; success caches the snapshot.
     pub fn observe_mixer(&self) -> AudioSessionFuture<NativeMixerSnapshot> {
-        let mixer = self.bound_mixer();
-        AudioSessionFuture::new(
-            async move { mixer?.read().await.map_err(AudioSessionError::Mixer) },
-        )
+        let (inner, mixer) = (self.inner.clone(), self.bound_mixer());
+        let report = ReportSlot::default();
+        let slot = report.clone();
+        AudioSessionFuture::with_report(report, async move {
+            let mixer = match mixer {
+                Ok(mixer) => mixer,
+                Err(error) => return refuse(&inner, &slot, error),
+            };
+            let tracked = TrackedOperation::admit(&inner, Plan::ReadOnly, &slot)?;
+            let result = mixer.read().await;
+            let store = match &result {
+                Ok(snapshot) => Store::Mixer(snapshot.clone()),
+                Err(_) => Store::Nothing,
+            };
+            tracked.finish(completed(None, store));
+            result.map_err(AudioSessionError::Mixer)
+        })
     }
 
-    /// Apply gain/mute updates through the bound writable mixer. Refusals keep the updates;
-    /// failures keep the confirmed prefix and uncertainty without rollback.
+    /// Apply gain/mute through the bound writable mixer; refusals keep the updates before
+    /// admission, failures keep the confirmed prefix and uncertainty in the mixer history.
     pub fn apply_mixer(
         &self,
         updates: Vec<NativeMixerUpdate>,
     ) -> AudioSessionFuture<NativeMixerApplyReport> {
-        let inner = self.inner.clone();
-        let mixer = self.bound_mixer();
-        AudioSessionFuture::new(async move {
-            let mixer = mixer?;
+        let (inner, mixer) = (self.inner.clone(), self.bound_mixer());
+        let report = ReportSlot::default();
+        let slot = report.clone();
+        AudioSessionFuture::with_report(report, async move {
+            let mixer = match mixer {
+                Ok(mixer) => mixer,
+                Err(error) => return refuse(&inner, &slot, error),
+            };
             if updates.is_empty() {
-                return Err(AudioSessionError::InvalidMixerUpdates);
+                return refuse(&inner, &slot, AudioSessionError::InvalidMixerUpdates);
             }
             if mixer.is_read_only() {
-                return Err(AudioSessionError::Mixer(
-                    NativeMixerError::ReadOnlyPairedAttachment { updates }.into(),
-                ));
+                let cause = NativeMixerError::ReadOnlyPairedAttachment { updates };
+                return refuse(&inner, &slot, AudioSessionError::Mixer(cause.into()));
             }
-            validate_updates(&inner.configuration, &mixer, &updates)?;
-            mixer.apply(updates).await.map_err(AudioSessionError::Mixer)
+            if let Err(error) = validate_updates(&inner.configuration, &mixer, &updates) {
+                return refuse(&inner, &slot, error);
+            }
+            let plan = Plan::Mutation(ledger::EffectDomain::Mixer, ledger::MIXER_ONLY);
+            let tracked = TrackedOperation::admit(&inner, plan, &slot)?;
+            let result = mixer.apply(updates).await;
+            tracked.finish(ledger::mixer_terminal(&result));
+            result.map_err(AudioSessionError::Mixer)
         })
     }
 
     /// Lazily forward one owned native PCM request; rejected requests return intact and
     /// no implicit prepare, start, retry or recovery occurs.
     pub fn pcm_operation(&self, request: AudioPcmWorkerRequest) -> AudioSessionPcmFuture {
+        self.pcm_future(request, None)
+    }
+
+    /// Like pcm_operation, admitted only while the session is still at expected; otherwise the
+    /// first poll returns CancelledBeforeAdmission with a StaleRevision report.
+    pub fn pcm_operation_if_current(
+        &self,
+        request: AudioPcmWorkerRequest,
+        expected: AudioSessionRevision,
+    ) -> AudioSessionPcmFuture {
+        self.pcm_future(request, Some(expected))
+    }
+
+    fn pcm_future(
+        &self,
+        request: AudioPcmWorkerRequest,
+        expected: Option<AudioSessionRevision>,
+    ) -> AudioSessionPcmFuture {
         AudioSessionPcmFuture {
             state: Some(PcmFutureState::Unsubmitted {
                 inner: self.inner.clone(),
                 request,
+                expected,
             }),
+            report: None,
         }
+    }
+
+    /// Fresh metadata of one Mixer identity on the paired descriptor; read-only.
+    pub fn read_control_info(&self, id: AudioControlId) -> AudioSessionPcmFuture {
+        self.pcm_operation(AudioPcmWorkerRequest::ControlInfo(id))
+    }
+
+    /// Explicit complete raw Mixer write; admission takes the mixer, map, status and route
+    /// caches and the control-write history records the effect.
+    pub fn write_mixer_control(
+        &self,
+        id: AudioControlId,
+        values: AudioControlValues,
+    ) -> AudioSessionPcmFuture {
+        self.pcm_operation(AudioPcmWorkerRequest::WriteMixerControl { id, values })
+    }
+
+    /// Descriptor subscription; admission takes the mixer, map and status caches.
+    pub fn subscribe_events(&self, enabled: bool) -> AudioSessionPcmFuture {
+        self.pcm_operation(AudioPcmWorkerRequest::SubscribeEvents(enabled))
+    }
+
+    /// One nonblocking event read; the report taints a bound route baseline as before.
+    pub fn read_events(&self, limit: usize) -> AudioSessionPcmFuture {
+        self.pcm_operation(AudioPcmWorkerRequest::ReadEvents { limit })
+    }
+
+    /// Paired current-map read on the shared worker; a qualified reply refreshes the cached map.
+    pub fn refresh_channel_map(
+        &self,
+        id: AudioControlId,
+        control_subdevice: u32,
+    ) -> AudioSessionPcmFuture {
+        self.pcm_operation(AudioPcmWorkerRequest::ReadChannelMap {
+            id,
+            control_subdevice,
+        })
     }
 
     /// Recovery: observe STATUS, resume once, optionally prepare (discarding data) and
     /// verify with STATUS. No retry, start or sample replay occurs.
     pub fn recover_pcm(&self, policy: AudioSessionRecoveryPolicy) -> AudioSessionRecoveryFuture {
-        let stage = AudioSessionRecoveryStage::InitialStatus;
         AudioSessionRecoveryFuture {
-            session: self.clone(),
-            policy,
-            stage,
-            active: self.pcm_operation(recovery_request(stage)),
-            cancel_requested: false,
+            run: RecoveryRun::new(self, policy),
+        }
+    }
+
+    /// The same recovery returning its bounded stage history, policy and final snapshot.
+    pub fn recover_pcm_with_history(
+        &self,
+        policy: AudioSessionRecoveryPolicy,
+    ) -> AudioSessionRecoveryHistoryFuture {
+        AudioSessionRecoveryHistoryFuture {
+            run: RecoveryRun::new(self, policy),
         }
     }
 
@@ -1051,6 +1550,10 @@ impl AudioSession {
             Err(inner) => Err(Self { inner }),
         }
     }
+}
+
+fn completed(effect: Option<AudioSessionEffect>, store: Store) -> Terminal {
+    Terminal::Completed { effect, store }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

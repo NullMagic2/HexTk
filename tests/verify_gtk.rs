@@ -709,3 +709,483 @@ mod gtk_r02_functions_more;
 
 #[path = "verify_gtk/r02/small_more.rs"]
 mod gtk_r02_small_more;
+
+#[path = "verify_gtk/r03/view_more.rs"]
+mod gtk_r03_view_more;
+
+#[path = "verify_gtk/r03/view_bounds.rs"]
+mod gtk_r03_view_bounds;
+
+#[path = "verify_gtk/r03/entry_bounds.rs"]
+mod gtk_r03_entry_bounds;
+
+#[path = "verify_gtk/r03/label_bounds.rs"]
+mod gtk_r03_label_bounds;
+
+#[path = "verify_gtk/r03/im_more.rs"]
+mod gtk_r03_im_more;
+
+#[path = "verify_gtk/r03/completion_more.rs"]
+mod gtk_r03_completion_more;
+
+#[path = "verify_gtk/r03/buffer_more.rs"]
+mod gtk_r03_buffer_more;
+
+#[path = "verify_gtk/r03/text_misc_more.rs"]
+mod gtk_r03_text_misc_more;
+
+#[path = "verify_gtk/r03/entry_more.rs"]
+mod gtk_r03_entry_more;
+
+#[path = "verify_gtk/r03/misc_more.rs"]
+mod gtk_r03_misc_more;
+
+#[path = "verify_gtk/r03/buffer_paste.rs"]
+mod gtk_r03_buffer_paste;
+
+#[path = "verify_gtk/r04/support.rs"]
+mod gtk_r04_support;
+
+#[path = "verify_gtk/r04/tv_bounds.rs"]
+mod gtk_r04_tv_bounds;
+
+#[path = "verify_gtk/r04/col_bounds.rs"]
+mod gtk_r04_col_bounds;
+
+#[path = "verify_gtk/r04/iv_bounds.rs"]
+mod gtk_r04_iv_bounds;
+
+#[path = "verify_gtk/r04/box_bounds.rs"]
+mod gtk_r04_box_bounds;
+
+#[path = "verify_gtk/r04/lists.rs"]
+mod gtk_r04_lists;
+
+#[path = "verify_gtk/r04/nb.rs"]
+mod gtk_r04_nb;
+
+#[path = "verify_gtk/r04/models.rs"]
+mod gtk_r04_models;
+
+#[path = "verify_gtk/r04/drag_icons.rs"]
+mod gtk_r04_drag_icons;
+
+#[path = "verify_gtk/r04/misc.rs"]
+mod gtk_r04_misc;
+
+#[path = "verify_gtk/r04/handlebox.rs"]
+mod gtk_r04_handlebox;
+
+#[path = "verify_gtk/r04/search.rs"]
+mod gtk_r04_search;
+
+#[path = "verify_gtk/r04/page_accessible.rs"]
+mod gtk_r04_page_accessible;
+
+#[path = "verify_gtk/r05/cap.rs"]
+mod gtk_r05_cap;
+
+#[path = "verify_gtk/r05/cellacc.rs"]
+mod gtk_r05_cellacc;
+
+#[path = "verify_gtk/r05/rbounds.rs"]
+mod gtk_r05_rbounds;
+
+#[path = "verify_gtk/r05/area.rs"]
+mod gtk_r05_area;
+
+#[path = "verify_gtk/r05/combo.rs"]
+mod gtk_r05_combo;
+
+#[path = "verify_gtk/r05/app.rs"]
+mod gtk_r05_app;
+
+#[path = "verify_gtk/r05/editors.rs"]
+mod gtk_r05_editors;
+
+#[path = "verify_gtk/r05/views.rs"]
+mod gtk_r05_views;
+
+#[path = "verify_gtk/r06/support.rs"]
+mod gtk_r06_support;
+
+#[path = "verify_gtk/r06/paint.rs"]
+mod gtk_r06_paint;
+
+#[path = "verify_gtk/r06/render.rs"]
+mod gtk_r06_render;
+
+#[path = "verify_gtk/r06/context.rs"]
+mod gtk_r06_context;
+
+#[path = "verify_gtk/r06/style.rs"]
+mod gtk_r06_style;
+
+#[path = "verify_gtk/r06/values.rs"]
+mod gtk_r06_values;
+
+#[path = "verify_gtk/r06/path.rs"]
+mod gtk_r06_path;
+
+#[path = "verify_gtk/r06/css.rs"]
+mod gtk_r06_css;
+
+#[path = "verify_gtk/r06/numerable.rs"]
+mod gtk_r06_numerable;
+
+#[path = "verify_gtk/r06/icons.rs"]
+mod gtk_r06_icons;
+
+#[path = "verify_gtk/r06/theme.rs"]
+mod gtk_r06_theme;
+
+#[path = "verify_gtk/r06/imagector.rs"]
+mod gtk_r06_imagector;
+
+#[path = "verify_gtk/r06/rc.rs"]
+mod gtk_r06_rc;
+
+#[path = "verify_gtk/r06/misc.rs"]
+mod gtk_r06_misc;
+
+#[path = "verify_gtk/r06/provider.rs"]
+mod gtk_r06_provider;
+
+#[path = "verify_gtk/r07/psettings.rs"]
+mod gtk_r07_psettings;
+
+#[path = "verify_gtk/r07/psetup.rs"]
+mod gtk_r07_psetup;
+
+#[path = "verify_gtk/r07/printop.rs"]
+mod gtk_r07_printop;
+
+#[path = "verify_gtk/r07/prview.rs"]
+mod gtk_r07_prview;
+
+#[path = "verify_gtk/r07/psdialog.rs"]
+mod gtk_r07_psdialog;
+
+#[path = "verify_gtk/r07/cfbutton.rs"]
+mod gtk_r07_cfbutton;
+
+#[path = "verify_gtk/r07/places2.rs"]
+mod gtk_r07_places2;
+
+#[path = "verify_gtk/r07/adjust.rs"]
+mod gtk_r07_adjust;
+
+#[path = "verify_gtk/r07/rangeb.rs"]
+mod gtk_r07_rangeb;
+
+#[path = "verify_gtk/r07/buttons.rs"]
+mod gtk_r07_buttons;
+
+#[path = "verify_gtk/r07/controls.rs"]
+mod gtk_r07_controls;
+
+#[path = "verify_gtk/r08/actlife.rs"]
+mod gtk_r08_actlife;
+
+#[path = "verify_gtk/r08/grplife.rs"]
+mod gtk_r08_grplife;
+
+#[path = "verify_gtk/r08/togglife.rs"]
+mod gtk_r08_togglife;
+
+#[path = "verify_gtk/r08/uilife.rs"]
+mod gtk_r08_uilife;
+
+#[path = "verify_gtk/r08/acclife.rs"]
+mod gtk_r08_acclife;
+
+#[path = "verify_gtk/r08/tooledge.rs"]
+mod gtk_r08_tooledge;
+
+#[path = "verify_gtk/r08/toolkinds.rs"]
+mod gtk_r08_toolkinds;
+
+#[path = "verify_gtk/r08/menuedge.rs"]
+mod gtk_r08_menuedge;
+
+#[path = "verify_gtk/r08/popedge.rs"]
+mod gtk_r08_popedge;
+
+#[path = "verify_gtk/r08/shortcuts2.rs"]
+mod gtk_r08_shortcuts2;
+
+#[path = "verify_gtk/r08/misc.rs"]
+mod gtk_r08_misc;
+
+#[path = "verify_gtk/r09/gestlife.rs"]
+mod gtk_r09_gestlife;
+
+#[path = "verify_gtk/r09/support.rs"]
+mod gtk_r09_support;
+
+#[path = "verify_gtk/r09/ctllife.rs"]
+mod gtk_r09_ctllife;
+
+#[path = "verify_gtk/r09/cliplife.rs"]
+mod gtk_r09_cliplife;
+
+#[path = "verify_gtk/r09/buildlife.rs"]
+mod gtk_r09_buildlife;
+
+#[path = "verify_gtk/r09/gllife.rs"]
+mod gtk_r09_gllife;
+
+#[path = "verify_gtk/r09/seldlife.rs"]
+mod gtk_r09_seldlife;
+
+#[path = "verify_gtk/r09/fnlife.rs"]
+mod gtk_r09_fnlife;
+
+#[path = "verify_gtk/r09/dndfn.rs"]
+mod gtk_r09_dndfn;
+
+#[path = "verify_gtk/r09/selfn.rs"]
+mod gtk_r09_selfn;
+
+#[path = "verify_gtk/s01/calendar.rs"]
+mod gtk_s01_calendar;
+
+#[path = "verify_gtk/s01/rangegeo.rs"]
+mod gtk_s01_rangegeo;
+
+#[path = "verify_gtk/s01/native.rs"]
+mod gtk_s01_native;
+
+#[path = "verify_gtk/s01/style.rs"]
+mod gtk_s01_style;
+
+#[path = "verify_gtk/s01/dnd.rs"]
+mod gtk_s01_dnd;
+
+#[path = "verify_gtk/s01/props.rs"]
+mod gtk_s01_props;
+
+#[path = "verify_gtk/s01/container.rs"]
+mod gtk_s01_container;
+
+#[path = "verify_gtk/s01/controls.rs"]
+mod gtk_s01_controls;
+
+#[path = "verify_gtk/s01/classes.rs"]
+mod gtk_s01_classes;
+
+#[path = "verify_gtk/s01/misc.rs"]
+mod gtk_s01_misc;
+
+#[path = "verify_gtk/s01/legacy.rs"]
+mod gtk_s01_legacy;
+
+#[path = "verify_gtk/s01/tooltip.rs"]
+mod gtk_s01_tooltip;
+
+#[path = "verify_gtk/s01/extra.rs"]
+mod gtk_s01_extra;
+
+#[path = "verify_gtk/s02/window.rs"]
+mod gtk_s02_window;
+
+#[path = "verify_gtk/s02/functions.rs"]
+mod gtk_s02_functions;
+
+#[path = "verify_gtk/s02/dialogs.rs"]
+mod gtk_s02_dialogs;
+
+#[path = "verify_gtk/s02/text.rs"]
+mod gtk_s02_text;
+
+#[path = "verify_gtk/s02/trees.rs"]
+mod gtk_s02_trees;
+
+#[path = "verify_gtk/s02/entries.rs"]
+mod gtk_s02_entries;
+
+#[path = "verify_gtk/s02/status.rs"]
+mod gtk_s02_status;
+
+#[path = "verify_gtk/s02/misc.rs"]
+mod gtk_s02_misc;
+
+#[path = "verify_gtk/s02/support.rs"]
+mod gtk_s02_support;
+
+#[path = "verify_gtk/s03/support.rs"]
+mod gtk_s03_support;
+
+#[path = "verify_gtk/s03/engine.rs"]
+mod gtk_s03_engine;
+
+#[path = "verify_gtk/s03/context.rs"]
+mod gtk_s03_context;
+
+#[path = "verify_gtk/s03/css.rs"]
+mod gtk_s03_css;
+
+#[path = "verify_gtk/s03/legacy.rs"]
+mod gtk_s03_legacy;
+
+#[path = "verify_gtk/s03/values.rs"]
+mod gtk_s03_values;
+
+#[path = "verify_gtk/s03/icons.rs"]
+mod gtk_s03_icons;
+
+#[path = "verify_gtk/s03/misc.rs"]
+mod gtk_s03_misc;
+
+#[path = "verify_gtk/s04/support.rs"]
+mod gtk_s04_support;
+
+#[path = "verify_gtk/s04/cells.rs"]
+mod gtk_s04_cells;
+
+#[path = "verify_gtk/s04/accel.rs"]
+mod gtk_s04_accel;
+
+#[path = "verify_gtk/s04/combo.rs"]
+mod gtk_s04_combo;
+
+#[path = "verify_gtk/s04/app.rs"]
+mod gtk_s04_app;
+
+#[path = "verify_gtk/s04/recent.rs"]
+mod gtk_s04_recent;
+
+#[path = "verify_gtk/s04/misc.rs"]
+mod gtk_s04_misc;
+
+#[path = "verify_gtk/s04/fonts.rs"]
+mod gtk_s04_fonts;
+
+#[path = "verify_gtk/s04/files.rs"]
+mod gtk_s04_files;
+
+#[path = "verify_gtk/s05/accel.rs"]
+mod gtk_s05_accel;
+
+#[path = "verify_gtk/s05/tooltip.rs"]
+mod gtk_s05_tooltip;
+
+#[path = "verify_gtk/s05/gl.rs"]
+mod gtk_s05_gl;
+
+#[path = "verify_gtk/s05/shortcuts.rs"]
+mod gtk_s05_shortcuts;
+
+#[path = "verify_gtk/s05/tools.rs"]
+mod gtk_s05_tools;
+
+#[path = "verify_gtk/s05/menus.rs"]
+mod gtk_s05_menus;
+
+#[path = "verify_gtk/s05/actions.rs"]
+mod gtk_s05_actions;
+
+#[path = "verify_gtk/s05/functions.rs"]
+mod gtk_s05_functions;
+
+#[path = "verify_gtk/s05/dnd.rs"]
+mod gtk_s05_dnd;
+
+#[path = "verify_gtk/s05/builder.rs"]
+mod gtk_s05_builder;
+
+#[path = "verify_gtk/s05/gestures.rs"]
+mod gtk_s05_gestures;
+
+#[path = "verify_gtk/s05/longpress.rs"]
+mod gtk_s05_longpress;
+
+#[path = "verify_gtk/s05/sel.rs"]
+mod gtk_s05_sel;
+
+#[path = "verify_gtk/s05/finish.rs"]
+mod gtk_s05_finish;
+
+#[path = "verify_gtk/s06/support.rs"]
+mod gtk_s06_support;
+
+#[path = "verify_gtk/s06/widget.rs"]
+mod gtk_s06_widget;
+
+#[path = "verify_gtk/s06/classes.rs"]
+mod gtk_s06_classes;
+
+#[path = "verify_gtk/gm/support.rs"]
+mod gtk_gm_support;
+
+#[path = "verify_gtk/gm/buffer.rs"]
+mod gtk_gm_buffer;
+
+#[path = "verify_gtk/gm/cells.rs"]
+mod gtk_gm_cells;
+
+#[path = "verify_gtk/gm/recent.rs"]
+mod gtk_gm_recent;
+
+#[path = "verify_gtk/gm/radio.rs"]
+mod gtk_gm_radio;
+
+#[path = "verify_gtk/gm/scale.rs"]
+mod gtk_gm_scale;
+
+#[path = "verify_gtk/gm/style.rs"]
+mod gtk_gm_style;
+
+#[path = "verify_gtk/s06/windows.rs"]
+mod gtk_s06_windows;
+
+#[path = "verify_gtk/s06/embed.rs"]
+mod gtk_s06_embed;
+
+#[path = "verify_gtk/s06/app.rs"]
+mod gtk_s06_app;
+
+#[path = "verify_gtk/s06/im.rs"]
+mod gtk_s06_im;
+
+#[path = "verify_gtk/s06/cells.rs"]
+mod gtk_s06_cells;
+
+#[path = "verify_gtk/s06/entry.rs"]
+mod gtk_s06_entry;
+
+#[path = "verify_gtk/s06/completion.rs"]
+mod gtk_s06_completion;
+
+#[path = "verify_gtk/s06/native.rs"]
+mod gtk_s06_native;
+
+#[path = "verify_gtk/s06/scale.rs"]
+mod gtk_s06_scale;
+
+#[path = "verify_gtk/s06/places.rs"]
+mod gtk_s06_places;
+
+#[path = "verify_gtk/s06/overlay.rs"]
+mod gtk_s06_overlay;
+
+#[path = "verify_gtk/fin/completion.rs"]
+mod gtk_fin_completion;
+
+#[path = "verify_gtk/fin/text.rs"]
+mod gtk_fin_text;
+
+#[path = "verify_gtk/fin/style.rs"]
+mod gtk_fin_style;
+
+#[path = "verify_gtk/fin2/dnd.rs"]
+mod gtk_fin2_dnd;
+
+#[path = "verify_gtk/fin2/handlebox.rs"]
+mod gtk_fin2_handlebox;
+
+#[path = "verify_gtk/fin2/shapes.rs"]
+mod gtk_fin2_shapes;
+
+#[path = "verify_gtk/fk/mod.rs"]
+mod gtk_fk;

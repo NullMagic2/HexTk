@@ -4809,6 +4809,22 @@ impl GdkWindow {
         self.set_shape(X11ShapeKind::Input, rectangles, x, y).await
     }
 
+    /// The server's rectangles of one shape kind (XShapeGetRectangles); an unshaped window
+    /// answers its full extent, as X11 does.
+    pub async fn shape_rectangles(
+        &self,
+        kind: X11ShapeKind,
+    ) -> Result<Vec<PixelRect>, GdkWindowError> {
+        let window = self.get_geometry().await?.native.window;
+        match self
+            .shape_operation(X11NativeDesktopOperation::ShapeRectangles { window, kind })
+            .await?
+        {
+            X11NativeDesktopResult::ShapeRectangles(rectangles) => Ok(rectangles),
+            _ => Err(GdkWindowError::WrongReply),
+        }
+    }
+
     pub async fn is_shaped(&self) -> Result<bool, GdkWindowError> {
         match self
             .shape_operation(X11NativeDesktopOperation::ShapeQuery {
@@ -5055,6 +5071,25 @@ impl GdkWindow {
             X11_CONTEXT_MENU_MODIFIERS,
         )
         .map_err(GdkWindowError::Event)
+    }
+
+    /// Read the native HexTk WM placement contract. An absent property denotes a floating
+    /// window; malformed or unsupported wire state is rejected without assuming placement.
+    pub async fn get_snap_state(
+        &self,
+    ) -> Result<crate::desktop_snap::DesktopSnapState, GdkWindowError> {
+        let Some(words) = self
+            .words(
+                crate::desktop_snap::SNAP_STATE_PROPERTY,
+                WINDOW_CARDINAL_ATOM,
+            )
+            .await?
+        else {
+            return Ok(crate::desktop_snap::DesktopSnapState::Free);
+        };
+        let words = words.try_into().map_err(|_| GdkWindowError::WrongReply)?;
+        crate::desktop_snap::DesktopSnapState::from_words(words)
+            .map_err(|_| GdkWindowError::WrongReply)
     }
 
     pub async fn get_state(&self) -> Result<GdkWindowState, GdkWindowError> {
@@ -10340,6 +10375,7 @@ const XI2_HANDLED_EVENTS: GdkEventMask = GdkEventMask::KEY_PRESS
     .union(GdkEventMask::BUTTON_PRESS)
     .union(GdkEventMask::BUTTON_RELEASE)
     .union(GdkEventMask::SCROLL)
+    .union(GdkEventMask::SMOOTH_SCROLL)
     .union(GdkEventMask::ENTER_NOTIFY)
     .union(GdkEventMask::LEAVE_NOTIFY)
     .union(GdkEventMask::POINTER_MOTION)
@@ -10449,7 +10485,12 @@ fn input_event_bits(events: GdkEventMask) -> u32 {
     let bit = |event: u16| 1_u32 << event;
     let mut bits = 0;
     let has = |mask: GdkEventMask| events.contains(mask);
-    if has(GdkEventMask::POINTER_MOTION) || has(GdkEventMask::POINTER_MOTION_HINT) {
+    // Smooth scrolling arrives as motion carrying scroll valuators. GDK's client-side children
+    // get it through their toplevel's motion; a native child window must select it itself.
+    if has(GdkEventMask::POINTER_MOTION)
+        || has(GdkEventMask::POINTER_MOTION_HINT)
+        || has(GdkEventMask::SMOOTH_SCROLL)
+    {
         bits |= bit(XI_MOTION);
     }
     if has(GdkEventMask::BUTTON_MOTION)
@@ -11357,6 +11398,13 @@ impl GdkWindow {
         event
             .set_source_device(&source)
             .map_err(GdkWindowError::Event)?;
+        // GDK's translate_event hands button and motion events the source's tablet tool.
+        if matches!(
+            event.get_event_type(),
+            GdkEventType::ButtonPress | GdkEventType::ButtonRelease | GdkEventType::MotionNotify
+        ) {
+            event.set_device_tool(source.get_tool());
+        }
         if matches!(evtype, XI_KEY_PRESS | XI_KEY_RELEASE) {
             event.set_scancode(u16::from(button));
         }

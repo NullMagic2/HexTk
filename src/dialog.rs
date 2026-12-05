@@ -15,6 +15,7 @@ use crate::widget::{WidgetChange, WidgetError, WidgetState};
 use crate::widget_object::OwnedWidget;
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
@@ -63,23 +64,83 @@ pub enum DialogError {
     StaleRequest,
 }
 
-#[derive(Default)]
+/// Saturating counts of contained scheduling panics: a panicking waker wake, a panicking waker
+/// drop, and panic payloads whose own drop panicked again (those are retained, never dropped).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DialogSchedulingDiagnostics {
+    pub wake_panics: u64,
+    pub waker_drop_panics: u64,
+    pub payload_cleanup_panics: u64,
+}
+
+type SchedulingDiagnostics = Rc<Cell<DialogSchedulingDiagnostics>>;
+
+#[derive(Clone, Copy)]
+enum SchedulingPanic {
+    Wake,
+    WakerDrop,
+}
+
+// Waker calls are the scheduling boundary: their panics are counted and contained, so the
+// committed outcome and the response callbacks are unaffected.
+fn contain(diagnostics: &SchedulingDiagnostics, kind: SchedulingPanic, action: impl FnOnce()) {
+    let Err(payload) = catch_unwind(AssertUnwindSafe(action)) else {
+        return;
+    };
+    let mut counts = diagnostics.get();
+    match kind {
+        SchedulingPanic::Wake => counts.wake_panics = counts.wake_panics.saturating_add(1),
+        SchedulingPanic::WakerDrop => {
+            counts.waker_drop_panics = counts.waker_drop_panics.saturating_add(1)
+        }
+    }
+    diagnostics.set(counts);
+    if let Err(secondary) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        let mut counts = diagnostics.get();
+        counts.payload_cleanup_panics = counts.payload_cleanup_panics.saturating_add(1);
+        diagnostics.set(counts);
+        // Dropping a payload whose drop already failed could fail recursively; retain it.
+        std::mem::forget(secondary);
+    }
+}
+
 struct Completion {
     outcome: Option<DialogOutcome>,
     waker: Option<Waker>,
+    diagnostics: SchedulingDiagnostics,
+}
+
+impl Completion {
+    fn new(diagnostics: SchedulingDiagnostics) -> Self {
+        Self {
+            outcome: None,
+            waker: None,
+            diagnostics,
+        }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        if let Some(waker) = self.waker.take() {
+            contain(&self.diagnostics, SchedulingPanic::WakerDrop, move || {
+                drop(waker)
+            });
+        }
+    }
 }
 
 fn finish(completion: &Rc<RefCell<Completion>>, outcome: DialogOutcome) {
-    let waker = {
+    let (waker, diagnostics) = {
         let mut state = completion.borrow_mut();
         if state.outcome.is_some() {
             return;
         }
         state.outcome = Some(outcome);
-        state.waker.take()
+        (state.waker.take(), state.diagnostics.clone())
     };
     if let Some(waker) = waker {
-        waker.wake();
+        contain(&diagnostics, SchedulingPanic::Wake, move || waker.wake());
     }
 }
 
@@ -99,6 +160,7 @@ struct State {
 struct Inner {
     state: RefCell<State>,
     response: Signal<ResponseId>,
+    diagnostics: SchedulingDiagnostics,
 }
 
 impl Drop for Inner {
@@ -153,6 +215,7 @@ impl Dialog {
                     actions: DialogActions::default(),
                 }),
                 response: Signal::new(),
+                diagnostics: Rc::new(Cell::new(DialogSchedulingDiagnostics::default())),
             }),
         }
     }
@@ -205,7 +268,8 @@ impl Dialog {
             return Err(DialogError::AlreadyPending);
         }
         let id = state.next_request + 1;
-        let completion = Rc::new(RefCell::new(Completion::default()));
+        let diagnostics = self.inner.diagnostics.clone();
+        let completion = Rc::new(RefCell::new(Completion::new(diagnostics)));
         state.next_request = id;
         state.modal = modal;
         state.pending = Some(Pending {
@@ -291,6 +355,11 @@ impl Dialog {
     pub fn is_destroyed(&self) -> bool {
         self.inner.state.borrow().destroyed
     }
+
+    /// Contained scheduling panics of this dialog's response futures so far.
+    pub fn scheduling_diagnostics(&self) -> DialogSchedulingDiagnostics {
+        self.inner.diagnostics.get()
+    }
 }
 
 /// Local response future, cancelling on drop: it unregisters only its own request, so a
@@ -314,7 +383,14 @@ impl Future for ResponseFuture {
             .as_ref()
             .is_some_and(|waker| waker.will_wake(context.waker()))
         {
-            state.waker = Some(context.waker().clone());
+            let replaced = state.waker.replace(context.waker().clone());
+            let diagnostics = state.diagnostics.clone();
+            drop(state);
+            if let Some(replaced) = replaced {
+                contain(&diagnostics, SchedulingPanic::WakerDrop, move || {
+                    drop(replaced)
+                });
+            }
         }
         Poll::Pending
     }
@@ -1929,6 +2005,9 @@ impl NativeDialog {
         }
         self.end_run();
         self.retire_modal_grab();
+        // gtk_native_dialog_dispose drops every handler, those pending in a running emission too.
+        self.0.response.disconnect_all();
+        self.0.notify.disconnect_all();
         let visible = self.0.visible.replace(false);
         self.0.model.destroy();
         let result = if visible {

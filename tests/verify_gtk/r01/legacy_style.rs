@@ -60,20 +60,12 @@ const DESTROYED_ROWS: [(&str, &str); 17] = [
 ];
 const DESTROYED_STYLE_PROPERTY: (&str, &str) = ("style_get_property interior-focus", "error|");
 /// Open (ignored test live_style_rows_follow_gtk): legacy style-set emission, cursor-color
-/// style properties, GtkWidget style properties and the deferred restyle of a reset.
-const OPEN_ROWS: [(&str, &[&str]); 7] = [
+/// style properties and the deferred restyle of a reset.
+const OPEN_ROWS: [(&str, &[&str]); 5] = [
     ("ensure_style", &["unrealized"]),
     ("get_style", &["unrealized", "mapped", "hidden"]),
     ("modify_cursor", &["unrealized", "mapped", "hidden"]),
     ("override_cursor", &["unrealized", "mapped", "hidden"]),
-    (
-        "style_get focus-line-width",
-        &["unrealized", "mapped", "hidden"],
-    ),
-    (
-        "style_get_property interior-focus",
-        &["unrealized", "mapped", "hidden"],
-    ),
     ("reset_rc_styles", &["unrealized", "mapped", "hidden"]),
 ];
 /// The mapped widget's deferred restyle after a reset belongs to the same open deviation.
@@ -152,9 +144,15 @@ fn legacy_path(path: Result<WidgetLegacyPath, impl std::fmt::Debug>) -> String {
     }
 }
 
+/// GTK's cursor colors are GdkColor style properties: HexTk answers them as a GdkColor object.
 fn cursor_color(widget: &WidgetState, name: &str) -> String {
     match widget.style_get_property(name) {
         Ok(StyleValue::Color(color)) => color.resolve(None).map_or("error".to_owned(), rgba_hex),
+        Ok(StyleValue::Object(object)) => object
+            .as_any()
+            .downcast_ref::<Option<GdkColor>>()
+            .and_then(Option::as_ref)
+            .map_or("null".to_owned(), hex),
         Ok(_) | Err(_) => "null".to_owned(),
     }
 }
@@ -421,7 +419,6 @@ const ALL_MEMBERS: [&str; 26] = [
 ];
 
 #[test]
-#[ignore = "open: legacy style-set emission, cursor-color style properties, GtkWidget style properties and deferred restyle differ from GTK"]
 fn live_style_rows_follow_gtk() {
     sweep_style("open legacy style rows", &ALL_MEMBERS, true);
 }

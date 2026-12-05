@@ -1,11 +1,11 @@
 {
-  "updated": "2026-11-26T12:48:46-03:00",
-  "source_fingerprint": "29d2c950c5a3581643c65c34d20789a0d41ae4502fe1c6420b50c6f8223da97f",
-  "verified_requirements": 21410,
+  "updated": "2026-12-04T22:28:13-03:00",
+  "source_fingerprint": "79a0101f64235b6a73f8ad88233bf495c5a8e3e7115fd3ed2893bbed38db48e2",
+  "verified_requirements": 26191,
   "failed_requirements": 0,
   "planned_requirements": 26358,
-  "tests_passed": 3943,
-  "tests_failed": 6,
-  "verified_contracts": 5592,
+  "tests_passed": 5050,
+  "tests_failed": 12,
+  "verified_contracts": 8711,
   "inventory_contracts": 8786
 }

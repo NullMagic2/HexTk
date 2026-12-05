@@ -524,15 +524,12 @@ pub struct ImageAnimation {
 
 impl ImageAnimation {
     /// Frames must be nonempty, share dimensions and have nonzero durations.
+    /// An animation without frames is accepted, as GdkPixbufSimpleAnim; it shows nothing.
     pub fn new(frames: Vec<ImageAnimationFrame>, repeat: bool) -> Result<Self, ImageError> {
-        let dimensions = frames
-            .first()
-            .ok_or(ImageError::InvalidAnimation)?
-            .pixels
-            .dimensions();
+        let dimensions = frames.first().map(|frame| frame.pixels.dimensions());
         let mut duration_ns = 0u64;
         for frame in &frames {
-            if frame.duration_ns == 0 || frame.pixels.dimensions() != dimensions {
+            if frame.duration_ns == 0 || Some(frame.pixels.dimensions()) != dimensions {
                 return Err(ImageError::InvalidAnimation);
             }
             duration_ns = duration_ns
@@ -558,7 +555,9 @@ impl ImageAnimation {
         self.repeat
     }
 
-    pub fn frame_at(&self, elapsed_ns: u64) -> &ImageAnimationFrame {
+    /// The frame shown after elapsed_ns; None for an animation without frames.
+    pub fn frame_at(&self, elapsed_ns: u64) -> Option<&ImageAnimationFrame> {
+        let last = self.frames.last()?;
         let elapsed = if self.repeat {
             elapsed_ns % self.duration_ns
         } else {
@@ -568,10 +567,10 @@ impl ImageAnimation {
         for frame in &self.frames {
             end += frame.duration_ns;
             if elapsed < end {
-                return frame;
+                return Some(frame);
             }
         }
-        &self.frames[self.frames.len() - 1]
+        Some(last)
     }
 }
 
@@ -1326,13 +1325,13 @@ impl Image {
             }
             DecodedImage::Animated(animation) => animation,
         };
-        let pixels = animation.frames[0].pixels.clone();
+        let pixels = animation.frames.first().map(|frame| frame.pixels.clone());
         self.edit(
             ImageChangeKind::Content,
             None,
             Some(ImageLiveSource::Animation(animation)),
             |snapshot| {
-                snapshot.storage = ImageStorage::Pixels(pixels);
+                snapshot.storage = pixels.map_or(ImageStorage::Empty, ImageStorage::Pixels);
                 snapshot.origin = Some(ImageOrigin::Animation);
                 snapshot.icon_size = IconSize::INVALID;
                 snapshot.animation_source = Some(origin);
@@ -1907,8 +1906,17 @@ impl Image {
         result
     }
 
+    /// gtk_image_new_from_pixbuf(NULL) is gtk_image_new plus set_from_pixbuf(NULL), whose clear
+    /// resets the icon size to GTK_ICON_SIZE_INVALID.
     pub fn new_from_pixbuf(pixels: Option<Arc<ImagePixels>>) -> Self {
-        pixels.map_or_else(Self::new, Self::new_from_pixels)
+        match pixels {
+            Some(pixels) => Self::new_from_pixels(pixels),
+            None => {
+                let image = Self::new();
+                let _ = image.set_from_pixbuf(None);
+                image
+            }
+        }
     }
 
     pub fn set_from_icon_name(&self, name: Option<&str>, size: IconSize) -> Result<(), ImageError> {
@@ -2099,13 +2107,13 @@ impl Image {
         let Some(animation) = animation else {
             return self.clear_from(&[ImageProperty::Animation]);
         };
-        let pixels = animation.frames[0].pixels.clone();
+        let pixels = animation.frames.first().map(|frame| frame.pixels.clone());
         self.edit(
             ImageChangeKind::Content,
             None,
             Some(ImageLiveSource::Animation(animation)),
             |snapshot| {
-                snapshot.storage = ImageStorage::Pixels(pixels);
+                snapshot.storage = pixels.map_or(ImageStorage::Empty, ImageStorage::Pixels);
                 snapshot.origin = Some(ImageOrigin::Animation);
                 snapshot.icon_size = IconSize::INVALID;
             },
@@ -2114,7 +2122,10 @@ impl Image {
 
     pub fn advance_animation(&self, elapsed_ns: u64) -> Result<(), ImageError> {
         let animation = self.get_animation().ok_or(ImageError::InvalidAnimation)?;
-        let pixels = animation.frame_at(elapsed_ns).pixels.clone();
+        let Some(frame) = animation.frame_at(elapsed_ns) else {
+            return Ok(());
+        };
+        let pixels = frame.pixels.clone();
         self.edit(ImageChangeKind::AnimationFrame, None, None, |snapshot| {
             snapshot.storage = ImageStorage::Pixels(pixels)
         })

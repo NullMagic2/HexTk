@@ -878,11 +878,15 @@ impl Plug {
             .ok_or(XEmbedError::new(XEmbedErrorKind::Destroyed))
     }
 
+    /// A destroyed plug (its window died with a foreign socket) reads unembedded, as GTK's.
     pub fn get_embedded(&self) -> bool {
-        self.0.socket.borrow().is_some()
+        !self.widget().is_destroyed() && self.0.socket.borrow().is_some()
     }
 
     pub fn get_socket_window(&self) -> Option<XEmbedSocketWindow> {
+        if self.widget().is_destroyed() {
+            return None;
+        }
         self.0.socket.borrow().clone()
     }
 

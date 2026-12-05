@@ -51,14 +51,21 @@ const IMAGE_RGBA_CHANNELS: u32 = 4;
 const IMAGE_BITS_PER_SAMPLE: i32 = 8;
 const IMAGE_DATA_HINT: &str = "image-data";
 
-/// Nonempty stable caller key, independent of app name; ASCII letters, digits, period,
-/// underscore and hyphen, without case normalization.
+/// Policy bounds: product keys are at most MAX_PRODUCT_ID_BYTES, a configuration mutes at most
+/// MAX_MUTED_PRODUCTS keys and a restored document is at most MAX_POLICY_DOCUMENT_BYTES.
+pub const MAX_PRODUCT_ID_BYTES: usize = 128;
+pub const MAX_MUTED_PRODUCTS: usize = 256;
+pub const MAX_POLICY_DOCUMENT_BYTES: usize = 64 * 1024;
+
+/// Nonempty stable caller key of at most MAX_PRODUCT_ID_BYTES, independent of app name; ASCII
+/// letters, digits, period, underscore and hyphen, without case normalization.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ProductId(Arc<str>);
 
 impl ProductId {
     pub fn new(value: &str) -> Result<Self, NotificationError> {
         if value.is_empty()
+            || value.len() > MAX_PRODUCT_ID_BYTES
             || !value
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
@@ -103,6 +110,9 @@ impl Default for NotificationPolicyConfig {
 
 impl NotificationPolicyConfig {
     fn validate(&self) -> Result<(), NotificationError> {
+        if self.muted_products.len() > MAX_MUTED_PRODUCTS {
+            return Err(NotificationError::TooManyProducts);
+        }
         for (index, product) in self.muted_products.iter().enumerate() {
             if self.muted_products[..index].contains(product) {
                 return Err(NotificationError::DuplicateProduct);
@@ -225,7 +235,7 @@ impl NotificationPolicy {
     }
 
     /// Atomically replace validated configuration; returns whether it changed. Duplicate
-    /// products reject.
+    /// products and more than MAX_MUTED_PRODUCTS keys reject without change.
     pub fn replace_config(
         &self,
         config: NotificationPolicyConfig,
@@ -239,7 +249,8 @@ impl NotificationPolicy {
         Ok(true)
     }
 
-    /// Export the configuration as versioned JSON without host access.
+    /// Export the configuration as versioned JSON without host access; the bounded key count and
+    /// length keep every export within MAX_POLICY_DOCUMENT_BYTES, so it always restores.
     pub fn export_json(&self) -> Result<String, NotificationPolicyDocumentError> {
         let config = self.config();
         let products: Vec<_> = config
@@ -256,9 +267,12 @@ impl NotificationPolicy {
         serde_json::to_string(&document).map_err(NotificationPolicyDocumentError::Json)
     }
 
-    /// Parse a configuration and commit once via replace_config; invalid fields, products and
+    /// Parse and commit once via replace_config; oversized documents, invalid fields, products and
     /// versions reject. No file I/O or closing of accepted notifications.
     pub fn restore_json(&self, document: &str) -> Result<bool, NotificationPolicyDocumentError> {
+        if document.len() > MAX_POLICY_DOCUMENT_BYTES {
+            return Err(NotificationPolicyDocumentError::Schema("document size"));
+        }
         let value: serde_json::Value =
             serde_json::from_str(document).map_err(NotificationPolicyDocumentError::Json)?;
         let object = value
@@ -321,7 +335,8 @@ impl NotificationPolicy {
         .map_err(NotificationPolicyDocumentError::Policy)
     }
 
-    /// Each setter returns whether the configuration changed.
+    /// Each setter returns whether the configuration changed; muting a new product while
+    /// MAX_MUTED_PRODUCTS are muted changes nothing and returns false.
     pub fn set_enabled(&self, enabled: bool) -> bool {
         std::mem::replace(&mut self.lock().enabled, enabled) != enabled
     }
@@ -337,7 +352,9 @@ impl NotificationPolicy {
             .iter()
             .position(|candidate| candidate == product);
         match (existing, muted) {
-            (None, true) => state.muted_products.push(product.clone()),
+            (None, true) if state.muted_products.len() < MAX_MUTED_PRODUCTS => {
+                state.muted_products.push(product.clone())
+            }
             (Some(index), false) => {
                 state.muted_products.remove(index);
             }
@@ -699,6 +716,7 @@ pub enum NotificationOutcome {
 pub enum NotificationError {
     InvalidProduct,
     DuplicateProduct,
+    TooManyProducts,
     InvalidRequest(&'static str),
     Backpressure,
     Busy,

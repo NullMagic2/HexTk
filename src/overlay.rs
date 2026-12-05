@@ -628,6 +628,8 @@ impl Overlay {
     }
 
     fn destroy_children(&self) {
+        // Dispose drops every get-child-position handler, those pending in a running emission too.
+        self.inner.position.disconnect_all();
         let children = std::mem::take(&mut self.inner.state.borrow_mut().children);
         for child in &children {
             child.widget.release_container_parent(self.inner.owner);

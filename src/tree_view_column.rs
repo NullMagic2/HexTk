@@ -807,6 +807,8 @@ impl TreeViewColumn {
             }
         }
         self.0.header.widget().set_visible(state.visible)?;
+        // gtk_tree_view_column_update_button hides the header button of an invisible column.
+        self.0.button.widget().set_visible(state.visible)?;
         icon
     }
 
@@ -1296,20 +1298,19 @@ impl TreeViewColumn {
         })
     }
 
-    // Stores the allocated extent and notifies Width and XOffset when they changed.
+    // Stores the allocated extent; a new extent notifies XOffset then Width, both, as GTK's
+    // _gtk_tree_view_column_allocate does whichever changed.
     fn store_extent(&self, offset: i32, width: i32) {
-        let (width_changed, offset_changed) = {
+        let changed = {
             let mut state = self.0.state.borrow_mut();
-            let changed = (state.width != width, state.x_offset != offset);
+            let changed = state.width != width || state.x_offset != offset;
             state.width = width;
             state.x_offset = offset;
             changed
         };
-        if width_changed {
-            self.notify(TreeColumnProperty::Width);
-        }
-        if offset_changed {
+        if changed {
             self.notify(TreeColumnProperty::XOffset);
+            self.notify(TreeColumnProperty::Width);
         }
     }
 

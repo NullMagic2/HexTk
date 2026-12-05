@@ -203,19 +203,15 @@ pub trait CellAccessibleParentClass {
         parent.activate_default(cell)
     }
 
+    // GTK 3.24 grabs the cell focus, then emits a signal TreeView does not have, so no editing
+    // starts; the answer says whether editing is running.
     fn edit(
         &self,
         parent: &CellAccessibleParent,
         cell: &CellAccessible,
     ) -> Result<bool, CellAccessibleError> {
+        parent.grab_focus_default(cell)?;
         let view = parent.resolve(cell)?;
-        view.set_cursor_on_cell(
-            &cell.path()?,
-            Some(&cell.0.column),
-            cell.0.renderer.as_ref(),
-            true,
-        )
-        .map_err(source)?;
         Ok(view.get_edit_widget().is_some() || view.has_pending_cell_editing())
     }
 
@@ -299,10 +295,7 @@ pub trait CellAccessibleParentClass {
         parent: &CellAccessibleParent,
         cell: &CellAccessible,
     ) -> Result<bool, CellAccessibleError> {
-        let view = parent.resolve(cell)?;
-        view.set_cursor(&cell.path()?, Some(&cell.0.column), false)
-            .map_err(source)?;
-        view.widget().grab_focus().map_err(source)
+        parent.grab_focus_default(cell)
     }
 
     fn update_relationset(
@@ -599,10 +592,11 @@ impl CellAccessibleParent {
 
     fn invoke<T>(
         &self,
-        cell: &CellAccessible,
+        _cell: &CellAccessible,
         operation: impl FnOnce(&dyn CellAccessibleParentClass) -> Result<T, CellAccessibleError>,
     ) -> Result<T, CellAccessibleError> {
-        self.resolve(cell)?;
+        // GtkCellAccessibleParent dispatches to the class for any cell; the default methods
+        // resolve the cell themselves and refuse a defunct or foreign one.
         let class = self.0.class.clone();
         operation(class.as_ref())
     }
@@ -611,6 +605,15 @@ impl CellAccessibleParent {
         let view = self.resolve(cell)?;
         view.row_activated(&cell.path()?, Some(&cell.0.column))
             .map_err(source)?;
+        Ok(true)
+    }
+
+    fn grab_focus_default(&self, cell: &CellAccessible) -> Result<bool, CellAccessibleError> {
+        let view = self.resolve(cell)?;
+        view.set_cursor(&cell.path()?, Some(&cell.0.column), false)
+            .map_err(source)?;
+        // GTK answers TRUE once a valid cell got the cursor, even when focus cannot move.
+        view.widget().grab_focus().map_err(source)?;
         Ok(true)
     }
 
@@ -799,9 +802,11 @@ impl CellAccessibleParent {
         relations: &mut CellRelationSet,
     ) -> Result<(), CellAccessibleError> {
         let view = self.resolve(cell)?;
-        if cell.0.renderer.is_some() || !self.is_expander(&view, &cell.0.column) {
+        // Only top cells of the expander column relate; a container's renderer cells do not.
+        if cell.container_parent().is_some() || !self.is_expander(&view, &cell.0.column) {
             return Ok(());
         }
+        let renderer = cell.0.renderer.as_ref();
         let model = &cell.0.model;
         let mut parent = ColumnIter::invalid();
         relations.node_child_of = if model
@@ -812,7 +817,7 @@ impl CellAccessibleParent {
             vec![AccessibleRelationTarget::Cell(self.cell(
                 &path,
                 &cell.0.column,
-                None,
+                renderer,
             )?)]
         } else {
             vec![AccessibleRelationTarget::Parent]
@@ -827,7 +832,7 @@ impl CellAccessibleParent {
                     .map_err(source)?
                 {
                     let path = model.get_path(&iter).map_err(source)?;
-                    children.push(self.cell(&path, &cell.0.column, None)?);
+                    children.push(self.cell(&path, &cell.0.column, renderer)?);
                 }
             }
         }
@@ -958,6 +963,7 @@ pub struct AccessibleRole(pub i32);
 
 impl AccessibleRole {
     pub const INVALID: Self = Self(0);
+    pub const UNKNOWN: Self = Self(66);
     pub const DRAWING_AREA: Self = Self(18);
     pub const FILLER: Self = Self(20);
     pub const ICON: Self = Self(25);
@@ -1453,7 +1459,12 @@ impl Accessible {
         }
     }
 
+    /// GtkWidgetAccessible's initialize, which every widget accessible chains to, starts a role
+    /// no type chose at ATK_ROLE_UNKNOWN (without a role notification), then the class runs.
     pub fn initialize(&self, widget: &WidgetState) -> Result<(), CellAccessibleError> {
+        if self.0.role.get() == AccessibleRole::INVALID {
+            self.0.role.set(AccessibleRole::UNKNOWN);
+        }
         self.class().initialize(self, widget)
     }
 
@@ -2163,7 +2174,7 @@ impl Drop for NotebookPageAccessibleInner {
 }
 
 /// The page-tab accessible between a notebook's accessible and its page child's accessible.
-/// Removing the page or destroying the notebook invalidates it and detaches both links.
+/// Destroying the notebook or invalidate detaches both links.
 #[derive(Clone)]
 pub struct NotebookPageAccessible(Rc<NotebookPageAccessibleInner>);
 
@@ -2206,8 +2217,9 @@ impl NotebookPageAccessible {
                 return;
             };
             let owner = NotebookPageAccessible(inner);
+            // A page accessible made by hand outlives its page's removal (GTK invalidates only
+            // the ones its notebook accessible tracks).
             match change.kind {
-                Kind::Removed(id) if id == owner.0.page => owner.invalidate(),
                 Kind::Destroyed => owner.invalidate(),
                 Kind::TabLabel(id) if id == owner.0.page => owner.notify_tab_label(),
                 _ => {}
@@ -2299,37 +2311,42 @@ impl NotebookPageAccessible {
         }
     }
 
+    /// GTK's set: SELECTABLE, SELECTED for the current page, then the tab label's (else the
+    /// child's) visible/enabled/showing bits; invalidated pages keep SELECTABLE only.
     pub fn state(&self) -> Result<NotebookPageAccessibleState, CellAccessibleError> {
+        let mut state = NotebookPageAccessibleState {
+            selectable: true,
+            selected: false,
+            visible: false,
+            enabled: false,
+            showing: false,
+            defunct: false,
+        };
         if self.0.invalidated.get() {
-            return Ok(NotebookPageAccessibleState {
-                selectable: true,
-                selected: false,
-                visible: false,
-                enabled: false,
-                showing: false,
-                defunct: true,
-            });
+            return Ok(state);
         }
         let notebook = self.notebook().ok_or(CellAccessibleError::ParentDropped)?;
         let snapshot = notebook.snapshot();
-        let page = snapshot
-            .pages
-            .iter()
-            .find(|page| page.id == self.0.page)
-            .ok_or(CellAccessibleError::InvalidCell)?;
-        let label = self.label()?;
-        let widget = label
+        let listed = snapshot.pages.iter().any(|page| page.id == self.0.page);
+        state.selected = listed && snapshot.current == Some(self.0.page);
+        let label = if listed { self.label()? } else { None };
+        let child = self
+            .0
+            .child
+            .borrow()
             .as_ref()
-            .map_or(&page.content.widget, |label| label.widget());
-        let visible = widget.is_visible();
-        Ok(NotebookPageAccessibleState {
-            selectable: true,
-            selected: snapshot.current == Some(self.0.page),
-            visible,
-            enabled: visible && widget.is_sensitive(),
-            showing: visible && widget.is_child_visible(),
-            defunct: false,
-        })
+            .and_then(WeakWidgetState::upgrade);
+        let widget = match (&label, &child) {
+            (Some(label), _) => label.widget(),
+            (None, Some(child)) => child,
+            (None, None) => return Ok(state),
+        };
+        if widget.is_visible() {
+            state.visible = true;
+            state.enabled = widget.is_sensitive();
+            state.showing = widget.get_mapped();
+        }
+        Ok(state)
     }
 
     pub fn connect_name_changed(&self, callback: impl Fn(&()) + 'static) -> HandlerId {

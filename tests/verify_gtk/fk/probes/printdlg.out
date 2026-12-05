@@ -1,0 +1,17 @@
+ok create-custom-widget
+ok dialog printer=Print to File
+ok custom-widget-apply widget=GtkLabel parent=1
+ok custom widget destroyed
+ok begin-print
+ok draw-page 0
+ok done 1
+ok result|1 -
+ok-again result|0 -
+cancel create-custom-widget
+cancel dialog printer=Print to File
+cancel custom widget destroyed
+cancel done 2
+cancel result|2 -
+null-widget create-custom-widget
+null-widget dialog printer=Print to File
+null-widget dialog printer=Print to File

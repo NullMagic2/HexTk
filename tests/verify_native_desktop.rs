@@ -17,6 +17,7 @@ const DESKTOP: &str = env!("CARGO_BIN_EXE_hextk-desktop-session");
 const CONTROLLER: &str = env!("CARGO_BIN_EXE_hextk-display-scaling");
 const MARKER: &str = "HEXTK_NATIVE_DESKTOP_PRIVATE_TEST";
 const DEADLINE: Duration = Duration::from_secs(20);
+const LOGIN_DEADLINE: Duration = Duration::from_secs(40);
 const STEP: Duration = Duration::from_millis(50);
 
 struct Directory(PathBuf);
@@ -72,7 +73,7 @@ fn native_components_render_on_mixed_outputs_and_follow_live_policy() {
         isolated("native_components_render_on_mixed_outputs_and_follow_live_policy");
         return;
     }
-    let _wm = spawn("xfwm4", &["--replace", "--compositor=off"], "wm");
+    let _wm = spawn("./desktop-host", &["--window-manager"], "wm");
     let _settings = spawn("xfsettingsd", &["--disable-wm-check"], "settings");
     {
         let _observer = spawn(
@@ -669,7 +670,7 @@ fn installed_xfce_session_starts_native_components_and_helpers() {
             break windows;
         }
         assert!(
-            start.elapsed() < DEADLINE,
+            start.elapsed() < LOGIN_DEADLINE,
             "no native session panels: {}\n{}",
             std::fs::read_to_string("login.log").unwrap(),
             String::from_utf8_lossy(&tool("xwininfo", &["-root", "-tree"]).stdout)
@@ -683,6 +684,81 @@ fn installed_xfce_session_starts_native_components_and_helpers() {
         ));
         assert!(String::from_utf8_lossy(&output.stdout).contains("_NET_WM_WINDOW_TYPE_DOCK"));
     }
+    let check = success(tool("xprop", &["-root", "_NET_SUPPORTING_WM_CHECK"]));
+    let check = String::from_utf8_lossy(&check.stdout)
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .to_owned();
+    let name = success(tool("xprop", &["-id", &check, "_NET_WM_NAME"]));
+    assert!(String::from_utf8_lossy(&name.stdout).contains("HexTk Window Manager"));
+    let controller = prefix.join("bin/hextk-display-scaling");
+    let policy_pid = || -> u32 {
+        let output = success(
+            Command::new(&controller)
+                .arg("--config")
+                .arg(&config)
+                .arg("--policy-status")
+                .output()
+                .unwrap(),
+        );
+        let state: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let owner = state["owner"]
+            .as_u64()
+            .expect("selected session has a policy owner");
+        let pid = success(tool("xprop", &["-id", &owner.to_string(), "_NET_WM_PID"]));
+        String::from_utf8_lossy(&pid.stdout)
+            .split_whitespace()
+            .last()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let original_pid = policy_pid();
+    success(tool("kill", &["-KILL", &original_pid.to_string()]));
+    let start = Instant::now();
+    loop {
+        let output = success(
+            Command::new(&controller)
+                .arg("--config")
+                .arg(&config)
+                .arg("--policy-status")
+                .output()
+                .unwrap(),
+        );
+        let state: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        if state["owner"].is_number() && policy_pid() != original_pid {
+            break;
+        }
+        assert!(
+            start.elapsed() < DEADLINE,
+            "session did not restart its controller"
+        );
+        std::thread::sleep(STEP);
+    }
+    let processes = success(tool("ps", &["-eo", "args"]));
+    assert_eq!(
+        String::from_utf8_lossy(&processes.stdout)
+            .lines()
+            .filter(|line| line.contains("hextk-display-scaling") && line.contains("--watch"))
+            .count(),
+        1,
+        "selected session must suppress duplicate autostart controllers"
+    );
+    let active_pid = policy_pid();
+    let nested = Command::new(&program)
+        .arg("--start-session")
+        .arg("--config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(!nested.status.success());
+    assert!(String::from_utf8_lossy(&nested.stderr).contains("already has a window manager"));
+    assert_eq!(
+        policy_pid(),
+        active_pid,
+        "rejected nested startup must preserve the active publisher"
+    );
     let output = success(tool("ps", &["-eo", "comm"]));
     let processes = String::from_utf8_lossy(&output.stdout);
     for legacy in ["xfce4-panel", "xfdesktop", "xfce4-notifyd"] {

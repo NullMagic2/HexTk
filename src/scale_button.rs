@@ -610,7 +610,16 @@ impl ScaleButton {
         if let Some(image) = &image {
             image.widget().set_visible(true)?;
         }
-        self.0.button.set_image(image.as_ref())?;
+        // GTK keeps one child image and only changes its icon: the button's image property is
+        // installed once and an equal image is not set again (no repeated image notify).
+        let installed = match (self.0.button.image(), &image) {
+            (Some(current), Some(image)) => current.widget().shares_state_with(&image.widget()),
+            (None, None) => true,
+            _ => false,
+        };
+        if !installed {
+            self.0.button.set_image(image.as_ref())?;
+        }
         self.0.button.set_always_show_image(true)?;
         self.0.state.borrow_mut().selected_icon = Some(name);
         Ok(())
@@ -839,7 +848,12 @@ impl ScaleButton {
     ) -> Result<(), ScaleButtonError> {
         let _freeze = self.widget().freeze_property_notify();
         match (name, value) {
-            ("adjustment", ScaleButtonValue::Adjustment(value)) => self.set_adjustment(Some(value)),
+            // g_object_set notifies even an equal adjustment, which the typed setter skips.
+            ("adjustment", ScaleButtonValue::Adjustment(value)) => {
+                self.set_adjustment(Some(value))?;
+                self.notify("adjustment");
+                Ok(())
+            }
             ("value", ScaleButtonValue::Number(value)) => self.set_value(value),
             ("icons", ScaleButtonValue::Icons(value)) => self.set_icons(&value),
             ("size", ScaleButtonValue::Size(value)) => self.set_icon_size(value),

@@ -5,9 +5,10 @@
 //! Sequential readback preserves other slots without inferring physical routing.
 use crate::audio::SoundMode;
 use crate::audio_device::{
-    AudioControlEnumeratedItem, AudioControlEvent, AudioControlEventRead, AudioControlEventSource,
-    AudioControlId, AudioControlInfo, AudioControlProtocol, AudioControlType, AudioControlValues,
-    AudioDeviceCard, AudioDeviceError,
+    AudioControlEnumeratedItem, AudioControlEvent, AudioControlEventAdmissionError,
+    AudioControlEventRead, AudioControlEventReadOutcome, AudioControlEventReport,
+    AudioControlEventSource, AudioControlId, AudioControlInfo, AudioControlProtocol,
+    AudioControlType, AudioControlValues, AudioDeviceCard, AudioDeviceError,
 };
 use crate::audio_device_worker::{
     AudioDeviceReply, AudioDeviceRequest, AudioDeviceSubmissionError, AudioDeviceWorker,
@@ -169,9 +170,24 @@ pub enum NativeRouteError {
     BaselineInvalidated,
     /// This attachment has no paired event descriptor.
     EventSourceUnavailable,
+    /// A borrowed event report was refused before any record was read; nothing was tainted.
+    EventReportRefused(AudioControlEventAdmissionError),
     InvalidItemIndex {
         index: u32,
     },
+}
+
+/// Unknown masks on any element, or a removal, addition, info or TLV change of the bound
+/// element, invalidate the selected baseline; unknown event types always do.
+fn event_invalidates_binding(event: &AudioControlEvent, bound: &AudioControlId) -> bool {
+    match event {
+        AudioControlEvent::Element { id, changes } => {
+            changes.unknown_mask != 0
+                || (id == bound && (changes.info || changes.added || changes.tlv))
+        }
+        AudioControlEvent::Removed { id } => id == bound,
+        AudioControlEvent::Unknown { .. } => true,
+    }
 }
 
 impl fmt::Display for NativeRouteError {
@@ -443,16 +459,56 @@ impl NativeRoutes {
         let bound = self.inner.binding.info.id();
         let invalidates = match events {
             Ok(AudioControlEventRead::WouldBlock) => false,
-            Ok(AudioControlEventRead::Events(events)) => events.iter().any(|event| match event {
-                AudioControlEvent::Element { id, changes } => {
-                    changes.unknown_mask != 0
-                        || (id == bound && (changes.info || changes.added || changes.tlv))
-                }
-                AudioControlEvent::Removed { id } => id == bound,
-                AudioControlEvent::Unknown { .. } => true,
-            }),
+            Ok(AudioControlEventRead::Events(events)) => events
+                .iter()
+                .any(|event| event_invalidates_binding(event, bound)),
             Ok(AudioControlEventRead::Interrupted | AudioControlEventRead::Disconnected)
             | Err(_) => true,
+        };
+        if invalidates {
+            invalidated.store(true, Ordering::Release);
+        }
+        Ok(invalidated.load(Ordering::Acquire))
+    }
+
+    /// Inspects one borrowed event report. The report must come from this attachment's exact
+    /// sealed paired source and stay within the record and retained-capacity bounds; this is
+    /// checked before any record is read, and a refused report leaves the taint untouched.
+    /// Admitted reports taint like `observe_control_events`; undecodable records, trailing
+    /// bytes, oversized reads and failed reads also taint. Returns the current taint.
+    pub fn observe_control_event_report(
+        &self,
+        report: &AudioControlEventReport,
+    ) -> Result<bool, NativeRouteError> {
+        let RouteWorker::Paired {
+            invalidated,
+            source,
+            ..
+        } = &self.inner.worker
+        else {
+            return Err(NativeRouteError::EventSourceUnavailable);
+        };
+        report
+            .admit_for(*source)
+            .map_err(NativeRouteError::EventReportRefused)?;
+        let bound = self.inner.binding.info.id();
+        let invalidates = match &report.outcome {
+            AudioControlEventReadOutcome::WouldBlock => false,
+            AudioControlEventReadOutcome::Delivered {
+                records,
+                trailing_bytes,
+                ..
+            } => {
+                *trailing_bytes != 0
+                    || records.iter().any(|record| match &record.decoded {
+                        Ok(event) => event_invalidates_binding(event, bound),
+                        Err(_) => true,
+                    })
+            }
+            AudioControlEventReadOutcome::Oversized { .. }
+            | AudioControlEventReadOutcome::Interrupted
+            | AudioControlEventReadOutcome::Disconnected(_)
+            | AudioControlEventReadOutcome::Failed(_) => true,
         };
         if invalidates {
             invalidated.store(true, Ordering::Release);

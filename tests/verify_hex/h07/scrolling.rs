@@ -773,10 +773,10 @@ fn scrolled_windows_compose_one_viewport_and_two_scrollbars_with_policies() {
         ScrolledWindowAxisSizing::new(Some(10), Some(5), false),
         Err(ScrolledWindowError::InvalidSizing)
     ));
-    assert!(matches!(
-        scrolled.set_min_content_width(-5),
-        Err(ScrolledWindowError::InvalidSizing) | Err(ScrolledWindowError::InvalidProperty)
-    ));
+    // GTK stores a negative limit other than -1 as written and treats it as unset.
+    scrolled.set_min_content_width(-5).unwrap();
+    assert_eq!(scrolled.min_content_width(), -5);
+    assert_eq!(scrolled.sizing(H).minimum(), None);
     scrolled.set_min_content_height(40).unwrap();
     assert_eq!(scrolled.min_content_height(), 40);
     assert_eq!(scrolled.max_content_height(), -1, "unset maps to -1");

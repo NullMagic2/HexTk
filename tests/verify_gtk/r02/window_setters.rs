@@ -371,10 +371,10 @@ struct Row<'a> {
     run: Box<dyn Fn(&Ctx) -> String + 'a>,
 }
 
-/// Open rows (ignored test), by state label and case: deviations in window.rs, which the
-/// other job is editing (see the report).
+/// Rows of the terminal-destroy and empty icon name test (window.rs fixed in gtk3-s02), by
+/// state label and case; the other sweeps leave them out.
 const OPEN_ROWS: [(&str, &str); 9] = [
-    // These window.rs writers lack terminal destroy: a destroyed window takes the value.
+    // Destroyed windows refuse these writes (terminal destroy, window.rs since gtk3-s02).
     ("destroyed", "set_decorated false"),
     ("destroyed", "set_destroy_with_parent true"),
     ("destroyed", "set_focus_visible true"),
@@ -382,7 +382,7 @@ const OPEN_ROWS: [(&str, &str); 9] = [
     ("destroyed", "set_position center"),
     ("destroyed", "set_position mouse"),
     ("destroyed", "set_position center-always"),
-    // GTK stores an empty icon name and notifies icon-name twice; HexTk refuses "".
+    // GTK stores an empty icon name and notifies icon-name twice.
     ("unrealized", "set_icon_name empty"),
     ("mapped", "set_icon_name empty"),
 ];
@@ -587,8 +587,8 @@ fn window_manager_hint_setters_store_notify_and_need_the_native_window_like_gtk(
 }
 
 /// Terminal destroy: a destroyed window has no adapter for gravity or type hint (GTK stores
-/// and notifies them); its position rows are open rows.
-const DESTROYED_ENUMS: [(&str, &str); 16] = [
+/// and notifies them) and refuses a position (gtk3-s02).
+const DESTROYED_ENUMS: [(&str, &str); 17] = [
     ("set_type_hint normal", "error|[]"),
     ("set_type_hint dialog", "error|[]"),
     ("set_type_hint utility", "error|[]"),
@@ -605,6 +605,7 @@ const DESTROYED_ENUMS: [(&str, &str); 16] = [
     ("set_position center", "none|[]"),
     ("set_position mouse", "none|[]"),
     ("set_position center-always", "none|[]"),
+    ("set_position center-on-parent", "none|[]"),
 ];
 
 #[test]
@@ -668,7 +669,6 @@ fn all_rows() -> Vec<Row<'static>> {
 }
 
 #[test]
-#[ignore = "open: window.rs writers without terminal destroy (decorated, destroy-with-parent, focus-visible, mnemonics-visible, window-position accept writes on a destroyed window) and set_icon_name refuses the empty name GTK stores (the other job's file, edited during this batch)"]
 fn window_setters_refuse_destroyed_windows_and_take_an_empty_icon_name() {
     let mut destroyed = DESTROYED_FLAGS.to_vec();
     destroyed.extend(DESTROYED_ENUMS);

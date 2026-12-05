@@ -368,7 +368,8 @@ fn rc_style_data_copy_merge_and_parse() {
     );
 
     let created = style.create_style().unwrap();
-    assert!(!created.has_context());
+    // gtk_style_new binds a fresh style context (probe gtk3-s03 legacy3 create_style|context).
+    assert!(created.has_context());
     let mut scanner = RcScanner::new();
     assert!(
         style.parse(None, &mut scanner).is_none(),

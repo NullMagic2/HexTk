@@ -44,6 +44,8 @@ const PALETTE_CHANNEL_SHIFT: u32 = 8;
 const SWATCH_WIDTH: u32 = 24;
 const SWATCH_HEIGHT: u32 = 16;
 const SIXTEEN_BIT_SCALE: f64 = u16::MAX as f64;
+/// color-set notifies color, alpha and rgba under a freeze, which GObject thaws newest first.
+const COLOR_SET_NOTIFIES: [&str; 3] = ["rgba", "alpha", "color"];
 const BYTE_SCALE: f64 = u8::MAX as f64;
 const PERCENT_SCALE: f64 = 100.0;
 const DEGREE_SCALE: f64 = 360.0;
@@ -108,14 +110,26 @@ fn clamped(color: GdkRgba) -> Result<GdkRgba, ColorChooserError> {
     Ok(GdkRgba::new(red, green, blue, alpha))
 }
 
+/// Rounded (property reads): GTK's scale_round, clamped. Unrounded (the typed getters): GTK's
+/// (guint16) cast, which truncates through int and wraps out-of-range channels.
 fn legacy(color: GdkRgba, rounded: bool) -> GdkColor {
-    let offset = if rounded { HALF } else { 0.0 };
+    let channel = |value: f64| {
+        if rounded {
+            (value * SIXTEEN_BIT_SCALE + HALF) as u16
+        } else {
+            guint16_cast(value * SIXTEEN_BIT_SCALE)
+        }
+    };
     GdkColor {
         pixel: 0,
-        red: (color.red * SIXTEEN_BIT_SCALE + offset) as u16,
-        green: (color.green * SIXTEEN_BIT_SCALE + offset) as u16,
-        blue: (color.blue * SIXTEEN_BIT_SCALE + offset) as u16,
+        red: channel(color.red),
+        green: channel(color.green),
+        blue: channel(color.blue),
     }
+}
+
+fn guint16_cast(value: f64) -> u16 {
+    value as i32 as u16
 }
 
 fn from_legacy(color: GdkColor, alpha: f64) -> GdkRgba {
@@ -3221,6 +3235,15 @@ impl ColorButton {
                 button.0.last_error.replace(Some(error));
             }
         })?;
+        let weak = Rc::downgrade(&button.0);
+        button.widget().connect_changed(move |change| {
+            // As GObject's dispose: destroy drops the handlers, also those pending in an emission.
+            if let (crate::widget::WidgetChange::Destroyed, Some(inner)) = (change, weak.upgrade())
+            {
+                inner.color_set.disconnect_all();
+                inner.changed.disconnect_all();
+            }
+        })?;
         button.connect_color_dnd()?;
         button.refresh_swatch()?;
         Ok(button)
@@ -3260,7 +3283,7 @@ impl ColorButton {
         self.refresh_swatch()?;
         self.0.class.clone().color_set(self);
         self.0.color_set.emit(&rgba);
-        self.notify(&["color", "alpha", "rgba"]);
+        self.notify(&COLOR_SET_NOTIFIES);
         Ok(())
     }
 
@@ -3281,7 +3304,7 @@ impl ColorButton {
     }
 
     pub fn get_alpha(&self) -> u16 {
-        (self.get_rgba().alpha * SIXTEEN_BIT_SCALE) as u16
+        guint16_cast(self.get_rgba().alpha * SIXTEEN_BIT_SCALE)
     }
 
     pub fn get_use_alpha(&self) -> bool {
@@ -3469,10 +3492,7 @@ impl ColorButton {
                     }
                     None => Err(ColorChooserError::Widget(WidgetError::Destroyed)),
                 }
-            } else if matches!(
-                *response,
-                crate::dialog::ResponseId::CANCEL | crate::dialog::ResponseId::DELETE_EVENT
-            ) {
+            } else if *response == crate::dialog::ResponseId::CANCEL {
                 dialog
                     .window()
                     .widget()
@@ -3485,10 +3505,18 @@ impl ColorButton {
                 button.0.last_error.replace(Some(error));
             }
         });
-        editor
-            .window()
-            .widget()
-            .connect_specific_event(crate::widget::WidgetEventKind::Delete, |_| true)?;
+        // As gtk_widget_hide_on_delete: closing hides the retained dialog; a programmatic
+        // delete response alone leaves it shown.
+        let window = editor.window().downgrade();
+        editor.window().widget().connect_specific_event(
+            crate::widget::WidgetEventKind::Delete,
+            move |_| {
+                if let Some(window) = window.upgrade() {
+                    let _ = window.widget().set_visible(false);
+                }
+                true
+            },
+        )?;
         Ok(editor)
     }
 
@@ -3501,6 +3529,8 @@ impl ColorButton {
         rgba: GdkRgba,
         window: Option<&Window>,
     ) -> Result<(), ColorChooserError> {
+        // Terminal destroy: a destroyed button takes no dialog color and runs no handler.
+        self.widget().ensure_live()?;
         let rgba = clamped(rgba)?;
         self.0.state.borrow_mut().rgba = rgba;
         self.refresh_swatch()?;
@@ -3509,7 +3539,7 @@ impl ColorButton {
         }
         self.0.class.clone().color_set(self);
         self.0.color_set.emit(&rgba);
-        self.notify(&["color", "alpha", "rgba"]);
+        self.notify(&COLOR_SET_NOTIFIES);
         Ok(())
     }
 

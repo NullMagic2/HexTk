@@ -38,6 +38,8 @@ pub const VULKAN_RECORD_WORKERS: usize = 4;
 pub const VULKAN_FRAMES_IN_FLIGHT: usize = 3;
 /// Fence wait budget before propagating a driver error and draining for cleanup.
 pub const VULKAN_FENCE_TIMEOUT_NS: u64 = 10_000_000_000;
+/// Vulkan API (core 1.1) that parallel vector recording needs from instance and device.
+pub const VULKAN_PARALLEL_RECORDING_API: u32 = vk::API_VERSION_1_1;
 
 #[cfg(target_os = "windows")]
 const VULKAN_LOADER_NAME: &str = "vulkan-1.dll";
@@ -161,6 +163,59 @@ pub struct VulkanInfo {
     pub compute_supported: bool,
 }
 
+/// Parallel recording inputs: loader instance API (1.0 without the query), requested API (capped
+/// at 1.1), device API, compute, and whether that same device returned vkCmdDispatchBase.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VulkanParallelRecording {
+    pub loader_api: u32,
+    pub requested_instance_api: u32,
+    pub device_api: u32,
+    pub compute_supported: bool,
+    pub dispatch_base_pointer: bool,
+}
+
+/// First unmet requirement of parallel vector recording; such devices record bands serially.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VulkanParallelRecordingRefusal {
+    InstanceApi,
+    DeviceApi,
+    Compute,
+    DispatchBasePointer,
+}
+
+impl VulkanParallelRecording {
+    /// Inputs for a loader version; the requested instance API is the loader's, capped at 1.1.
+    pub fn new(
+        loader_api: u32,
+        device_api: u32,
+        compute_supported: bool,
+        dispatch_base_pointer: bool,
+    ) -> Self {
+        Self {
+            loader_api,
+            requested_instance_api: loader_api.min(VULKAN_PARALLEL_RECORDING_API),
+            device_api,
+            compute_supported,
+            dispatch_base_pointer,
+        }
+    }
+
+    /// Admission checked before qualified pipelines are created, in the order of the refusals.
+    pub fn admit(&self) -> Result<(), VulkanParallelRecordingRefusal> {
+        if self.requested_instance_api < VULKAN_PARALLEL_RECORDING_API {
+            Err(VulkanParallelRecordingRefusal::InstanceApi)
+        } else if self.device_api < VULKAN_PARALLEL_RECORDING_API {
+            Err(VulkanParallelRecordingRefusal::DeviceApi)
+        } else if !self.compute_supported {
+            Err(VulkanParallelRecordingRefusal::Compute)
+        } else if !self.dispatch_base_pointer {
+            Err(VulkanParallelRecordingRefusal::DispatchBasePointer)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VulkanShaderKind {
     OrderedPaint,
@@ -217,6 +272,7 @@ impl Drop for DeviceOwner {
 pub struct VulkanRenderer {
     scheduler: Arc<FrameScheduler>,
     info: VulkanInfo,
+    parallel_recording: VulkanParallelRecording,
     compute: Mutex<Option<compute::ComputePainter>>,
     vector: Mutex<Option<vector_compute::VectorComputePainter>>,
     #[cfg(target_os = "linux")]
@@ -244,11 +300,11 @@ impl VulkanRenderer {
             })
         };
         // Older loaders return None and retain the transfer-only API.
-        let instance_version = entry
+        let loader_version = entry
             .try_enumerate_instance_version()
             .map_err(|error| driver_error("vkEnumerateInstanceVersion", error))?
-            .unwrap_or(vk::API_VERSION_1_0)
-            .min(vk::API_VERSION_1_1);
+            .unwrap_or(vk::API_VERSION_1_0);
+        let instance_version = loader_version.min(VULKAN_PARALLEL_RECORDING_API);
         let application = vk::ApplicationInfo::builder()
             .application_name(c"Hex Toolkit".as_ref())
             .api_version(instance_version);
@@ -411,7 +467,7 @@ impl VulkanRenderer {
             let queue = unsafe { device.get_device_queue(info.queue_family, 0) };
             // SAFETY: Query uses this live exact device; eligibility includes the loader version
             // requested at instance creation, and the optional path never invokes ash's stub.
-            let supports_dispatch_base = core_storage
+            let dispatch_base_pointer = core_storage
                 && info.compute_supported
                 && unsafe {
                     instance_owner
@@ -419,6 +475,13 @@ impl VulkanRenderer {
                         .get_device_proc_addr(device.handle(), c"vkCmdDispatchBase".as_ptr())
                         .is_some()
                 };
+            let parallel_recording = VulkanParallelRecording::new(
+                loader_version,
+                info.api_version,
+                info.compute_supported,
+                dispatch_base_pointer,
+            );
+            let supports_dispatch_base = parallel_recording.admit().is_ok();
             let driver = Arc::new(DeviceOwner {
                 instance_owner,
                 device,
@@ -436,6 +499,7 @@ impl VulkanRenderer {
             return Ok(Self {
                 scheduler,
                 info,
+                parallel_recording,
                 compute: Mutex::new(None),
                 vector: Mutex::new(None),
                 #[cfg(target_os = "linux")]
@@ -447,6 +511,11 @@ impl VulkanRenderer {
 
     pub fn info(&self) -> &VulkanInfo {
         &self.info
+    }
+
+    /// The selected device's parallel recording inputs; admit() decides serial or parallel bands.
+    pub fn parallel_recording(&self) -> VulkanParallelRecording {
+        self.parallel_recording
     }
 
     pub fn is_available(&self) -> bool {

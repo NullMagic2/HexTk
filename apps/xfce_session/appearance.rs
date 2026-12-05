@@ -67,6 +67,7 @@ impl App {
         let apply = Button::new("Apply");
         apply.widget().set_name(Some("appearance-apply"))?;
         let weak = Rc::downgrade(self);
+        let baseline = RefCell::new(profile);
         apply.connect_clicked(move |_| {
             let Some(app) = weak.upgrade() else {
                 return;
@@ -84,7 +85,18 @@ impl App {
                     monospace_font: optional(&mono)?,
                     cursor_theme: optional(&theme)?,
                 };
-                profile.save(&path)?;
+                let original = baseline.borrow().clone();
+                app.runtime.context().wait_future(
+                    app.display.desktop_scale_policy(
+                        hex_toolkit::x11::scale_policy::ScalePolicyCommand::EditAppearance {
+                            path: app.config.clone(),
+                            original,
+                            updated: profile.clone(),
+                        },
+                    ),
+                    NATIVE_TIMEOUT,
+                )??;
+                *baseline.borrow_mut() = profile;
                 app.apply_appearance()?;
                 status.set_text(
                     "Appearance applied. Native desktop windows follow each display's exact scale.",

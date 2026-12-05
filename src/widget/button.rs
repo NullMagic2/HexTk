@@ -97,12 +97,14 @@ impl ButtonRelief {
 }
 
 /// Accepted relief write. GTK compares the getter with the selector before normalizing Half,
-/// so Half on a Normal button still notifies.
+/// so Half on a Normal button still notifies; revision advances only with the effective value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ButtonReliefChange {
     pub requested: ButtonRelief,
     pub previous: ButtonRelief,
     pub current: ButtonRelief,
+    pub previous_revision: u64,
+    pub revision: u64,
 }
 
 pub const DEFAULT_BUTTON_IMAGE_SPACING: u32 = 2;
@@ -649,6 +651,7 @@ pub(super) struct ButtonInner {
     alignment_set: Cell<bool>,
     alignment_changed: Signal<ButtonAlignmentChange>,
     relief_changed: Signal<ButtonReliefChange>,
+    relief_revision: Cell<u64>,
     interaction: Cell<ButtonInteraction>,
     activation_loop: RefCell<Option<crate::context::MainLoop>>,
     activation_source: RefCell<Option<ButtonActivationSource>>,
@@ -837,6 +840,7 @@ impl Button {
             alignment_set: Cell::new(false),
             alignment_changed: Signal::new(),
             relief_changed: Signal::new(),
+            relief_revision: Cell::new(0),
             interaction: Cell::new(ButtonInteraction::default()),
             activation_loop: RefCell::new(None),
             activation_source: RefCell::new(None),
@@ -1050,12 +1054,23 @@ impl Button {
         }
     }
 
+    /// An effective change advances the checked relief revision before the style class and
+    /// every callback see it; an exhausted revision refuses the change before any mutation.
     pub fn set_relief(&self, requested: ButtonRelief) -> Result<(), WidgetError> {
         let context = self.widget().get_style_context().map_err(content_error)?;
         let previous = self.relief();
         if previous == requested {
             return Ok(());
         }
+        let previous_revision = self.relief_revision();
+        let revision = if requested.effective() == previous {
+            previous_revision
+        } else {
+            previous_revision
+                .checked_add(1)
+                .ok_or(WidgetError::RevisionExhausted)?
+        };
+        self.inner.relief_revision.set(revision);
         if requested.is_flat() {
             context
                 .add_class(crate::css::BUTTON_FLAT_CLASS)
@@ -1068,8 +1083,25 @@ impl Button {
             requested,
             previous,
             current: requested.effective(),
+            previous_revision,
+            revision,
         });
         Ok(())
+    }
+
+    /// Checked revision of the effective relief; zero by default.
+    pub fn relief_revision(&self) -> u64 {
+        self.inner.relief_revision.get()
+    }
+
+    /// Continue the relief revision from a value persisted elsewhere; it may only move forward.
+    /// Returns whether it was accepted.
+    pub fn continue_relief_revisions(&self, from: u64) -> bool {
+        if from < self.inner.relief_revision.get() {
+            return false;
+        }
+        self.inner.relief_revision.set(from);
+        true
     }
 
     /// Observes setter notifications, including Half requests preserving Normal; direct CSS class

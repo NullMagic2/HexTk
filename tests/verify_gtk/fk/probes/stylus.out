@@ -1,0 +1,65 @@
+pen source|1 axes=5
+notool idle|axis=0 tool=0
+seat tool-added|serial=4567 type=1
+device tool-changed|Fake Pen stylus tool=4567
+live proximity 195.3 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+live proximity 214.8 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+live proximity 214.8 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+live down 214.8 146.5|pressure=1:0.400 tool=4567:1 axes=1:214.8
+live motion 234.4 161.1|pressure=1:0.600 tool=4567:1 axes=1:234.4
+live up 234.4 161.1|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+live proximity 253.9 161.1|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+live idle|axis=0 tool=0
+selfdisconnect proximity 195.3 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+selfdisconnect proximity second-handler
+selfdisconnect proximity second-handler
+selfdisconnect proximity second-handler
+selfdisconnect down 214.8 146.5|pressure=1:0.400 tool=4567:1 axes=1:214.8
+selfdisconnect down second-handler
+selfdisconnect motion 234.4 161.1|pressure=1:0.600 tool=4567:1 axes=1:234.4
+selfdisconnect motion second-handler
+selfdisconnect up 234.4 161.1|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+selfdisconnect up second-handler
+selfdisconnect proximity second-handler
+selfdisconnect-again proximity second-handler
+selfdisconnect-again proximity second-handler
+selfdisconnect-again proximity second-handler
+selfdisconnect-again down second-handler
+selfdisconnect-again motion second-handler
+selfdisconnect-again up second-handler
+selfdisconnect-again proximity second-handler
+destroy-in-proximity proximity 195.3 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+destroy-in-proximity destroyed in proximity
+destroy-in-proximity-after idle|axis=0 tool=0
+destroy-in-down proximity 195.3 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+destroy-in-down proximity 214.8 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+destroy-in-down proximity 214.8 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+destroy-in-down down 214.8 146.5|pressure=1:0.400 tool=4567:1 axes=1:214.8
+destroy-in-down destroyed in down
+destroy-in-down-after idle|axis=1 tool=1
+destroy-in-motion proximity 195.3 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+destroy-in-motion proximity 214.8 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+destroy-in-motion proximity 214.8 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+destroy-in-motion down 214.8 146.5|pressure=1:0.400 tool=4567:1 axes=1:214.8
+destroy-in-motion motion 234.4 161.1|pressure=1:0.600 tool=4567:1 axes=1:234.4
+destroy-in-motion destroyed in motion
+destroy-in-motion-after idle|axis=1 tool=1
+destroy-in-up proximity 195.3 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+destroy-in-up proximity 214.8 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+destroy-in-up proximity 214.8 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+destroy-in-up down 214.8 146.5|pressure=1:0.400 tool=4567:1 axes=1:214.8
+destroy-in-up motion 234.4 161.1|pressure=1:0.600 tool=4567:1 axes=1:234.4
+destroy-in-up up 234.4 161.1|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+destroy-in-up destroyed in up
+destroy-in-up-after idle|axis=0 tool=0
+after-destroy idle|axis=0 tool=0
+gesture-dropped|done
+seat tool-added|serial=9999 type=1
+device tool-changed|Fake Pen stylus tool=9999
+eraser-tool-change proximity 195.3 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+eraser-tool-change proximity 214.8 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+eraser-tool-change proximity 214.8 146.5|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+eraser-tool-change down 214.8 146.5|pressure=1:0.400 tool=9999:1 axes=1:214.8
+eraser-tool-change motion 234.4 161.1|pressure=1:0.600 tool=9999:1 axes=1:234.4
+eraser-tool-change up 234.4 161.1|pressure=0:-1.000 tool=0:-1 axes=0:-1.0
+eraser-tool-change proximity 253.9 161.1|pressure=0:-1.000 tool=0:-1 axes=0:-1.0

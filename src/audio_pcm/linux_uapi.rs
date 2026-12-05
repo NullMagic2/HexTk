@@ -5,6 +5,11 @@
 //! and initialized repr(C) records; borrowed sample slices outlive synchronous calls.
 //! Protocol reference: https://github.com/torvalds/linux/blob/v6.12/sound/core/pcm_native.c
 #![allow(unsafe_code)]
+use super::observation::{
+    AudioPcmChannelLayoutObservation, AudioPcmCommandReport, AudioPcmHostWindow,
+    AudioPcmNativeCall, AudioPcmPauseReport, AudioPcmPointerMoveReport, AudioPcmPointerObservation,
+    AudioPcmPointerRecord, AudioPcmResetReport,
+};
 use super::{
     AUDIO_PCM_NATIVE_MASK_WORDS, AUDIO_PCM_POINTER_UNION_WORDS, AUDIO_PCM_SOFTWARE_RESERVED_BYTES,
     AUDIO_PCM_SUBFORMAT_STANDARD, AudioPcmAcceptedConfig, AudioPcmAccess, AudioPcmCapabilities,
@@ -39,6 +44,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 ))]
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::PathBuf;
+use std::time::Instant;
 const DEVICE_DIRECTORY: &str = "/dev/snd";
 const OPEN_NONBLOCK: i32 = 0o4000;
 const OPEN_NOFOLLOW: i32 = 0o400000;
@@ -924,6 +930,15 @@ impl RawPointerQuery {
         }
     }
 
+    fn record(&self) -> AudioPcmPointerRecord {
+        AudioPcmPointerRecord {
+            flags: self.flags,
+            header_padding: self.header_padding,
+            status: self.status,
+            control: self.control,
+        }
+    }
+
     fn snapshot(
         &self,
         expected_flags: u32,
@@ -1604,6 +1619,22 @@ fn unavailable_reason(error: &io::Error) -> Option<AudioPcmDelayUnavailable> {
             AudioPcmDelayUnavailable::Unsupported
         }
         _ if is_disconnected(error) => AudioPcmDelayUnavailable::Disconnected,
+        _ => return None,
+    })
+}
+
+// Classified PAUSE errno; None keeps an unexpected errno as an indeterminate command.
+fn pause_failure(source: &io::Error) -> Option<AudioPcmPauseOutcome> {
+    Some(match source.raw_os_error() {
+        Some(ERRNO_WOULD_BLOCK) => AudioPcmPauseOutcome::WouldBlock,
+        Some(ERRNO_INTERRUPTED) => AudioPcmPauseOutcome::Interrupted,
+        Some(ERRNO_BAD_STATE) => AudioPcmPauseOutcome::StateChanged,
+        Some(ERRNO_BROKEN_PIPE) => AudioPcmPauseOutcome::Xrun,
+        Some(ERRNO_STREAM_SUSPENDED) => AudioPcmPauseOutcome::Suspended,
+        Some(ERRNO_NOT_IMPLEMENTED) | Some(ERRNO_NOT_SUPPORTED) | Some(ERRNO_NO_IOCTL) => {
+            AudioPcmPauseOutcome::Unsupported
+        }
+        _ if is_disconnected(source) => AudioPcmPauseOutcome::Disconnected,
         _ => return None,
     })
 }
@@ -2338,25 +2369,28 @@ impl PcmHandle {
         }
     }
 
-    pub(super) fn pause(&mut self, paused: bool) -> Result<AudioPcmPauseOutcome, AudioPcmError> {
-        let target = if paused {
-            AudioPcmState::Paused
+    // Early pause outcome for a preflight state: Ok(Some) returns without a command, Ok(None)
+    // dispatches, Err refuses an unknown or unrelated state.
+    fn pause_preflight(
+        &self,
+        state: AudioPcmState,
+        paused: bool,
+    ) -> Result<Option<AudioPcmPauseOutcome>, AudioPcmError> {
+        let (target, required) = if paused {
+            (AudioPcmState::Paused, AudioPcmState::Running)
         } else {
-            AudioPcmState::Running
+            (AudioPcmState::Running, AudioPcmState::Paused)
         };
-        let required = if paused {
-            AudioPcmState::Running
-        } else {
-            AudioPcmState::Paused
-        };
-        match self.status()?.state {
-            state if state == target => return Ok(AudioPcmPauseOutcome::AlreadyInRequestedState),
-            AudioPcmState::Xrun => return Ok(AudioPcmPauseOutcome::Xrun),
-            AudioPcmState::Suspended => return Ok(AudioPcmPauseOutcome::Suspended),
-            AudioPcmState::Disconnected => return Ok(AudioPcmPauseOutcome::Disconnected),
+        Ok(Some(match state {
+            state if state == target => AudioPcmPauseOutcome::AlreadyInRequestedState,
+            AudioPcmState::Xrun => AudioPcmPauseOutcome::Xrun,
+            AudioPcmState::Suspended => AudioPcmPauseOutcome::Suspended,
+            AudioPcmState::Disconnected => AudioPcmPauseOutcome::Disconnected,
             state if state == required => {
                 if self.hardware_info_flags & PCM_INFO_PAUSE == 0 {
-                    return Ok(AudioPcmPauseOutcome::Unsupported);
+                    AudioPcmPauseOutcome::Unsupported
+                } else {
+                    return Ok(None);
                 }
             }
             state => {
@@ -2365,29 +2399,259 @@ impl PcmHandle {
                     state,
                 });
             }
+        }))
+    }
+
+    pub(super) fn pause(&mut self, paused: bool) -> Result<AudioPcmPauseOutcome, AudioPcmError> {
+        let state = self.status()?.state;
+        if let Some(outcome) = self.pause_preflight(state, paused)? {
+            return Ok(outcome);
         }
         // STATUS cannot reserve stream state; triggers can race xrun, suspension or removal and
         // a failed trigger is not proof of rollback.
         let Err(source) = kernel_pause(&mut self.descriptor, paused) else {
             return Ok(AudioPcmPauseOutcome::Acknowledged);
         };
-        Ok(match source.raw_os_error() {
-            Some(ERRNO_WOULD_BLOCK) => AudioPcmPauseOutcome::WouldBlock,
-            Some(ERRNO_INTERRUPTED) => AudioPcmPauseOutcome::Interrupted,
-            Some(ERRNO_BAD_STATE) => AudioPcmPauseOutcome::StateChanged,
-            Some(ERRNO_BROKEN_PIPE) => AudioPcmPauseOutcome::Xrun,
-            Some(ERRNO_STREAM_SUSPENDED) => AudioPcmPauseOutcome::Suspended,
-            Some(ERRNO_NOT_IMPLEMENTED) | Some(ERRNO_NOT_SUPPORTED) | Some(ERRNO_NO_IOCTL) => {
-                AudioPcmPauseOutcome::Unsupported
+        pause_failure(&source).ok_or(AudioPcmError::CommandIndeterminate {
+            operation: "pause PCM stream",
+            source,
+        })
+    }
+
+    pub(super) fn timestamp_clock(&self) -> Option<AudioPcmTimestampClock> {
+        self.timestamp_clock
+    }
+
+    /// True when status_ext would make a native STATUS_EXT call.
+    pub(super) fn timestamps_dispatch(&self) -> bool {
+        self.timestamp_clock.is_some() && self.protocol.patch >= MIN_TIMESTAMP_PROTOCOL_PATCH
+    }
+
+    pub(super) fn observe_pointers(
+        &mut self,
+        query: AudioPcmPointerQuery,
+    ) -> AudioPcmPointerObservation {
+        let mut raw = RawPointerQuery::empty(query);
+        let requested_flags = raw.flags;
+        let mut observation = AudioPcmPointerObservation {
+            query,
+            requested_flags,
+            refusal: None,
+            host: None,
+            call: AudioPcmNativeCall::NotDispatched,
+            qualified: None,
+        };
+        if self.protocol.patch < MIN_POINTER_PROTOCOL_PATCH {
+            observation.refusal = Some(AudioPcmError::UnsupportedPointerProtocol);
+            return observation;
+        }
+        if let Err(refusal) = self.require_configured() {
+            observation.refusal = Some(refusal);
+            return observation;
+        }
+        let before = Instant::now();
+        let result = kernel_record(
+            &mut self.descriptor,
+            IOC_READ | IOC_WRITE,
+            OP_SYNC_PTR,
+            &mut raw,
+        );
+        observation.host = Some(AudioPcmHostWindow {
+            before,
+            after: Instant::now(),
+        });
+        match result {
+            Ok(()) => {
+                observation.call = AudioPcmNativeCall::Acknowledged(raw.record());
+                observation.qualified = Some(raw.snapshot(requested_flags, self.transfer_boundary));
             }
-            _ if is_disconnected(&source) => AudioPcmPauseOutcome::Disconnected,
-            _ => {
-                return Err(AudioPcmError::CommandIndeterminate {
-                    operation: "pause PCM stream",
-                    source,
+            Err(source) => observation.call = AudioPcmNativeCall::Failed(source),
+        }
+        observation
+    }
+
+    pub(super) fn observe_channel_layout(
+        &mut self,
+        channel: u32,
+    ) -> AudioPcmChannelLayoutObservation {
+        let mut observation = AudioPcmChannelLayoutObservation {
+            channel,
+            refusal: None,
+            host: None,
+            call: AudioPcmNativeCall::NotDispatched,
+            qualified: None,
+        };
+        if let Err(refusal) = self
+            .require_configured()
+            .and_then(|()| validate_channel_layout(channel, self.transfer_channels))
+        {
+            observation.refusal = Some(refusal);
+            return observation;
+        }
+        let mut raw = RawChannelLayout::empty(channel);
+        let before = Instant::now();
+        let result = kernel_record(&mut self.descriptor, IOC_READ, OP_CHANNEL_INFO, &mut raw);
+        observation.host = Some(AudioPcmHostWindow {
+            before,
+            after: Instant::now(),
+        });
+        match result {
+            Ok(()) => {
+                let record = raw.record();
+                observation.call = AudioPcmNativeCall::Acknowledged(record);
+                observation.qualified = Some(if record.channel == channel {
+                    Ok(record)
+                } else {
+                    Err(AudioPcmError::MalformedResponse)
                 });
             }
-        })
+            Err(source) => observation.call = AudioPcmNativeCall::Failed(source),
+        }
+        observation
+    }
+
+    // Shared shape of the command reports: an optional preflight STATUS, at most one command
+    // and a follow-up STATUS only after the command was dispatched.
+    fn command_report<T>(
+        &mut self,
+        lifecycle_epoch: u64,
+        admit: impl FnOnce(&Self, &AudioPcmStatus) -> Result<bool, AudioPcmError>,
+        command: impl FnOnce(&mut PcmDescriptor) -> io::Result<T>,
+    ) -> AudioPcmCommandReport<T> {
+        let mut report = AudioPcmCommandReport {
+            lifecycle_epoch,
+            preflight: None,
+            refusal: None,
+            call: AudioPcmNativeCall::NotDispatched,
+            post_status: None,
+        };
+        let preflight = self.status();
+        let admitted = match &preflight {
+            Ok(status) => admit(self, status),
+            Err(_) => Ok(false),
+        };
+        report.preflight = Some(preflight);
+        match admitted {
+            Ok(true) => {}
+            Ok(false) => return report,
+            Err(refusal) => {
+                report.refusal = Some(refusal);
+                return report;
+            }
+        }
+        report.call = match command(&mut self.descriptor) {
+            Ok(value) => AudioPcmNativeCall::Acknowledged(value),
+            Err(source) => AudioPcmNativeCall::Failed(source),
+        };
+        report.post_status = Some(self.status());
+        report
+    }
+
+    pub(super) fn reset_report(&mut self, lifecycle_epoch: u64) -> AudioPcmResetReport {
+        self.command_report(
+            lifecycle_epoch,
+            |_, status| {
+                if matches!(
+                    status.state,
+                    AudioPcmState::Running
+                        | AudioPcmState::Prepared
+                        | AudioPcmState::Paused
+                        | AudioPcmState::Suspended
+                ) {
+                    Ok(true)
+                } else {
+                    Err(AudioPcmError::InvalidState {
+                        operation: "reset PCM position",
+                        state: status.state,
+                    })
+                }
+            },
+            |descriptor| kernel_command(descriptor, OP_RESET),
+        )
+    }
+
+    pub(super) fn move_pointer_report(
+        &mut self,
+        lifecycle_epoch: u64,
+        kind: AudioPcmPointerMoveKind,
+        frames: usize,
+    ) -> AudioPcmPointerMoveReport {
+        if let Err(refusal) = kind.validate(
+            self.info.endpoint.direction,
+            frames,
+            self.transfer_buffer_frames,
+        ) {
+            return AudioPcmPointerMoveReport {
+                kind,
+                requested_frames: frames,
+                command: AudioPcmCommandReport {
+                    lifecycle_epoch,
+                    preflight: None,
+                    refusal: Some(refusal),
+                    call: AudioPcmNativeCall::NotDispatched,
+                    post_status: None,
+                },
+            };
+        }
+        let operation = match kind {
+            AudioPcmPointerMoveKind::RewindPlayback => OP_REWIND,
+            AudioPcmPointerMoveKind::SkipCapture => OP_FORWARD,
+        };
+        let command = self.command_report(
+            lifecycle_epoch,
+            |_, status| {
+                let state = status.state;
+                if matches!(
+                    state,
+                    AudioPcmState::Running | AudioPcmState::Prepared | AudioPcmState::Paused
+                ) || (kind == AudioPcmPointerMoveKind::RewindPlayback
+                    && state == AudioPcmState::Draining)
+                {
+                    Ok(true)
+                } else {
+                    Err(AudioPcmError::InvalidState {
+                        operation: "move PCM application pointer",
+                        state,
+                    })
+                }
+            },
+            |descriptor| {
+                let mut raw_frames = frames as u64;
+                kernel_record(descriptor, IOC_WRITE, operation, &mut raw_frames)
+                    .map(|()| raw_frames)
+            },
+        );
+        AudioPcmPointerMoveReport {
+            kind,
+            requested_frames: frames,
+            command,
+        }
+    }
+
+    pub(super) fn pause_report(
+        &mut self,
+        lifecycle_epoch: u64,
+        paused: bool,
+    ) -> AudioPcmPauseReport {
+        let mut early = None;
+        let command = self.command_report(
+            lifecycle_epoch,
+            |handle, status| {
+                early = handle.pause_preflight(status.state, paused)?;
+                Ok(early.is_none())
+            },
+            |descriptor| kernel_pause(descriptor, paused),
+        );
+        let outcome = match &command.call {
+            AudioPcmNativeCall::NotDispatched => early,
+            AudioPcmNativeCall::Acknowledged(()) => Some(AudioPcmPauseOutcome::Acknowledged),
+            AudioPcmNativeCall::Failed(source) => pause_failure(source),
+        };
+        AudioPcmPauseReport {
+            paused,
+            command,
+            outcome,
+        }
     }
 
     fn check_transfer(

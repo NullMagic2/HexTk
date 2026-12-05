@@ -323,7 +323,11 @@ impl EventController {
 
 // Policy crossings describe an effective-pointer change after a grab or state transition; filtering
 // the old recipient by its new shadow/sensitivity would suppress the leave that clears its state.
-fn controller_widget_shadowed(widget: &WidgetState, event: &GdkEvent) -> Result<bool, WidgetError> {
+fn controller_widget_shadowed(
+    widget: &WidgetState,
+    event: &GdkEvent,
+    class_handler: bool,
+) -> Result<bool, WidgetError> {
     if event.send_event()
         && matches!(
             event.payload(),
@@ -336,7 +340,16 @@ fn controller_widget_shadowed(widget: &WidgetState, event: &GdkEvent) -> Result<
         widget.ensure_ancestry_live()?;
         Ok(false)
     } else {
-        widget.ensure_interactive()?;
+        // A class stand-in is GTK's own event vfunc, which gtk_widget_event still runs on a
+        // hidden realized widget; added controllers keep the visibility admission.
+        if class_handler {
+            widget.ensure_ancestry_live()?;
+            if !widget.is_effectively_sensitive() {
+                return Err(WidgetError::Insensitive);
+            }
+        } else {
+            widget.ensure_interactive()?;
+        }
         widget.event_is_shadowed(event.get_device().as_ref())
     }
 }
@@ -367,7 +380,9 @@ fn run_controllers(
 ) -> bool {
     let mut handled = false;
     for controller in widget.event_controllers() {
-        if widget.is_destroyed() || controller_widget_shadowed(widget, event).unwrap_or(true) {
+        if widget.is_destroyed()
+            || controller_widget_shadowed(widget, event, slot.is_some()).unwrap_or(true)
+        {
             break;
         }
         let in_slot = || {
@@ -504,10 +519,9 @@ impl EventControllerClass for KeyInner {
         }
     }
 
+    // GtkEventControllerKey has no reset: held keys, the modifier state and the current event
+    // survive it, so a later release of a handled press is still reported handled.
     fn reset(&self, _controller: &EventController) -> Result<(), ControllerError> {
-        self.pressed.borrow_mut().clear();
-        self.current.borrow_mut().clear();
-        self.modifiers.set(0);
         Ok(())
     }
 }
@@ -1403,20 +1417,28 @@ impl EventCoordinates {
         {
             return Err(ControllerError::InvalidEvent);
         }
-        if native_root(native, scale).await? != native_root(&owner, scale).await? {
-            return Err(ControllerError::UnsupportedCoordinates);
-        }
-        let origin = native.get_origin().await?;
-        let owner_origin = owner.get_origin().await?;
-        if !origin.same_screen || !owner_origin.same_screen {
-            return Err(ControllerError::UnsupportedCoordinates);
-        }
         let window = native_device_window(native)?;
-        let offset = GdkEventPoint {
-            x: scale
-                .physical_to_logical(i64::from(origin.native_x) - i64::from(owner_origin.native_x)),
-            y: scale
-                .physical_to_logical(i64::from(origin.native_y) - i64::from(owner_origin.native_y)),
+        // The owner's own native window needs no common root: a plug inside another client's
+        // socket has a foreign parent and its events are already in the owner's coordinates.
+        let offset = if native.native_window() == owner.native_window() {
+            GdkEventPoint::default()
+        } else {
+            if native_root(native, scale).await? != native_root(&owner, scale).await? {
+                return Err(ControllerError::UnsupportedCoordinates);
+            }
+            let origin = native.get_origin().await?;
+            let owner_origin = owner.get_origin().await?;
+            if !origin.same_screen || !owner_origin.same_screen {
+                return Err(ControllerError::UnsupportedCoordinates);
+            }
+            GdkEventPoint {
+                x: scale.physical_to_logical(
+                    i64::from(origin.native_x) - i64::from(owner_origin.native_x),
+                ),
+                y: scale.physical_to_logical(
+                    i64::from(origin.native_y) - i64::from(owner_origin.native_y),
+                ),
+            }
         };
         self.register_window(window.clone(), widget, None, offset)?;
         self.set_native(&window, native);

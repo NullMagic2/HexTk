@@ -236,6 +236,14 @@ pub enum TreeSortError {
     NotReferenced,
     Source(TreeModelError),
     Path(TreePathError),
+    /// A write to a construct-only property ("model").
+    ConstructOnly,
+    UnknownProperty,
+}
+
+/// GtkTreeModelSort's one property, construct-only "model".
+pub enum TreeSortPropertyValue<T> {
+    Model(TreeModel<T>),
 }
 
 impl From<TreeModelError> for TreeSortError {
@@ -276,6 +284,7 @@ struct Inner<T> {
     levels: RefCell<TreeLevelCache>,
     changed: Signal<TreeSortChange<T>>,
     row_signals: Signal<TreeRowSignal<TreeSortRowHandle>>,
+    notify: Signal<&'static str>,
 }
 
 impl<T> Drop for Inner<T> {
@@ -440,6 +449,7 @@ impl<T: 'static> TreeModelSort<T> {
                 levels: RefCell::new(TreeLevelCache::default()),
                 changed: Signal::new(),
                 row_signals: Signal::new(),
+                notify: Signal::new(),
             }),
         };
         let weak = model.downgrade();
@@ -459,6 +469,36 @@ impl<T: 'static> TreeModelSort<T> {
 
     pub fn source(&self) -> TreeModel<T> {
         self.inner.source.clone()
+    }
+
+    pub fn property(&self, name: &str) -> Result<TreeSortPropertyValue<T>, TreeSortError> {
+        match name {
+            "model" => Ok(TreeSortPropertyValue::Model(self.inner.source.clone())),
+            _ => Err(TreeSortError::UnknownProperty),
+        }
+    }
+
+    /// g_object_set refuses the construct-only "model" after construction: the source stays
+    /// and nothing is notified.
+    pub fn set_property(
+        &self,
+        name: &str,
+        _value: TreeSortPropertyValue<T>,
+    ) -> Result<(), TreeSortError> {
+        match name {
+            "model" => Err(TreeSortError::ConstructOnly),
+            _ => Err(TreeSortError::UnknownProperty),
+        }
+    }
+
+    /// Property notifications by name; the only property is construct-only, so GTK emits none
+    /// after construction.
+    pub fn connect_notify(&self, callback: impl Fn(&&'static str) + 'static) -> HandlerId {
+        self.inner.notify.connect(callback)
+    }
+
+    pub fn disconnect_notify(&self, handler: HandlerId) -> bool {
+        self.inner.notify.disconnect(handler)
     }
 
     pub fn downgrade(&self) -> WeakTreeModelSort<T> {

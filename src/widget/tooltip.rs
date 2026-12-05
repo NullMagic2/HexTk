@@ -371,8 +371,31 @@ struct TooltipServiceInner {
     query_queued: Cell<bool>,
     placement: RefCell<Option<crate::context::TaskId>>,
     placement_generation: Cell<crate::identity::OwnerId>,
+    // A placement creating its popup window is never canceled: dropping the creation destroys
+    // the half-created window. Newer placements wait in `deferred` until the creation ends.
+    creating: Cell<bool>,
+    deferred: RefCell<Option<DeferredPlacement>>,
     anchor_watch: RefCell<Option<TooltipAnchorWatch>>,
     error: RefCell<Option<WidgetTooltipError>>,
+}
+
+// A placement requested while a popup creation is in flight, held weakly with its generation.
+struct DeferredPlacement {
+    widget: WeakWidgetState,
+    window: crate::window::WeakWindow,
+    device: Option<crate::gdk_device::GdkDevice>,
+    generation: crate::identity::OwnerId,
+}
+
+// Clears the creating flag however the creation ends, including a dropped placement task.
+struct PopupCreation(std::rc::Weak<TooltipServiceInner>);
+
+impl Drop for PopupCreation {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.creating.set(false);
+        }
+    }
 }
 
 /// The display's current tooltip (GtkTooltip) with its popup window, timers and keyboard mode;
@@ -416,6 +439,8 @@ impl WidgetTooltipService {
             query_queued: Cell::new(false),
             placement: RefCell::new(None),
             placement_generation: Cell::new(crate::identity::OwnerId::new()),
+            creating: Cell::new(false),
+            deferred: RefCell::new(None),
             anchor_watch: RefCell::new(None),
             error: RefCell::new(None),
         })))
@@ -692,7 +717,7 @@ impl WidgetTooltipService {
         if self.is_visible() {
             return;
         }
-        drop(self.0.popup_timer.borrow_mut().take());
+        drop(self.0.popup_timer.take());
         let delay = if self.0.browse_mode.get() {
             TOOLTIP_BROWSE_TIMEOUT_MS
         } else {
@@ -702,7 +727,7 @@ impl WidgetTooltipService {
         let timer = self.timeout(delay, move || {
             if let Some(inner) = weak.upgrade() {
                 let service = WidgetTooltipService(inner);
-                drop(service.0.popup_timer.borrow_mut().take());
+                drop(service.0.popup_timer.take());
                 let result = service.show_tooltip();
                 service.record(result);
             }
@@ -760,7 +785,7 @@ impl WidgetTooltipService {
         };
         self.0.tooltip_widget.replace(Some(supplier.downgrade()));
         self.0.browse_mode.set(true);
-        drop(self.0.browse_timer.borrow_mut().take());
+        drop(self.0.browse_timer.take());
         self.watch_anchor(&supplier, &window, device.as_ref())?;
         self.schedule_placement(supplier, window, device)
     }
@@ -771,7 +796,7 @@ impl WidgetTooltipService {
         window: &crate::window::Window,
         device: Option<&crate::gdk_device::GdkDevice>,
     ) -> Result<(), WidgetTooltipError> {
-        drop(self.0.anchor_watch.borrow_mut().take());
+        drop(self.0.anchor_watch.take());
         let parent = widget
             .get_toplevel()?
             .get_window()
@@ -917,7 +942,32 @@ impl WidgetTooltipService {
         let context = self.runtime()?.context();
         let generation = crate::identity::OwnerId::new();
         self.0.placement_generation.set(generation);
-        if let Some(previous) = self.0.placement.borrow_mut().take() {
+        if self.0.creating.get() {
+            let deferred = DeferredPlacement {
+                widget: widget.downgrade(),
+                window: window.downgrade(),
+                device,
+                generation,
+            };
+            drop(self.0.deferred.replace(Some(deferred)));
+            return Ok(());
+        }
+        self.spawn_placement(&context, widget, window, device, generation);
+        Ok(())
+    }
+
+    // The previous placement is taken out of its cell before it is canceled: dropping its task
+    // can run widget teardown that re-enters the service.
+    fn spawn_placement(
+        &self,
+        context: &crate::context::MainContext,
+        widget: WidgetState,
+        window: crate::window::Window,
+        device: Option<crate::gdk_device::GdkDevice>,
+        generation: crate::identity::OwnerId,
+    ) {
+        let previous = self.0.placement.take();
+        if let Some(previous) = previous {
             context.cancel(previous);
         }
         let weak = Rc::downgrade(&self.0);
@@ -931,7 +981,28 @@ impl WidgetTooltipService {
             }
         });
         self.0.placement.replace(Some(id));
-        Ok(())
+    }
+
+    // After a popup creation ends, a placement deferred behind it starts if it is still the
+    // current one. Returns whether the finished placement was superseded.
+    fn resume_deferred(&self) -> bool {
+        let Some(next) = self.0.deferred.take() else {
+            return false;
+        };
+        if next.generation != self.0.placement_generation.get() {
+            return true;
+        }
+        let (Some(widget), Some(window)) = (next.widget.upgrade(), next.window.upgrade()) else {
+            return true;
+        };
+        match self.runtime() {
+            Ok(runtime) => {
+                let context = runtime.context();
+                self.spawn_placement(&context, widget, window, next.device, next.generation);
+            }
+            Err(error) => self.record(Err(error)),
+        }
+        true
     }
 
     // gtk_tooltip_position: the widget's toplevel bounds plus padding anchor the window below,
@@ -958,7 +1029,20 @@ impl WidgetTooltipService {
         let parent = toplevel.get_window().ok_or(WidgetTooltipError::Stale)?;
         let popup = match window.widget().get_window() {
             Some(popup) => popup,
-            None => self.create_popup(window, &parent).await?,
+            None => {
+                self.0.creating.set(true);
+                let creation = PopupCreation(Rc::downgrade(&self.0));
+                let created = self.create_popup(window, &parent).await;
+                drop(creation);
+                if self.resume_deferred() {
+                    return Ok(());
+                }
+                let popup = created?;
+                if !current() {
+                    return Ok(());
+                }
+                popup
+            }
         };
         if window.widget().shares_state_with(&self.0.window.widget()) {
             popup
@@ -1103,27 +1187,29 @@ impl WidgetTooltipService {
         self.0
             .placement_generation
             .set(crate::identity::OwnerId::new());
-        drop(self.0.anchor_watch.borrow_mut().take());
-        let placement = self.0.placement.borrow_mut().take();
-        if let Some(id) = placement {
+        drop(self.0.anchor_watch.take());
+        drop(self.0.deferred.take());
+        let placement = self.0.placement.take();
+        // A creating placement runs on and stops at its generation check.
+        if let Some(id) = placement.filter(|_| !self.0.creating.get()) {
             if let Some(runtime) = self.0.runtime.upgrade() {
                 runtime.context().cancel(id);
             }
         }
-        drop(self.0.popup_timer.borrow_mut().take());
+        drop(self.0.popup_timer.take());
         self.0.tooltip_widget.replace(None);
         let window = self.0.current_window.replace(None);
         if window.is_none() {
             return;
         }
         if self.0.keyboard_mode.get() {
-            drop(self.0.browse_timer.borrow_mut().take());
+            drop(self.0.browse_timer.take());
         } else if self.0.browse_timer.borrow().is_none() {
             let weak = Rc::downgrade(&self.0);
             let timer = self.timeout(TOOLTIP_BROWSE_DISABLE_TIMEOUT_MS, move || {
                 if let Some(inner) = weak.upgrade() {
                     inner.browse_mode.set(false);
-                    drop(inner.browse_timer.borrow_mut().take());
+                    drop(inner.browse_timer.take());
                 }
             });
             match timer {

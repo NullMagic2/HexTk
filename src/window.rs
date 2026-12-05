@@ -373,6 +373,8 @@ struct Inner {
     has_user_ref_count: Cell<bool>,
     debugging: WindowDebuggingSignals,
     plug_role: RefCell<Option<WindowPlugRole>>,
+    /// GTK's info->using_default_icon: the native icon came from a non-empty default list.
+    using_default_icon: Cell<bool>,
     subclass_map: RefCell<Option<WindowSubclassMapStep>>,
     dialog_action_area: RefCell<Option<WeakWidgetState>>,
     offscreen: Cell<bool>,
@@ -380,6 +382,14 @@ struct Inner {
     // GtkWindowPrivate popovers, and whether a size_allocate pass places them right now.
     popovers: RefCell<Vec<WindowPopover>>,
     allocating: Cell<bool>,
+    // Composition revision, title-forwarding ordinals with their completion watermark, and the
+    // gate of reported default activation.
+    revision: Cell<u64>,
+    title_ordinal: Cell<u64>,
+    title_watermark: Cell<u64>,
+    title_exhausted: Cell<bool>,
+    title_outcome: RefCell<Option<WindowTitleForwarding>>,
+    default_gate: Cell<DefaultGate>,
 }
 
 /// GtkWindowPopover: a popover child with its last side and pointed rectangle (window space).
@@ -969,7 +979,8 @@ impl Window {
     /// handles the event. Only the focus widget itself receives target delivery.
     fn propagate_key_current(&self, event: &crate::gdk_event::GdkEvent) -> bool {
         let window = self.widget();
-        let mut current = self.get_focus().map(|focus| focus.widget_state());
+        // GTK walks priv->focus_widget: a hidden window's pending initial focus gets nothing.
+        let mut current = self.selected_focus().map(|focus| focus.widget_state());
         let mut target = true;
         while let Some(focus) = current {
             if focus.shares_state_with(&window)
@@ -1337,12 +1348,19 @@ impl Window {
                 has_user_ref_count: Cell::new(false),
                 debugging: WindowDebuggingSignals::default(),
                 plug_role: RefCell::new(None),
+                using_default_icon: Cell::new(false),
                 subclass_map: RefCell::new(None),
                 dialog_action_area: RefCell::new(None),
                 offscreen: Cell::new(false),
                 raster_scale: Cell::new(crate::scaling::ScaleFactor::default()),
                 popovers: RefCell::new(Vec::new()),
                 allocating: Cell::new(false),
+                revision: Cell::new(0),
+                title_ordinal: Cell::new(0),
+                title_watermark: Cell::new(0),
+                title_exhausted: Cell::new(false),
+                title_outcome: RefCell::new(None),
+                default_gate: Cell::new(DefaultGate::Open),
             }),
         };
         let body_source = window.downgrade();
@@ -1942,8 +1960,15 @@ impl Window {
             return Ok(());
         }
         let explicit = queue.main_loop.borrow().clone();
+        // GTK queues keys-changed on the default main context before any realize, so an
+        // unrealized window uses its environment's event runtime.
         let Some(main_loop) = explicit.or_else(|| {
             self.decoration_runtime()
+                .or_else(|| {
+                    self.environment()
+                        .native_services()
+                        .map(|services| services.events)
+                })
                 .and_then(|runtime| runtime.context().default_main_loop())
         }) else {
             return Ok(());
@@ -1976,6 +2001,7 @@ impl Window {
 
     /// Entering or leaving CenterAlways requests placement reconciliation through a resize.
     pub fn set_position(&self, position: WindowPosition) -> Result<(), WindowError> {
+        self.live()?;
         let previous = self.inner.position.replace(position);
         if previous == WindowPosition::CenterAlways || position == WindowPosition::CenterAlways {
             self.inner.position_pending.set(true);
@@ -2219,6 +2245,7 @@ impl Window {
     }
 
     pub fn set_focus_visible(&self, visible: bool) -> Result<(), WindowError> {
+        self.live()?;
         if self.inner.focus_visible.replace(visible) != visible {
             self.notify_property("focus-visible");
             if !self.widget().is_destroyed() {
@@ -2350,6 +2377,7 @@ impl Window {
     /// GTK cancels pending mnemonic work after notification, even for a repeated value, and
     /// marks visibility as explicitly set.
     pub fn set_mnemonics_visible(&self, visible: bool) -> Result<(), WindowError> {
+        self.live()?;
         let changed = self.inner.mnemonics_visible.replace(visible) != visible;
         if changed {
             self.notify_property("mnemonics-visible");
@@ -2380,6 +2408,9 @@ impl Window {
         self.retire_mnemonic_work();
         let attachment = self.inner.attachment.take();
         drop(attachment);
+        // As GTK's dispose, a destroyed window detaches its accel groups.
+        let groups = std::mem::take(&mut *self.inner.accelerator_groups.borrow_mut());
+        drop(groups);
     }
 
     /// Focus-in starts an asynchronous seat query; a held mnemonic modifier schedules the
@@ -2638,7 +2669,11 @@ impl Window {
         self.inner.destroy_with_parent.get()
     }
 
+    /// Terminal destroy: a destroyed window keeps its last policy and notifies nothing.
     pub fn set_destroy_with_parent(&self, value: bool) {
+        if self.widget().is_destroyed() {
+            return;
+        }
         if self.inner.destroy_with_parent.replace(value) != value {
             self.inner
                 .policy_changed
@@ -2943,6 +2978,115 @@ impl Eq for WindowFocusBinding {}
 pub enum WindowActivationKind {
     Default,
     Focus,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DefaultGate {
+    Open,
+    Running,
+    Panicked,
+}
+
+// Closes the reported-activation gate for one attempt; unwinding leaves it Panicked.
+struct DefaultGateGuard<'a>(&'a Cell<DefaultGate>);
+
+impl Drop for DefaultGateGuard<'_> {
+    fn drop(&mut self) {
+        let next = if std::thread::panicking() {
+            DefaultGate::Panicked
+        } else {
+            DefaultGate::Open
+        };
+        self.0.set(next);
+    }
+}
+
+/// Why a reported activation made no click attempt, or why its target was stale after one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowDefaultInterruption {
+    /// Another reported activation of this window is still running.
+    Recursive,
+    /// A handler unwound through an earlier reported activation; the gate stays closed.
+    Panicked,
+    Destroyed,
+    /// The target is no longer inside this window.
+    Ancestry,
+    /// The target is destroyed or not effectively sensitive.
+    Ineligible,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowDefaultSelection {
+    Default,
+    Focus,
+    Nothing,
+}
+
+/// Copy of a reported activation's history, taken once when it completes; it holds no widget,
+/// so later changes never alter it. attempts counts exact click (activate) calls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindowDefaultSummary {
+    pub kind: WindowActivationKind,
+    pub selection: WindowDefaultSelection,
+    pub attempts: u32,
+    pub accepted: bool,
+    pub interrupted: Option<WindowDefaultInterruption>,
+    pub stale: Option<WindowDefaultInterruption>,
+}
+
+/// One reported activation: the accepted unit selected before the attempt and its summary.
+#[derive(Clone)]
+pub struct WindowDefaultActivation {
+    pub target: Option<WidgetState>,
+    pub summary: WindowDefaultSummary,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowTitleDirection {
+    ToTitlebar,
+    FromTitlebar,
+}
+
+/// One completed automatic title forwarding between the Window and its HeaderBar titlebar,
+/// with its checked ordinal and whether the receiving side accepted the title.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WindowTitleForwarding {
+    pub ordinal: u64,
+    pub direction: WindowTitleDirection,
+    pub title: Option<Arc<str>>,
+    pub accepted: bool,
+}
+
+/// Why a titlebar control plan no longer matches its Window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowTitlebarStaleness {
+    /// The plan belongs to another Window, or its Window is gone or destroyed.
+    Owner,
+    Revision,
+    /// The admitted HeaderBar is no longer this Window's titlebar.
+    Titlebar,
+    /// The chain of transient parents changed.
+    Transient,
+}
+
+/// Window and HeaderBar control plan: the bar's desired controls stay readable while the
+/// Window revision, admitted titlebar and transient ancestry captured with it are checked.
+pub struct WindowTitlebarControlPlan {
+    controls: crate::header_bar::HeaderBarDecorationPlan,
+    window: WeakWindow,
+    revision: u64,
+    titlebar: WeakWidgetState,
+    transients: Vec<OwnerId>,
+}
+
+impl WindowTitlebarControlPlan {
+    pub fn controls(&self) -> &crate::header_bar::HeaderBarDecorationPlan {
+        &self.controls
+    }
+
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 /// Payload of the set-focus signal.
@@ -3270,7 +3414,19 @@ impl Window {
         update(&mut next);
         let after = Rc::new(next);
         self.inner.state.borrow_mut().snapshot = after.clone();
+        self.advance_revision();
         (before, after)
+    }
+
+    fn advance_revision(&self) {
+        self.inner
+            .revision
+            .set(self.inner.revision.get().wrapping_add(1));
+    }
+
+    /// Advances on every committed composition, title, policy or default/focus selection change.
+    pub fn revision(&self) -> u64 {
+        self.inner.revision.get()
     }
 
     fn publish(
@@ -3898,6 +4054,80 @@ impl Window {
         self.activate_selected(WindowActivationKind::Default)
     }
 
+    /// activate_default or activate_focus behind gates: a running reported activation of this
+    /// Window (recursion) or an earlier one a handler unwound through refuses without an attempt.
+    pub fn activate_reported(&self, kind: WindowActivationKind) -> WindowDefaultActivation {
+        let mut summary = WindowDefaultSummary {
+            kind,
+            selection: WindowDefaultSelection::Nothing,
+            attempts: 0,
+            accepted: false,
+            interrupted: None,
+            stale: None,
+        };
+        let gate = match self.inner.default_gate.get() {
+            _ if self.widget().is_destroyed() => Some(WindowDefaultInterruption::Destroyed),
+            DefaultGate::Running => Some(WindowDefaultInterruption::Recursive),
+            DefaultGate::Panicked => Some(WindowDefaultInterruption::Panicked),
+            DefaultGate::Open => None,
+        };
+        if gate.is_some() {
+            summary.interrupted = gate;
+            return WindowDefaultActivation {
+                target: None,
+                summary,
+            };
+        }
+        let (selection, target) = self.activation_target(kind);
+        summary.selection = selection;
+        if let Some(target) = &target {
+            self.inner.default_gate.set(DefaultGate::Running);
+            let guard = DefaultGateGuard(&self.inner.default_gate);
+            summary.interrupted = self.activation_staleness(target);
+            if summary.interrupted.is_none() {
+                summary.attempts = 1;
+                summary.accepted = activate_widget(target);
+                summary.stale = self.activation_staleness(target);
+            }
+            drop(guard);
+        }
+        WindowDefaultActivation { target, summary }
+    }
+
+    // The selection activate_selected would activate, without activating it.
+    fn activation_target(
+        &self,
+        kind: WindowActivationKind,
+    ) -> (WindowDefaultSelection, Option<WidgetState>) {
+        let focus = self.focused_widget_state();
+        if kind == WindowActivationKind::Default {
+            let default = self
+                .default_widget_state()
+                .filter(WidgetState::is_effectively_sensitive);
+            if let Some(default) = default {
+                if !focus.as_ref().is_some_and(WidgetState::receives_default) {
+                    return (WindowDefaultSelection::Default, Some(default));
+                }
+            }
+        }
+        match focus.filter(WidgetState::is_effectively_sensitive) {
+            Some(focus) => (WindowDefaultSelection::Focus, Some(focus)),
+            None => (WindowDefaultSelection::Nothing, None),
+        }
+    }
+
+    fn activation_staleness(&self, target: &WidgetState) -> Option<WindowDefaultInterruption> {
+        if self.widget().is_destroyed() {
+            Some(WindowDefaultInterruption::Destroyed)
+        } else if target.is_destroyed() || !target.is_effectively_sensitive() {
+            Some(WindowDefaultInterruption::Ineligible)
+        } else if !target.is_ancestor(&self.widget()).unwrap_or(false) {
+            Some(WindowDefaultInterruption::Ancestry)
+        } else {
+            None
+        }
+    }
+
     pub fn activate_focus(&self) -> bool {
         self.activate_selected(WindowActivationKind::Focus)
     }
@@ -4188,9 +4418,67 @@ impl Window {
             .titlebar
             .as_ref()
             .is_some_and(|child| child.widget.shares_state_with(&header.widget()));
-        if current && !header.widget().is_destroyed() {
-            let _ = self.set_title_internal(header.title().as_deref(), false);
+        if !current || header.widget().is_destroyed() {
+            return;
         }
+        let Some(ordinal) = self.begin_title_forwarding() else {
+            return;
+        };
+        let title = header.title();
+        let accepted = self.set_title_internal(title.as_deref(), false).is_ok();
+        self.complete_title_forwarding(WindowTitleForwarding {
+            ordinal,
+            direction: WindowTitleDirection::FromTitlebar,
+            title,
+            accepted,
+        });
+    }
+
+    // Each automatic forwarding takes the next checked ordinal; once none is left, forwarding
+    // stops for good.
+    fn begin_title_forwarding(&self) -> Option<u64> {
+        if self.inner.title_exhausted.get() {
+            return None;
+        }
+        let next = self.inner.title_ordinal.get().checked_add(1);
+        match next {
+            Some(ordinal) => self.inner.title_ordinal.set(ordinal),
+            None => self.inner.title_exhausted.set(true),
+        }
+        next
+    }
+
+    // Only an outcome newer than every completed one is published and raises the watermark.
+    fn complete_title_forwarding(&self, outcome: WindowTitleForwarding) {
+        if outcome.ordinal <= self.inner.title_watermark.get() {
+            return;
+        }
+        self.inner.title_watermark.set(outcome.ordinal);
+        self.inner.title_outcome.replace(Some(outcome));
+    }
+
+    /// The newest completed title forwarding; an older outer one finishing later never replaces it.
+    pub fn last_title_forwarding(&self) -> Option<WindowTitleForwarding> {
+        self.inner.title_outcome.borrow().clone()
+    }
+
+    /// Highest completed forwarding ordinal; it never moves back.
+    pub fn title_forwarding_watermark(&self) -> u64 {
+        self.inner.title_watermark.get()
+    }
+
+    pub fn title_ordinals_exhausted(&self) -> bool {
+        self.inner.title_exhausted.get()
+    }
+
+    /// Continue the forwarding ordinal sequence from a value persisted elsewhere; it may only
+    /// move forward. Returns whether it was accepted.
+    pub fn continue_title_ordinals(&self, from: u64) -> bool {
+        if from < self.inner.title_ordinal.get() {
+            return false;
+        }
+        self.inner.title_ordinal.set(from);
+        true
     }
 
     /// Commit a nullable title; equal values skip synchronization. An installed HeaderBar
@@ -4217,8 +4505,16 @@ impl Window {
             .as_ref()
             .and_then(|child| child.object.downcast_ref::<HeaderBar>())
             .filter(|_| update_titlebar);
-        if let Some(header) = header {
-            let _ = header.set_title(Some(after.title.as_deref().unwrap_or("")));
+        let ordinal = header.and_then(|_| self.begin_title_forwarding());
+        if let (Some(header), Some(ordinal)) = (header, ordinal) {
+            let title: Arc<str> = after.title.clone().unwrap_or_else(|| Arc::from(""));
+            let accepted = header.set_title(Some(&*title)).is_ok();
+            self.complete_title_forwarding(WindowTitleForwarding {
+                ordinal,
+                direction: WindowTitleDirection::ToTitlebar,
+                title: Some(title),
+                accepted,
+            });
         }
         self.publish(WindowChangeKind::Title, before, after);
         Ok(())
@@ -4370,6 +4666,7 @@ impl Window {
             state.snapshot = after.clone();
             retired
         };
+        self.advance_revision();
         clear_default_visuals(&before);
         self.inner.keys_queue.cancel();
         // Destruction cannot be refused; a grab sweep failure leaves nothing to roll back.
@@ -4700,12 +4997,78 @@ impl Window {
             .request_decoration_action(plan, index)?;
         Ok(())
     }
+
+    /// Like capture_titlebar_decorations, also capturing this Window's revision, the admitted
+    /// HeaderBar and the transient-parent chain that requests check first.
+    pub fn capture_titlebar_controls(
+        &self,
+        context: crate::header_bar::HeaderBarDecorationContext,
+        fallback: Option<&str>,
+    ) -> Result<WindowTitlebarControlPlan, WindowTitlebarDecorationError> {
+        self.live()?;
+        let header = self.titlebar_header()?;
+        let controls = self.capture_titlebar_decorations(context, fallback)?;
+        Ok(WindowTitlebarControlPlan {
+            controls,
+            window: self.downgrade(),
+            revision: self.revision(),
+            titlebar: header.widget().downgrade(),
+            transients: self.transient_chain(),
+        })
+    }
+
+    /// Refuse a stale plan before any request (owner, titlebar, transients, then revision);
+    /// otherwise dispatch like request_titlebar_decoration_action. Controls stay readable.
+    pub fn request_titlebar_control(
+        &self,
+        plan: &WindowTitlebarControlPlan,
+        index: usize,
+    ) -> Result<(), WindowTitlebarDecorationError> {
+        let stale = |reason| Err(WindowTitlebarDecorationError::Stale(reason));
+        let owner = plan.window.upgrade();
+        if !owner.is_some_and(|owner| owner.owner_id() == self.owner_id())
+            || self.widget().is_destroyed()
+        {
+            return stale(WindowTitlebarStaleness::Owner);
+        }
+        let header = self.titlebar_header()?;
+        if !plan
+            .titlebar
+            .upgrade()
+            .is_some_and(|titlebar| titlebar.shares_state_with(&header.widget()))
+        {
+            return stale(WindowTitlebarStaleness::Titlebar);
+        }
+        if plan.transients != self.transient_chain() {
+            return stale(WindowTitlebarStaleness::Transient);
+        }
+        if plan.revision != self.revision() {
+            return stale(WindowTitlebarStaleness::Revision);
+        }
+        header.request_decoration_action(&plan.controls, index)?;
+        Ok(())
+    }
+
+    // Owners of the transient parents from the nearest outward, stopping at a repeat.
+    fn transient_chain(&self) -> Vec<OwnerId> {
+        let mut chain = Vec::new();
+        let mut current = self.transient_for();
+        while let Some(parent) = current {
+            if parent.owner_id() == self.owner_id() || chain.contains(&parent.owner_id()) {
+                break;
+            }
+            chain.push(parent.owner_id());
+            current = parent.transient_for();
+        }
+        chain
+    }
 }
 
 #[derive(Debug)]
 pub enum WindowTitlebarDecorationError {
     Window(WindowError),
     HeaderBar(HeaderBarError),
+    Stale(WindowTitlebarStaleness),
 }
 
 impl From<WindowError> for WindowTitlebarDecorationError {
@@ -4731,6 +5094,7 @@ impl std::error::Error for WindowTitlebarDecorationError {
         match self {
             Self::Window(error) => Some(error),
             Self::HeaderBar(error) => Some(error),
+            Self::Stale(_) => None,
         }
     }
 }
@@ -5300,7 +5664,7 @@ impl WindowNative {
         Ok(())
     }
 
-    // Preserve the owner's logical client size on monitor transitions. Maximized/fullscreen
+    // Preserve floating logical size on monitor transitions. Maximized, fullscreen and snapped
     // windows keep the WM's physical bounds. Child layout and size hints use the new scale.
     async fn reconcile_backing_scale(&self) -> Result<(), WindowNativeError> {
         self.current()?;
@@ -5313,7 +5677,11 @@ impl WindowNative {
         let constrained = native.get_cached_state_flags()
             & (crate::gdk_window::GDK_WINDOW_STATE_MAXIMIZED
                 | crate::gdk_window::GDK_WINDOW_STATE_FULLSCREEN)
-            != 0;
+            != 0
+            || matches!(
+                native.get_snap_state().await?,
+                crate::desktop_snap::DesktopSnapState::Placed(_)
+            );
         let widget = self.0.owner.widget();
         let mut allocation = widget.allocation();
         if constrained {
@@ -5834,6 +6202,7 @@ impl WindowNative {
         time: crate::x11::X11FocusTime,
     ) -> Result<(), WindowNativeError> {
         self.current()?;
+        self.visible_for_drag()?;
         self.0
             .native
             .begin_move_drag(root_x, root_y, button, time)
@@ -5850,11 +6219,22 @@ impl WindowNative {
         time: crate::x11::X11FocusTime,
     ) -> Result<(), WindowNativeError> {
         self.current()?;
+        self.visible_for_drag()?;
         self.0
             .native
             .begin_resize_drag(edge, button, root_x, root_y, time)
             .await?;
         Ok(())
+    }
+
+    // gtk_window_begin_move_drag and begin_resize_drag return early on a window that is not
+    // visible (g_return_if_fail), so a hidden window starts no emulated drag or grab.
+    fn visible_for_drag(&self) -> Result<(), WindowNativeError> {
+        if self.0.owner.widget().is_visible() {
+            Ok(())
+        } else {
+            Err(WindowNativeError::Rejected)
+        }
     }
 
     pub async fn set_keep_above(&self, value: bool) -> Result<(), WindowNativeError> {
@@ -6527,8 +6907,12 @@ impl WindowIconSource {
             Self::Default => Ok(Vec::new()),
             Self::Pixels(images) => Ok(images.clone()),
             Self::Name(name) => {
-                if name.is_empty() || name.contains('\0') {
+                if name.contains('\0') {
                     return Err(WindowIconError::InvalidName);
+                }
+                // GTK stores an empty name; it names no theme icon, so the list stays empty.
+                if name.is_empty() {
+                    return Ok(Vec::new());
                 }
                 let mut sizes = theme.get_icon_sizes(name);
                 sizes.sort_unstable();
@@ -6631,8 +7015,13 @@ impl Window {
         matches!(*self.inner.icon_source.borrow(), WindowIconSource::Default)
     }
 
+    /// gtk_window_set_default_icon_list re-realizes the icon only of windows whose native icon
+    /// already came from the default list; one realized without a default keeps none.
     pub(crate) async fn refresh_default_icon(&self) -> Result<(), WindowIconError> {
-        if !self.inherits_default_icon() || self.widget().is_destroyed() {
+        if !self.inherits_default_icon()
+            || self.widget().is_destroyed()
+            || !self.inner.using_default_icon.get()
+        {
             return Ok(());
         }
         let native = self.inner.native_bridge.borrow().upgrade();
@@ -6780,6 +7169,8 @@ impl Window {
         if same {
             return Ok(());
         }
+        // GTK notifies application once for a move between applications.
+        let _freeze = self.widget().freeze_property_notify();
         if let Some(current) = current {
             current.remove_window(self)?;
         }
@@ -6866,7 +7257,17 @@ impl WindowNative {
             .set_icon_list(&images)
             .await
             .map_err(WindowNativeError::from)?;
+        self.record_default_icon_use(&source, &images);
         Ok(())
+    }
+
+    fn record_default_icon_use(
+        &self,
+        source: &WindowIconSource,
+        images: &[Arc<crate::image::ImagePixels>],
+    ) {
+        let using = matches!(source, WindowIconSource::Default) && !images.is_empty();
+        self.0.owner.inner.using_default_icon.set(using);
     }
 
     async fn apply_icon_source(&self, source: WindowIconSource) -> Result<(), WindowNativeError> {
@@ -6877,6 +7278,7 @@ impl WindowNative {
             .resolve_icon_images(&source)
             .map_err(|_| WindowNativeError::Rejected)?;
         self.0.native.set_icon_list(&images).await?;
+        self.record_default_icon_use(&source, &images);
         self.0.owner.commit_icon_source(source);
         Ok(())
     }
@@ -6936,6 +7338,22 @@ impl WindowNative {
         let changed = self.0.owner.get_gravity() != gravity;
         self.0.native.set_geometry_hints(hints).await?;
         self.0.owner.inner.geometry_hints.set(hints);
+        // GTK constrains its own configure request to the hints (gtk_window_constrain_size),
+        // mapped or withdrawn, whether or not a window manager honours WM_NORMAL_HINTS.
+        if self.0.physical_bounds.get().is_none() {
+            let geometry = self.0.native.get_geometry().await?;
+            let current = (
+                geometry.width.round() as i32,
+                geometry.height.round() as i32,
+            );
+            let constrained = hints.constrain_size(current.0, current.1)?;
+            if constrained != current && constrained.0 > 0 && constrained.1 > 0 {
+                self.0
+                    .native
+                    .resize(f64::from(constrained.0), f64::from(constrained.1))
+                    .await?;
+            }
+        }
         if changed {
             self.0.owner.notify_property("gravity");
             self.notify_native("gravity", WindowNativeValue::Gravity(gravity))?;
@@ -7228,6 +7646,7 @@ impl Window {
     /// gtk_window_set_decorated: commits the flag, queues the native decoration request, then
     /// updates window buttons and titlebar visibility, queues a resize and notifies decorated.
     pub fn request_decorated(&self, value: bool) -> Result<(), WindowError> {
+        self.live()?;
         if self.get_decorated() == value {
             return Ok(());
         }
@@ -7289,6 +7708,8 @@ impl Window {
     /// Commits the policy before native work. A custom titlebar keeps its child identity but is
     /// hidden while fullscreen, or maximized with hide-titlebar-when-maximized.
     pub async fn set_decorated(&self, value: bool) -> Result<(), WindowNativeError> {
+        // Terminal destroy: a destroyed window keeps its last decoration policy.
+        self.live().map_err(WindowNativeError::from)?;
         if self.get_decorated() == value {
             return Ok(());
         }

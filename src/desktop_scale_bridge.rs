@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 const PROFILE_VERSION: u64 = 1;
 const MAX_PROFILE_BYTES: usize = 4096;
 const MAX_SETTING_TEXT: usize = 256;
-const DEFAULT_FONT_DPI: u32 = 96;
+pub(crate) const DEFAULT_FONT_DPI: u32 = 96;
 pub const MIN_FONT_DPI: u32 = 36;
 pub const MAX_FONT_DPI: u32 = 384;
 const DEFAULT_CURSOR_SIZE: u32 = 24;

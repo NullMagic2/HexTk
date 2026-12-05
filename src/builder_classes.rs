@@ -1042,8 +1042,14 @@ fn box_property(
     };
     match name {
         "orientation" => body.set_orientation(orientation(value)?).applied()?,
+        // GtkBox:spacing has minimum 0: the property write refuses a negative value.
         "spacing" => body
-            .set_spacing(i16::try_from(int(value)?).map_err(|_| invalid("spacing", value))?)
+            .set_spacing(
+                i16::try_from(int(value)?)
+                    .ok()
+                    .filter(|spacing| *spacing >= 0)
+                    .ok_or_else(|| invalid("spacing", value))?,
+            )
             .applied()?,
         "homogeneous" => body.set_homogeneous(builder_boolean(value)?).applied()?,
         _ => return Ok(false),

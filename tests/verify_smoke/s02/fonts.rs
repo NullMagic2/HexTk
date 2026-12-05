@@ -30,7 +30,9 @@ const MAX_PER_LINE: u32 = 4;
 const CHOOSER_FONT: &str = "Sans 10";
 const BUTTON_FONT: &str = "Sans 12";
 /// GtkFontSelection starts at 12 points, like the font button.
-const SELECTION_FONT: &str = "Sans 12";
+/// GtkFontSelection names DEFAULT_FONT_NAME until a screen loads a face (probes gtk-k11 fonts,
+/// gtk3-s04 fonts4).
+const SELECTION_FONT: &str = "Sans 10";
 const LARGE_FONT: &str = "Sans 20";
 const BUTTON_TITLE: &str = "Pick a Font";
 const SELECTION_TITLE: &str = "Font Selection";
@@ -411,8 +413,9 @@ fn font_selection_defaults_and_lifecycle() {
         let selection = FontSelection::new(fixture_font_map()).unwrap();
         assert_eq!(selection.font_name(), SELECTION_FONT);
         assert_eq!(selection.preview_text(), LEGACY_PREVIEW);
-        assert!(selection.family().is_some());
-        assert!(selection.face().is_some());
+        // Without a screen GTK has loaded no family or face yet (probe gtk-k11 fs-unrealized).
+        assert!(selection.family().is_none());
+        assert!(selection.face().is_none());
         assert!(selection.size().unwrap() > 0);
         let _ = (selection.preview_entry(), selection.size_entry());
         assert!(selection.family_list().is_ok());
@@ -455,7 +458,9 @@ fn font_selection_dialog_parts() {
         let selection = dialog.font_selection();
         dialog.set_preview_text(PREVIEW).unwrap();
         assert_eq!(selection.preview_text(), PREVIEW);
-        assert!(!dialog.set_font_name(LARGE_FONT).unwrap(), "no screen yet");
+        // GTK's toplevel dialog has the default screen at once (probe gtk3-s04 fsdialog).
+        assert!(dialog.set_font_name(LARGE_FONT).unwrap());
+        assert_eq!(dialog.font_name(), LARGE_FONT);
         let titled = FontSelectionDialog::new(Some("Pick"), fixture_font_map()).unwrap();
         assert_eq!(titled.window().title().as_deref(), Some("Pick"));
         dialog.window().widget().destroy();

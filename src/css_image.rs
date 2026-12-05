@@ -1150,6 +1150,18 @@ impl CssLinearGradient {
         self.repeating
     }
 
+    /// The owned stop inventory paint would use for a gradient line of this length in pixels;
+    /// over-cap results refuse and the resolved stops are never rewritten.
+    pub fn prepare_stops(&self, length: f64) -> Result<CssPreparedStops, CssGradientPaintError> {
+        let placed = css_place_stops(&self.stops, length, self.repeating);
+        Ok(CssPreparedStops {
+            start: placed.start,
+            end: placed.end,
+            repeating: self.repeating,
+            stops: placed.prepared_stops()?,
+        })
+    }
+
     /// GTK gtk_css_image_linear_draw over the rectangle: the line runs through the center at
     /// the box angle, as long as the box projected on it; equal repeat ends paint the last stop.
     pub fn paint(&self, rect: LogicalRect) -> Result<VectorPaint, CssGradientPaintError> {
@@ -1279,7 +1291,9 @@ impl CssRadialGradient {
 
 impl CssLegacyGradient {
     fn paint(&self, rect: LogicalRect) -> Result<Option<VectorPaint>, CssGradientPaintError> {
-        let mut stops: Vec<(f64, ProfiledColor)> = self.stops.to_vec();
+        let mut stops: Vec<(f64, ProfiledColor, usize)> = (self.stops.iter().enumerate())
+            .map(|(index, (offset, color))| (*offset, *color, index))
+            .collect();
         stops.sort_by(|left, right| left.0.total_cmp(&right.0));
         let Some(last) = stops.last().map(|stop| stop.1) else {
             return Ok(None);
@@ -1290,7 +1304,7 @@ impl CssLegacyGradient {
             spread: VectorGradientSpread::Pad,
             stops: stops
                 .into_iter()
-                .map(|(offset, color)| (offset.clamp(0.0, 1.0), color))
+                .map(|(offset, color, index)| (offset.clamp(0.0, 1.0), color, index))
                 .collect(),
             last,
         };
@@ -1337,13 +1351,41 @@ impl CssLegacyGradient {
     }
 }
 
-/// Stops on the normalized gradient line between start and end, GTK's placement loop.
+/// Stops on the normalized gradient line between start and end, GTK's placement loop, each
+/// with the index of its source stop.
 struct CssPlacedStops {
     start: f64,
     end: f64,
     spread: VectorGradientSpread,
-    stops: Vec<(f64, ProfiledColor)>,
+    stops: Vec<(f64, ProfiledColor, usize)>,
     last: ProfiledColor,
+}
+
+/// Where a prepared stop came from: a source stop by index, same-color padding at either end,
+/// or the color interpolated where a source stop past the end was cut.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CssStopOrigin {
+    Source(usize),
+    StartPadding,
+    EndPadding,
+    EndCut { before: usize, after: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CssPreparedStop {
+    pub offset: f64,
+    pub color: ProfiledColor,
+    pub origin: CssStopOrigin,
+}
+
+/// Owned stops prepared for painting with their origins, plus the source span (start and end
+/// on the gradient line, as fractions of its length); the resolved source stops stay unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CssPreparedStops {
+    pub start: f64,
+    pub end: f64,
+    pub repeating: bool,
+    pub stops: Vec<CssPreparedStop>,
 }
 
 /// GTK stop placement: unpositioned stops between positioned ones are evenly spaced, positions
@@ -1391,7 +1433,7 @@ fn css_place_stops(stops: &[CssColorStop], length: f64, repeating: bool) -> CssP
             } else {
                 0.0
             };
-            placed.push((normalized, stops[between].color));
+            placed.push((normalized, stops[between].color, between));
         }
         offset = target;
         previous = index as isize;
@@ -1413,37 +1455,53 @@ impl CssPlacedStops {
     /// Vector stops in [0, 1]: stops past an end are cut with an interpolated boundary color,
     /// missing ends are padded and binary32-indistinguishable gaps collapse.
     fn vector_stops(&self) -> Result<Vec<VectorGradientStop>, CssGradientPaintError> {
+        Ok(self
+            .prepared_stops()?
+            .into_iter()
+            .map(|stop| VectorGradientStop {
+                offset: stop.offset,
+                color: stop.color,
+            })
+            .collect())
+    }
+
+    fn prepared_stops(&self) -> Result<Vec<CssPreparedStop>, CssGradientPaintError> {
         let srgb = |color: ProfiledColor| color.convert(RgbProfile::Srgb).color;
-        let mut stops: Vec<(f64, ProfiledColor)> = Vec::with_capacity(self.stops.len() + 2);
-        for (index, (offset, color)) in self.stops.iter().copied().enumerate() {
+        let mut stops: Vec<(f64, ProfiledColor, CssStopOrigin)> =
+            Vec::with_capacity(self.stops.len() + 2);
+        for (index, (offset, color, source)) in self.stops.iter().copied().enumerate() {
             let color = srgb(color);
             if offset > 1.0 {
-                if let Some((previous, before)) = index
+                if let Some((previous, before, earlier)) = index
                     .checked_sub(1)
                     .and_then(|previous| self.stops.get(previous).copied())
-                    .filter(|(previous, _)| *previous < 1.0)
+                    .filter(|(previous, _, _)| *previous < 1.0)
                 {
                     let fraction = (1.0 - previous) / (offset - previous);
-                    stops.push((1.0, css_mix(srgb(before), color, fraction)));
+                    let origin = CssStopOrigin::EndCut {
+                        before: earlier,
+                        after: source,
+                    };
+                    stops.push((1.0, css_mix(srgb(before), color, fraction), origin));
                 } else if stops.is_empty() {
-                    stops.push((1.0, color));
+                    stops.push((1.0, color, CssStopOrigin::Source(source)));
                 }
                 break;
             }
-            stops.push((offset.max(0.0), color));
+            stops.push((offset.max(0.0), color, CssStopOrigin::Source(source)));
         }
         let first = *stops.first().ok_or(CssGradientPaintError::Gradient(
             crate::vector_render::VectorGradientError::StopLimit,
         ))?;
         if first.0 > 0.0 {
-            stops.insert(0, (0.0, first.1));
+            stops.insert(0, (0.0, first.1, CssStopOrigin::StartPadding));
         }
         let last = *stops.last().expect("nonempty stops");
         if last.0 < 1.0 {
-            stops.push((1.0, last.1));
+            stops.push((1.0, last.1, CssStopOrigin::EndPadding));
         }
         if stops.len() < CSS_MIN_GRADIENT_STOPS {
-            stops.push((1.0, last.1));
+            stops.push((1.0, last.1, CssStopOrigin::EndPadding));
         }
         for index in 1..stops.len() {
             let previous = stops[index - 1].0;
@@ -1471,7 +1529,11 @@ impl CssPlacedStops {
         }
         Ok(stops
             .into_iter()
-            .map(|(offset, color)| VectorGradientStop { offset, color })
+            .map(|(offset, color, origin)| CssPreparedStop {
+                offset,
+                color,
+                origin,
+            })
             .collect())
     }
 }

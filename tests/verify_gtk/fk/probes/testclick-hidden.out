@@ -1,0 +1,11 @@
+core|1
+hidden widget_click 1|ret=0 clicked=0 press=0 release=0
+hidden widget_click 3 shift|ret=0 clicked=0 press=0 release=0
+hidden widget_click 0|ret=0 clicked=0 press=0 release=0
+hidden send_key a|ret=0 keys=0 text=
+hidden send_key shift B|ret=0 keys=0 text=
+hidden send_key voidsymbol|ret=0 keys=0 text=
+hidden spin_click 1 up|ret=0 value=2
+hidden spin_click 1 down|ret=0 value=2
+hidden spin_click 3 up|ret=0 value=2
+hidden spin_click at upper|ret=0 value=10

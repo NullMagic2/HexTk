@@ -99,7 +99,7 @@ pub fn run() -> Result<()> {
         match argument.as_str() {
             "--help" => {
                 println!(
-                    "HexTk native desktop components\n  --session                 Panel, desktop and notification service (default)\n  --start-session           Start the selected Xfce session with native helpers\n  --applications            Find applications or run a command\n  --settings-manager        Native desktop settings dashboard\n  --panel-preferences       Native panel preferences\n  --desktop-preferences     Native desktop preferences\n  --appearance              Font/cursor appearance settings\n  --settings                Display scale settings\n  --logout-dialog           Native session confirmation\n  --config PATH             Shared display scale preferences\n  --desktop-dir PATH        Desktop files directory\n  --display DISPLAY         Explicit X11 display\n  --duration SECONDS        Bound the process lifetime\n  --status-file PATH        Publish native component state for session diagnostics\n  --install                 Install native components under --prefix\n  --uninstall               Remove owned native component installation\n  --prefix PATH             Installation prefix (default: $HOME/.local)"
+                    "HexTk native desktop components\n  --session                 Panel, desktop and notification service (default)\n  --window-manager          Native WM for the selected X11 session\n  --start-session           Start the selected Xfce session with native helpers\n  --applications            Find applications or run a command\n  --settings-manager        Native desktop settings dashboard\n  --panel-preferences       Native panel preferences\n  --desktop-preferences     Native desktop preferences\n  --appearance              Font/cursor appearance settings\n  --settings                Display scale settings\n  --logout-dialog           Native session confirmation\n  --config PATH             Shared display scale preferences\n  --desktop-dir PATH        Desktop files directory\n  --display DISPLAY         Explicit X11 display\n  --duration SECONDS        Bound the process lifetime\n  --status-file PATH        Publish native component state for session diagnostics\n  --install                 Install native components under --prefix\n  --uninstall               Remove owned native component installation\n  --prefix PATH             Installation prefix (default: $HOME/.local)"
                 );
                 return Ok(());
             }
@@ -126,6 +126,7 @@ pub fn run() -> Result<()> {
             "--install" => install = true,
             "--uninstall" => uninstall = true,
             "--session" => role = "session",
+            "--window-manager" => role = "window-manager",
             "--start-session" => role = "start-session",
             "--applications" | "--collapsed" => role = "applications",
             "--minimal" => {}
@@ -162,7 +163,18 @@ pub fn run() -> Result<()> {
         return installation::update(&prefix, &config, install);
     }
     if role == "start-session" {
-        return installation::start_session(&prefix, &config);
+        return installation::start_session(&prefix, &config, display.as_deref());
+    }
+    let config = hex_toolkit::display_scaling::policy_path(&config)?;
+    if role == "window-manager" {
+        let display = display
+            .or_else(|| std::env::var("DISPLAY").ok())
+            .ok_or("no X11 display")?;
+        let mut manager = hex_toolkit::desktop_wm::DesktopWindowManager::connect(&display)?;
+        manager.set_appearance_path(
+            hex_toolkit::desktop_scale_bridge::DesktopScaleBridgeProfile::path_for(&config),
+        );
+        return manager.run(duration.map(Duration::from_secs));
     }
     let runtime = ApplicationRuntime::default();
     let initialization = GtkInitialization::new(&runtime);
@@ -180,6 +192,14 @@ pub fn run() -> Result<()> {
         .display_manager()
         .get_default_display()
         .ok_or("no native display")?;
+    runtime.context().wait_future(
+        display.desktop_scale_policy(
+            hex_toolkit::x11::scale_policy::ScalePolicyCommand::Inspect {
+                path: config.clone(),
+            },
+        ),
+        NATIVE_TIMEOUT,
+    )??;
     let styles = initialization.style_environment();
     let provider = hex_toolkit::css::CssProvider::new();
     provider.load_from_data(STYLE, STYLE_PRIORITY)?;

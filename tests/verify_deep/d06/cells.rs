@@ -298,6 +298,9 @@ fn a_spin_editor_commits_its_value_as_text() {
             .start_editing(&context, &activation)
             .unwrap()
             .unwrap();
+        // The host starts the editor, as a view does: GtkEntry's cell-editable listens for
+        // activate only after start_editing (probe gtk3-s04 cells4 editable rows).
+        editor.start_editing().unwrap();
         let button = editor.spin_button().expect("a spin editor");
         assert_eq!(button.value(), 7.0, "the editor starts at the cell text");
         button.set_value(42.0).unwrap();

@@ -18,6 +18,8 @@ pub const MAX_ICC_PROFILE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ICC_TAGS: usize = 256;
 /// Maximum samples in one monotone tone reproduction curve.
 pub const MAX_ICC_CURVE_SAMPLES: usize = 4096;
+/// Largest inverse-curve work (per-pixel cost times pixels) one CPU final pass may admit.
+pub const MAX_ICC_CPU_INVERSE_WORK: u64 = 128 * 1024 * 1024;
 
 const CHANNELS: usize = 3;
 const HEADER_BYTES: usize = 128;
@@ -62,6 +64,11 @@ pub enum IccError {
     InvalidCurve,
     /// Caller color or XYZ values were nonfinite or outside the accepted domain.
     InvalidColor,
+    /// A CPU pass would exceed MAX_ICC_CPU_INVERSE_WORK; required saturates at u64::MAX.
+    WorkLimit {
+        required: u64,
+        limit: u64,
+    },
 }
 
 impl std::fmt::Display for IccError {
@@ -165,6 +172,14 @@ pub struct IccInverseWork {
     pub per_pixel: u64,
 }
 
+/// Admitted CPU final-pass work: per_pixel from inverse_work times pixels, within the limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IccInverseWorkAdmission {
+    pub pixels: u64,
+    pub per_pixel: u64,
+    pub total: u64,
+}
+
 // Immutable crate-local shader handoff. The native boundary copies validated
 // scalar data; these borrowed views cannot mutate or outlive the parsed profile.
 pub(crate) enum IccCurveView<'profile> {
@@ -212,6 +227,24 @@ impl IccProfile {
             per_pixel: channels.iter().sum(),
             channels,
         }
+    }
+
+    /// Admit a CPU final pass over pixels before any storage or worker exists; pure, so a refusal
+    /// changes nothing and the profile stays usable for smaller passes.
+    pub fn admit_inverse_work(&self, pixels: u64) -> Result<IccInverseWorkAdmission, IccError> {
+        let per_pixel = self.inverse_work().per_pixel;
+        let total = per_pixel.saturating_mul(pixels);
+        if total > MAX_ICC_CPU_INVERSE_WORK {
+            return Err(IccError::WorkLimit {
+                required: total,
+                limit: MAX_ICC_CPU_INVERSE_WORK,
+            });
+        }
+        Ok(IccInverseWorkAdmission {
+            pixels,
+            per_pixel,
+            total,
+        })
     }
 
     /// Read one bounded file without setting any host display or profile state.

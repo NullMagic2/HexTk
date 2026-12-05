@@ -6499,6 +6499,16 @@ impl FileChooserButton {
             }
         });
         owner.0.places_handler.set(Some(places));
+        // GTK's dispose destroys the button's dialog and drops every handler, pending ones of a
+        // running file-set emission included.
+        let weak = owner.downgrade();
+        owner.widget().connect_changed(move |change| {
+            if let (WidgetChange::Destroyed, Some(owner)) = (change, weak.upgrade()) {
+                owner.0.file_set.disconnect_all();
+                owner.0.notify.disconnect_all();
+                owner.0.dialog.window().widget().destroy();
+            }
+        })?;
         owner.sync_action()?;
         if let Some(file) = owner.0.dialog.chooser().get_file()? {
             owner.commit_file(Some(file), false)?;
@@ -6941,7 +6951,12 @@ impl FileChooserButton {
             None
         };
         self.0.open.set(false);
+        // GTK's dialog response handler emits file-set on every accept, the same file included.
         let committed = match file {
+            Some(file) if self.0.selected.borrow().as_ref() == Some(&file) => {
+                self.emit_file_set(Some(file));
+                Ok(())
+            }
             Some(file) => self.commit_file(Some(file), true),
             None => Ok(()),
         };
@@ -6974,12 +6989,16 @@ impl FileChooserButton {
             .map_err(component)?;
         self.rebuild_folder_combo()?;
         if user {
-            let event = FileChooserButtonSelection { file };
-            let class = self.0.class.borrow().clone();
-            class.file_set(self, &event);
-            self.0.file_set.emit(&event);
+            self.emit_file_set(file);
         }
         Ok(())
+    }
+
+    fn emit_file_set(&self, file: Option<FileLocation>) {
+        let event = FileChooserButtonSelection { file };
+        let class = self.0.class.borrow().clone();
+        class.file_set(self, &event);
+        self.0.file_set.emit(&event);
     }
 
     pub fn set_class(&self, class: Rc<dyn FileChooserButtonClass>) {

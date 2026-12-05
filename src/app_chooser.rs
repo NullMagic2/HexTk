@@ -21,7 +21,7 @@ use crate::menu::Menu;
 use crate::separator::Separator;
 use crate::signal::{HandlerId, Signal};
 use crate::uri_launcher::{DesktopAppRegistry, DesktopDirectories, query_file_content_type};
-use crate::widget::{Button, Label, WidgetError, WidgetState};
+use crate::widget::{Button, Label, WidgetChange, WidgetError, WidgetState};
 use crate::widget_box::{WidgetBox, WidgetBoxError};
 use crate::widget_object::{OwnedWidget, WidgetObject};
 use crate::window::{Window, WindowError};
@@ -595,6 +595,16 @@ impl AppChooserWidget {
             popup: Signal::new(),
             changed: Signal::new(),
         }));
+        // Dispose destroys the handlers: none runs after a destroy, pending ones included.
+        let weak = Rc::downgrade(&chooser.0);
+        let _ = chooser.widget().connect_changed(move |change| {
+            if let (WidgetChange::Destroyed, Some(inner)) = (change, weak.upgrade()) {
+                inner.selected.disconnect_all();
+                inner.activated.disconnect_all();
+                inner.popup.disconnect_all();
+                inner.changed.disconnect_all();
+            }
+        });
         chooser.refresh()?;
         Ok(chooser)
     }
@@ -1047,7 +1057,7 @@ impl AppChooserDialog {
     }
 
     /// gtk_app_chooser_dialog_new: the gfile's type (globs plus magic) is queried before the
-    /// chooser is built, so both exist on return; a failed query records its error, type unknown.
+    /// chooser is built; a failed query records its error and leaves no type (GTK: NULL).
     pub fn new(
         parent: Option<&Window>,
         flags: AppChooserDialogFlags,
@@ -1062,16 +1072,15 @@ impl AppChooserDialog {
                 let description = mime
                     .search_path
                     .content_type_description(&mime.database, &content_type);
-                (content_type, description)
+                (Some(content_type), Some(description))
             }
             Err(error) => {
                 dialog.0.error.replace(Some(dialog_error(error)));
-                let unknown = UNKNOWN_CONTENT_TYPE.to_owned();
-                (unknown.clone(), format!("{unknown} type"))
+                (None, None)
             }
         };
-        dialog.0.content_type.replace(Some(content_type));
-        dialog.0.description.replace(Some(description));
+        dialog.0.content_type.replace(content_type);
+        dialog.0.description.replace(description);
         dialog.construct_chooser()?;
         Ok(dialog)
     }
@@ -1591,6 +1600,13 @@ impl AppChooserButton {
             changed: Signal::new(),
         }));
         let weak = Rc::downgrade(&chooser.0);
+        let retired = Rc::downgrade(&chooser.0);
+        let _ = chooser.widget().connect_changed(move |change| {
+            if let (WidgetChange::Destroyed, Some(inner)) = (change, retired.upgrade()) {
+                inner.activated.disconnect_all();
+                inner.changed.disconnect_all();
+            }
+        });
         chooser.0.button.connect_clicked(move |_| {
             if let Some(inner) = weak.upgrade() {
                 let _ = inner

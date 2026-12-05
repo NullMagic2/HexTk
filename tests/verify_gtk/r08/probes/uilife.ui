@@ -1,0 +1,9 @@
+<ui>
+  <menubar name='fb'>
+    <menu action='File'>
+      <menuitem action='Quit'/>
+      <separator/>
+      <menuitem action='Tog'/>
+    </menu>
+  </menubar>
+</ui>

@@ -6,7 +6,21 @@
 
 use super::*;
 use hex_toolkit::desktop_installation::DesktopComponentInstallation;
+use hex_toolkit::display_scaling::OutputScaleStartup;
 use std::path::Path;
+use std::process::{Child, Command};
+use std::time::Instant;
+
+const CONTROLLER_POLL: Duration = Duration::from_millis(250);
+
+struct SessionChild(Child);
+
+impl Drop for SessionChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 pub(super) fn prefix(value: Option<PathBuf>) -> Result<PathBuf> {
     let path = value
@@ -65,11 +79,49 @@ pub(super) fn update(prefix: &Path, config: &Path, install: bool) -> Result<()> 
     Ok(())
 }
 
-pub(super) fn start_session(prefix: &Path, config: &Path) -> Result<()> {
+pub(super) fn start_session(
+    prefix: &Path,
+    config: &Path,
+    display_name: Option<&str>,
+) -> Result<()> {
     let installation = DesktopComponentInstallation::from_receipt(prefix)?
         .ok_or("no managed native desktop selection under this prefix")?;
     if config != installation.preferences_path() {
         return Err("session preferences differ from the installed selection".into());
+    }
+    let name = display_name
+        .map(str::to_owned)
+        .or_else(|| std::env::var("DISPLAY").ok())
+        .ok_or("no X11 display")?;
+    let native_display = hex_toolkit::x11::X11Display::parse(&name)?;
+    let cookie = hex_toolkit::toolkit_init::xauthority_cookie(&name);
+    let mut observer =
+        hex_toolkit::x11::X11Connection::connect(native_display, cookie.as_ref(), NATIVE_TIMEOUT)?;
+    let root = observer.peer_window(observer.screen().root)?;
+    if observer.query_window_attributes(root)?.all_event_masks
+        & hex_toolkit::x11::X11EventMask::SUBSTRUCTURE_REDIRECT.bits()
+        != 0
+    {
+        return Err(
+            "this X11 display already has a window manager; start the selected session from login"
+                .into(),
+        );
+    }
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+        let status = Command::new("dbus-run-session")
+            .arg("--")
+            .arg(installation.executable())
+            .arg("--start-session")
+            .arg("--config")
+            .arg(config)
+            .arg("--display")
+            .arg(&name)
+            .status()?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(format!("session bus starter exited with {status}").into())
+        };
     }
     let mut paths = vec![prefix.join("bin")];
     paths.extend(
@@ -77,12 +129,79 @@ pub(super) fn start_session(prefix: &Path, config: &Path) -> Result<()> {
             .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
             .unwrap_or_default(),
     );
-    let status = std::process::Command::new("xfce4-session")
-        .env("PATH", std::env::join_paths(paths)?)
-        .env("HEXTK_DESKTOP_SCALE_CONFIG", config)
-        .env("XDG_CONFIG_HOME", installation.config_root())
-        .env("XDG_DATA_HOME", installation.data_root())
-        .status()?;
+    let environment = |command: &mut Command| -> Result<()> {
+        command
+            .env("DISPLAY", &name)
+            .env("PATH", std::env::join_paths(&paths)?)
+            .env("HEXTK_DESKTOP_SCALE_CONFIG", config)
+            .env("HEXTK_POLICY_SUPERVISED", "1")
+            .env("XDG_CONFIG_HOME", installation.config_root())
+            .env("XDG_DATA_HOME", installation.data_root());
+        Ok(())
+    };
+    let executable = prefix.join("bin/hextk-display-scaling");
+    let startup = OutputScaleStartup::new(
+        installation
+            .config_root()
+            .join("autostart/hextk-display-scaling.desktop"),
+        executable.clone(),
+        config.to_owned(),
+        None,
+    )?;
+    let restore = startup.is_enabled()?;
+    let start_controller = || -> Result<SessionChild> {
+        let mut command = Command::new(&executable);
+        environment(&mut command)?;
+        Ok(SessionChild(
+            command.arg("--watch").arg("--config").arg(config).spawn()?,
+        ))
+    };
+    let mut controller = if restore {
+        Some(start_controller()?)
+    } else {
+        None
+    };
+    if let Some(child) = controller.as_mut() {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.0.try_wait()? {
+                return Err(format!("session scale controller exited with {status}").into());
+            }
+            let state = observer.scale_policy_operation(
+                hex_toolkit::x11::scale_policy::ScalePolicyCommand::Inspect {
+                    path: config.to_owned(),
+                },
+            )?;
+            if state.owner.is_some() {
+                break;
+            }
+            if start.elapsed() >= NATIVE_TIMEOUT {
+                return Err("session scale controller did not acquire ownership".into());
+            }
+            std::thread::sleep(CONTROLLER_POLL);
+        }
+    }
+    let mut command = Command::new("xfce4-session");
+    environment(&mut command)?;
+    let mut session = SessionChild(command.spawn()?);
+    let status = loop {
+        if let Some(status) = session.0.try_wait()? {
+            break status;
+        }
+        if restore {
+            if let Some(child) = controller.as_mut() {
+                if child.0.try_wait()?.is_some() {
+                    controller = None;
+                }
+            }
+            if !executable.is_file() {
+                controller = None;
+            } else if controller.is_none() {
+                controller = Some(start_controller()?);
+            }
+        }
+        std::thread::sleep(CONTROLLER_POLL);
+    };
     if !status.success() {
         return Err(format!("Xfce session exited with {status}").into());
     }

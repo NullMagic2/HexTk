@@ -10,6 +10,60 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+mod locking;
+pub(crate) use locking::PolicyFileLock;
+
+/// Canonical file identity is shared by the session owner and all editors. Resolving aliases
+/// prevents separate locks for two paths naming the same preferences. Missing components are
+/// resolved below the nearest existing canonical parent; resolution performs no writes.
+pub fn policy_path(path: &Path) -> Result<PathBuf, OutputScaleConfigError> {
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if absolute.exists() {
+        return Ok(std::fs::canonicalize(absolute)?);
+    }
+    let parent = absolute
+        .parent()
+        .ok_or(OutputScaleConfigError::Invalid("missing policy directory"))?;
+    let mut ancestor = parent;
+    let mut missing = Vec::new();
+    while !ancestor.exists() {
+        missing.push(
+            ancestor
+                .file_name()
+                .ok_or(OutputScaleConfigError::Invalid(
+                    "ambiguous missing policy directory",
+                ))?
+                .to_owned(),
+        );
+        ancestor = ancestor
+            .parent()
+            .ok_or(OutputScaleConfigError::Invalid("missing policy directory"))?;
+    }
+    let mut resolved = std::fs::canonicalize(ancestor)?;
+    for component in missing.into_iter().rev() {
+        resolved.push(component);
+    }
+    Ok(resolved.join(
+        absolute
+            .file_name()
+            .ok_or(OutputScaleConfigError::Invalid("missing policy file"))?,
+    ))
+}
+
+pub(crate) fn policy_lock_path(path: &Path, publisher: bool) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(if publisher {
+        ".publisher.lock"
+    } else {
+        ".edit.lock"
+    });
+    PathBuf::from(name)
+}
+
 pub const MAX_SCALE_CONFIG_BYTES: usize = 64 * 1024;
 pub const MAX_SCALE_PREFERENCES: usize = 128;
 const CONFIG_VERSION: u64 = 1;
@@ -409,6 +463,7 @@ impl OutputScaleStartup {
                     OutputScaleConfigError::Invalid("startup executable is not UTF-8"),
                 )?)?,
                 "--watch".to_owned(),
+                "--autostart".to_owned(),
                 "--config".to_owned(),
                 startup_argument(self.preferences.to_str().ok_or(
                     OutputScaleConfigError::Invalid("preference path is not UTF-8"),

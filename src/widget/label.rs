@@ -235,6 +235,31 @@ fn label_shows_separator_boxes(source: &LabelSnapshot) -> bool {
     source.single_line_mode && source.text.contains(LABEL_PARAGRAPH_SEPARATORS)
 }
 
+fn single_line_height(
+    source: &LabelSnapshot,
+    metrics: LabelFontMetrics,
+) -> Result<LabelHeightRequest, LabelPolicyError> {
+    if !source.single_line_mode || source.wrap {
+        return Err(LabelPolicyError::SingleLineHeightUnavailable);
+    }
+    let LabelFontMetrics { ascent, descent } = metrics;
+    if [ascent, descent]
+        .iter()
+        .any(|metric| !metric.is_finite() || *metric <= 0.0)
+    {
+        return Err(LabelPolicyError::InvalidFontMetrics);
+    }
+    let height = (ascent + descent).ceil();
+    if height > crate::layout::MAX_PIXEL_COUNT as f64 {
+        return Err(LabelPolicyError::HeightOverflow);
+    }
+    Ok(LabelHeightRequest {
+        minimum: height as u32,
+        natural: height as u32,
+        baseline: ascent.floor() as i32,
+    })
+}
+
 // Scalar starts of Pango paragraphs, which end after LF, a CR not before LF, or U+2029;
 // single-paragraph mode keeps one paragraph.
 fn label_paragraph_starts(text: &str, single_paragraph: bool) -> Vec<usize> {
@@ -477,6 +502,81 @@ pub enum LabelPolicyError {
     VisualOrderUnsupported,
     /// The wrapped layout needed for visual order failed; the cause is in take_render_error.
     MissingLayout,
+    /// The single-line height route needs single-line mode on and wrapping off.
+    SingleLineHeightUnavailable,
+    /// Ascent or descent is nonfinite or not positive.
+    InvalidFontMetrics,
+    /// The rounded height exceeds MAX_PIXEL_COUNT.
+    HeightOverflow,
+}
+
+/// Caller-resolved font metrics for the single-line height route. Descent is a positive
+/// distance below the baseline, unlike the signed descent of TextLineMetrics.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LabelFontMetrics {
+    pub ascent: f64,
+    pub descent: f64,
+}
+
+/// Height request whose minimum and natural are equal, with the baseline from the top.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LabelHeightRequest {
+    pub minimum: u32,
+    pub natural: u32,
+    pub baseline: i32,
+}
+
+/// The single-line sizing input and result a capture retains.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LabelSingleLineHeight {
+    pub metrics: LabelFontMetrics,
+    pub request: LabelHeightRequest,
+}
+
+/// A measurement kept with its weak Label, measured source and guarded ancestry; use refuses
+/// another Label, any later source commit (even reverted), reparenting, destruction or drop.
+#[derive(Clone)]
+pub struct LabelCapture<T> {
+    label: WeakLabel,
+    source: Rc<LabelSnapshot>,
+    value: T,
+    guard: crate::widget_object::WidgetAncestryGuard,
+}
+
+impl<T> LabelCapture<T> {
+    pub fn source(&self) -> &LabelSnapshot {
+        &self.source
+    }
+
+    pub fn value(&self) -> &T {
+        &self.value
+    }
+
+    pub fn current_for(
+        &self,
+        label: &Label,
+    ) -> Result<&T, crate::widget_object::WidgetAncestryError> {
+        use crate::widget_object::WidgetAncestryError;
+        let owner = self.label.upgrade().ok_or(WidgetAncestryError::Expired)?;
+        if owner.widget().is_destroyed() {
+            return Err(WidgetAncestryError::Expired);
+        }
+        if !Rc::ptr_eq(&owner.inner, &label.inner) {
+            return Err(WidgetAncestryError::Foreign);
+        }
+        if !Rc::ptr_eq(&self.source, &label.snapshot()) {
+            return Err(WidgetAncestryError::Stale);
+        }
+        self.guard.check(&label.widget())?;
+        Ok(&self.value)
+    }
+}
+
+/// Why a guarded Label measurement was not produced.
+#[derive(Debug)]
+pub enum LabelCaptureError<E> {
+    Measure(LabelMeasureError<E>),
+    Guard(crate::widget_object::WidgetAncestryError),
 }
 
 impl From<crate::text_boundaries::CursorBoundaryError> for LabelPolicyError {
@@ -1077,7 +1177,8 @@ impl Label {
         }
     }
 
-    /// Set one property inside a notification freeze; pattern and attributes always notify.
+    /// Set one property inside a notification freeze; attributes always notify, the write-only
+    /// pattern never does.
     pub fn set_property(
         &self,
         name: &str,
@@ -1098,10 +1199,8 @@ impl Label {
                 self.notify("attributes");
             }
             ("angle", V::Angle(value)) => self.set_angle(value)?,
-            ("pattern", V::Pattern(value)) => {
-                self.set_pattern(value.as_deref())?;
-                self.notify("pattern");
-            }
+            // Write-only: GObject notifies only readable properties.
+            ("pattern", V::Pattern(value)) => self.set_pattern(value.as_deref())?,
             ("xalign", V::Fraction(value)) => self.set_xalign(value)?,
             ("yalign", V::Fraction(value)) => self.set_yalign(value)?,
             ("wrap", V::Bool(value)) => self.set_line_wrap(value)?,
@@ -4347,6 +4446,57 @@ impl Label {
         }
         RequestedSize::new(minimum.ceil() as u32, natural.ceil() as u32)
             .map_err(|_| policy(LabelPolicyError::WidthOverflow))
+    }
+
+    /// GTK single-line-mode height, independent of the text: ceil(ascent + descent) minimum and
+    /// natural, baseline floor(ascent). Needs single-line mode on and wrapping off.
+    pub fn single_line_height_request(
+        &self,
+        metrics: LabelFontMetrics,
+    ) -> Result<LabelHeightRequest, LabelPolicyError> {
+        single_line_height(&self.snapshot(), metrics)
+    }
+
+    /// single_line_height_request retained with its source, metrics and guarded ancestry.
+    pub fn capture_single_line_height(
+        &self,
+        metrics: LabelFontMetrics,
+    ) -> Result<LabelCapture<LabelSingleLineHeight>, LabelPolicyError> {
+        let source = self.snapshot();
+        let request = single_line_height(&source, metrics)?;
+        let guard = crate::widget_object::WidgetAncestryGuard::capture(&self.widget())
+            .map_err(|_| LabelPolicyError::Widget(WidgetError::Destroyed))?;
+        Ok(LabelCapture {
+            label: self.downgrade(),
+            source,
+            value: LabelSingleLineHeight { metrics, request },
+            guard,
+        })
+    }
+
+    /// horizontal_request with its source retained and rechecked after the provider: a provider
+    /// that changed the Label (even back) or its ancestry gets a refusal, not stale sizes.
+    pub fn capture_horizontal_request<E>(
+        &self,
+        metrics: LabelWidthMetrics,
+        provider: impl FnMut(Option<f64>) -> Result<f64, E>,
+    ) -> Result<LabelCapture<RequestedSize>, LabelCaptureError<E>> {
+        let source = self.snapshot();
+        let guard = crate::widget_object::WidgetAncestryGuard::capture(&self.widget())
+            .map_err(LabelCaptureError::Guard)?;
+        let value = self
+            .horizontal_request(metrics, provider)
+            .map_err(LabelCaptureError::Measure)?;
+        let capture = LabelCapture {
+            label: self.downgrade(),
+            source,
+            value,
+            guard,
+        };
+        capture
+            .current_for(self)
+            .map_err(LabelCaptureError::Guard)?;
+        Ok(capture)
     }
 
     /// Observe committed text/policy changes outside state borrows.

@@ -116,6 +116,17 @@ impl NativeGpuTimestampMeasurement {
     }
 }
 
+/// Scene word upload of one frame. Words are written straight into the geometry upload buffer
+/// with no retained byte scratch, so byte_scratch_reused is always false (compatibility field).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NativeVectorUploadDiagnostic {
+    pub byte_scratch_reused: bool,
+    /// The cache kept its geometry buffer instead of allocating one; false after cache creation,
+    /// replacement or growth.
+    pub geometry_buffer_reused: bool,
+    pub geometry_words: usize,
+}
+
 /// Completed same-device vector submission and native presentation-resource retirement.
 /// It establishes neither visible scanout nor exact CPU predicate parity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,6 +135,7 @@ pub struct NativeVectorPresentReport {
     /// Available GPU interval of a ticket submission; None on the blocking path, without
     /// queue timestamp support or when the query results were unavailable.
     pub gpu_timestamps: Option<NativeGpuTimestampMeasurement>,
+    pub upload: NativeVectorUploadDiagnostic,
 }
 
 impl VulkanPresenter {
@@ -173,14 +185,12 @@ impl VulkanPresenter {
         if presentation.suboptimal {
             self.state = PresentationState::NeedsRecreation;
         }
-        owner
-            .vector
-            .as_mut()
-            .expect("retained vector cache")
-            .profile_uploaded = true;
+        let cache = owner.vector.as_mut().expect("retained vector cache");
+        cache.profile_uploaded = true;
         Ok(NativeVectorPresentReport {
             presentation,
             gpu_timestamps: None,
+            upload: cache.upload,
         })
     }
 }
@@ -322,6 +332,7 @@ pub(super) struct NativeVectorPainter {
     frame: Option<VectorFrameSize>,
     pending: bool,
     recorders: Option<VectorRecorders>,
+    upload: NativeVectorUploadDiagnostic,
 }
 
 impl NativeVectorPainter {
@@ -378,6 +389,7 @@ impl NativeVectorPainter {
             frame: None,
             pending: false,
             recorders: None,
+            upload: NativeVectorUploadDiagnostic::default(),
         };
         let variant = if icc.is_some() {
             VectorShaderVariant::NativeIcc
@@ -460,11 +472,11 @@ impl NativeVectorPainter {
             })?;
             self.output = Some(output);
         }
-        if !self
+        let geometry_buffer_reused = self
             .geometry
             .as_ref()
-            .is_some_and(|upload| upload.storage.bytes >= size.geometry_bytes)
-        {
+            .is_some_and(|upload| upload.storage.bytes >= size.geometry_bytes);
+        if !geometry_buffer_reused {
             let geometry =
                 NativeUpload::allocate(self.device.clone(), &self.memory, size.geometry_bytes)?;
             self.geometry = Some(geometry);
@@ -472,6 +484,11 @@ impl NativeVectorPainter {
         let output = self.output.as_ref().expect("allocated native pixels");
         let geometry = self.geometry.as_ref().expect("allocated native geometry");
         geometry.host().upload_words(scene.words())?;
+        self.upload = NativeVectorUploadDiagnostic {
+            byte_scratch_reused: false,
+            geometry_buffer_reused,
+            geometry_words: scene.words().len(),
+        };
         // SAFETY: No pending references, exact device descriptors and checked ranges;
         // this cache retains both buffers through GPU completion.
         unsafe {

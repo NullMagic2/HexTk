@@ -14,6 +14,8 @@ use std::time::Duration;
 
 /// The key fields of the gtk-k13 probe rows ("group|case|values").
 pub const KEY_FIELDS: usize = 2;
+/// X11 CurrentTime: the server substitutes its own time.
+const CURRENT_TIME: u32 = 0;
 /// Upper bound of one native round trip in a k13 test.
 pub const NATIVE_WAIT: Duration = Duration::from_secs(10);
 
@@ -44,6 +46,28 @@ pub fn join(values: Option<&[String]>) -> String {
         None => "null".to_owned(),
         Some([]) => "-".to_owned(),
         Some(values) => values.join(","),
+    }
+}
+
+/// Leaves the named selections unowned on the runner's Xvfb, as the probe's fresh server starts,
+/// so a test reading empty selections does not rely on earlier tests (None at server time).
+pub fn clear_selections(names: &[&str]) {
+    let name = std::env::var("DISPLAY").expect("xvfb-run provides DISPLAY");
+    let address = X11Display::parse(&name).expect("display name parses");
+    let cookie = hex_toolkit::toolkit_init::xauthority_cookie(&name);
+    let mut connection =
+        X11Connection::connect(address, cookie.as_ref(), NATIVE_WAIT).expect("raw connection");
+    for name in names {
+        let atom_name = X11AtomName::new(name.as_bytes().to_vec()).expect("atom name");
+        let atom = connection
+            .intern_atom(&atom_name, false)
+            .expect("intern")
+            .expect("atom exists");
+        connection
+            .set_selection_owner(atom, None, CURRENT_TIME)
+            .expect("release the selection");
+        // The reply orders the release before anything the test does next.
+        let _ = connection.get_selection_owner(atom).expect("owner reply");
     }
 }
 

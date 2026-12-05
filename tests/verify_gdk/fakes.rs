@@ -442,6 +442,26 @@ impl Drop for FakeX {
 
 const XVFB_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Counts another private server, such as a protocol proxy, against MAX_LIVE_SERVERS until
+/// dropped; reserving past the limit panics like FakeX::start.
+pub struct LiveServerSlot(());
+
+impl LiveServerSlot {
+    pub fn reserve() -> Self {
+        if LIVE_SERVERS.fetch_add(1, Ordering::SeqCst) >= MAX_LIVE_SERVERS {
+            LIVE_SERVERS.fetch_sub(1, Ordering::SeqCst);
+            panic!("a test keeps at most {MAX_LIVE_SERVERS} fake servers alive");
+        }
+        Self(())
+    }
+}
+
+impl Drop for LiveServerSlot {
+    fn drop(&mut self) {
+        LIVE_SERVERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The single RandR output Xvfb creates for every screen.
 pub const XVFB_OUTPUT: &str = "screen";
 
@@ -621,6 +641,9 @@ pub enum FakeXorgDevice {
     PenCursor,
     TabletPad,
     SecondKeyboard,
+    /// A relative pointer whose name GDK classifies as GDK_SOURCE_TRACKPOINT (smooth-scroll
+    /// valuators 2 and 3); not in ALL, so start() keeps the original device set.
+    TrackPoint,
 }
 
 /// Maximum simultaneous touches of the fake touchscreen and button counts of the pointers.
@@ -650,6 +673,7 @@ impl FakeXorgDevice {
             Self::PenCursor => "Fake Pen cursor",
             Self::TabletPad => "Fake Tablet pad",
             Self::SecondKeyboard => "Fake second keyboard",
+            Self::TrackPoint => "Fake TrackPoint",
         }
     }
 
@@ -663,13 +687,14 @@ impl FakeXorgDevice {
             Self::PenCursor => "cursor",
             Self::TabletPad => "pad",
             Self::SecondKeyboard => "keyboard2",
+            Self::TrackPoint => "trackpoint",
         }
     }
 
     fn options(self) -> String {
         match self {
             Self::Keyboard | Self::SecondKeyboard => "    Option \"DeviceType\" \"Keyboard\"\n".to_owned(),
-            Self::Mouse => format!(
+            Self::Mouse | Self::TrackPoint => format!(
                 "    Option \"DeviceType\" \"Pointer\"\n    Option \"PointerButtonCount\" \"{FAKE_MOUSE_BUTTONS}\"\n"
             ),
             Self::Touchscreen => format!(

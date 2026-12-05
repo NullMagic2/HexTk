@@ -637,6 +637,7 @@ impl Slot {
                 presentation_resources_retired: false,
             },
             gpu_timestamps: None,
+            upload: cache.upload,
         });
         let commands = [self.command];
         let signals = [semaphore];

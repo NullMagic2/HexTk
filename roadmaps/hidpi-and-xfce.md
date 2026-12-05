@@ -2,16 +2,16 @@
 
 > **Scope:** Minimum X11 work for desktop-wide HiDPI and window snapping.  
 > **Progress:** Delivered **100%** · Partial **50%** · Planned **0%**. Testing excluded.  
-> **Updated:** 26 November 2026.
+> **Updated:** 28 November 2026.
 
 ## Implementation progress
 
 | Area | Implementation · tests excluded |
 | --- | ---: |
-| **Desktop-wide X11 HiDPI** · H01–H10 + D01–D06 | **94%** |
+| **Desktop-wide X11 HiDPI** · H01–H10 + D01–D06 | **100%** |
 | HexTk behavior · H01–H10 | **100%** |
-| Desktop integration · D01–D06 | **83%** |
-| **Window snapping** · S01–S08 | **0%** |
+| Desktop integration · D01–D06 | **100%** |
+| **Window snapping** · S01–S08 | **100%** |
 
 ## HexTk behavior
 
@@ -36,21 +36,21 @@
 | D02 | Persistent installation and login startup | 100% | A named native executable installs with stable XDG settings/login launchers. Upgrades preserve preferences and disabled startup; managed removal disables restoration and retains preferences. |
 | D03 | Exact-scale policy across the selected desktop UI | 100% | The chosen HexTk port replaces the affected GTK desktop UI with native fractional/mixed-output paths. Shared appearance, native-detail cursor assets, live policy changes and reconnects use HexTk services. The optional xfsettingsd bridge retains global compatibility settings for external clients. |
 | D04 | Core desktop components consume the policy | 100% | The installed native session supplies per-output panels, tasks/workspaces, desktop files, application menus/finder/Run, display/appearance/preferences dialogs, session confirmations and notifications. Stable helper commands select these paths at login. Minimum desktop scope; optional legacy plugins and third-party applications retain their own toolkit behavior. |
-| D05 | WM decorations and workareas | 50% | Toolkit WM bridges exist. Finish per-output decoration geometry, reserved panel areas and maximize/fullscreen/workarea integration in the selected WM. |
-| D06 | One coherent policy owner | 50% | Preference storage/publication exist. Define the session controller and writer ownership so settings updates, new clients and reconnects converge without conflicting writers. |
+| D05 | WM decorations and workareas | 100% | The selected session installs the native Rust WM. Frames, title text and cursors follow exact output scales and shared appearance. Physical panel reservations and EWMH struts feed per-output workareas consumed by HexTk. Maximize honors decorations and application size limits; fullscreen uses output bounds. Live scale/panel changes, logical restore sizes and output removal/reconnect are handled. |
+| D06 | One coherent policy owner | 100% | One elected controller publishes across all X screens. Canonical configuration ownership, kernel locks and publication fencing prevent conflicting HexTk writers. Settings and CLI edits merge without losing unrelated changes. Standbys take over after owner failure; the selected session supervises and restarts its controller while preserving disabled startup. New clients and reconnects consume reconciled policy, including removal of obsolete overrides. |
 
 ## Window snapping
 
 | ID | Behavior | Implementation | Description |
 | --- | --- | ---: | --- |
-| S01 | Wire snapping into the X11 WM | 0% | Implement the snap policy/controller and connect it to the selected WM input, placement and decoration hooks. |
-| S02 | Layouts and placement constraints | 0% | Provide halves, quarters and maximize layouts using per-output workareas, window size limits, decorations and reserved panel space. |
-| S03 | Edge/corner dragging | 0% | Detect edge/corner targets and commit placement on release using correct root/device coordinates. |
-| S04 | Snap preview | 0% | Show a correctly scaled preview of the placement that will be committed. |
-| S05 | Keyboard snapping | 0% | Provide keyboard placement and movement between the baseline layouts. |
-| S06 | Layout picker | 0% | Provide the baseline maximize-control/layout picker and apply the chosen region. |
-| S07 | Unsnap and restore geometry | 0% | Restore prior geometry on unsnap/drag-out and preserve its logical size across scale changes. |
-| S08 | Mixed-output transitions and hotplug | 0% | Move snapped windows between differently scaled outputs and recover valid placement when an output disappears. |
+| S01 | Wire snapping into the X11 WM | 100% | The selected native WM owns a shared Rust snap controller. Checked requests use physical frame placement; move candidates commit on primary release and cancel safely. Existing maximize decorations share the dispatcher. Client lifecycle, resize conflicts and stale targets are handled; native request/state properties expose the integration. |
+| S02 | Layouts and placement constraints | 100% | Left/right/top/bottom halves, four quarters and maximize use the selected output's physical workarea after panel reservations. Shared split edges handle odd dimensions without gaps. Target-density decorations and legal client minimum/maximum, base/increment and aspect sizes fit inside each region. Constrained corners retain their selected edges; impossible fits leave placement unchanged. Native requests and capability discovery expose every layout. |
+| S03 | Edge/corner dragging | 100% | Native titlebar moves detect physical output edges with density-scaled activation, edge and corner bands. Corners take priority; the pointer output chooses the constrained workarea layout across shared seams. Leaving a target or an impossible fit withdraws the candidate; release rechecks root coordinates and only the primary button commits. Escape/cancel restores the drag snapshot. Checked pointer/keyboard leases, resize exclusion and topology/lifecycle cancellation prevent stale placement and leaked grabs. |
+| S04 | Snap preview | 100% | A hollow native-density outline shows the exact constrained frame that release will place, preserving the visible center. Narrow override-redirect strips use target-scale strokes without compositor dependence or full-window backing. Stable targets reuse resources; exposure and managed restacking preserve visibility. Target changes and every drag exit retire the outline before releasing input ownership. |
+| S05 | Keyboard snapping | 100% | Super+Arrow selects and moves between the baseline half, quarter and maximize layouts for the active eligible client. Super+Shift+Arrow reapplies its layout on the nearest directional output using shared constraints and density. Observed lock modifiers and mapping refresh preserve exact binding ownership; extra Control/Alt and ambiguous Super roles are not captured. Conflicts remain with their existing owner, and shutdown retires only granted bindings. |
+| S06 | Layout picker | 100% | Hover or secondary-click the maximize control, or use Super+Z, to open a native-density picker for all nine layouts. It fits the usable output area, disables impossible regions and routes pointer or keyboard choices through shared placement constraints. Escape/outside dismissal, ordinary maximize clicks, owner/display changes and shutdown retire the popup and its checked input lease. |
+| S07 | Unsnap and restore geometry | 100% | First floating geometry retains its original density and output origin through repeated layouts, maximize and fullscreen. Explicit/EWMH restore and repeated Super+Down resolve it directly at the current scale, honor current hints and workareas, and preserve history if fitting fails. Drag-out waits for movement and keeps the titlebar under the pointer; Escape restores prior placement/history. Committed floating moves and border resizes establish a new baseline. |
+| S08 | Mixed-output transitions and hotplug | 100% | Named layouts retain connector identity and re-fit after scale, position, panel/workarea, appearance and legal size-hint changes. HexTk clients preserve WM physical snap bounds during DPI reconciliation. Directional transfers and deterministic disconnect recovery retain floating history; reconnect keeps the recovered binding. Minimized and fullscreen paths preserve state. Impossible layouts recover as reachable floating windows with valid minimum, base, increment and aspect sizes. |
 
 ## Movement, hotplug and session behavior
 
@@ -58,22 +58,25 @@
 | --- | :---: | :---: | :---: | --- |
 | HexTk window monitor following | Implemented | Implemented | Implemented | Existing toolkit discovery and shared native publication. |
 | Visible default/custom tooltip tracking | Implemented | Implemented | — | Pending/visible windows retire on hide or destroy and reclamp on output-layout changes. |
-| Popovers and required submenus | Implemented | Implemented | — | Menus/submenus reflow on output changes; popovers follow client geometry and scroll clipping. WM recovery remains D05. |
+| Popovers and required submenus | Implemented | Implemented | — | Menus/submenus and popovers consume per-output workareas and follow client geometry, output changes and scroll clipping. |
 | Mouse/keyboard and descendant coordinates | Implemented | Implemented | — | Existing coordinate/grab machinery. |
 | Inherited desktop cursors, drag and IME positioning | Implemented | Implemented | — | Native toolkit paths include stationary managed-drag refresh, fractional offscreen painting and IM anchor conversion. The selected native desktop consumes these paths. |
-| Scale controller / installation | Implemented | Implemented | Implemented | Stable executable, settings launcher and XDG login entry are installed together. Cross-component writer ownership remains D06. |
+| Scale controller / installation | Implemented | Implemented | Implemented | Stable executable, settings launcher and XDG login entry share canonical preferences. One elected publisher reconciles policy; serialized editors, standby takeover and supervised restart preserve ownership. |
 | External GTK/Xfce compatibility settings | Global settings | Shared settings refresh | Implemented | Optional shared appearance and uniform integer window scaling. External GTK applications keep global/integer rendering; the selected core desktop uses HexTk instead. |
-| Core desktop components | Implemented | Implemented | Implemented | Installed native panel/desktop, menus, settings, required dialogs and notifications consume the exact-scale policy (D03/D04). WM decoration/workarea completion remains D05. |
-| Snapped windows | Open | Open | — | Implement placement and restore policy in the WM. |
+| Core desktop components | Implemented | Implemented | Implemented | Installed native panel/desktop, menus, settings, required dialogs and notifications consume the exact-scale policy and native WM workareas. |
+| WM decorations, reserved areas and window states | Implemented | Implemented | Implemented | Native frames and per-output panel reservations reflow with scale and topology. Maximize/fullscreen and logical-size restoration share physical placement; X11 save sets preserve clients if the WM exits. |
+| Snapped windows | Implemented | Implemented | — | Named placements re-fit on their connector, transfer through the shared placement solver and recover to a fitting survivor on disconnect. Reconnect retains the replacement binding; floating history, minimized state and suspended fullscreen layouts survive. |
 
 ## Snapping behavior
 
 | Interaction | Required result | State | Requirement |
 | --- | --- | --- | --- |
-| Drag to an edge or corner | Preview and commit a half/quarter layout on the selected output. | Open | S02–S04 |
-| Use keyboard snap controls | Place or move a window through the baseline layouts. | Open | S05 |
-| Choose a layout from the maximize control | Select a baseline region and apply its constrained geometry. | Open | S06 |
-| Unsnap or drag out | Restore the saved logical window size/position appropriately. | Open | S07 |
-| Snap beside a panel or constrained application | Respect reserved areas, decorations and minimum/maximum sizes. | Open | S02 |
-| Move to a differently scaled output | Recompute physical placement while preserving logical restore geometry. | Open | S08 |
-| Disconnect the snap output | Recover a valid visible placement on a remaining output. | Open | S08 |
+| Submit an explicit native snap request | Validate and place a physical frame, or arm a move candidate for release through the shared WM controller. | Implemented | S01 |
+| Drag to an edge or corner | Arm a constrained half/quarter or maximize target on the pointer output and commit on primary release; leaving or cancelling discards it. | Implemented | S02–S03 |
+| Preview a pending drag target | Show the exact constrained physical frame at native target density; update or retire it with the pending drag state. | Implemented | S04 |
+| Use keyboard snap controls | Super+Arrow navigates baseline layouts; Super+Shift+Arrow reapplies the layout on a directional output, respecting constraints and existing shortcut owners. | Implemented | S05 |
+| Choose a layout from the maximize control | Open by hover, secondary click or Super+Z; choose an available region using pointer or keyboard and apply the shared constrained geometry. | Implemented | S06 |
+| Unsnap or drag out | Restore the first floating geometry at the current density, preserving the titlebar grip during drag-out and prior state on cancellation; enforce current hints and workareas. | Implemented | S07 |
+| Snap beside a panel or constrained application | Named layouts respect output workareas, target-density decorations and legal client size constraints; impossible fits are rejected. | Implemented | S02 |
+| Move to a differently scaled output | Re-fit the selected layout with target-density decorations, workareas and hints; HexTk retains WM physical bounds and the first floating restore snapshot. | Implemented | S08 |
+| Disconnect the snap output | Choose a fitting survivor and retain the layout; otherwise recover reachable floating geometry with retained restore history. Reconnect keeps the recovered connector; minimized/fullscreen state is preserved. | Implemented | S08 |

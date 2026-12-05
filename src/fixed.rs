@@ -40,6 +40,37 @@ pub enum FixedError {
     ForeignChild,
     /// Admission was removed or never issued.
     MissingChild,
+    /// More children than MAX_FIXED_GEOMETRY_CHILDREN for one geometry capture.
+    TooManyChildren,
+    /// A provider returned a negative request.
+    InvalidRequest,
+    /// The Fixed, a child or the ancestry changed while the providers ran.
+    Stale(crate::widget_object::WidgetAncestryError),
+}
+
+/// Children one geometry capture admits.
+pub const MAX_FIXED_GEOMETRY_CHILDREN: usize = 4096;
+
+/// Provider query for one visible child's minimum request.
+#[derive(Clone)]
+pub struct FixedGeometryQuery {
+    pub id: FixedChildId,
+    pub widget: WidgetState,
+}
+
+/// One visible child placed at border plus its literal position, sized by its minimum.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FixedChildGeometry {
+    pub id: FixedChildId,
+    pub rectangle: GdkRectangle,
+}
+
+/// Owned child geometry relative to the Fixed origin, with the provider calls it took (one per
+/// visible child: repeated queries of a child reuse its first answer).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FixedGeometry {
+    pub children: Vec<FixedChildGeometry>,
+    pub provider_calls: usize,
 }
 
 impl fmt::Display for FixedError {
@@ -94,6 +125,15 @@ struct Inner {
     class_error: RefCell<Option<FixedError>>,
     base_handler: Cell<Option<HandlerId>>,
     canvas: RefCell<Weak<LayoutCanvasInner>>,
+    /// Advances on every child admission, move, removal and border change.
+    revision: Cell<u64>,
+}
+
+impl Inner {
+    fn children_mut(&self) -> std::cell::RefMut<'_, Vec<FixedChild>> {
+        self.revision.set(self.revision.get().wrapping_add(1));
+        self.children.borrow_mut()
+    }
 }
 
 impl Drop for Inner {
@@ -299,6 +339,7 @@ impl Fixed {
                 class_error: RefCell::new(None),
                 base_handler: Cell::new(None),
                 canvas: RefCell::new(Weak::new()),
+                revision: Cell::new(0),
             }),
         };
         let body_source = fixed.downgrade();
@@ -336,10 +377,77 @@ impl Fixed {
     pub fn set_border_width(&self, border_width: u16) -> Result<(), FixedError> {
         self.widget().ensure_live()?;
         if self.inner.border_width.replace(border_width) != border_width {
+            let revision = &self.inner.revision;
+            revision.set(revision.get().wrapping_add(1));
             self.widget().notify_property("border-width");
             self.widget().queue_resize()?;
         }
         Ok(())
+    }
+
+    /// Advances on every admission, move, removal and border change.
+    pub fn revision(&self) -> u64 {
+        self.inner.revision.get()
+    }
+
+    /// GTK Fixed allocation as owned geometry (border + position, provider minimum), kept with
+    /// the weak Fixed revision and ancestry; a change while providers run refuses it.
+    pub fn capture_geometry(
+        &self,
+        mut provider: impl FnMut(&FixedGeometryQuery) -> Result<(i32, i32), FixedError>,
+    ) -> Result<crate::widget_object::WidgetCapture<FixedGeometry>, FixedError> {
+        self.widget().ensure_live()?;
+        let placed = self.placed_children_with_ids();
+        if placed.len() > MAX_FIXED_GEOMETRY_CHILDREN {
+            return Err(FixedError::TooManyChildren);
+        }
+        let widgets: Vec<WidgetState> = placed.iter().map(|(_, w, _, _)| w.clone()).collect();
+        let weak = self.downgrade();
+        let capture = crate::widget_object::WidgetCapture::new(&self.widget(), &widgets, ())
+            .map_err(FixedError::Stale)?
+            .with_revision(move || weak.upgrade().map(|fixed| fixed.revision()));
+        let border = i32::from(self.border_width());
+        let mut cache: Vec<(FixedChildId, (i32, i32))> = Vec::new();
+        let mut children = Vec::new();
+        for (id, widget, x, y) in placed {
+            if !widget.is_visible() {
+                continue;
+            }
+            let request = match cache.iter().find(|(known, _)| *known == id) {
+                Some((_, request)) => *request,
+                None => {
+                    let request = provider(&FixedGeometryQuery { id, widget })?;
+                    cache.push((id, request));
+                    request
+                }
+            };
+            if request.0 < 0 || request.1 < 0 {
+                return Err(FixedError::InvalidRequest);
+            }
+            children.push(FixedChildGeometry {
+                id,
+                rectangle: GdkRectangle {
+                    x: border.saturating_add(x),
+                    y: border.saturating_add(y),
+                    width: request.0,
+                    height: request.1,
+                },
+            });
+        }
+        capture.check(&self.widget()).map_err(FixedError::Stale)?;
+        let geometry = FixedGeometry {
+            children,
+            provider_calls: cache.len(),
+        };
+        Ok(capture.with_value(geometry))
+    }
+
+    fn placed_children_with_ids(&self) -> Vec<(FixedChildId, WidgetState, i32, i32)> {
+        let children = self.inner.children.borrow();
+        children
+            .iter()
+            .map(|child| (child.id, child.widget.clone(), child.x, child.y))
+            .collect()
     }
 
     /// Children in admission order.
@@ -508,7 +616,7 @@ impl Fixed {
                 return Err(FixedError::Class(WidgetClassError::Native(Box::new(error))));
             }
         }
-        self.inner.children.borrow_mut().push(FixedChild {
+        self.inner.children_mut().push(FixedChild {
             id,
             object: object.clone(),
             widget,
@@ -541,7 +649,7 @@ impl Fixed {
     ) -> Result<(), FixedError> {
         self.widget().ensure_live()?;
         let (widget, x_changed, y_changed) = {
-            let mut children = self.inner.children.borrow_mut();
+            let mut children = self.inner.children_mut();
             let index = self.index(&children, id)?;
             let child = &mut children[index];
             let changed = (child.x != x, child.y != y);
@@ -582,7 +690,7 @@ impl Fixed {
             Some(widget.prepare_parent_transition(None)?)
         };
         let child = {
-            let mut children = self.inner.children.borrow_mut();
+            let mut children = self.inner.children_mut();
             let index = self.index(&children, id)?;
             children.remove(index)
         };
@@ -599,7 +707,7 @@ impl Fixed {
     }
 
     fn destroy_children(&self) {
-        let children = std::mem::take(&mut *self.inner.children.borrow_mut());
+        let children = std::mem::take(&mut *self.inner.children_mut());
         for child in &children {
             child.widget.release_container_parent(self.inner.owner);
             child.widget.disconnect_changed(child.handler);

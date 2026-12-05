@@ -427,6 +427,9 @@ impl MenuButton {
     /// Builds a model-bound Popover or Menu (per use-popover) and installs it as the source.
     pub fn set_menu_model(&self, model: Option<&ApplicationMenu>) -> Result<(), MenuButtonError> {
         self.widget().ensure_live()?;
+        // One GObject freeze in GTK: menu-model and popover thaw first, then sensitive.
+        let widget = self.widget();
+        let _widget_freeze = widget.freeze_notify();
         let _freeze = self.freeze_notify();
         match model {
             Some(model) if self.get_use_popover() => {

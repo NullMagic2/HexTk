@@ -201,6 +201,10 @@ pub(crate) fn forward_search_event(
 pub(crate) fn realize_search_entry(entry: &Entry) -> Result<(), SearchEntryError> {
     let widget = entry.widget();
     if !widget.get_realized() {
+        // gtk_widget_realize refuses a widget outside a toplevel before it changes anything.
+        if !widget.get_toplevel().is_ok_and(|root| root.is_toplevel()) {
+            return Err(SearchEntryError::EventRealizationFailed);
+        }
         widget
             .realize()
             .map_err(|_| SearchEntryError::EventRealizationFailed)?;
@@ -267,12 +271,12 @@ impl WeakSearchEntry {
 }
 
 impl SearchEntry {
-    /// Creates an empty inherited Entry with a monotonic nanosecond clock, called on the owning
-    /// thread outside state borrows. No timer is created at construction.
+    /// Creates an empty inherited Entry (lazy buffer, as GtkEntry) with a monotonic nanosecond
+    /// clock, called on the owning thread outside state borrows. No timer at construction.
     pub fn new(clock: impl Fn() -> u64 + 'static) -> Result<Self, SearchEntryError> {
         let search = Self {
             inner: Rc::new(Inner {
-                entry: Entry::new("")?,
+                entry: Entry::new_lazy()?,
                 clock: Box::new(clock),
                 class: RefCell::new(None),
                 state: RefCell::new(State {

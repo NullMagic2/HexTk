@@ -1,0 +1,57 @@
+device Fake keyboard|source=4 axes=0
+device Virtual core XTEST keyboard|source=4 axes=0
+device Fake mouse|source=0 axes=4
+device Fake Pen eraser|source=2 axes=5
+device Virtual core XTEST pointer|source=0 axes=2
+device Fake Pen stylus|source=1 axes=5
+device Fake TrackPoint|source=7 axes=4
+mouse scroll 0.00 0.12
+mouse scroll 0.00 0.12
+live scroll-begin
+live scroll-end
+live scroll-begin
+live scroll 0.00 0.12
+live scroll 0.00 0.12
+live scroll-end
+live-again scroll-begin
+live-again scroll 0.00 0.12
+live-again scroll 0.00 0.12
+live-again scroll 0.00 0.12
+live-again scroll 0.12 0.00
+kinetic scroll-begin
+kinetic scroll-end
+kinetic decelerate 0.0 0.0
+kinetic scroll-begin
+kinetic scroll 0.00 0.12
+kinetic scroll 0.00 0.12
+kinetic scroll-end
+kinetic decelerate 0.0 4.0
+selfdisconnect scroll-begin
+selfdisconnect scroll-begin second-handler
+selfdisconnect scroll-end
+selfdisconnect scroll-begin second-handler
+selfdisconnect scroll 0.00 0.12
+selfdisconnect scroll 0.00 0.12
+selfdisconnect scroll-end
+selfdisconnect-new scroll-begin
+selfdisconnect-new scroll-begin second-handler
+selfdisconnect-new scroll-end
+selfdisconnect-new scroll-begin second-handler
+selfdisconnect-new scroll 0.00 0.12
+selfdisconnect-new scroll 0.00 0.12
+selfdisconnect-new scroll-end
+selfdisconnect-new-again scroll-begin second-handler
+selfdisconnect-new-again scroll 0.00 0.12
+selfdisconnect-new-again scroll 0.00 0.12
+selfdisconnect-new-again scroll 0.00 0.12
+selfdisconnect-new-again scroll 0.12 0.00
+destroy-in-begin scroll-begin
+destroy-in-begin destroyed in scroll-begin
+destroy-in-begin scroll-end
+dropped|done
+reset scroll-begin
+reset scroll-end
+reset decelerate 0.0 0.0
+reset|called
+reset scroll-begin
+reset scroll 0.00 0.12

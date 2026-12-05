@@ -465,8 +465,6 @@ impl Wake for PanickingWake {
 }
 
 #[test]
-#[ignore = "open bug: presentation_scheduling.diagnosis promises guarded wake bodies, but a \
-            panicking waker unwinds the presentation worker and fails queued requests"]
 fn a_panicking_waker_does_not_terminate_the_presentation_worker() {
     let gate = Arc::new(Gate::default());
     let guard = GateGuard(Arc::clone(&gate));

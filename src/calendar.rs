@@ -218,7 +218,20 @@ pub enum CalendarError {
     Drag(String),
     /// Dropped text that g_date_set_parse does not accept as a date.
     InvalidDropData,
+    /// Provider detail text contains NUL.
+    DetailContainsNul,
+    /// Provider detail text exceeds MAX_CALENDAR_DETAIL_BYTES.
+    DetailTooLong(usize),
+    /// A detail query started while another one of this calendar was running.
+    RecursiveDetailQuery,
+    /// A detail frame was used with another calendar.
+    ForeignDetailFrame,
+    /// The calendar state, detail size, provider or ancestry changed since the frame.
+    StaleDetailFrame,
 }
+
+/// Largest provider detail text, in UTF-8 bytes; longer text is refused, never truncated.
+pub const MAX_CALENDAR_DETAIL_BYTES: usize = 16 * 1024;
 
 impl fmt::Display for CalendarError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -242,6 +255,84 @@ impl From<GeometryError> for CalendarError {
 
 /// GtkCalendarDetailFunc: markup for a resolved Gregorian date, or None for no detail.
 pub type CalendarDetailFunc = dyn Fn(&Calendar, CalendarDate) -> Option<String>;
+
+/// A captured detail frame: the calendar (weakly), its state and detail size revision, the
+/// provider identity and the guarded ancestry. Queries refuse another calendar or any change.
+pub struct CalendarDetailFrame {
+    calendar: Weak<Inner>,
+    state: CalendarSnapshot,
+    size_revision: u64,
+    provider: Option<Weak<CalendarDetailFunc>>,
+    guard: crate::widget_object::WidgetAncestryGuard,
+}
+
+/// One frame query: the cell date, the returned detail (kept even if the calendar changed or
+/// died in the callback) and whether the frame was still current afterwards.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CalendarDetailReport {
+    pub date: CalendarDate,
+    pub detail: Option<String>,
+    pub current_after: Result<(), CalendarError>,
+}
+
+impl CalendarDetailFrame {
+    pub fn state(&self) -> &CalendarSnapshot {
+        &self.state
+    }
+
+    /// Admit the query only for the captured calendar while the frame is current, then run
+    /// the provider once and check currentness again.
+    pub fn query(
+        &self,
+        calendar: &Calendar,
+        index: usize,
+    ) -> Result<CalendarDetailReport, CalendarError> {
+        self.current(calendar)?;
+        let cell = *self
+            .state
+            .cells
+            .get(index)
+            .ok_or(CalendarError::InvalidCell)?;
+        let date = detail_date(self.state.date, cell)?;
+        let provider = self.provider.as_ref().and_then(Weak::upgrade);
+        let detail = match provider {
+            Some(func) => calendar.run_detail(&func, date)?,
+            None => None,
+        };
+        Ok(CalendarDetailReport {
+            date,
+            detail,
+            current_after: self.current(calendar),
+        })
+    }
+
+    fn current(&self, calendar: &Calendar) -> Result<(), CalendarError> {
+        let owner = self
+            .calendar
+            .upgrade()
+            .ok_or(CalendarError::StaleDetailFrame)?;
+        if !Rc::ptr_eq(&owner, &calendar.inner) {
+            return Err(CalendarError::ForeignDetailFrame);
+        }
+        calendar.widget().ensure_live()?;
+        let provider = calendar.inner.detail.borrow().clone();
+        let same_provider = match (&self.provider, provider) {
+            (None, None) => true,
+            (Some(captured), Some(current)) => captured
+                .upgrade()
+                .is_some_and(|captured| Rc::ptr_eq(&captured, &current)),
+            _ => false,
+        };
+        if !same_provider
+            || calendar.snapshot() != self.state
+            || calendar.detail_size_revision() != self.size_revision
+            || self.guard.check(&calendar.widget()).is_err()
+        {
+            return Err(CalendarError::StaleDetailFrame);
+        }
+        Ok(())
+    }
+}
 
 pub trait CalendarClass {
     fn day_selected(&self, _calendar: &Calendar) {}
@@ -286,6 +377,8 @@ struct Inner {
     click_child: Cell<Option<usize>>,
     timer: RefCell<Option<RuntimeTimer>>,
     detail_overflow: Cell<u64>,
+    detail_query_active: Cell<bool>,
+    detail_size_revision: Cell<u64>,
     class_error: RefCell<Option<CalendarError>>,
     locale: LocaleTime,
     formats: CalendarFormats,
@@ -418,6 +511,8 @@ impl Calendar {
                 click_child: Cell::new(None),
                 timer: RefCell::new(None),
                 detail_overflow: Cell::new(0),
+                detail_query_active: Cell::new(false),
+                detail_size_revision: Cell::new(0),
                 class_error: RefCell::new(None),
                 locale,
                 formats: CalendarFormats::translated(),
@@ -598,14 +693,56 @@ impl Calendar {
         Ok(())
     }
 
-    /// Run the detail function for one cell, even when SHOW_DETAILS is unset.
-    /// Cells outside years 1..9999 refuse.
+    /// Run the detail function for one cell (even without SHOW_DETAILS); years outside 1..9999,
+    /// nesting, NUL and text over 16 KiB refuse. Some("") stays distinct; markup stays raw.
     pub fn query_detail(&self, index: usize) -> Result<Option<String>, CalendarError> {
         let state = self.snapshot();
         let cell = *state.cells.get(index).ok_or(CalendarError::InvalidCell)?;
         let date = detail_date(state.date, cell)?;
         let func = self.inner.detail.borrow().clone();
-        Ok(func.and_then(|func| func(self, date)))
+        let Some(func) = func else {
+            return Ok(None);
+        };
+        self.run_detail(&func, date)
+    }
+
+    fn run_detail(
+        &self,
+        func: &Rc<CalendarDetailFunc>,
+        date: CalendarDate,
+    ) -> Result<Option<String>, CalendarError> {
+        if self.inner.detail_query_active.replace(true) {
+            return Err(CalendarError::RecursiveDetailQuery);
+        }
+        let detail = func(self, date);
+        self.inner.detail_query_active.set(false);
+        match detail {
+            Some(text) if text.contains('\0') => Err(CalendarError::DetailContainsNul),
+            Some(text) if text.len() > MAX_CALENDAR_DETAIL_BYTES => {
+                Err(CalendarError::DetailTooLong(text.len()))
+            }
+            detail => Ok(detail),
+        }
+    }
+
+    /// Advances whenever detail-width-chars or detail-height-rows changes; frames captured
+    /// before become stale.
+    pub fn detail_size_revision(&self) -> u64 {
+        self.inner.detail_size_revision.get()
+    }
+
+    /// Capture the state, detail size revision, provider and ancestry a later detail query
+    /// must still find.
+    pub fn capture_detail_frame(&self) -> Result<CalendarDetailFrame, CalendarError> {
+        let guard = crate::widget_object::WidgetAncestryGuard::capture(&self.widget())
+            .map_err(|_| CalendarError::Widget(WidgetError::Destroyed))?;
+        Ok(CalendarDetailFrame {
+            calendar: Rc::downgrade(&self.inner),
+            state: self.snapshot(),
+            size_revision: self.detail_size_revision(),
+            provider: self.inner.detail.borrow().as_ref().map(Rc::downgrade),
+            guard,
+        })
     }
 
     /// Invalid day numbers are unmarked, matching source getter behavior.
@@ -781,6 +918,10 @@ impl Calendar {
             }
         }
         drop(freeze);
+        if detail_size {
+            let revision = &self.inner.detail_size_revision;
+            revision.set(revision.get().wrapping_add(1));
+        }
         self.inner.changed.emit(&CalendarChange {
             kind,
             before,
@@ -963,6 +1104,9 @@ impl Calendar {
     pub fn press_cell(&self, index: usize, double_click: bool) -> Result<(), CalendarError> {
         self.inner.widget.ensure_interactive()?;
         let cell = self.cell(index)?;
+        if self.ignores_cell_press(index) {
+            return Ok(());
+        }
         if double_click {
             if cell.relation == CalendarMonthRelation::Current {
                 self.event(CalendarEventKind::DaySelectedDoubleClick);
@@ -970,6 +1114,16 @@ impl Calendar {
             return Ok(());
         }
         self.select_and_focus_cell(cell)
+    }
+
+    // GTK ignores a press on an adjacent-month cell, focus included, under NO_MONTH_CHANGE.
+    fn ignores_cell_press(&self, index: usize) -> bool {
+        self.cell(index).is_ok_and(|cell| {
+            cell.relation != CalendarMonthRelation::Current
+                && self
+                    .display_options()
+                    .contains(CalendarDisplayOptions::NO_MONTH_CHANGE)
+        })
     }
 
     /// Caller-routed GTK key press. Plain arrows clamp at the grid edge; returns whether the
@@ -981,6 +1135,17 @@ impl Calendar {
         direction: WidgetLayoutDirection,
     ) -> Result<bool, CalendarError> {
         self.inner.widget.ensure_interactive()?;
+        self.routed_key(action, control, direction)
+    }
+
+    // gtk_calendar_key_press: a delivered key needs a live widget only; GTK navigates a hidden
+    // (realized) calendar too.
+    fn routed_key(
+        &self,
+        action: CalendarKeyAction,
+        control: bool,
+        direction: WidgetLayoutDirection,
+    ) -> Result<bool, CalendarError> {
         let focus = self.focus_cell();
         if action == CalendarKeyAction::Space {
             let Some(index) = focus else {
@@ -2373,6 +2538,9 @@ impl Calendar {
                 .get()
                 .and_then(|layout| layout.cell_at(display, rtl, x, y));
             if let Some(index) = cell {
+                if self.ignores_cell_press(index) {
+                    return false;
+                }
                 let result = self.main_button_press(index, event);
                 self.retain(result);
             }
@@ -2468,7 +2636,13 @@ impl Calendar {
             _ => return None,
         };
         let control = event.get_state().unwrap_or(0) & crate::accelerator::ACCEL_CONTROL != 0;
-        match self.key_action(action, control, self.widget().direction()) {
+        let routed = self
+            .inner
+            .widget
+            .ensure_live()
+            .map_err(CalendarError::from)
+            .and_then(|()| self.routed_key(action, control, self.widget().direction()));
+        match routed {
             Ok(handled) => Some(handled),
             Err(error) => {
                 self.inner.class_error.replace(Some(error));

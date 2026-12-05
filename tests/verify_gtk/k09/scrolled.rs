@@ -681,15 +681,12 @@ fn scrolled_window_inputs_at_their_limits_and_constructors_act_like_gtk() {
         row("min above max", format!("{}|{}", sw_state(&sw), log.take()));
         let _ = sw.set_max_content_width(10);
         row("max below min", format!("{}|{}", sw_state(&sw), log.take()));
-        // GTK stores a negative minimum other than -1 without a warning (see the ignored test
-        // below); HexTk refuses it, so the later rows keep -1 where GTK prints -5.
+        // GTK stores a negative minimum other than -1 without a warning, as HexTk does.
         let _ = sw.set_min_content_height(-5);
         log.take();
         let mut kept = |name: &str, got: String| {
-            let want = table
-                .want(&format!("boundary|{name}"))
-                .replace(" -5 ", " -1 ");
-            sweep.check(name, "boundary", got.as_str(), want.as_str());
+            let want = table.want(&format!("boundary|{name}"));
+            sweep.check(name, "boundary", got.as_str(), want);
         };
         let _ = sw.set_min_content_width(-1);
         kept("min width -1", format!("{}|{}", sw_state(&sw), log.take()));
@@ -754,10 +751,8 @@ fn scrolled_window_inputs_at_their_limits_and_constructors_act_like_gtk() {
     });
 }
 
-/// Question: GTK's set_min_content_height stores -5 silently (only -1 is documented as unset);
-/// HexTk refuses every negative limit but -1 with InvalidSizing.
+/// GTK's set_min_content_height stores -5 silently (only -1 is documented as unset).
 #[test]
-#[ignore = "question: GTK stores a negative content minimum other than -1 without a warning"]
 fn scrolled_window_stores_a_negative_content_minimum_like_gtk() {
     on_scenario_stack(|| {
         let table = ProbeTable::parse(TABLE, KEY_FIELDS);

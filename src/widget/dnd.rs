@@ -1942,6 +1942,8 @@ pub(super) struct WidgetDragState {
     data_received: Signal<WidgetDragDataReceived>,
     data_received_after: Signal<WidgetDragDataReceived>,
     last_motion: RefCell<Option<WeakWidgetDragContext>>,
+    // The drag this source site began itself; as GTK's source info it lives until drag-end.
+    site_drag: RefCell<Option<WidgetDragContext>>,
     dest_hooks: RefCell<Option<WidgetDragDestHooks>>,
     drop_tracker: RefCell<Option<Rc<WidgetDropTracker>>>,
 }
@@ -2419,13 +2421,13 @@ pub struct WeakWidgetDragContext {
     source: Option<WeakWidgetState>,
 }
 
-/// Resolves the newest local source with this native source-window identity; the owned body
-/// survives cleanup if retained, unregistered or retired sources return None.
+/// The local source registered for this drag (GTK's per-drag IPC window), else the newest one on
+/// its source window; a retained body survives cleanup, retired sources return None.
 pub fn drag_get_source_widget(
     context: &crate::gdk_drag::GdkDragContext,
 ) -> Option<crate::widget_object::OwnedWidget> {
     let window = context.get_source_window();
-    window.get_display().local_drag_source(&window)
+    window.get_display().local_drag_source(&window, context)
 }
 
 /// Contexts without toolkit source state are a no-op returning None. The time is the
@@ -3412,9 +3414,21 @@ impl WidgetState {
             return;
         };
         let request = request.clone();
+        let source = self.downgrade();
         runtime.context().spawn_local(async move {
-            if !request.0.started.get() {
-                let _ = request.begin_with_callbacks(None).await;
+            if request.0.started.get() {
+                return;
+            }
+            let Ok(context) = request.begin_with_callbacks(None).await else {
+                return;
+            };
+            let Some(source) = source.upgrade() else {
+                return;
+            };
+            if !source.is_destroyed()
+                && context.native.phase() == crate::gdk_drag::GdkDragPhase::Dragging
+            {
+                source.inner.drag.site_drag.replace(Some(context));
             }
         });
     }
@@ -3533,8 +3547,8 @@ impl WidgetState {
         );
     }
 
-    // gtk_drag_dest_realized: a realized toplevel publishes XdndAware on its native window and
-    // routes that window's XDND messages to its destination tracker.
+    // gtk_drag_dest_realized: a realized toplevel publishes XdndAware and routes its XDND messages
+    // to its tracker, on the work context (realize runs outside any event dispatch).
     fn register_drop_toplevel(&self) {
         let Ok(toplevel) = self.get_toplevel() else {
             return;
@@ -3542,13 +3556,13 @@ impl WidgetState {
         if !toplevel.is_toplevel() || !toplevel.get_realized() {
             return;
         }
-        let (Some(window), Ok(Some(runtime))) =
-            (toplevel.get_window(), toplevel.current_event_runtime())
+        let (Some(window), Ok(Some(context))) =
+            (toplevel.get_window(), toplevel.native_work_context())
         else {
             return;
         };
-        WidgetDropTracker::install(&toplevel, &window, &runtime);
-        runtime.context().spawn_local(async move {
+        WidgetDropTracker::install(&toplevel, &window, &context);
+        context.spawn_local(async move {
             let _ = window.register_dnd().await;
         });
     }
@@ -3807,6 +3821,8 @@ impl WidgetState {
         drag.data_delete_after.disconnect_all();
         drag.data_get.disconnect_all();
         drag.data_get_after.disconnect_all();
+        let site = drag.site_drag.take();
+        drop(site);
         let selection = &self.inner.selection;
         selection.get.disconnect_all();
         selection.get_after.disconnect_all();
@@ -3890,12 +3906,12 @@ fn drop_traffic_window(
 }
 
 /// gtk_drag_dest_handle_event for one toplevel: XDND client messages on its native window are
-/// queued and handled in arrival order by one task on the toplevel's event runtime.
+/// queued and handled in arrival order by one task on the toplevel's work context.
 struct WidgetDropTracker {
     this: std::rc::Weak<WidgetDropTracker>,
     toplevel: WeakWidgetState,
     window: crate::gdk_window::WeakGdkWindow,
-    runtime: crate::context::WeakEventRuntime,
+    context: crate::context::WeakMainContext,
     handler: Cell<Option<HandlerId>>,
     pending: RefCell<std::collections::VecDeque<crate::x11::X11Event>>,
     running: Cell<bool>,
@@ -3912,19 +3928,19 @@ impl Drop for WidgetDropTracker {
 }
 
 impl WidgetDropTracker {
-    // One tracker per toplevel native window; a new window or runtime replaces it.
+    // One tracker per toplevel native window; a new window or context replaces it.
     fn install(
         toplevel: &WidgetState,
         window: &crate::gdk_window::GdkWindow,
-        runtime: &crate::context::EventRuntime,
+        context: &crate::context::MainContext,
     ) {
         let current = toplevel.inner.drag.drop_tracker.borrow().clone();
         if current.is_some_and(|tracker| {
             tracker.window.shares_state_with(&window.downgrade())
                 && tracker
-                    .runtime
+                    .context
                     .upgrade()
-                    .is_some_and(|bound| bound.context().shares_context(&runtime.context()))
+                    .is_some_and(|bound| bound.shares_context(context))
         }) {
             return;
         }
@@ -3932,7 +3948,7 @@ impl WidgetDropTracker {
             this: this.clone(),
             toplevel: toplevel.downgrade(),
             window: window.downgrade(),
-            runtime: runtime.downgrade(),
+            context: context.downgrade(),
             handler: Cell::new(None),
             pending: RefCell::new(std::collections::VecDeque::new()),
             running: Cell::new(false),
@@ -3959,13 +3975,13 @@ impl WidgetDropTracker {
         if self.running.replace(true) {
             return;
         }
-        let Some(runtime) = self.runtime.upgrade() else {
+        let Some(context) = self.context.upgrade() else {
             self.running.set(false);
             self.pending.borrow_mut().clear();
             return;
         };
         let tracker = self.clone();
-        runtime.context().spawn_local(async move {
+        context.spawn_local(async move {
             loop {
                 let next = tracker.pending.borrow_mut().pop_front();
                 let Some(event) = next else {
@@ -4819,10 +4835,11 @@ impl WidgetState {
             }
         });
         let context = native.downgrade();
-        native.connect_dnd_finished(move |succeeded| {
+        // gtk_drag_context_dnd_finished_cb: a finished drop ends the source (drag-data-delete
+        // for a move, then drag-end) without drag-failed, successful or not (probe finish5).
+        native.connect_dnd_finished(move |_| {
             if let Some(native) = context.upgrade() {
-                let reason = (!*succeeded).then_some(crate::gdk_drag::GdkDragCancelReason::Error);
-                native.prepare_widget_source_finish(reason);
+                native.prepare_widget_source_finish(None);
             }
         });
         Ok(())
@@ -4857,10 +4874,21 @@ impl WidgetState {
         self.dispatch_drag_source(
             WidgetDragSourceKind::End,
             &WidgetDragContext {
-                native,
+                native: native.clone(),
                 source: Some(self.downgrade()),
             },
         );
+        let ended = self
+            .inner
+            .drag
+            .site_drag
+            .borrow()
+            .as_ref()
+            .is_some_and(|site| site.native.same_context(&native));
+        if ended {
+            let site = self.inner.drag.site_drag.take();
+            drop(site);
+        }
     }
 
     fn connect_drag_source_signal(

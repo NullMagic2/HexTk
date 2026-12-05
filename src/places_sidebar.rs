@@ -29,6 +29,11 @@ const TRASH_TITLE: &str = "Trash";
 const TRASH_ICON: &str = "user-trash-symbolic";
 const FILESYSTEM_ROOT: &str = "/";
 const COMPUTER_TITLE: &str = "Computer";
+const STARRED_TITLE: &str = "Starred";
+const STARRED_ICON: &str = "starred-symbolic";
+const ENTER_LOCATION_TITLE: &str = "Enter Location";
+const CONNECT_TO_SERVER_TITLE: &str = "Connect to Server";
+const NETWORK_SERVER_ICON: &str = "network-server-symbolic";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlaceLocation(String);
@@ -79,8 +84,8 @@ pub enum PlaceKind {
     Shortcut,
     Volume,
     Root,
-    Bookmark,
     NewBookmark,
+    Bookmark,
     ConnectToServer,
     OtherLocations,
 }
@@ -201,6 +206,10 @@ pub enum PlacesAction {
         volume: DesktopVolume,
         flags: PlacesOpenFlags,
     },
+    /// A mounted volume row's eject button was clicked; the handler unmounts it.
+    UnmountVolume {
+        location: PlaceLocation,
+    },
 }
 
 #[derive(Debug)]
@@ -299,6 +308,11 @@ impl<T, R> OrderedSignal<T, R> {
         self.normal.disconnect(id) || self.after.disconnect(id)
     }
 
+    fn disconnect_all(&self) {
+        self.normal.disconnect_all();
+        self.after.disconnect_all();
+    }
+
     // Membership is fixed when the emission starts; handlers connected during it wait.
     fn emit_each(&self, value: &T, mut each: impl FnMut(R)) {
         let ids = (self.normal.snapshot_ids(), self.after.snapshot_ids());
@@ -318,6 +332,8 @@ struct PlacesState {
     flags: PlacesOpenFlags,
     booleans: [bool; 9],
     drop_targets: Option<DropTargets>,
+    /// GTK shows the New bookmark row from set_drop_targets_visible until the next rebuild.
+    new_bookmark_pending: bool,
 }
 
 /// Application-armed drop feedback: rows that may accept the drop stay sensitive.
@@ -365,6 +381,7 @@ impl PlacesSidebar {
                 flags: PlacesOpenFlags::NORMAL,
                 booleans: [false, false, false, true, false, false, true, false, true],
                 drop_targets: None,
+                new_bookmark_pending: false,
             }),
             rows: RefCell::new(Vec::new()),
             notifications: Signal::new(),
@@ -382,6 +399,21 @@ impl PlacesSidebar {
         // gtk_places_sidebar_new returns a shown widget.
         sidebar.widget().set_visible(true)?;
         sidebar.refresh()?;
+        let weak = Rc::downgrade(&sidebar.0);
+        sidebar.widget().connect_changed(move |change| {
+            // As GObject's dispose: destroy drops every handler, also those pending.
+            if let (crate::widget::WidgetChange::Destroyed, Some(inner)) = (change, weak.upgrade())
+            {
+                inner.notifications.disconnect_all();
+                inner.actions.disconnect_all();
+                for signal in [&inner.mount, &inner.unmount] {
+                    signal.disconnect_all();
+                }
+                inner.drag_action.disconnect_all();
+                inner.drag_ask.disconnect_all();
+                inner.drag_drop.disconnect_all();
+            }
+        })?;
         Ok(sidebar)
     }
 
@@ -516,7 +548,11 @@ impl PlacesSidebar {
             context: context.cloned(),
         });
         let unchanged = !visible && self.0.state.borrow().drop_targets.is_none();
-        self.0.state.borrow_mut().drop_targets = targets;
+        {
+            let mut state = self.0.state.borrow_mut();
+            state.drop_targets = targets;
+            state.new_bookmark_pending = visible;
+        }
         if unchanged {
             return Ok(());
         }
@@ -561,16 +597,20 @@ impl PlacesSidebar {
         let action = match row.place.kind {
             PlaceKind::ConnectToServer => PlacesAction::ShowConnectToServer,
             PlaceKind::EnterLocation => PlacesAction::ShowEnterLocation,
+            // GTK hands show-other-locations-with-flags the requested flags unchosen.
             PlaceKind::OtherLocations => {
                 self.0.actions.emit(&PlacesAction::ShowOtherLocations);
-                PlacesAction::ShowOtherLocationsWithFlags(flags)
+                PlacesAction::ShowOtherLocationsWithFlags(requested)
             }
             PlaceKind::Starred => PlacesAction::ShowStarredLocation,
             PlaceKind::NewBookmark => return Ok(()),
-            PlaceKind::Volume if row.place.location.is_none() => PlacesAction::MountVolume {
-                volume: row.place.volume.ok_or(PlacesError::UnknownPlace)?,
-                flags,
-            },
+            PlaceKind::Volume if row.place.location.is_none() => {
+                let volume = row.place.volume.ok_or(PlacesError::UnknownPlace)?;
+                if let Some(operation) = self.new_mount_operation() {
+                    self.notify_mount_operation(PlacesMountKind::Mount, &operation)?;
+                }
+                PlacesAction::MountVolume { volume, flags }
+            }
             _ => PlacesAction::OpenLocation {
                 location: row.place.location.ok_or(PlacesError::UnknownPlace)?,
                 flags,
@@ -578,6 +618,33 @@ impl PlacesSidebar {
         };
         self.0.actions.emit(&action);
         Ok(())
+    }
+
+    /// The eject button of a mounted volume row (GTK's eject_or_unmount_bookmark): "unmount"
+    /// gets a new mount operation, then the action handler unmounts the volume.
+    pub fn eject(&self, index: usize) -> Result<(), PlacesError> {
+        self.live()?;
+        let row = self.0.rows.borrow().get(index).cloned();
+        let row = row.ok_or(PlacesError::UnknownPlace)?;
+        row.button.widget().ensure_interactive()?;
+        let location = match (row.place.kind, row.place.location) {
+            (PlaceKind::Volume, Some(location)) => location,
+            _ => return Err(PlacesError::UnknownPlace),
+        };
+        if let Some(operation) = self.new_mount_operation() {
+            self.notify_mount_operation(PlacesMountKind::Unmount, &operation)?;
+        }
+        self.0
+            .actions
+            .emit(&PlacesAction::UnmountVolume { location });
+        Ok(())
+    }
+
+    // GTK's get_mount_operation: a GtkMountOperation over the toplevel window, on its screen.
+    fn new_mount_operation(&self) -> Option<crate::mount_operation::MountOperation> {
+        let window = self.widget().containing_window().ok().flatten()?;
+        let screen = window.get_screen()?;
+        crate::mount_operation::MountOperation::new(Some(&window), &screen).ok()
     }
 
     pub fn populate_popup(
@@ -644,7 +711,7 @@ impl PlacesSidebar {
                 volume: None,
             }));
             places.retain(|place| visible_place(place, &state));
-            if state.drop_targets.is_some() {
+            if state.drop_targets.is_some() && state.new_bookmark_pending {
                 places.push(Place {
                     title: NEW_BOOKMARK_TITLE.to_owned(),
                     location: None,
@@ -656,6 +723,7 @@ impl PlacesSidebar {
             places.sort_by_key(|place| place.kind);
             (places, state.location.clone())
         };
+        self.0.state.borrow_mut().new_bookmark_pending = false;
         let body = WidgetBox::new(BoxOrientation::Vertical, 0);
         body.widget().show()?;
         let mut rows = Vec::new();
@@ -1353,6 +1421,28 @@ impl DesktopPlaces {
                 title,
                 location: Some(bookmark.location.clone()),
                 kind: PlaceKind::Bookmark,
+                icon_name: Some(icon.to_owned()),
+                volume: None,
+            });
+        }
+        // Rows GTK adds only while their show-* property is set (visible_place hides them).
+        for (title, kind, icon) in [
+            (STARRED_TITLE, PlaceKind::Starred, STARRED_ICON),
+            (
+                ENTER_LOCATION_TITLE,
+                PlaceKind::EnterLocation,
+                NETWORK_SERVER_ICON,
+            ),
+            (
+                CONNECT_TO_SERVER_TITLE,
+                PlaceKind::ConnectToServer,
+                NETWORK_SERVER_ICON,
+            ),
+        ] {
+            places.push(Place {
+                title: title.to_owned(),
+                location: None,
+                kind,
                 icon_name: Some(icon.to_owned()),
                 volume: None,
             });

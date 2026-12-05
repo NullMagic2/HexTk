@@ -459,8 +459,9 @@ impl AxisTracks {
             ],
             requisition_expand: Vec::new(),
         };
-        // Requisition preference uses live nonspanning expansion even when hidden.
-        for child in children.iter().filter(|child| child.live) {
+        // Requisition preference uses visible nonspanning expansion: gtk_widget_compute_expand
+        // is FALSE for hidden widgets.
+        for child in children.iter().filter(|child| child.participates()) {
             let (position, span) = child.span(axis);
             if span == 1 && child.expands(axis) {
                 let offset = result.offset(position);

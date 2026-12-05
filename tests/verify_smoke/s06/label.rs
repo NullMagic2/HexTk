@@ -171,7 +171,8 @@ fn label_setters_round_trip_and_notify_once() {
             LabelPropertyValue::Pattern(Some("__".to_owned())),
         )
         .unwrap();
-    assert_eq!(log.count("pattern"), 1);
+    // GTK probe (gtk2-r03 label_bounds): the write-only pattern property never notifies.
+    assert_eq!(log.count("pattern"), 0);
     label
         .set_property("lines", LabelPropertyValue::Number(-1))
         .unwrap();

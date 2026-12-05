@@ -1617,18 +1617,14 @@ fn short(bytes: &[u8], offset: usize) -> Result<u16, X11Error> {
     Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
-// EDID 1.x: checksummed 128-byte blocks; manufacturer is three packed letters and the
-// model comes from the first display-name descriptor.
+// EDID 1.x: 128-byte blocks; manufacturer is three packed letters and the model comes from
+// the first display-name descriptor. Like GDK, block checksums are not enforced.
 fn parse_output_edid(bytes: &[u8]) -> Option<(String, Option<String>)> {
     if bytes.len() < EDID_BLOCK_BYTES || bytes[..EDID_HEADER.len()] != EDID_HEADER {
         return None;
     }
     let blocks = usize::from(bytes[EDID_EXTENSIONS_OFFSET]) + 1;
-    if blocks * EDID_BLOCK_BYTES != bytes.len()
-        || bytes
-            .chunks_exact(EDID_BLOCK_BYTES)
-            .any(|block| block.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)) != 0)
-    {
+    if blocks * EDID_BLOCK_BYTES != bytes.len() {
         return None;
     }
     let code = u16::from_be_bytes([

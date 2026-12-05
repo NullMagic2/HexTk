@@ -1371,9 +1371,21 @@ pub fn cairo_should_draw_window(
     if context.0.marked_for_widget_draw.get() {
         return Ok(true);
     }
-    Ok(context
-        .drawing_context()
-        .is_none_or(|frame| same_raster_window(&frame.get_window(), window)))
+    let Some(frame) = context.drawing_context() else {
+        return Ok(true);
+    };
+    let frame_window = frame.get_window();
+    if same_raster_window(&frame_window, window) {
+        return Ok(true);
+    }
+    // GTK walks a client-side child window up to its native toplevel; HexTk's child windows
+    // stand in for GTK's client-side ones, so their logical toplevel is compared.
+    let toplevel = std::pin::pin!(window.get_toplevel())
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+    Ok(matches!(
+        toplevel,
+        std::task::Poll::Ready(Ok(toplevel)) if same_raster_window(&frame_window, &toplevel)
+    ))
 }
 
 fn same_raster_window(left: &GdkWindow, right: &GdkWindow) -> bool {

@@ -352,7 +352,10 @@ fn worker_preparation_binds_tracked_outputs_and_refuses_unqualified_screen_profi
     let context = MainContext::new();
     assert!(matches!(
         prepared.bind_with_screen_icc(context.clone(), &discovery),
-        Err(X11GpuOutputError::Unqualified)
+        Err(hex_toolkit::x11_output::X11GpuBindRefusal {
+            error: X11GpuOutputError::Unqualified,
+            ..
+        })
     ));
 
     send_preparation(&mut server, 10);

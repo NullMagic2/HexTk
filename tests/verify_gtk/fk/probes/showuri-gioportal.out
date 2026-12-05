@@ -1,0 +1,22 @@
+mode|gioportal GTK_USE_PORTAL=0 GIO_USE_PORTALS=1
+show_uri_on_window no parent|1 -
+show_uri_on_window unrealized parent|1 -
+parent xid|200006
+show_uri_on_window mapped parent|1 -
+show_uri_on_window hidden parent|1 -
+show_uri_on_window empty uri|1 -
+show_uri_on_window no scheme|1 -
+show_uri_on_window portal refuses|1 -
+show_uri_on_window portal cancelled|1 -
+show_uri_on_window destroyed parent|1 -
+show_uri screen|1 -
+show_uri screen empty uri|1 -
+show_uri screen no scheme|1 -
+handler activate-link hextk-probe://unrealized
+about unrealized activate-link|1 toplevels=0
+about xid|20001c
+handler activate-link hextk-probe://mapped
+about mapped activate-link|1 toplevels=0
+handler activate-link 
+about empty uri activate-link|1 toplevels=0
+about destroyed activate-link|1 toplevels=0

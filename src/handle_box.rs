@@ -191,7 +191,6 @@ struct HandleBoxWindows {
     bin: GdkWindow,
     float: GdkWindow,
     grab: GdkWindow,
-    screen: crate::gdk_desktop::GdkScreen,
     events: Option<crate::context::WeakEventRuntime>,
 }
 
@@ -1181,7 +1180,6 @@ impl HandleBox {
             .iter()
             .find(|candidate| candidate.native_description() == visual)
             .cloned();
-        let identity = screen.identity();
         let root = GdkWindowParent::Root(screen);
         let float = GdkWindow::new(
             &backend,
@@ -1201,11 +1199,13 @@ impl HandleBox {
         .await?;
         pending.0.push(float.clone());
         float.set_decorations(0).await?;
+        // GDK filters grabbed events with the grab's mask; this window exists only for the
+        // drag grab, so it selects the same events (button-1 motion with hints, release).
         let grab = GdkWindow::new(
             &backend,
             Some(&root),
             &GdkWindowAttr {
-                event_mask: widget.get_events(),
+                event_mask: widget.get_events().union(HANDLE_BOX_DRAG_EVENTS),
                 x: Some(GRAB_WINDOW_ORIGIN),
                 y: Some(GRAB_WINDOW_ORIGIN),
                 width: GRAB_WINDOW_SIZE,
@@ -1226,7 +1226,6 @@ impl HandleBox {
                 bin,
                 float,
                 grab,
-                screen: identity,
                 events: None,
             },
         ))
@@ -1511,19 +1510,24 @@ impl HandleBox {
             return Ok(false);
         }
         let handle = self.effective_handle_position();
-        // A pointer on another screen keeps the press point, as gdk_device_get_position's
-        // screen check does in GTK.
+        // gdk_window_get_device_position on the root-level grab window re-enables the grab's
+        // motion hints (else no motion follows); a pointer on another screen keeps the press.
         let device = self.0.grab_device.borrow().clone();
-        let screen = self
+        let grab = self
             .0
             .native
             .borrow()
             .as_ref()
-            .map(|native| native.screen.clone());
-        let pointer = device
-            .and_then(|device| device.get_position().ok())
-            .filter(|(pointer, _, _)| screen.as_ref() == Some(pointer));
-        let (mut new_x, mut new_y) = pointer.map_or(state.orig, |(_, x, y)| (x, y));
+            .map(|native| native.grab.clone());
+        let pointer = match (device, grab) {
+            (Some(device), Some(grab)) => wait(&grab, grab.get_device_position_double(&device))
+                .ok()
+                .map(|position| position.pointer)
+                .filter(|pointer| pointer.same_screen)
+                .map(|pointer| (pointer.root_x.round() as i32, pointer.root_y.round() as i32)),
+            _ => None,
+        };
+        let (mut new_x, mut new_y) = pointer.unwrap_or(state.orig);
         new_x += state.float_allocation.x;
         new_y += state.float_allocation.y;
         let attach = state.attach_allocation;

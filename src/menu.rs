@@ -51,6 +51,9 @@ pub(crate) const DEFAULT_MENU_ITEM_HORIZONTAL_PADDING: i32 = 0;
 const MENU_INDICATOR_DEFAULT_SIZE: u32 = crate::check_button::DEFAULT_CHECK_INDICATOR_SIZE;
 const MENU_SHELL_RELEASE_GUARD_MILLISECONDS: u32 = 500;
 const MENU_SUBMENU_POPDOWN_DELAY: std::time::Duration = std::time::Duration::from_millis(1_000);
+/// Bound of the nested wait that gives gtk_menu_reposition and the tearoff placement GTK's
+/// synchronous moved-to-rect; an unfinished placement continues after it.
+const MENU_PLACEMENT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) const MAX_UI_SEPARATOR_PASSES: usize = 32;
 
 #[derive(Clone, Copy, Default)]
@@ -776,6 +779,24 @@ impl MenuItemLayoutCapture {
         }
         if let (Some(indicator), Some(allocation)) = (&self.indicator, item.0.arrow.indicator.get())
         {
+            // gtk_check_menu_item_draw calls the class draw_indicator on every drawn frame
+            // (probe gtk3-s05 menus5 ind rows); the class answers a paint snapshot.
+            let extent = |value: i32| u32::try_from(value.max(0)).unwrap_or(0);
+            if let Ok(bounds) = PixelRect::new(
+                i64::from(allocation.x),
+                i64::from(allocation.y),
+                extent(allocation.width),
+                extent(allocation.height),
+            ) {
+                let metrics = WidgetIndicatorMetrics {
+                    size: extent(allocation.width.max(allocation.height)),
+                    ..WidgetIndicatorMetrics::default()
+                };
+                let _ = item
+                    .0
+                    .class
+                    .draw_indicator(&CheckMenuItem(item.clone()), bounds, metrics);
+            }
             let style = indicator.style.computed();
             if let Some(content) = menu_draw_gadget_box(context, allocation, style)? {
                 let paint = menu_icon_request(context, content)
@@ -1850,6 +1871,10 @@ impl MenuItem {
             MenuItemProperty::RightJustified => Boolean(self.get_right_justified()),
             MenuItemProperty::ReserveIndicator => Boolean(self.get_reserve_indicator()),
             MenuItemProperty::Submenu => MenuItemPropertyValue::Submenu(self.get_submenu()),
+            // GtkCheckMenuItem's (and radio items') "active" reads through the base item too.
+            MenuItemProperty::Active if self.kind() != MenuItemKind::Plain => {
+                Boolean(CheckMenuItem(self.clone()).get_active())
+            }
             _ => return Err(MenuError::InvalidProperty),
         })
     }
@@ -4252,6 +4277,9 @@ impl MenuShell {
             child.item.widget().destroy();
         }
         if let Some(menu) = menu {
+            // GObject dispose drops the menu's own handlers too (move-scroll, popped-up).
+            menu.0.move_scroll.disconnect_all();
+            menu.0.popped_up.disconnect_all();
             menu.0.state.borrow_mut().popup_parent_item = None;
             let _ = menu.detach();
             menu.0.state.borrow_mut().grid.clear();
@@ -6186,6 +6214,9 @@ enum MenuPopupPlacement {
         menu_anchor: crate::gdk_window::GdkGravity,
     },
     Pointer,
+    /// gtk_menu_popup_for_device without a position function: legacy placement at the
+    /// pointer, no move_to_rect and so no popped-up.
+    LegacyPointer,
     Function(MenuPositionFunc),
 }
 
@@ -6229,6 +6260,49 @@ struct MenuNativePopupInner {
     grab_epoch: Cell<OwnerId>,
     tearoff: RefCell<Option<Rc<MenuTearoffSession>>>,
     detached_menu: RefCell<Option<Menu>>,
+    // Placement feedbacks (popped-up) so far, the waker of a nested placement wait, and whether a
+    // tearoff placement may report although the menu is not shown.
+    placements: Cell<u64>,
+    placement_waker: RefCell<Option<std::task::Waker>>,
+    tearoff_feedback: Cell<bool>,
+    // The transient parent of the last opening; popdown unsets the Window's own.
+    last_parent: RefCell<Option<crate::window::WeakWindow>>,
+}
+
+// Ends a nested placement wait at the next placement feedback, at the end of the pass (or of
+// the given placement task) or when the binding is gone.
+struct MenuPlacementWait {
+    popup: Weak<MenuNativePopupInner>,
+    from: u64,
+    done: Option<Rc<Cell<bool>>>,
+}
+
+impl std::future::Future for MenuPlacementWait {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let Some(popup) = self.popup.upgrade() else {
+            return std::task::Poll::Ready(());
+        };
+        let ended = match self.done.as_ref() {
+            Some(done) => done.get(),
+            None => popup.task.get().is_none(),
+        };
+        if ended || popup.placements.get() != self.from {
+            return std::task::Poll::Ready(());
+        }
+        popup.placement_waker.replace(Some(context.waker().clone()));
+        std::task::Poll::Pending
+    }
+}
+
+fn wake_placement_wait(popup: &MenuNativePopupInner) {
+    if let Some(waker) = popup.placement_waker.take() {
+        waker.wake();
+    }
 }
 
 // An opening observes its anchor and native coordinate chain, including a menu's scrolling
@@ -6282,6 +6356,7 @@ impl Drop for MenuNativePopupRun {
                 popup.task.set(None);
             }
             popup.active_tasks.borrow_mut().remove(&self.task);
+            wake_placement_wait(&popup);
         }
     }
 }
@@ -6454,6 +6529,10 @@ impl MenuNativePopup {
             grab_epoch: Cell::new(OwnerId::new()),
             tearoff: RefCell::new(None),
             detached_menu: RefCell::new(None),
+            placements: Cell::new(0),
+            placement_waker: RefCell::new(None),
+            tearoff_feedback: Cell::new(false),
+            last_parent: RefCell::new(None),
         }));
         let weak = Rc::downgrade(&popup.0);
         let handler = menu.widget().connect_changed(move |change| {
@@ -6472,14 +6551,10 @@ impl MenuNativePopup {
         popup.0.focus_handler.set(Some(handler));
         let weak = Rc::downgrade(&popup.0);
         let handler = menu.connect_changed(move |change| {
+            // GTK stores the anchor hints, offsets and type hint for the next placement only.
             if matches!(
                 change.property,
-                MenuProperty::AnchorHints
-                    | MenuProperty::RectAnchorDx
-                    | MenuProperty::RectAnchorDy
-                    | MenuProperty::MenuTypeHint
-                    | MenuProperty::Monitor
-                    | MenuProperty::TearoffState
+                MenuProperty::Monitor | MenuProperty::TearoffState
             ) {
                 observe_popup(&weak);
             }
@@ -6490,8 +6565,11 @@ impl MenuNativePopup {
             let Some(popup) = weak.upgrade().map(MenuNativePopup) else {
                 return;
             };
-            // Placement feedback counts only while the current opening wants to be shown.
-            if !popup.wants_visible() || popup.check(popup.0.generation.get(), true).is_err() {
+            // Placement feedback counts only while the current opening wants to be shown, or
+            // for the placement of a menu being torn off.
+            if !popup.0.tearoff_feedback.get()
+                && (!popup.wants_visible() || popup.check(popup.0.generation.get(), true).is_err())
+            {
                 return;
             }
             if let Some(menu) = popup.0.menu.upgrade() {
@@ -6503,6 +6581,8 @@ impl MenuNativePopup {
                     request: Some(event.request),
                 });
             }
+            popup.0.placements.set(popup.0.placements.get() + 1);
+            wake_placement_wait(&popup.0);
         });
         popup.0.placement_handler.set(Some(handler));
         let weak = Rc::downgrade(&popup.0);
@@ -6726,6 +6806,9 @@ impl MenuNativePopup {
             }
         }
         self.0.placement.replace(Some(placement));
+        self.0
+            .last_parent
+            .replace(transient_parent.map(crate::window::Window::downgrade));
         self.0.scroll_pending.set(true);
         let ignore = shell.0.ignore_enter.get()
             || !matches!(
@@ -6887,7 +6970,7 @@ impl MenuNativePopup {
         }
         let placement = match position {
             Some(position) => MenuPopupPlacement::Function(position),
-            None if transient.is_some() => MenuPopupPlacement::Pointer,
+            None if transient.is_some() => MenuPopupPlacement::LegacyPointer,
             None => return Err(MenuError::MissingNativePopup),
         };
         self.popup_with_input(
@@ -6910,6 +6993,7 @@ impl MenuNativePopup {
         let screen = self.0.native.get_screen();
         let monitor = usize::try_from(menu.get_monitor())
             .ok()
+            .filter(|index| screen.get_monitor(*index).is_some())
             .or_else(|| screen.get_monitor_at_point(f64::from(position.x), f64::from(position.y)))
             .ok_or(MenuError::InvalidMonitor)?;
         let monitor = screen
@@ -7041,6 +7125,107 @@ impl MenuNativePopup {
     pub fn request_synchronization(&self) -> Result<(), MenuError> {
         self.0.suspended.set(None);
         self.request_observation()
+    }
+
+    /// gtk_menu_reposition places within the call: the pass runs on a bounded nested wait until
+    /// its moved-to-rect has emitted popped-up, or it ends.
+    fn reposition_now(&self) -> Result<(), MenuError> {
+        let from = self.0.placements.get();
+        self.request_observation()?;
+        if self.0.task.get().is_some() {
+            self.wait_for_placement(from, None);
+        }
+        Ok(())
+    }
+
+    // A caller inside the pass itself cannot wait for it; the pass then places after it returns.
+    fn wait_for_placement(&self, from: u64, done: Option<Rc<Cell<bool>>>) {
+        let Some(context) = self.0.context.upgrade() else {
+            return;
+        };
+        let inside = self
+            .0
+            .active_tasks
+            .borrow()
+            .iter()
+            .any(|task| context.is_executing_task(*task));
+        if inside {
+            return;
+        }
+        let wait = MenuPlacementWait {
+            popup: Rc::downgrade(&self.0),
+            from,
+            done,
+        };
+        let _ = context.wait_future(wait, MENU_PLACEMENT_WAIT);
+    }
+
+    /// gtk_menu_set_tearoff_state positions an anchored menu again before it notifies: its hidden
+    /// popup window is moved to the anchor and the moved-to-rect emits popped-up.
+    fn place_for_tearoff(&self, menu: &Menu) {
+        let rtl =
+            menu.widget().direction() == crate::widget_layout::WidgetLayoutDirection::RightToLeft;
+        let parent = self.0.native.owner().transient_for().or_else(|| {
+            let last = self.0.last_parent.borrow().clone();
+            last.and_then(|parent| parent.upgrade())
+        });
+        let Some(parent) = parent else {
+            return;
+        };
+        let Some(native_parent) = parent.widget().get_window() else {
+            return;
+        };
+        let placement = self.0.placement.borrow().clone();
+        let anchor = match placement {
+            Some(MenuPopupPlacement::Rect(anchor)) => flip_popup_anchor(anchor, rtl),
+            Some(MenuPopupPlacement::Widget {
+                widget,
+                widget_anchor,
+                menu_anchor,
+            }) => {
+                let widget = widget.upgrade().filter(|widget| !widget.is_destroyed());
+                let anchor = widget.and_then(|widget| {
+                    widget_popup_anchor(&widget, &parent, widget_anchor, menu_anchor).ok()
+                });
+                let Some(anchor) = anchor else {
+                    return;
+                };
+                anchor
+            }
+            _ => return,
+        };
+        let Some(context) = self.0.context.upgrade() else {
+            return;
+        };
+        let from = self.0.placements.get();
+        let done = Rc::new(Cell::new(false));
+        let finished = done.clone();
+        let weak = Rc::downgrade(&self.0);
+        let window = self.0.native.native_window();
+        let screen = self.0.native.get_screen();
+        let policy = menu.popup_policy();
+        self.0.tearoff_feedback.set(true);
+        context.spawn_local(async move {
+            // As gdk_window_move_to_rect, a placement that cannot run reports nothing.
+            if window.set_transient_for(Some(&native_parent)).await.is_ok() {
+                let _ = policy
+                    .place_window(
+                        &window,
+                        &screen,
+                        anchor.rect,
+                        anchor.rect_anchor,
+                        anchor.menu_anchor,
+                    )
+                    .await;
+            }
+            finished.set(true);
+            if let Some(popup) = weak.upgrade() {
+                popup.tearoff_feedback.set(false);
+                wake_placement_wait(&popup);
+            }
+        });
+        self.wait_for_placement(from, Some(done));
+        self.0.tearoff_feedback.set(false);
     }
 
     fn request_observation(&self) -> Result<(), MenuError> {
@@ -7529,10 +7714,8 @@ impl MenuNativePopup {
         current()?;
         let menu = self.0.menu.upgrade().ok_or(MenuError::StaleOperation)?;
         let placement = self.0.placement.borrow().clone();
-        let legacy = matches!(placement, Some(MenuPopupPlacement::Function(_)));
-        if !legacy && menu.get_monitor() != -1 {
-            return Err(MenuError::UnsupportedPopupMonitor);
-        }
+        // A set monitor matters to legacy placement only (probe gtk3-s05 menus5).
+
         // Keep the previous transfer local through every await; the first one is acquired
         // only after the Menu has real native geometry.
         let retained = self.0.grab_transfer.take();
@@ -7574,6 +7757,27 @@ impl MenuNativePopup {
                     .placement
                     .replace(Some(MenuPopupPlacement::Rect(anchor)));
                 Some(flip_popup_anchor(anchor, rtl))
+            }
+            Some(MenuPopupPlacement::LegacyPointer) => {
+                let anchor = self.sample_pointer_anchor().await?;
+                current()?;
+                let parent = owner
+                    .transient_for()
+                    .and_then(|parent| parent.widget().get_window())
+                    .ok_or(MenuError::MissingNativePopup)?;
+                let origin = parent.get_origin().await.map_err(menu_native_error)?;
+                current()?;
+                let pointer = MenuPosition {
+                    x: anchor.rect.x.saturating_add(origin.x.round() as i32),
+                    y: anchor.rect.y.saturating_add(origin.y.round() as i32),
+                    push_in: false,
+                };
+                let position: MenuPositionFunc = Rc::new(move |_| pointer);
+                self.0
+                    .placement
+                    .replace(Some(MenuPopupPlacement::Function(position.clone())));
+                legacy_position = Some(position);
+                None
             }
             Some(MenuPopupPlacement::Function(position)) => {
                 legacy_position = Some(position);
@@ -8305,6 +8509,11 @@ impl<T> MenuSignal<T> {
 
     fn disconnect(&self, handler: HandlerId) -> bool {
         self.normal.disconnect(handler) || self.after.disconnect(handler)
+    }
+
+    fn disconnect_all(&self) {
+        self.normal.disconnect_all();
+        self.after.disconnect_all();
     }
 
     fn set_blocked(&self, handler: HandlerId, blocked: bool) -> bool {
@@ -10187,6 +10396,11 @@ impl Menu {
         menu_anchor: crate::gdk_window::GdkGravity,
         trigger: Option<&crate::gdk_event::GdkEvent>,
     ) -> Result<(), MenuError> {
+        // An anchor without a window gives gtk_menu_popup_at_widget no rect window: the menu
+        // opens through legacy positioning at the pointer, without popped-up (probe menus5).
+        if widget.get_window().is_none() && !widget.is_destroyed() {
+            return self.popup_for_device(None, None, None, None, 0, 0);
+        }
         self.popup_binding(Some(widget))?
             .popup_at_widget_with_event(widget, widget_anchor, menu_anchor, trigger)
     }
@@ -10246,7 +10460,7 @@ impl Menu {
             return Ok(());
         }
         match self.native_popup() {
-            Some(popup) => popup.request_observation(),
+            Some(popup) => popup.reposition_now(),
             None => Ok(()),
         }
     }
@@ -10906,7 +11120,14 @@ impl Menu {
                 return Err(MenuError::InvalidMonitor);
             }
             (P::Monitor, V::Integer(monitor)) => self.set_monitor(monitor)?,
-            (P::TearoffState, V::Boolean(torn_off)) => self.set_tearoff_state(torn_off)?,
+            // g_object_set notifies tearoff-state even when the state is unchanged.
+            (P::TearoffState, V::Boolean(torn_off)) => {
+                let unchanged = self.get_tearoff_state() == torn_off;
+                self.set_tearoff_state(torn_off)?;
+                if unchanged {
+                    self.notify(property);
+                }
+            }
             (P::TearoffTitle, V::Text(title)) => self.set_title(title.as_deref())?,
             (P::ReserveToggleSize, V::Boolean(reserve)) => self.set_reserve_toggle_size(reserve)?,
             (P::AnchorHints | P::RectAnchorDx | P::RectAnchorDy | P::MenuTypeHint, value) => {
@@ -10991,12 +11212,21 @@ impl Menu {
         if self.get_tearoff_state() == torn_off {
             return Ok(());
         }
-        let binding = self.native_popup().ok_or(MenuError::MissingNativePopup)?;
+        // GTK tears off a menu that never popped up: its own popup binding is made here.
+        let binding = match self.native_popup() {
+            Some(binding) => binding,
+            None => self.popup_binding(None)?,
+        };
         self.bump();
         {
             let mut state = self.0.state.borrow_mut();
             state.torn_off = torn_off;
             state.tearoff_active = torn_off;
+        }
+        // GTK pops a shown menu down, then positions it; placing first keeps the opening's
+        // transient parent and orders popped-up the same way, before the notify.
+        if torn_off {
+            binding.place_for_tearoff(self);
         }
         // gtk_menu_set_tearoff_state: a menu shown as a popup pops down before it is torn off.
         if !torn_off {

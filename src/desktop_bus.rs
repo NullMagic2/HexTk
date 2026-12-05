@@ -1260,6 +1260,20 @@ impl DesktopBusConnection {
         }
     }
 
+    /// Connect to an explicit address list in DBUS_SESSION_BUS_ADDRESS syntax, then authenticate
+    /// and issue Hello as connect_session does; run on a worker.
+    pub fn connect_address(address: &str) -> BusResult<Self> {
+        #[cfg(not(unix))]
+        {
+            let _ = address;
+            Err(DesktopBusError::UnsupportedPlatform)
+        }
+        #[cfg(unix)]
+        {
+            Self::connect_address_list(address)
+        }
+    }
+
     /// The system bus: DBUS_SYSTEM_BUS_ADDRESS, else the specification's default socket.
     pub fn connect_system() -> BusResult<Self> {
         #[cfg(not(unix))]

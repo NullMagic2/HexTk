@@ -40,6 +40,7 @@ mod admission;
 mod bridge;
 mod mixer;
 mod notified;
+mod pooled;
 mod streaming;
 pub use admission::{AudioPcmWorkerClosedError, AudioPcmWorkerClosedFuture};
 pub use bridge::{
@@ -67,6 +68,10 @@ pub use mixer::{
     AudioPcmRingPlaybackRecovery,
 };
 pub use notified::{PcmNotifiedConsumer, PcmNotifiedProducer, pcm_notified_stream};
+pub use pooled::{
+    AudioPcmPooledFuture, AudioPcmPooledRejection, AudioPcmPooledRejectionReason,
+    AudioPcmPooledReport, AudioPcmPooledStreamingFuture, AudioPcmPooledStreamingReport,
+};
 pub use streaming::{
     AudioPcmStreamingCancellation, AudioPcmStreamingCompletion, AudioPcmStreamingFailure,
     AudioPcmStreamingFuture, AudioPcmStreamingProgress, AudioPcmStreamingTermination,
@@ -184,6 +189,36 @@ pub enum AudioPcmWorkerRequest {
     ReadPadded24Planar(Vec<Vec<i32>>),
     WritePacked24Planar(Vec<Vec<Packed24>>),
     ReadPacked24Planar(Vec<Vec<Packed24>>),
+}
+
+impl AudioPcmWorkerRequest {
+    /// True for interleaved or planar sample transfers, whose vectors are unbounded payloads.
+    pub fn carries_samples(&self) -> bool {
+        use AudioPcmWorkerRequest as R;
+        matches!(
+            self,
+            R::WriteFloat(_)
+                | R::WriteInteger(_)
+                | R::ReadFloat(_)
+                | R::ReadInteger(_)
+                | R::WriteInteger32(_)
+                | R::ReadInteger32(_)
+                | R::WritePadded24(_)
+                | R::ReadPadded24(_)
+                | R::WritePacked24(_)
+                | R::ReadPacked24(_)
+                | R::WriteFloatPlanar(_)
+                | R::ReadFloatPlanar(_)
+                | R::WriteIntegerPlanar(_)
+                | R::ReadIntegerPlanar(_)
+                | R::WriteInteger32Planar(_)
+                | R::ReadInteger32Planar(_)
+                | R::WritePadded24Planar(_)
+                | R::ReadPadded24Planar(_)
+                | R::WritePacked24Planar(_)
+                | R::ReadPacked24Planar(_)
+        )
+    }
 }
 
 /// Owned once-only response, including original buffers; capture errors can leave modified
@@ -340,6 +375,26 @@ pub enum AudioPcmWorkerReply {
     },
 }
 
+impl AudioPcmWorkerReply {
+    /// True for transfer replies, which return the original sample vectors or planes.
+    pub fn carries_samples(&self) -> bool {
+        use AudioPcmWorkerReply as P;
+        matches!(
+            self,
+            P::FloatTransferred { .. }
+                | P::IntegerTransferred { .. }
+                | P::Integer32Transferred { .. }
+                | P::Padded24Transferred { .. }
+                | P::Packed24Transferred { .. }
+                | P::FloatPlanarTransferred { .. }
+                | P::IntegerPlanarTransferred { .. }
+                | P::Integer32PlanarTransferred { .. }
+                | P::Padded24PlanarTransferred { .. }
+                | P::Packed24PlanarTransferred { .. }
+        )
+    }
+}
+
 /// Terminal scheduling, initialization or lifecycle outcome with the original request storage.
 /// Device errors happened after dispatch and do not prove rollback.
 #[derive(Debug)]
@@ -381,6 +436,31 @@ impl AudioPcmWorkerError {
                 dispatched: true,
             } => matches!(request, AudioPcmWorkerRequest::WriteMixerControl { .. }),
             _ => false,
+        }
+    }
+
+    pub(crate) fn request_mut(&mut self) -> Option<&mut AudioPcmWorkerRequest> {
+        match self {
+            Self::Device { request, .. }
+            | Self::Cancelled { request }
+            | Self::WorkerDropped { request }
+            | Self::InitializationFailed { request, .. }
+            | Self::ControlInitializationFailed { request, .. }
+            | Self::WorkerPanicked { request, .. } => Some(request),
+            Self::AlreadyTaken => None,
+        }
+    }
+
+    /// Borrowed original request; AlreadyTaken returns None.
+    pub fn request(&self) -> Option<&AudioPcmWorkerRequest> {
+        match self {
+            Self::Device { request, .. }
+            | Self::Cancelled { request }
+            | Self::WorkerDropped { request }
+            | Self::InitializationFailed { request, .. }
+            | Self::ControlInitializationFailed { request, .. }
+            | Self::WorkerPanicked { request, .. } => Some(request),
+            Self::AlreadyTaken => None,
         }
     }
 
@@ -621,6 +701,7 @@ struct Shared {
     format: AudioPcmFormat,
     access: AudioPcmAccess,
     channels: usize,
+    positions: Vec<crate::audio::ChannelPosition>,
     buffer_frames: usize,
     controls_enabled: bool,
     streaming_wake: streaming::Wake,
@@ -698,13 +779,20 @@ pub enum AudioPcmWorkerCompletionError {
     Join(AudioPcmWorkerJoinError),
     /// This future already delivered its terminal result once.
     AlreadyTaken,
+    /// MAX_PCM_COMPLETION_WAITERS futures are already registered (or registration ids are
+    /// exhausted); this future registered nothing and may be polled again later.
+    WaiterLimit,
 }
+
+/// Concurrently registered completion waiters per worker.
+pub const MAX_PCM_COMPLETION_WAITERS: usize = 8;
 
 impl fmt::Display for AudioPcmWorkerCompletionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Join(source) => write!(formatter, "PCM worker completion failed: {source}"),
             Self::AlreadyTaken => formatter.write_str("PCM completion already delivered"),
+            Self::WaiterLimit => formatter.write_str("PCM completion waiter limit reached"),
         }
     }
 }
@@ -713,13 +801,13 @@ impl Error for AudioPcmWorkerCompletionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Join(source) => Some(source),
-            Self::AlreadyTaken => None,
+            Self::AlreadyTaken | Self::WaiterLimit => None,
         }
     }
 }
 
-/// Completion waiters are keyed by nonreused registration ids so a dropped observer removes
-/// only its own waker.
+/// Completion waiters are keyed by checked nonreused registration ids so a dropped observer
+/// removes only its own waker; at most MAX_PCM_COMPLETION_WAITERS are registered at once.
 #[derive(Default)]
 struct ThreadState {
     returned: bool,
@@ -822,8 +910,14 @@ impl Future for AudioPcmWorkerCompletionFuture {
                 Some((_, waker)) if waker.will_wake(context.waker()) => None,
                 Some((_, waker)) => Some(std::mem::replace(waker, context.waker().clone())),
                 None => {
+                    let next = state.next_waiter.checked_add(1);
+                    let (Some(next), true) =
+                        (next, state.wakers.len() < MAX_PCM_COMPLETION_WAITERS)
+                    else {
+                        return Poll::Ready(Err(AudioPcmWorkerCompletionError::WaiterLimit));
+                    };
                     let id = state.next_waiter;
-                    state.next_waiter += 1;
+                    state.next_waiter = next;
                     state.wakers.push((id, context.waker().clone()));
                     this.waiter = Some(id);
                     None
@@ -1087,6 +1181,7 @@ impl AudioPcmWorker {
             format: configuration.format,
             access,
             channels: configuration.positions.len(),
+            positions: configuration.positions.clone(),
             buffer_frames: configuration.buffer_frames,
             controls_enabled,
             streaming_wake,

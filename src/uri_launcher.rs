@@ -64,6 +64,11 @@ impl UriParent {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    // gtk_window_export_handle on an unrealized X11 window: its xid reads as 0.
+    fn unrealized_x11() -> Self {
+        Self("x11:0".to_owned())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +94,25 @@ impl UriLaunchRequest {
         {
             return Err(UriLaunchError::InvalidUri);
         }
+        if scheme.eq_ignore_ascii_case("file") {
+            return Err(UriLaunchError::UnsupportedFileUri);
+        }
+        Ok(Self {
+            uri: uri.to_owned(),
+            parent: UriParent::default(),
+            ask: false,
+            activation_token: None,
+            timeout: DEFAULT_URI_RESPONSE_TIMEOUT,
+            await_response: true,
+        })
+    }
+
+    // The default-handler path hands GLib's portal any URI string; the portal judges it.
+    fn forwarded(uri: &str) -> Result<Self, UriLaunchError> {
+        if uri.contains('\0') {
+            return Err(UriLaunchError::InvalidUri);
+        }
+        let scheme = uri.split_once(':').map_or("", |(scheme, _)| scheme);
         if scheme.eq_ignore_ascii_case("file") {
             return Err(UriLaunchError::UnsupportedFileUri);
         }
@@ -433,18 +457,22 @@ pub(crate) fn portal_request(call: PortalCall, cancelled: &AtomicBool) -> Portal
         check()?;
         bus.add_match(&format!("type='signal',sender='{BUS_NAME}',interface='{BUS_NAME}',member='NameOwnerChanged',arg0='{PORTAL_NAME}'"))?;
         check()?;
-        let reply = returned(bus.call(
-            BUS_NAME,
-            BUS_PATH,
-            BUS_NAME,
-            "StartServiceByName",
-            vec![BusValue::String(PORTAL_NAME.to_owned()), BusValue::U32(0)],
-        )?)?;
-        if !matches!(
-            reply.body.as_slice(),
-            [BusValue::U32(SERVICE_STARTED | SERVICE_ALREADY_RUNNING)]
-        ) {
-            return Err(UriLaunchError::Protocol("StartServiceByName result"));
+        // A running portal is used as is (GLib calls it directly); only an unowned name is
+        // started, so a bus without activation still reaches a running portal.
+        if bus.get_name_owner(PORTAL_NAME).is_err() {
+            let reply = returned(bus.call(
+                BUS_NAME,
+                BUS_PATH,
+                BUS_NAME,
+                "StartServiceByName",
+                vec![BusValue::String(PORTAL_NAME.to_owned()), BusValue::U32(0)],
+            )?)?;
+            if !matches!(
+                reply.body.as_slice(),
+                [BusValue::U32(SERVICE_STARTED | SERVICE_ALREADY_RUNNING)]
+            ) {
+                return Err(UriLaunchError::Protocol("StartServiceByName result"));
+            }
         }
         check()?;
         let owner = bus.get_name_owner(PORTAL_NAME)?;
@@ -2062,15 +2090,17 @@ fn launch_default(
     uri: &str,
     environment: UriLaunchEnvironment,
 ) -> Result<UriLaunchFuture, UriLaunchError> {
-    validate_uri(uri)?;
-    let local = launch_default_for_uri(uri, &DesktopDirectories::from_environment(), &environment);
+    // GLib finds no handler for an invalid URI and still asks the portal with it.
+    let local = validate_uri(uri).and_then(|()| {
+        launch_default_for_uri(uri, &DesktopDirectories::from_environment(), &environment)
+    });
     match local {
         Ok(true) => return Ok(UriLaunchFuture::ready(Ok(UriLaunchResponse::Success))),
         Ok(false) if !should_use_portal() => return Err(UriLaunchError::NoDefaultHandler),
         Err(error) if !should_use_portal() => return Err(error),
         _ => {}
     }
-    let mut request = UriLaunchRequest::new(uri)?.with_response_wait(false);
+    let mut request = UriLaunchRequest::forwarded(uri)?.with_response_wait(false);
     if let Some(parent) = environment.parent {
         request = request.with_parent(parent);
     }
@@ -2104,8 +2134,8 @@ pub fn show_uri(
     )
 }
 
-/// gtk_show_uri_on_window: the parent's display names DISPLAY and its exported x11 handle is
-/// PARENT_WINDOW_ID for the launched application and the portal.
+/// gtk_show_uri_on_window: the parent's display and exported x11 handle (DISPLAY, PARENT_WINDOW_ID)
+/// go to the launch; with a parent the call always starts and the future carries the outcome.
 pub fn show_uri_on_window(
     parent: Option<&crate::window::Window>,
     uri: &str,
@@ -2117,17 +2147,26 @@ pub fn show_uri_on_window(
         if widget.is_destroyed() {
             return Err(UriLaunchError::StaleParent);
         }
-        // A parent without a live display cannot name the launch display.
-        let display = widget
-            .get_display()
-            .map_err(|_| UriLaunchError::StaleParent)?;
-        let context = crate::gdk_desktop::GdkAppLaunchContext::for_display(&display)
-            .map_err(UriLaunchError::Display)?;
-        context.set_timestamp(timestamp);
-        environment.display = Some(context.launch_display_name());
-        if let Some(native) = widget.get_window() {
-            environment.parent = Some(UriParent::x11(&native)?);
-        }
+        // An unrealized parent keeps the inherited display, as GTK's default display; a
+        // realized parent without a live display cannot name the launch display.
+        environment.parent = Some(match widget.get_window() {
+            Some(native) => {
+                let display = widget
+                    .get_display()
+                    .map_err(|_| UriLaunchError::StaleParent)?;
+                let context = crate::gdk_desktop::GdkAppLaunchContext::for_display(&display)
+                    .map_err(UriLaunchError::Display)?;
+                context.set_timestamp(timestamp);
+                environment.display = Some(context.launch_display_name());
+                UriParent::x11(&native)?
+            }
+            None => UriParent::unrealized_x11(),
+        });
     }
-    launch_default(uri, environment)
+    let exported = environment.parent.is_some();
+    match launch_default(uri, environment) {
+        // GTK launches asynchronously once the parent is exported: failures reach the future.
+        Err(error) if exported => Ok(UriLaunchFuture::ready(Err(error))),
+        launched => launched,
+    }
 }

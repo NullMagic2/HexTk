@@ -10,7 +10,7 @@
 //! user's display, clipboard, selections or a clipboard manager (none runs on the Xvfb).
 
 use crate::fixture::NativeFixture;
-use crate::gtk_k13_support::{KEY_FIELDS, flag, target};
+use crate::gtk_k13_support::{KEY_FIELDS, clear_selections, flag, target};
 use crate::sweep::{ProbeTable, Sweep};
 use hex_toolkit::clipboard::{
     Clipboard, ClipboardClear, ClipboardError, ClipboardGet, ClipboardOwner, ClipboardRuntime,
@@ -163,6 +163,8 @@ fn without_target_sizes(targets: String) -> String {
 fn clipboard_identities_and_empty_reads_match_gtk() {
     let table = table();
     let mut sweep = Sweep::new("Clipboard identity and empty reads");
+    // The empty rows need CLIPBOARD unowned, as on the probe's fresh server.
+    clear_selections(&["CLIPBOARD"]);
     let fixture = NativeFixture::open();
     let display = fixture.display().identity();
     let clipboards = runtime(&fixture);

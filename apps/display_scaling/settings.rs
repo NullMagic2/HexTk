@@ -1,7 +1,7 @@
 //! Module: hex_toolkit.apps.display_scaling.settings
 //! Purpose: Present native per-display scaling controls and login restoration.
 //! Created: 2026-11-24
-//! Architecture: Widgets edit the shared preference file and publish through GdkNativeDisplay.
+//! Architecture: Widgets submit merged edits to the session policy owner through the X11 worker.
 //! A weak periodic callback reconciles hotplug and external edits while preserving dirty inputs.
 
 use hex_toolkit::application::ApplicationRuntime;
@@ -108,6 +108,7 @@ impl ScalingSettings {
         startup: OutputScaleStartup,
         styles: &hex_toolkit::style_context::StyleEnvironment,
     ) -> Result<Self, Failure> {
+        let path = hex_toolkit::display_scaling::policy_path(&path)?;
         // Low-priority defaults keep the utility usable when no desktop theme files exist.
         let style_provider = hex_toolkit::css::CssProvider::new();
         style_provider.load_from_data(SETTINGS_STYLE, SETTINGS_STYLE_PRIORITY)?;
@@ -250,11 +251,14 @@ impl SettingsState {
     }
 
     fn save(&self, name: &str, scale: Option<ScaleFactor>) -> Result<(), Failure> {
-        let mut config = OutputScaleConfig::load(&self.path)?;
-        config.set(name, scale)?;
-        config.save(&self.path)?;
         self.context.wait_future(
-            self.display.apply_output_scale_config(&config),
+            self.display.desktop_scale_policy(
+                hex_toolkit::x11::scale_policy::ScalePolicyCommand::EditScale {
+                    path: self.path.clone(),
+                    name: name.to_owned(),
+                    scale,
+                },
+            ),
             NATIVE_TIMEOUT,
         )??;
         Ok(())
@@ -384,9 +388,17 @@ impl SettingsState {
     }
 
     fn refresh_inner(self: &Rc<Self>) -> Result<(), Failure> {
+        self.context.wait_future(
+            self.display.desktop_scale_policy(
+                hex_toolkit::x11::scale_policy::ScalePolicyCommand::Inspect {
+                    path: self.path.clone(),
+                },
+            ),
+            NATIVE_TIMEOUT,
+        )??;
         let config = OutputScaleConfig::load(&self.path)?;
         self.context.wait_future(
-            self.display.apply_output_scale_config(&config),
+            self.display.refresh_outputs(Default::default()),
             NATIVE_TIMEOUT,
         )??;
         let mut outputs = BTreeMap::new();

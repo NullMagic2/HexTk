@@ -142,10 +142,12 @@ pub struct CompletionAction {
     pub markup: bool,
 }
 
+/// An action-activated emission: GTK's signal takes any index, so the action is None for an
+/// index outside the current actions.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompletionActionActivated {
-    pub index: usize,
-    pub action: CompletionAction,
+    pub index: i32,
+    pub action: Option<CompletionAction>,
 }
 
 /// GtkEntryCompletion's writable notifying properties (cell-area is construct-only). As in
@@ -487,7 +489,10 @@ impl EntryCompletion {
             crate::widget::WidgetEventKind::FocusOut,
             move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    EntryCompletion(inner).accept_inline();
+                    // accept_completion_callback, then gtk_entry_focus_out's popdown.
+                    let completion = EntryCompletion(inner);
+                    completion.accept_inline();
+                    completion.dismiss_popup();
                 }
                 false
             },
@@ -1127,6 +1132,47 @@ impl EntryCompletion {
         self.apply_match(capture, index, true)
     }
 
+    /// GTK's match-selected emission for any row: handlers, class, then the default filling the
+    /// entry; without a live entry it answers Err after the handlers ran (GTK warns, TRUE).
+    pub fn emit_match_selected(
+        &self,
+        model: &ColumnModel,
+        iter: &ColumnIter,
+    ) -> Result<bool, CompletionError> {
+        if !model.iter_is_valid(iter) {
+            return Err(CompletionError::Stale);
+        }
+        let text = match self.0.text_column.get() {
+            Some(column) => completion_text(model, iter, column)?.unwrap_or_default(),
+            None => String::new(),
+        };
+        let key = self
+            .get_entry()
+            .filter(|entry| !entry.widget().is_destroyed())
+            .map(|entry| entry.editable().text())
+            .unwrap_or_default();
+        let request = CompletionMatchRequest {
+            model: model.clone(),
+            iter: *iter,
+            key: completion_key(&key),
+            text,
+        };
+        self.with_changed_blocked(|| {
+            if self.0.selected.emit_handled(&request).is_some() {
+                return Ok(true);
+            }
+            if let Some(class) = self.class() {
+                if class.match_selected(self, &request) {
+                    return Ok(true);
+                }
+            }
+            let entry = self.live_entry()?;
+            entry.set_text(&request.text)?;
+            entry.editable().set_position(None);
+            Ok(true)
+        })
+    }
+
     fn apply_match(
         &self,
         capture: &CompletionCapture,
@@ -1165,6 +1211,15 @@ impl EntryCompletion {
                 if handled {
                     return Ok(true);
                 }
+            }
+            // GTK's default inserts into completion->priv->entry: a handler that detached the
+            // completion (or destroyed the entry) leaves the text alone.
+            let attached = self.get_entry().is_some_and(|current| {
+                current.widget().shares_state_with(&entry.widget())
+                    && !current.widget().is_destroyed()
+            });
+            if !attached {
+                return Ok(true);
             }
             entry.set_text(&row.text)?;
             entry.editable().set_position(None);
@@ -1230,20 +1285,27 @@ impl EntryCompletion {
         self.0.actions.borrow().clone()
     }
 
+    /// Activates an existing action (the popup's activation path); other indexes are refused.
     pub fn activate_action(&self, index: usize) -> Result<(), CompletionError> {
-        let action = self
-            .0
-            .actions
-            .borrow()
-            .get(index)
-            .cloned()
-            .ok_or(CompletionError::Limit)?;
+        if index >= self.0.actions.borrow().len() {
+            return Err(CompletionError::Limit);
+        }
+        let index = i32::try_from(index).map_err(|_| CompletionError::Limit)?;
+        self.emit_action_activated(index);
+        Ok(())
+    }
+
+    /// g_signal_emit_by_name (completion, "action-activated", index): handlers, then the class
+    /// handler, for any index, as GTK's signal does.
+    pub fn emit_action_activated(&self, index: i32) {
+        let action = usize::try_from(index)
+            .ok()
+            .and_then(|index| self.0.actions.borrow().get(index).cloned());
         let request = CompletionActionActivated { index, action };
         self.0.activated.emit(&request);
         if let Some(class) = self.class() {
             class.action_activated(self, &request);
         }
-        Ok(())
     }
 
     pub fn connect_match_selected(

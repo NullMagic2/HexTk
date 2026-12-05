@@ -1816,6 +1816,9 @@ pub enum CssSectionType {
     Keyframes,
 }
 
+// GTK sections are live while the parser is inside them: a parsing-error handler reads the
+// parser's position as their end, and the end is fixed where GTK closes the section. Ends are
+// packed as line << 32 | position.
 #[derive(Debug)]
 struct SectionData {
     type_: CssSectionType,
@@ -1823,8 +1826,17 @@ struct SectionData {
     parent: Option<CssSection>,
     start_line: u32,
     start_position: u32,
-    end_line: u32,
-    end_position: u32,
+    end: std::sync::atomic::AtomicU64,
+    live_end: std::sync::atomic::AtomicU64,
+    emitting: std::sync::atomic::AtomicBool,
+}
+
+fn pack_section_end((line, position): (u32, u32)) -> u64 {
+    (u64::from(line) << u32::BITS) | u64::from(position)
+}
+
+fn unpack_section_end(packed: u64) -> (u32, u32) {
+    ((packed >> u32::BITS) as u32, packed as u32)
 }
 
 /// Parsed immutable source observations; positions are zero-based UTF-8 byte columns.
@@ -1842,16 +1854,46 @@ impl CssSection {
         parent: Option<Self>,
     ) -> Self {
         let (start_line, start_position) = source_position(line_starts, start);
-        let (end_line, end_position) = source_position(line_starts, end);
+        let end = pack_section_end(source_position(line_starts, end));
         Self(Arc::new(SectionData {
             type_,
             file,
             parent,
             start_line,
             start_position,
-            end_line,
-            end_position,
+            end: std::sync::atomic::AtomicU64::new(end),
+            live_end: std::sync::atomic::AtomicU64::new(end),
+            emitting: std::sync::atomic::AtomicBool::new(false),
         }))
+    }
+
+    // Where GTK closes this section; the live end (an error's position) is kept.
+    fn close_at(&self, line_starts: &[usize], offset: usize) {
+        let end = pack_section_end(source_position(line_starts, offset));
+        self.0.end.store(end, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    // While its parsing-error is emitted, a section and its ancestors answer the error's
+    // position as their end, as GTK's still-open sections do.
+    pub(crate) fn set_emitting(&self, emitting: bool) {
+        let mut current = Some(self);
+        while let Some(section) = current {
+            section
+                .0
+                .emitting
+                .store(emitting, std::sync::atomic::Ordering::Relaxed);
+            current = section.0.parent.as_ref();
+        }
+    }
+
+    fn current_end(&self) -> (u32, u32) {
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        let packed = if self.0.emitting.load(ordering) {
+            self.0.live_end.load(ordering)
+        } else {
+            self.0.end.load(ordering)
+        };
+        unpack_section_end(packed)
     }
 
     pub fn get_start_line(&self) -> u32 {
@@ -1863,11 +1905,11 @@ impl CssSection {
     }
 
     pub fn get_end_line(&self) -> u32 {
-        self.0.end_line
+        self.current_end().0
     }
 
     pub fn get_end_position(&self) -> u32 {
-        self.0.end_position
+        self.current_end().1
     }
 
     pub fn get_file(&self) -> Option<Arc<str>> {
@@ -1986,6 +2028,13 @@ impl CssStylesheet {
             document: section,
         };
         (sheet, document.issues)
+    }
+
+    /// True when the sheet declares a widget style property (-GtkWidget-focus-line-width).
+    pub(crate) fn has_style_properties(&self) -> bool {
+        self.extras
+            .iter()
+            .any(|extra| matches!(extra.name, CssExtraName::Style(_)))
     }
 
     /// Expression of the last @define-color with this name in this sheet.
@@ -5194,7 +5243,7 @@ pub fn css_property_is_untyped(property: &str) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CssExtraStyle {
     values: Vec<Arc<str>>,
-    style_properties: BTreeMap<String, Arc<str>>,
+    style_properties: BTreeMap<String, (Arc<str>, u32)>,
 }
 
 impl CssExtraStyle {
@@ -5204,7 +5253,14 @@ impl CssExtraStyle {
 
     /// Raw value text of a matched widget style property such as -GtkWidget-focus-line-width.
     pub fn style_property(&self, name: &str) -> Option<&str> {
-        self.style_properties.get(name).map(|value| &**value)
+        self.style_properties.get(name).map(|(value, _)| &**value)
+    }
+
+    /// The winning declaration's text and the priority of the provider that declared it.
+    pub fn style_property_with_priority(&self, name: &str) -> Option<(&str, u32)> {
+        self.style_properties
+            .get(name)
+            .map(|(value, priority)| (&**value, *priority))
     }
 }
 
@@ -5411,7 +5467,7 @@ pub fn resolve_css_extras(
         if depth == path.len() {
             style_properties = style_winners
                 .into_iter()
-                .map(|(name, (_, text))| (name.to_owned(), text.clone()))
+                .map(|(name, (rank, text))| (name.to_owned(), (text.clone(), rank.priority)))
                 .collect();
         }
     }
@@ -5434,6 +5490,7 @@ struct CssDocumentContext<'c> {
     lines: &'c [usize],
     file: &'c Option<Arc<str>>,
     document: &'c CssSection,
+    length: usize,
 }
 
 impl CssDocumentContext<'_> {
@@ -5447,6 +5504,106 @@ impl CssDocumentContext<'_> {
             Some(self.document.clone()),
         )
     }
+
+    // GTK's open sections when it reports an error at AT: the document from its start, then
+    // each nested section from its own start, all live up to AT (outermost first). The
+    // document closes at the end of the source; callers close the nested ones.
+    fn error_chain(&self, at: usize, nested: &[(usize, CssSectionType)]) -> Vec<CssSection> {
+        let document = CssSection::parsed(
+            self.lines,
+            0,
+            at,
+            CssSectionType::Document,
+            self.file.clone(),
+            self.document.get_parent(),
+        );
+        document.close_at(self.lines, self.length);
+        let mut chain = vec![document];
+        for (start, type_) in nested {
+            let parent = chain.last().cloned();
+            chain.push(CssSection::parsed(
+                self.lines,
+                (*start).min(at),
+                at,
+                *type_,
+                self.file.clone(),
+                parent,
+            ));
+        }
+        chain
+    }
+
+    fn close(&self, sections: &[CssSection], offset: usize) {
+        for section in sections {
+            section.close_at(self.lines, offset);
+        }
+    }
+}
+
+// A declaration GTK refuses: the error, the parser's position when GTK reports it and, for a
+// value error, where the value section starts.
+struct CssDeclarationFailure {
+    error: CssError,
+    at: usize,
+    value_start: Option<usize>,
+}
+
+/// Properties GTK parses with its color parser, which reads a name before refusing it.
+const CSS_COLOR_PROPERTIES: [&str; 11] = [
+    "color",
+    "background-color",
+    "border-color",
+    "border-top-color",
+    "border-right-color",
+    "border-bottom-color",
+    "border-left-color",
+    "outline-color",
+    "caret-color",
+    "-gtk-secondary-caret-color",
+    "text-decoration-color",
+];
+
+fn css_skip_whitespace(source: &str, offset: usize) -> usize {
+    offset
+        + source[offset..]
+            .bytes()
+            .take_while(u8::is_ascii_whitespace)
+            .count()
+}
+
+// Where GTK's parser stands when a property's value parser refuses: at the refused token,
+// except that the color parser first reads a leading name and the whitespace after it.
+fn css_value_error_position(
+    property: &str,
+    source: &str,
+    value_start: usize,
+    value_end: usize,
+    error: &CssError,
+) -> usize {
+    let bad = match error {
+        CssError::Syntax { offset }
+        | CssError::Unsupported { offset }
+        | CssError::Limit { offset } => *offset,
+        _ => value_start,
+    }
+    .clamp(value_start, value_end);
+    if bad != value_start || !CSS_COLOR_PROPERTIES.contains(&property) {
+        return bad;
+    }
+    let rest = &source[value_start..value_end];
+    let starts_name = rest.bytes().next().is_some_and(|byte| {
+        byte.is_ascii_alphabetic() || byte == b'-' || byte == b'_' || byte >= 0x80
+    });
+    let name = rest
+        .bytes()
+        .take_while(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') || *byte >= 0x80
+        })
+        .count();
+    if !starts_name || rest[name..].starts_with('(') {
+        return bad;
+    }
+    css_skip_whitespace(source, value_start + name).min(value_end.max(value_start + name))
 }
 
 fn css_line_starts(source: &str) -> Vec<usize> {
@@ -5497,6 +5654,7 @@ impl CssDocumentParser<'_, '_> {
             lines: &lines,
             file: &file,
             document: &document,
+            length: source.len(),
         };
         let mut parser = Parser { source, offset: 0 };
         loop {
@@ -5516,9 +5674,25 @@ impl CssDocumentParser<'_, '_> {
                 self.ruleset(&mut parser, &context)
             };
             if let Err((type_, error)) = result {
-                let end = parser.offset.max(start);
-                self.issue(context.section(start, end, type_), error);
+                // GTK reports a refused selector in its ruleset and an at-rule on the document
+                // (unknown keywords at their '@', never consumed); open sections end there.
+                let at = match error {
+                    CssError::UnknownAtRule { offset } => offset,
+                    _ => parser.offset.max(start),
+                };
+                let nested = match type_ {
+                    CssSectionType::Document => Vec::new(),
+                    CssSectionType::Selector => vec![
+                        (start, CssSectionType::Ruleset),
+                        (start, CssSectionType::Selector),
+                    ],
+                    other => vec![(start, other)],
+                };
+                let chain = context.error_chain(at, &nested);
                 parser.resync_statement();
+                context.close(&chain[1..], css_skip_whitespace(source, parser.offset));
+                let section = chain.last().cloned().unwrap_or_else(|| document.clone());
+                self.issue(section, error);
             }
         }
         if pushed {
@@ -5545,7 +5719,7 @@ impl CssDocumentParser<'_, '_> {
             parser.require(b'{').map_err(selector_error)?;
             break;
         }
-        let (declarations, positions) = self.declaration_block(parser, context);
+        let (declarations, positions) = self.declaration_block(parser, context, rule_start);
         let ruleset = context.section(rule_start, parser.offset, CssSectionType::Ruleset);
         let section = |start, end, type_, parent| {
             CssSection::parsed(
@@ -5579,9 +5753,12 @@ impl CssDocumentParser<'_, '_> {
         &mut self,
         parser: &mut Parser<'_>,
         context: &CssDocumentContext<'_>,
+        rule_start: usize,
     ) -> (Vec<Declaration>, Vec<(usize, usize, usize)>) {
         let mut declarations = Vec::new();
         let mut positions = Vec::new();
+        // Ruleset sections of errors in this block close with the block, as GTK's does.
+        let mut open_rulesets = Vec::new();
         loop {
             if let Err(error) = parser.trivia() {
                 let section = context.section(
@@ -5596,10 +5773,11 @@ impl CssDocumentParser<'_, '_> {
             match parser.peek() {
                 None => {
                     let end = parser.offset;
-                    self.issue(
-                        context.section(end, end, CssSectionType::Ruleset),
-                        CssError::Syntax { offset: end },
-                    );
+                    let chain = context.error_chain(end, &[(rule_start, CssSectionType::Ruleset)]);
+                    context.close(&chain[1..], end);
+                    if let Some(section) = chain.last() {
+                        self.issue(section.clone(), CssError::Syntax { offset: end });
+                    }
                     break;
                 }
                 Some(b'}') => {
@@ -5621,31 +5799,67 @@ impl CssDocumentParser<'_, '_> {
                     }
                     parser.consume(b';');
                 }
-                Err(error) => {
-                    let section = context.section(
-                        start,
-                        parser.offset.max(start),
-                        CssSectionType::Declaration,
+                Err(failure) => {
+                    // GTK: the value section inside the declaration, inside the ruleset.
+                    let mut nested = vec![
+                        (rule_start, CssSectionType::Ruleset),
+                        (start, CssSectionType::Declaration),
+                    ];
+                    nested.extend(
+                        failure
+                            .value_start
+                            .map(|value| (value, CssSectionType::Value)),
                     );
-                    self.issue(section, error);
+                    let chain = context.error_chain(failure.at.max(start), &nested);
                     parser.resync_declaration();
+                    let resumed = css_skip_whitespace(parser.source, parser.offset);
+                    context.close(&chain[2..], resumed);
+                    open_rulesets.push(chain[1].clone());
+                    if let Some(section) = chain.last() {
+                        self.issue(section.clone(), failure.error);
+                    }
                 }
             }
         }
+        context.close(
+            &open_rulesets,
+            css_skip_whitespace(parser.source, parser.offset),
+        );
         (declarations, positions)
     }
 
     fn declaration_entry(
         &mut self,
         parser: &mut Parser<'_>,
-    ) -> Result<(Vec<Declaration>, usize), CssError> {
+    ) -> Result<(Vec<Declaration>, usize), CssDeclarationFailure> {
+        let plain = |error, at| CssDeclarationFailure {
+            error,
+            at,
+            value_start: None,
+        };
         let property_offset = parser.offset;
-        let property = parser.identifier()?;
-        parser.trivia()?;
-        parser.require(b':')?;
-        parser.trivia()?;
+        let property = parser
+            .identifier()
+            .map_err(|error| plain(error, parser.offset))?;
+        let property_end = parser.offset;
+        let separated = parser
+            .trivia()
+            .and_then(|_| parser.require(b':'))
+            .and_then(|_| parser.trivia());
+        separated.map_err(|error| plain(error, parser.offset))?;
         let value_offset = parser.offset;
-        let value = parser.value()?;
+        let value = parser.value().map_err(|error| CssDeclarationFailure {
+            at: css_value_error_position(
+                &property,
+                parser.source,
+                value_offset,
+                parser.offset,
+                &error,
+            ),
+            error,
+            value_start: Some(value_offset),
+        })?;
+        let value_end = parser.offset;
         let base = self.files.last().cloned();
         let items = declarations_for(
             &property,
@@ -5654,7 +5868,22 @@ impl CssDocumentParser<'_, '_> {
             value_offset,
             &mut self.tables,
             base.as_ref(),
-        )?;
+        )
+        .map_err(|error| match error {
+            // GTK looks the name up as soon as it is read.
+            CssError::UnknownProperty { .. } => plain(error, property_end),
+            error => CssDeclarationFailure {
+                at: css_value_error_position(
+                    &property,
+                    parser.source,
+                    value_offset,
+                    value_end,
+                    &error,
+                ),
+                error,
+                value_start: Some(value_offset),
+            },
+        })?;
         Ok((items, value_offset))
     }
 
@@ -5833,7 +6062,8 @@ impl CssDocumentParser<'_, '_> {
             }
             parser.require(b'{')?;
             let issues = self.issues.len();
-            let (declarations, _) = self.declaration_block(parser, context);
+            let block_start = parser.offset;
+            let (declarations, _) = self.declaration_block(parser, context, block_start);
             if self.issues.len() != issues {
                 let error = self.issues[issues].error.clone();
                 self.issues.truncate(issues);
@@ -7046,14 +7276,16 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // Statement recovery: stop after a semicolon, a stray closing brace or a complete block.
+    // Statement recovery as GTK's resync: stop after a semicolon or a complete block; a stray
+    // closing brace is skipped.
     fn resync_statement(&mut self) {
         while let Some(byte) = self.peek() {
             match byte {
-                b';' | b'}' => {
+                b';' => {
                     self.offset += 1;
                     return;
                 }
+                b'}' => self.offset += 1,
                 b'{' => {
                     self.skip_group();
                     return;
@@ -8906,11 +9138,13 @@ impl CssProvider {
         let revision = self.publish(source.to_owned(), stylesheet);
         *self.0.theme_directory.borrow_mut() = None;
         for issue in &issues {
+            issue.section.set_emitting(true);
             self.report_error(&CssParsingError {
                 revision,
                 section: issue.section.clone(),
                 error: issue.error.clone(),
             });
+            issue.section.set_emitting(false);
         }
         let first = issues.into_iter().next().filter(|_| propagate);
         if first.is_some() {

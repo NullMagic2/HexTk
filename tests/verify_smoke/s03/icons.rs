@@ -228,7 +228,9 @@ fn image_constructors_and_setters_for_each_source() {
             2
         ];
         let animation = Arc::new(ImageAnimation::new(frames, true).unwrap());
-        assert!(ImageAnimation::new(Vec::new(), false).is_err(), "no frames");
+        // GTK accepts a GdkPixbufSimpleAnim without frames (probe gtk3-s03 icons3).
+        let empty = ImageAnimation::new(Vec::new(), false).expect("no frames");
+        assert!(empty.frame_at(0).is_none(), "no frame to show");
         let animated = Image::new_from_animation(animation.clone()).unwrap();
         assert_eq!(animated.storage_type(), ImageStorageType::Animation);
         assert!(

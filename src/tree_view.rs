@@ -2057,6 +2057,17 @@ impl TreeView {
         }
         self.0.search_popup.take();
         self.0.search_entry.take();
+        // gtk_tree_view_destroy runs the separator, position, drag and count destroy notifies.
+        let functions = {
+            let mut state = self.0.state.borrow_mut();
+            (
+                state.separator.take(),
+                state.destroy_count.take(),
+                state.column_drop.take(),
+            )
+        };
+        drop(functions);
+        drop(self.0.search_position.take());
         let (data, destroy) = {
             let mut state = self.0.state.borrow_mut();
             (state.search_equal_data.take(), state.search_equal_destroy)
@@ -2827,7 +2838,14 @@ impl TreeView {
         column: Option<&TreeViewColumn>,
     ) -> Result<(), TreeViewError> {
         self.ensure_writable()?;
-        let event = self.row_event(path, column)?;
+        // gtk_tree_view_row_activated passes any column through, one of another view too.
+        let (model, iter) = self.resolve(path)?;
+        let event = TreeRowEvent {
+            model,
+            iter,
+            path: path.clone(),
+            column: column.cloned(),
+        };
         // RUN_LAST: ordinary handlers, the class handler, then the after handlers.
         if !self.is_separator(&event.model, &event.iter) {
             let signal = &self.0.row_activated;
@@ -4784,18 +4802,23 @@ impl TreeView {
         self.0.state.borrow().indentation
     }
 
+    /// GTK's typed setter stores without notifying; the property write notifies a change.
     pub fn set_level_indentation(&self, value: u32) -> Result<(), TreeViewError> {
+        self.store_level_indentation(value).map(|_| ())
+    }
+
+    fn store_level_indentation(&self, value: u32) -> Result<bool, TreeViewError> {
         self.ensure_writable()?;
         if value > i32::MAX as u32 {
             return Err(TreeViewError::InvalidValue);
         }
-        if self.get_level_indentation() != value {
-            self.invalidate();
-            self.0.state.borrow_mut().indentation = value;
-            self.widget().queue_resize().map_err(service)?;
-            self.notify_property(TreeViewProperty::LevelIndentation);
+        if self.get_level_indentation() == value {
+            return Ok(false);
         }
-        Ok(())
+        self.invalidate();
+        self.0.state.borrow_mut().indentation = value;
+        self.widget().queue_resize().map_err(service)?;
+        Ok(true)
     }
 
     // The property stores the explicit choice; this getter resolves the fallback. A view whose
@@ -4873,6 +4896,8 @@ impl TreeView {
         destroy: Option<TreeSearchDestroyFunction>,
     ) {
         if self.write_refused() {
+            // The refused data still goes through its destroy notifier, as GTK's does later.
+            retire_tree_search_data(user_data, destroy);
             return;
         }
         let (retired, old_destroy) = {
@@ -5315,7 +5340,9 @@ impl TreeView {
             (P::HeadersClickable, V::Bool(value)) => return self.set_headers_clickable(value),
             (P::ShowExpanders, V::Bool(value)) => return self.set_show_expanders(value),
             (P::LevelIndentation, V::I32(value)) if value >= 0 => {
-                return self.set_level_indentation(value as u32);
+                if self.store_level_indentation(value as u32)? {
+                    self.notify_property(P::LevelIndentation);
+                }
             }
             (P::EnableSearch, V::Bool(value)) => self.set_enable_search(value),
             (P::SearchColumn, V::I32(value)) => return self.set_search_column(value),
@@ -7215,12 +7242,17 @@ impl TreeView {
         column: Option<&TreeViewColumn>,
     ) -> Result<GdkRectangle, TreeViewError> {
         let mut rectangle = GdkRectangle::default();
-        if let (Some(path), Some(model)) = (path, self.get_model()) {
+        // A path naming no visible row leaves the whole rectangle zero, column part included.
+        if let Some(path) = path {
+            let Some(model) = self.get_model() else {
+                return Ok(rectangle);
+            };
             let allocation = self.allocation()?;
-            if let Some((_, y, height)) = self.row_extent(&allocation, &model, path)? {
-                rectangle.y = narrow(self.convert_tree_to_bin_window_coords(0, y)?.1)?;
-                rectangle.height = narrow(i64::from(height))?;
-            }
+            let Some((_, y, height)) = self.row_extent(&allocation, &model, path)? else {
+                return Ok(rectangle);
+            };
+            rectangle.y = narrow(self.convert_tree_to_bin_window_coords(0, y)?.1)?;
+            rectangle.height = narrow(i64::from(height))?;
         }
         if let Some(column) = column {
             let background = self.column_background_area(column)?;

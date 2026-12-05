@@ -519,6 +519,48 @@ pub struct PulseApplicationStream {
     pub corked: bool,
 }
 
+/// Owned stream-move receipt. applied means acknowledged with a matching readback; uncertain
+/// means attempted without that proof. Errors stay as returned; nothing is retried.
+#[derive(Clone, Debug)]
+pub struct PulseStreamMoveReceipt {
+    pub target_index: u32,
+    pub before: Option<PulseApplicationStream>,
+    pub target: Option<PulseEndpoint>,
+    pub attempted: bool,
+    pub acknowledged: bool,
+    pub after: Option<PulseApplicationStream>,
+    pub error: Option<PulseError>,
+    pub readback_error: Option<PulseError>,
+}
+
+impl PulseStreamMoveReceipt {
+    pub fn applied(&self) -> bool {
+        self.acknowledged
+            && self.error.is_none()
+            && self
+                .after
+                .as_ref()
+                .is_some_and(|after| after.endpoint_index == self.target_index)
+    }
+
+    pub fn uncertain(&self) -> bool {
+        self.attempted && !self.applied()
+    }
+}
+
+/// Owned endpoint-command report; secondary read failures never replace the primary error.
+#[derive(Clone, Debug)]
+pub struct PulseEndpointCommandReport {
+    pub before: Option<PulseEndpoint>,
+    pub attempted: bool,
+    pub acknowledged: bool,
+    pub after: Option<PulseEndpoint>,
+    pub default_name: Option<String>,
+    pub error: Option<PulseError>,
+    pub secondary_errors: Vec<PulseError>,
+    pub restoration_invalidated: bool,
+}
+
 /// Fresh discovered port; opaque names and raw availability labels are preserved, and
 /// priority is never used to choose a port implicitly.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1496,6 +1538,138 @@ impl PulseAudioAdapter {
                 return Err(PulseError::ReadbackMismatch);
             }
             Ok(())
+        })
+    }
+
+    /// Stream move with an owned receipt (before, target, flags, readback, primary and readback
+    /// errors); no retry or rollback; admission refusals still return Err unqueued.
+    pub fn move_application_stream_receipt_async(
+        &self,
+        stream: &PulseApplicationStreamId,
+        target: &PulseEndpointId,
+    ) -> Result<PulseFuture<PulseStreamMoveReceipt>, PulseError> {
+        self.check_owner(&stream.owner, PulseError::StreamChanged)?;
+        self.check_owner(&target.owner, PulseError::StreamChanged)?;
+        if stream.direction != target.direction {
+            return Err(PulseError::StreamDirectionMismatch);
+        }
+        if stream.server_session != target.server_session {
+            return Err(PulseError::ServerSessionInvalidated);
+        }
+        let stream = stream.clone();
+        let target = target.clone();
+        self.schedule(true, move |inner| {
+            let mut receipt = PulseStreamMoveReceipt {
+                target_index: target.index,
+                before: None,
+                target: None,
+                attempted: false,
+                acknowledged: false,
+                after: None,
+                error: None,
+                readback_error: None,
+            };
+            let session = &stream.server_session;
+            let prepared = inner.guard_session(session).and_then(|()| {
+                receipt.before = Some(inner.application_stream(&stream)?);
+                receipt.target = Some(inner.endpoint(&target)?);
+                inner.guard_session(session)
+            });
+            if let Err(error) = prepared {
+                receipt.error = Some(error);
+                return Ok(receipt);
+            }
+            let command = match stream.direction {
+                PulseEndpointDirection::Playback => "move-sink-input",
+                PulseEndpointDirection::Capture => "move-source-output",
+            };
+            let parts = vec![
+                "--".into(),
+                command.into(),
+                stream.index.to_string(),
+                target.name.clone(),
+            ];
+            receipt.attempted = true;
+            match inner.session_command(session, parts) {
+                Ok(_) => receipt.acknowledged = true,
+                Err(error) => receipt.error = Some(error),
+            }
+            match inner.application_stream(&stream) {
+                Ok(after) => {
+                    if receipt.acknowledged && after.endpoint_index != target.index {
+                        receipt.error = Some(PulseError::ReadbackMismatch);
+                    }
+                    receipt.after = Some(after);
+                }
+                Err(error) => receipt.readback_error = Some(error),
+            }
+            Ok(receipt)
+        })
+    }
+
+    /// Endpoint command with an owned report: before/after, flags, default name afterwards,
+    /// primary error, secondary read failures and journal invalidation.
+    pub fn apply_endpoint_report_async(
+        &self,
+        endpoint: &PulseEndpointId,
+        command: &PulseEndpointCommand,
+    ) -> Result<PulseFuture<PulseEndpointCommandReport>, PulseError> {
+        self.check_owner(&endpoint.owner, PulseError::EndpointChanged)?;
+        if let PulseEndpointCommand::SetPort { name, .. } = command {
+            endpoint_text(name)?;
+        }
+        let endpoint = endpoint.clone();
+        let command = command.clone();
+        self.schedule(true, move |inner| {
+            let mut report = PulseEndpointCommandReport {
+                before: None,
+                attempted: false,
+                acknowledged: false,
+                after: None,
+                default_name: None,
+                error: None,
+                secondary_errors: Vec::new(),
+                restoration_invalidated: false,
+            };
+            match inner.endpoint(&endpoint) {
+                Ok(before) => report.before = Some(before),
+                Err(error) => {
+                    report.error = Some(error);
+                    inner.clear_endpoint_journal(&endpoint);
+                    report.restoration_invalidated = true;
+                    return Ok(report);
+                }
+            }
+            let result = inner.control_endpoint(&endpoint, &command, &mut report.attempted);
+            report.acknowledged = match &result {
+                Ok(()) => true,
+                Err(PulseError::ReadbackMismatch) => report.attempted,
+                Err(_) => false,
+            };
+            if let Err(error) = result {
+                let changed = matches!(
+                    error,
+                    PulseError::EndpointChanged
+                        | PulseError::ServerChanged { .. }
+                        | PulseError::ServerSessionInvalidated
+                );
+                if report.attempted || changed {
+                    inner.clear_endpoint_journal(&endpoint);
+                    report.restoration_invalidated = true;
+                }
+                report.error = Some(error);
+            }
+            if report.attempted {
+                match inner.endpoint(&endpoint) {
+                    Ok(after) => report.after = Some(after),
+                    Err(error) => report.secondary_errors.push(error),
+                }
+            }
+            match inner.read_default(&endpoint.server_session, endpoint.direction) {
+                Ok(name) => report.default_name = Some(name),
+                Err(error) => report.secondary_errors.push(error),
+            }
+            Ok(report)
         })
     }
 

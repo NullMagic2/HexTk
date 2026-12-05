@@ -221,7 +221,7 @@ fn escape_closes_a_popover_and_a_non_modal_one_ignores_outside_clicks() {
 }
 
 #[test]
-fn destroying_the_relative_widget_hides_and_unsets_the_popover() {
+fn destroying_the_relative_widget_hides_the_popover_and_keeps_the_anchor() {
     on_scenario_stack(|| {
         let anchor = Button::new("anchor");
         let other = Button::new("other");
@@ -239,11 +239,16 @@ fn destroying_the_relative_widget_hides_and_unsets_the_popover() {
         wait_shown(&scene, &popover);
         anchor.widget().destroy();
         assert!(scene.settle_until(|| !popover.widget().is_visible()));
-        assert!(popover.get_relative_to().is_none());
+        // GTK keeps the destroyed anchor and does not notify (probe fin-last popanchor).
+        assert!(
+            popover
+                .get_relative_to()
+                .is_some_and(|anchor| anchor.is_destroyed())
+        );
         let names = take(&log);
         assert!(names.contains(&"closed".to_owned()), "{names:?}");
         assert!(
-            names.contains(&"notify:relative-to".to_owned()),
+            !names.contains(&"notify:relative-to".to_owned()),
             "{names:?}"
         );
         // gtk_popover_popup shows an unanchored popover too (visible, never mapped; gtk-k10).

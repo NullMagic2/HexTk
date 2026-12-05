@@ -1,0 +1,33 @@
+own org.gnome.SessionManager 1
+own org.gnome.ScreenSaver 1
+own org.hextk.FakeControl 1
+ready
+call client org.gnome.SessionManager.IsInhibited (uint32 15,) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.Inhibit ('org.hextk.FakeProbe', uint32 0, 'first reason', uint32 1) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.IsInhibited (uint32 1,) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.IsInhibited (uint32 8,) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.IsInhibited (uint32 0,) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.Inhibit ('org.hextk.FakeProbe', uint32 0, 'unrealized', uint32 8) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.Inhibit ('org.hextk.FakeProbe', uint32 2097156, 'second reason', uint32 12) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.IsInhibited (uint32 4,) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.Inhibit ('org.hextk.FakeProbe', uint32 2097156, 'hidden', uint32 2) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.Inhibit ('org.hextk.FakeProbe', uint32 0, '', uint32 0) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.Inhibit ('org.hextk.FakeProbe', uint32 0, '', uint32 8) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.Uninhibit (uint32 101,) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.IsInhibited (uint32 1,) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.Uninhibit (uint32 101,) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.Uninhibit (uint32 9999,) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.Inhibit ('org.hextk.FakeProbe', uint32 0, 'destroyed window', uint32 1) path=/org/gnome/SessionManager
+call client org.gnome.SessionManager.IsInhibited (uint32 15,) path=/org/gnome/SessionManager
+emit ActiveChanged true
+emit ActiveChanged true
+emit ActiveChanged false
+== names
+      string "org.freedesktop.DBus"
+      string "org.gnome.ScreenSaver"
+      string ":1.0"
+      string "org.hextk.FakeControl"
+      string ":1.2"
+      string "org.gnome.SessionManager"
+== activatable
+      string "org.freedesktop.DBus"

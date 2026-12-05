@@ -934,6 +934,9 @@ struct Inner {
     /// The text window's last allocated size: GTK starts it at 200x200 and keeps it while the
     /// widget is unallocated (never allocated, or unparented).
     text_window_size: Cell<(i32, i32)>,
+    /// GTK's first validation sized the adjustments (from the text window, 200x200 before any
+    /// allocation); an allocation does it too.
+    first_validated: Cell<bool>,
     blink: RefCell<Option<crate::cursor_blink::CursorBlink>>,
     blink_explicit: Cell<bool>,
     blink_settings_handler: Cell<Option<HandlerId>>,
@@ -1186,6 +1189,7 @@ impl TextView {
             clipboard_completed: Signal::new(),
             lifecycle_handler: Cell::new(None),
             text_window_size: Cell::new((TEXT_WINDOW_INITIAL_SIZE, TEXT_WINDOW_INITIAL_SIZE)),
+            first_validated: Cell::new(false),
             blink: RefCell::new(None),
             blink_explicit: Cell::new(false),
             blink_settings_handler: Cell::new(None),
@@ -1218,6 +1222,16 @@ impl TextView {
         for axis in [WidgetLayoutAxis::Horizontal, WidgetLayoutAxis::Vertical] {
             view.bind_adjustment(axis, None)?;
         }
+        // GTK's instance init asks the class for its default buffer even when a construct-time
+        // buffer then replaces it.
+        let buffer = match (buffer, view.0.class.clone().create_buffer(&view)) {
+            (Some(given), _) => Some(given),
+            (None, Ok(created)) => Some(created),
+            (None, Err(error)) => {
+                view.record(Err(error));
+                None
+            }
+        };
         if buffer.is_some() {
             view.set_buffer(buffer)?;
         }
@@ -1506,11 +1520,29 @@ impl TextView {
     }
 
     pub fn get_hadjustment(&self) -> Adjustment {
+        self.first_validate();
         self.adjustment(WidgetLayoutAxis::Horizontal)
     }
 
     pub fn get_vadjustment(&self) -> Adjustment {
+        self.first_validate();
         self.adjustment(WidgetLayoutAxis::Vertical)
+    }
+
+    /// GTK's first_validate_callback runs before any allocation and sizes the adjustments for
+    /// the initial 200x200 text window; the first read of an unallocated view stands in for it.
+    fn first_validate(&self) {
+        if self.0.first_validated.replace(true) {
+            return;
+        }
+        let width = f64::from(self.0.text_window_size.get().0);
+        let result = match self.styled_layout(width) {
+            Ok(layout) => self.update_adjustments(&layout),
+            Err(_) => self
+                .set_adjustment_values(WidgetLayoutAxis::Horizontal)
+                .and_then(|()| self.set_adjustment_values(WidgetLayoutAxis::Vertical)),
+        };
+        self.record(result);
     }
 
     fn adjustment(&self, axis: WidgetLayoutAxis) -> Adjustment {
@@ -3045,6 +3077,11 @@ impl TextViewStyledLayout {
             return Err(TextViewError::InvalidValue);
         }
         let (index, line) = self.line_at_y(y)?;
+        // GTK: a point below the last line resolves to the end of its paragraph, not trailing.
+        if index + 1 == self.lines.len() && y > line.y + line.height {
+            let end = self.buffer.snapshot().character_count();
+            return Ok((self.offset_iter(end)?, 0, false));
+        }
         let cluster = self
             .clusters
             .iter()
@@ -5619,6 +5656,7 @@ impl crate::widget::WidgetClass for TextViewDisplayClass {
         let Some(view) = self.view() else {
             return Ok(());
         };
+        view.0.first_validated.set(true);
         let layout = view
             .styled_layout(f64::from(allocation.width))
             .map_err(|error| {
@@ -7223,7 +7261,14 @@ impl TextView {
             })?;
         let weak = self.downgrade();
         Ok(Box::pin(async move {
-            let targets = clipboard.request_targets().await.map_err(source)?;
+            // GTK builds the menu from an empty reply when no owner answers (paste insensitive).
+            let targets = match clipboard.request_targets().await {
+                Err(
+                    crate::clipboard::ClipboardError::Unavailable
+                    | crate::clipboard::ClipboardError::Timeout,
+                ) => Vec::new(),
+                targets => targets.map_err(source)?,
+            };
             let view = weak
                 .upgrade()
                 .filter(|_| !cancelled.get())

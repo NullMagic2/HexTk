@@ -368,6 +368,7 @@ impl DesktopShell {
     ) -> DesktopShellResult<()> {
         let window = self.peer(window).await?;
         let mut words = [0; STRUT_WORDS];
+        let native_reservation = [x, top, width, height];
         if top == 0 && width > 0 {
             words[2] = height;
             words[8] = x;
@@ -376,6 +377,10 @@ impl DesktopShell {
                 .ok_or("panel reservation overflow")?;
         }
         for (name, values) in [
+            (
+                crate::desktop_wm::PANEL_RESERVATION_PROPERTY,
+                native_reservation.as_slice(),
+            ),
             (b"_NET_WM_STRUT_PARTIAL".as_slice(), words.as_slice()),
             (b"_NET_WM_STRUT".as_slice(), &words[..4]),
         ] {

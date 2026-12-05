@@ -2253,7 +2253,16 @@ impl EventRuntime {
                     target: grab_widget.clone(),
                     event: event.clone(),
                 };
-                if self.0.snoopers.emit_handled(&snooped).is_some() {
+                // gtk_key_snooper_install prepends: the newest snooper sees the key first.
+                let mut order = self.0.snoopers.phase_ids(false);
+                order.reverse();
+                let mut snooped_by = false;
+                let stop = |_, handled: bool| {
+                    snooped_by = handled;
+                    handled
+                };
+                self.0.snoopers.emit_in(&snooped, &order, stop, || false);
+                if snooped_by {
                     return Ok(true);
                 }
                 if let Some(window) = grab_widget.containing_window().map_err(widget_error)? {

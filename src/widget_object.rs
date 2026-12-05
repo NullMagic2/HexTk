@@ -17,6 +17,9 @@ use std::any::Any;
 use std::convert::Infallible;
 use std::rc::{Rc, Weak};
 
+mod ancestry;
+pub use ancestry::*;
+
 pub type WidgetActivationObserver = Rc<dyn Fn()>;
 
 /// Original concrete activation result, including a class-specific refusal.
@@ -421,6 +424,15 @@ impl OwnedWidget {
         show_owned(self, true)
     }
 
+    /// show_all with a bounded history: each body shown, excluded, overridden or refused
+    /// (detached, repeated, too deep) and any interruption; shows are never rolled back.
+    pub fn show_all_reported(&self) -> WidgetShowAllHistory {
+        let mut history = WidgetShowAllHistory::default();
+        let mut visited = Vec::new();
+        history.interruption = show_reported(self, None, 0, &mut visited, &mut history).err();
+        history
+    }
+
     /// Direct children in the class's public foreach order, excluding internals.
     pub fn children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
         self.children_with_policy(WidgetChildrenPolicy::Public)
@@ -592,6 +604,99 @@ pub(crate) fn collect_show_all_children<'a>(
     children: impl IntoIterator<Item = &'a OwnedWidget>,
 ) -> Result<Vec<OwnedWidget>, WidgetError> {
     Ok(children.into_iter().cloned().collect())
+}
+
+/// Records one show_all_reported may keep; later outcomes only set truncated.
+pub const MAX_SHOW_ALL_RECORDS: usize = 4096;
+/// Deepest nesting show_all_reported descends; deeper children are refused explicitly.
+pub const MAX_SHOW_ALL_DEPTH: usize = 256;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WidgetShowAllOutcome {
+    Shown,
+    /// no-show-all excluded the subtree.
+    Excluded,
+    /// A class show_all override handled the subtree.
+    Overridden,
+    /// An earlier callback reparented this captured child away.
+    Detached,
+    /// The same widget was reached twice in one traversal.
+    RepeatedIdentity,
+    /// The child is deeper than MAX_SHOW_ALL_DEPTH.
+    TooDeep,
+}
+
+/// One visited body in traversal order, held weakly.
+#[derive(Clone)]
+pub struct WidgetShowAllRecord {
+    pub widget: WeakWidgetState,
+    pub depth: usize,
+    pub outcome: WidgetShowAllOutcome,
+}
+
+/// Owned show_all history: the bounded records, whether more were dropped, and the error
+/// that interrupted the traversal after its committed prefix.
+#[derive(Clone, Default)]
+pub struct WidgetShowAllHistory {
+    pub records: Vec<WidgetShowAllRecord>,
+    pub truncated: bool,
+    pub interruption: Option<WidgetError>,
+}
+
+impl WidgetShowAllHistory {
+    fn record(&mut self, widget: &WidgetState, depth: usize, outcome: WidgetShowAllOutcome) {
+        if self.records.len() == MAX_SHOW_ALL_RECORDS {
+            self.truncated = true;
+            return;
+        }
+        self.records.push(WidgetShowAllRecord {
+            widget: widget.downgrade(),
+            depth,
+            outcome,
+        });
+    }
+}
+
+fn show_reported(
+    object: &OwnedWidget,
+    parent: Option<&WidgetState>,
+    depth: usize,
+    visited: &mut Vec<WeakWidgetState>,
+    history: &mut WidgetShowAllHistory,
+) -> Result<(), WidgetError> {
+    let widget = &object.state;
+    if parent.is_some_and(|parent| !is_child_of(object, parent)) {
+        history.record(widget, depth, WidgetShowAllOutcome::Detached);
+        return Ok(());
+    }
+    let seen = visited
+        .iter()
+        .filter_map(WeakWidgetState::upgrade)
+        .any(|known| known.shares_state_with(widget));
+    if seen {
+        history.record(widget, depth, WidgetShowAllOutcome::RepeatedIdentity);
+        return Ok(());
+    }
+    if depth >= MAX_SHOW_ALL_DEPTH {
+        history.record(widget, depth, WidgetShowAllOutcome::TooDeep);
+        return Ok(());
+    }
+    visited.push(widget.downgrade());
+    widget.ensure_live()?;
+    if widget.no_show_all() {
+        history.record(widget, depth, WidgetShowAllOutcome::Excluded);
+        return Ok(());
+    }
+    if widget.dispatch_show_all_override()? {
+        history.record(widget, depth, WidgetShowAllOutcome::Overridden);
+        return Ok(());
+    }
+    for child in object.body.show_all_children()? {
+        show_reported(&child, Some(widget), depth + 1, visited, history)?;
+    }
+    widget.show()?;
+    history.record(widget, depth, WidgetShowAllOutcome::Shown);
+    Ok(())
 }
 
 fn show_owned(object: &OwnedWidget, skip_class: bool) -> Result<(), WidgetError> {

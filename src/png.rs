@@ -298,6 +298,8 @@ pub enum PngDecodeError {
     Icc(Arc<IccError>),
     ConflictingProfiles,
     UnsupportedIccIntent(u32),
+    /// Admitted scanline or pixel storage could not be allocated; nothing was decoded.
+    AllocationFailed,
 }
 
 impl PngDecodeError {
@@ -721,6 +723,18 @@ impl PngScanlinePlan {
     }
 }
 
+/// Inflate accounting of the image (IDAT) zlib stream: deflate blocks by type, and output bytes
+/// by origin (stored copies, Huffman literals, back-reference copies); embedded ICC not counted.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PngInflateReport {
+    pub stored_blocks: usize,
+    pub fixed_blocks: usize,
+    pub dynamic_blocks: usize,
+    pub stored_bytes: usize,
+    pub literal_bytes: usize,
+    pub backreference_bytes: usize,
+}
+
 /// Expands gray/RGB/indexed PNG (including Adam7) to RGBA8; CRC, Adler, framing and exact length
 /// are verified before output. Unsupported encodings refuse; ancillary metadata is not applied.
 #[derive(Debug)]
@@ -730,9 +744,14 @@ pub struct DecodedPng {
     pixels: Vec<RgbaPixel>,
     palette: PngPalette,
     icc: Option<PngEmbeddedIcc>,
+    inflate: PngInflateReport,
 }
 
 impl DecodedPng {
+    pub const fn inflate_report(&self) -> PngInflateReport {
+        self.inflate
+    }
+
     pub const fn dimensions(&self) -> PixelDimensions {
         self.dimensions
     }
@@ -762,6 +781,8 @@ impl DecodedPng {
     }
 }
 
+/// Decode a borrowed PNG; every failure leaves the input untouched and returns no partial image.
+/// Scanline and pixel storage are reserved fallibly after the byte limits admit them.
 pub fn decode_png_rgba(
     input: &[u8],
     options: PngDecodeOptions,
@@ -801,18 +822,27 @@ pub fn decode_png_rgba(
     if filtered_bytes > options.max_decoded_bytes || pixel_bytes > options.max_decoded_bytes {
         return Err(PngDecodeError::ByteLimit);
     }
-    let mut filtered = Vec::with_capacity(filtered_bytes);
+    let mut filtered = Vec::new();
+    filtered
+        .try_reserve_exact(filtered_bytes)
+        .map_err(|_| PngDecodeError::AllocationFailed)?;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(pixel_count)
+        .map_err(|_| PngDecodeError::AllocationFailed)?;
+    pixels.resize(pixel_count, RgbaPixel::TRANSPARENT);
     let mut source = PngIdatBytes {
         chunks: description.idat,
         payload: &[],
     };
+    let mut inflate = PngInflateReport::default();
     decode_zlib(
         &mut source,
         &mut filtered,
         Some(filtered_bytes),
         options.max_decoded_bytes,
+        &mut inflate,
     )?;
-    let mut pixels = vec![RgbaPixel::TRANSPARENT; pixel_count];
     plan.reconstruct(&mut filtered, &mut pixels, &description, parsed_icc)?;
     if parsed_icc.is_some() {
         for pixel in &mut description.palette.colors[..description.palette.len] {
@@ -825,6 +855,7 @@ pub fn decode_png_rgba(
         pixels,
         palette: description.palette,
         icc,
+        inflate,
     })
 }
 
@@ -890,6 +921,7 @@ impl<'a> PngIccChunk<'a> {
             &mut decoded,
             None,
             max_bytes.min(MAX_ICC_PROFILE_BYTES),
+            &mut PngInflateReport::default(),
         )?;
         if trailing != 0 {
             return Err(PngDecodeError::InvalidZlib);
@@ -1341,12 +1373,13 @@ impl DeflateOutput<'_> {
     }
 }
 
-// Inflates one zlib stream and returns the count of unread trailing source bytes.
+// Inflates one zlib stream, counting into report, and returns the unread trailing byte count.
 fn decode_zlib<S: Iterator<Item = u8>>(
     source: &mut S,
     output: &mut Vec<u8>,
     expected: Option<usize>,
     limit: usize,
+    report: &mut PngInflateReport,
 ) -> Result<usize, PngDecodeError> {
     let cmf = png_byte(source)?;
     let flags = png_byte(source)?;
@@ -1385,14 +1418,18 @@ fn decode_zlib<S: Iterator<Item = u8>>(
                 for _ in 0..length {
                     sink.push(bits.read(u8::BITS as u8)? as u8)?;
                 }
+                report.stored_blocks += 1;
+                report.stored_bytes += usize::from(length);
             }
             DEFLATE_FIXED_BLOCK => {
                 let (literals, distances) = fixed_deflate_tables(&mut fixed)?;
-                decode_huffman_block(&mut bits, &mut sink, literals, distances)?;
+                decode_huffman_block(&mut bits, &mut sink, literals, distances, report)?;
+                report.fixed_blocks += 1;
             }
             DEFLATE_DYNAMIC_BLOCK => {
                 let (literals, distances) = dynamic_deflate_tables(&mut bits)?;
-                decode_huffman_block(&mut bits, &mut sink, &literals, &distances)?;
+                decode_huffman_block(&mut bits, &mut sink, &literals, &distances, report)?;
+                report.dynamic_blocks += 1;
             }
             _ => {
                 return Err(PngDecodeError::UnsupportedCompression);
@@ -1500,11 +1537,13 @@ fn decode_huffman_block<S: Iterator<Item = u8>>(
     sink: &mut DeflateOutput<'_>,
     literals: &DeflateHuffman,
     distances: &DeflateHuffman,
+    report: &mut PngInflateReport,
 ) -> Result<(), PngDecodeError> {
     loop {
         let symbol = usize::from(literals.decode(bits)?);
         if symbol < DEFLATE_END_SYMBOL {
             sink.push(symbol as u8)?;
+            report.literal_bytes += 1;
         } else if symbol == DEFLATE_END_SYMBOL {
             return Ok(());
         } else {
@@ -1521,6 +1560,7 @@ fn decode_huffman_block<S: Iterator<Item = u8>>(
             let distance = usize::from(base)
                 + usize::from(bits.read(DEFLATE_DISTANCE_EXTRA_BITS[distance_index])?);
             sink.copy(length, distance)?;
+            report.backreference_bytes += length;
         }
     }
 }

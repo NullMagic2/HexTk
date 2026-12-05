@@ -291,7 +291,7 @@ fn pal_state(palette: &ToolPalette) -> String {
 }
 
 /// GTK 3.24.52's set_group_position resets both groups' pos to their own indexes, so it never
-/// reorders; HexTk moves the group as documented. Kept apart as an open question.
+/// reorders (HexTk follows since fin-gtk).
 const NOOP_REORDER_ROWS: [&str; 2] = ["set_group_position y 0", "set_group_position x -1"];
 
 fn palette_rows(names: &'static [&'static str], title: &'static str) {
@@ -396,7 +396,6 @@ fn tool_palette_members_act_and_notify_like_gtk_in_every_phase() {
 }
 
 #[test]
-#[ignore = "question: GTK 3.24.52 set_group_position never reorders (pos swap bug); HexTk moves"]
 fn tool_palette_set_group_position_matches_gtk() {
     palette_rows(&NOOP_REORDER_ROWS, "tool palette group positions");
 }

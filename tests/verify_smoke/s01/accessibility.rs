@@ -165,7 +165,11 @@ fn notebook_page_accessible_name_state_and_invalidate() {
 
         accessible.invalidate();
         accessible.invalidate();
-        assert!(accessible.state().unwrap().defunct);
+        // GTK notifies the defunct change but its state set keeps SELECTABLE only (probe
+        // gtk2-r04 page_accessible).
+        let state = accessible.state().unwrap();
+        assert!(state.selectable && !state.defunct && !state.visible);
+        assert!(accessible.get_parent().is_none());
         assert_eq!(accessible.get_name().unwrap().as_deref(), Some("Custom"));
     });
 }

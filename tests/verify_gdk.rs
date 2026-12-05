@@ -182,3 +182,18 @@ mod gdk_fix_screens;
 
 #[path = "verify_gdk/fix/text.rs"]
 mod gdk_fix_text;
+
+#[path = "verify_gdk/xproxy.rs"]
+mod xproxy;
+
+#[path = "verify_gdk/g07/support.rs"]
+mod gdk_g07_support;
+
+#[path = "verify_gdk/g07/proxy.rs"]
+mod gdk_g07_proxy;
+
+#[path = "verify_gdk/g07/edid.rs"]
+mod gdk_g07_edid;
+
+#[path = "verify_gdk/g07/subpixel.rs"]
+mod gdk_g07_subpixel;

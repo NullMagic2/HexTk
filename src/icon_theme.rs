@@ -43,6 +43,23 @@ const FALLBACK_THEME: &str = "hicolor";
 const DEFAULT_THEME: &str = "Adwaita";
 const GNOME_THEME: &str = "gnome";
 const BUILTIN_THEME: &str = "builtin";
+
+thread_local! {
+    /// GTK's builtin icon table is process-wide: every theme, also one created later, sees it.
+    static BUILTIN_ICONS: RefCell<Vec<IconAsset>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The builtin icons registered under one name, in registration order.
+fn builtin_assets(icon_name: &str) -> Vec<IconAsset> {
+    BUILTIN_ICONS.with(|icons| {
+        icons
+            .borrow()
+            .iter()
+            .filter(|asset| asset.name == icon_name)
+            .cloned()
+            .collect()
+    })
+}
 const SYMBOLIC_SUFFIX: &str = "-symbolic";
 const SYMBOLIC_PNG_SUFFIX: &str = ".symbolic.png";
 const MAX_THEME_COUNT: usize = 256;
@@ -816,11 +833,13 @@ impl IconTheme {
         let directory = IconDirectory::fixed(size, DEFAULT_ICON_SCALE)?;
         let mut state = self.0.state.borrow_mut();
         state.revision = state.revision.wrapping_add(1);
-        state.assets.push(IconAsset {
-            theme: BUILTIN_THEME.to_owned(),
-            name: icon_name.to_owned(),
-            directory,
-            source: IconAssetSource::Pixels(pixels),
+        BUILTIN_ICONS.with(|icons| {
+            icons.borrow_mut().push(IconAsset {
+                theme: BUILTIN_THEME.to_owned(),
+                name: icon_name.to_owned(),
+                directory,
+                source: IconAssetSource::Pixels(pixels),
+            })
         });
         Ok(())
     }
@@ -886,16 +905,12 @@ impl IconTheme {
         allow_builtin: bool,
     ) -> Vec<Candidate> {
         let state = self.0.state.borrow();
-        let builtin = (allow_builtin && theme.name == FALLBACK_THEME)
-            .then(|| {
-                state
-                    .assets
-                    .iter()
-                    .filter(|asset| asset.theme == BUILTIN_THEME && asset.name == icon)
-                    .map(|asset| (asset, true))
-            })
-            .into_iter()
-            .flatten();
+        let builtins = if allow_builtin && theme.name == FALLBACK_THEME {
+            builtin_assets(icon)
+        } else {
+            Vec::new()
+        };
+        let builtin = builtins.iter().map(|asset| (asset, true));
         let registered = state
             .assets
             .iter()
@@ -1256,10 +1271,7 @@ impl IconTheme {
                     .iter()
                     .any(|asset| asset.theme == theme.name && asset.name == icon_name)
         }) || loaded.unthemed.contains_key(icon_name)
-            || state
-                .assets
-                .iter()
-                .any(|asset| asset.theme == BUILTIN_THEME && asset.name == icon_name)
+            || !builtin_assets(icon_name).is_empty()
     }
 
     pub fn list_icons(&self, context: Option<&str>) -> Vec<String> {
@@ -1332,13 +1344,15 @@ impl IconTheme {
             .themes
             .iter()
             .map(|theme| theme.name.as_str())
-            .chain([BUILTIN_THEME])
             .collect();
         for asset in state
             .assets
             .iter()
             .filter(|asset| asset.name == icon_name && names.contains(asset.theme.as_str()))
         {
+            sizes.extend(size_of(&asset.source, &asset.directory));
+        }
+        for asset in builtin_assets(icon_name) {
             sizes.extend(size_of(&asset.source, &asset.directory));
         }
         sizes.into_iter().collect()

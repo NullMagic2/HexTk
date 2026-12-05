@@ -392,8 +392,8 @@ fn im_multicontext_selects_modules_and_menu_items() {
     let appended = multi.append_menuitems(&menu.shell()).unwrap();
     assert_eq!(
         appended,
-        registry.modules().len() + 1,
-        "System plus one row per module"
+        registry.modules().len() + 2,
+        "System, None and one row per module (probe gtk3-s06 im6 menu rows)"
     );
     assert_eq!(menu.shell().items().len(), appended);
 }

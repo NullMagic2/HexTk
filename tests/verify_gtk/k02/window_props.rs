@@ -392,10 +392,14 @@ fn expected(table: &ProbeTable, phase: Phase, name: &str, step: &str) -> String 
     gtk.to_owned()
 }
 
-/// Writes HexTk refuses on a destroyed window (GTK applies them to the disposed window); the
-/// policies joined in hex2-h06, the icon name in gtk2-r02.
-const DESTROYED_REFUSED: [&str; 12] = [
+/// Writes HexTk refuses on a destroyed window (GTK applies them to the disposed window); added in
+/// hex2-h06 (policies), gtk2-r02 (icon name), gtk3-s02 (decorations, mnemonics, parent, position).
+const DESTROYED_REFUSED: [&str; 16] = [
     "icon-name",
+    "decorated",
+    "mnemonics-visible",
+    "destroy-with-parent",
+    "window-position",
     "title",
     "modal",
     "focus-on-map",

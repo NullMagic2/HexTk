@@ -308,6 +308,9 @@ pub enum ScrollbarError {
     MissingFrame,
     /// A primary press attempted to replace a current drag.
     CaptureAlreadyActive,
+    /// The scrollbar or an ancestor was reparented (even back) or destroyed since the frame was
+    /// installed; the frame and any drag were dropped and fresh geometry must be installed.
+    StaleFrame(crate::widget_object::WidgetAncestryError),
 }
 
 impl fmt::Display for ScrollbarError {
@@ -943,6 +946,7 @@ struct InputState {
     frame: Option<(ScrollbarLayoutInput, ScrollbarLayoutMetrics)>,
     capture: Option<Capture>,
     focus: bool,
+    ancestry: Option<crate::widget_object::WidgetAncestryGuard>,
 }
 
 /// Weak local input adapter over the caller rectangles used for painting; geometry is recomputed
@@ -962,6 +966,7 @@ impl ScrollbarInputAdapter {
                 frame: None,
                 capture: None,
                 focus: false,
+                ancestry: None,
             })),
         }
     }
@@ -989,6 +994,7 @@ impl ScrollbarInputAdapter {
         let mut state = self.state.borrow_mut();
         state.frame = None;
         state.capture = None;
+        state.ancestry = None;
     }
 
     /// Install painted layout boxes and return their geometry. A drag survives only when the
@@ -1001,22 +1007,41 @@ impl ScrollbarInputAdapter {
         let target = self.target.upgrade().ok_or(ScrollbarError::TargetDropped)?;
         target.widget().ensure_interactive()?;
         let geometry = target.capture_geometry(target.snapshot(), input, metrics)?;
+        let ancestry = crate::widget_object::WidgetAncestryGuard::capture(&target.widget())
+            .map_err(ScrollbarError::StaleFrame)?;
         let mut state = self.state.borrow_mut();
-        if state.frame != Some((input, metrics)) {
+        let current = state
+            .ancestry
+            .as_ref()
+            .is_some_and(|guard| guard.check_current().is_ok());
+        if state.frame != Some((input, metrics)) || !current {
             state.capture = None;
         }
         state.frame = Some((input, metrics));
+        state.ancestry = Some(ancestry);
         Ok(geometry)
+    }
+
+    // An installed frame is usable only while its scrollbar keeps the captured ancestry.
+    fn current_frame(
+        &self,
+    ) -> Result<(ScrollbarLayoutInput, ScrollbarLayoutMetrics), ScrollbarError> {
+        let mut state = self.state.borrow_mut();
+        let frame = state.frame.ok_or(ScrollbarError::MissingFrame)?;
+        let checked = state.ancestry.as_ref().map(|guard| guard.check_current());
+        if let Some(Err(error)) = checked {
+            state.frame = None;
+            state.capture = None;
+            state.ancestry = None;
+            return Err(ScrollbarError::StaleFrame(error));
+        }
+        Ok(frame)
     }
 
     fn view(&self) -> Result<(Scrollbar, ScrollbarSnapshot, ScrollbarGeometry), ScrollbarError> {
         let target = self.target.upgrade().ok_or(ScrollbarError::TargetDropped)?;
         target.widget().ensure_interactive()?;
-        let (input, metrics) = self
-            .state
-            .borrow()
-            .frame
-            .ok_or(ScrollbarError::MissingFrame)?;
+        let (input, metrics) = self.current_frame()?;
         let snapshot = target.snapshot();
         let geometry = snapshot.geometry(input, metrics)?;
         Ok((target, snapshot, geometry))
@@ -1103,11 +1128,7 @@ impl ScrollbarInputAdapter {
         let low = coordinate_value(snapshot, geometry, sub(point, i64::from(length))?)?;
         let mut hypothetical = snapshot;
         hypothetical.range.adjustment.value = finite(finite(low + high)? / WARP_AVERAGE_DIVISOR)?;
-        let (input, metrics) = self
-            .state
-            .borrow()
-            .frame
-            .ok_or(ScrollbarError::MissingFrame)?;
+        let (input, metrics) = self.current_frame()?;
         let thumb = hypothetical.geometry(input, metrics)?.thumb;
         // update_initial_slider_position floors the local origin to zero before
         // establishing the grab offset. The same logical anchor drives initial warp.

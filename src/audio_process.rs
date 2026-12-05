@@ -10,6 +10,7 @@ use crate::audio::{ChannelControl, ChannelPosition, MAX_PCM_FRAMES, SoundMode, V
 use crate::audio_stream::{
     MAX_PCM_STREAM_CHANNELS, PcmConsumer, PcmConsumerReadiness, PcmStreamError, PcmUnderflow,
 };
+use crate::identity::OwnerId;
 use std::error::Error;
 use std::fmt;
 
@@ -373,6 +374,20 @@ pub enum PcmRampTransactionError {
     AlreadyConfirmed,
     /// finish_preview requires all frames confirmed; abort_preview keeps a partial prefix.
     IncompletePrefix,
+    /// The ticket belongs to another processor (including the original of a clone).
+    ForeignTransaction,
+    /// The ticket names an earlier, retired preview of this processor.
+    StaleTransaction,
+    /// The checked local preview sequence cannot advance further.
+    SequenceExhausted,
+}
+
+/// Opaque identity of one preview: the issuing processor's private owner and its checked
+/// nonreused preview sequence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PcmRampTicket {
+    owner: OwnerId,
+    sequence: u64,
 }
 
 display_as_debug!(PcmRampTransactionError, "PCM ramp transaction rejected");
@@ -383,6 +398,7 @@ impl Error for PcmRampTransactionError {}
 struct RampPreview {
     frames: usize,
     confirmed: usize,
+    sequence: u64,
 }
 
 /// Inline fixed-map ramp, initially inactive; retargeting starts from current gains. Frame k of N
@@ -391,15 +407,19 @@ struct RampPreview {
 pub struct PcmRampProcessor {
     state: PcmRampSnapshot,
     preview: Option<RampPreview>,
+    owner: OwnerId,
+    sequence: u64,
 }
 
-/// A clone forks committed gains and progress only; an outstanding preview stays with the
-/// original, so a fork can never confirm or retire the original's native transaction.
+/// A clone forks committed state only, with a fresh owner identity; an outstanding preview
+/// stays with the original, so a fork can never confirm or retire its transaction.
 impl Clone for PcmRampProcessor {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone(),
             preview: None,
+            owner: OwnerId::new(),
+            sequence: 0,
         }
     }
 }
@@ -417,6 +437,8 @@ impl PcmRampProcessor {
                 completed_frames: 0,
             },
             preview: None,
+            owner: OwnerId::new(),
+            sequence: 0,
         }
     }
 
@@ -502,20 +524,77 @@ impl PcmRampProcessor {
         input: &[f32],
         output: &mut [f32],
     ) -> Result<usize, PcmRampTransactionError> {
+        self.preview_ticketed(input, output)
+            .map(|(_, frames)| frames)
+    }
+
+    /// preview_into returning the preview's ticket; every preview takes the next sequence.
+    pub fn preview_ticketed(
+        &mut self,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(PcmRampTicket, usize), PcmRampTransactionError> {
         if self.preview.is_some() {
             return Err(PcmRampTransactionError::Busy);
         }
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or(PcmRampTransactionError::SequenceExhausted)?;
         let frames = self
             .state
             .target
             .validate_pair(input, output)
             .map_err(PcmRampTransactionError::Processing)?;
         self.state.clone().render(input, output);
+        self.sequence = sequence;
         self.preview = Some(RampPreview {
             frames,
             confirmed: 0,
+            sequence,
         });
-        Ok(frames)
+        let ticket = PcmRampTicket {
+            owner: self.owner,
+            sequence,
+        };
+        Ok((ticket, frames))
+    }
+
+    // Foreign owners and retired sequences are refused before any state is inspected.
+    fn check_ticket(&self, ticket: PcmRampTicket) -> Result<(), PcmRampTransactionError> {
+        if ticket.owner != self.owner {
+            return Err(PcmRampTransactionError::ForeignTransaction);
+        }
+        match self.preview {
+            Some(preview) if preview.sequence == ticket.sequence => Ok(()),
+            _ => Err(PcmRampTransactionError::StaleTransaction),
+        }
+    }
+
+    /// confirm_prefix for exactly the preview named by ticket.
+    pub fn confirm_prefix_for(
+        &mut self,
+        ticket: PcmRampTicket,
+        cumulative_frames: usize,
+    ) -> Result<(), PcmRampTransactionError> {
+        self.check_ticket(ticket)?;
+        self.confirm_prefix(cumulative_frames)
+    }
+
+    pub fn finish_preview_for(
+        &mut self,
+        ticket: PcmRampTicket,
+    ) -> Result<(), PcmRampTransactionError> {
+        self.check_ticket(ticket)?;
+        self.finish_preview()
+    }
+
+    pub fn abort_preview_for(
+        &mut self,
+        ticket: PcmRampTicket,
+    ) -> Result<usize, PcmRampTransactionError> {
+        self.check_ticket(ticket)?;
+        self.abort_preview()
     }
 
     pub fn has_pending_preview(&self) -> bool {

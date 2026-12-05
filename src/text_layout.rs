@@ -2353,7 +2353,15 @@ pub struct TextLineEllipsis {
     pub segments: Vec<TextEllipsisSegment>,
     /// A clipped constructor retained the marker wider than the requested span.
     pub marker_overflow: bool,
+    /// Candidates actually measured for this line, the marker-only probe included.
+    pub measured_candidates: usize,
+    /// The refinement bound stopped the search before its bracket closed; the retained
+    /// length is the best verified fit found, never a claimed maximum.
+    pub search_limited: bool,
 }
+
+/// Width-estimated retention refinements one collapsed line may measure after the marker.
+pub const MAX_ELLIPSIS_REFINEMENTS: usize = 16;
 
 /// Fractional underline top relative to the baseline in screen-down logical units.
 /// Thickness is strictly positive; no pixel snapping or guessed fallback occurs.
@@ -3583,6 +3591,8 @@ fn ellipsis_candidate(
             omitted: origin + left..origin + right,
             segments,
             marker_overflow: false,
+            measured_candidates: 0,
+            search_limited: false,
         },
     ))
 }
@@ -3652,13 +3662,16 @@ impl EllipsisCandidate<'_> {
     ) -> Result<(T, TextLineEllipsis), TextLayoutError> {
         let mut search = EllipsisSearch::new(self.boundaries.len() - 1, self.original_width);
         let mut best = None;
+        let mut measured = 0;
         while let Some(retained) = search.next() {
             let (display, mut provenance) =
                 ellipsis_candidate(self.text, self.origin, self.boundaries, self.mode, retained)?;
             let (value, width) = measure(&display, &provenance)?;
+            measured += 1;
             if retained == 0 && width > self.available {
                 if self.retain_marker {
                     provenance.marker_overflow = true;
+                    provenance.measured_candidates = measured;
                     return Ok((value, provenance));
                 }
                 return Err(TextLayoutError::LineTooWide);
@@ -3668,7 +3681,10 @@ impl EllipsisCandidate<'_> {
             }
             search.observe(retained, width, self.available);
         }
-        best.ok_or(TextLayoutError::LineTooWide)
+        let (value, mut provenance) = best.ok_or(TextLayoutError::LineTooWide)?;
+        provenance.measured_candidates = measured;
+        provenance.search_limited = search.limited;
+        Ok((value, provenance))
     }
 }
 
@@ -3681,6 +3697,8 @@ struct EllipsisSearch {
     started: bool,
     marker_width: f64,
     original_width: f64,
+    refinements: usize,
+    limited: bool,
 }
 
 impl EllipsisSearch {
@@ -3692,6 +3710,8 @@ impl EllipsisSearch {
             started: false,
             marker_width: 0.0,
             original_width,
+            refinements: 0,
+            limited: false,
         }
     }
 
@@ -3703,6 +3723,11 @@ impl EllipsisSearch {
         if self.upper <= self.lower + 1 {
             return None;
         }
+        if self.refinements == MAX_ELLIPSIS_REFINEMENTS {
+            self.limited = true;
+            return None;
+        }
+        self.refinements += 1;
         Some(self.proposed.clamp(self.lower + 1, self.upper - 1))
     }
 

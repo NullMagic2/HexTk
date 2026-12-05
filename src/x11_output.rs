@@ -512,22 +512,33 @@ impl Drop for X11OutputFuture {
 
 #[cfg(target_os = "linux")]
 pub use gpu::{
-    X11GpuCadence, X11GpuCadenceAssociation, X11GpuCadenceCompletion, X11GpuMonitorOutput,
-    X11GpuOutput, X11GpuOutputError, X11GpuOutputFuture, X11GpuOutputStage, X11GpuOutputStatus,
-    X11GpuPreparedOutput, X11GpuPresentEventEffect, X11GpuPresentPollReport,
+    X11GpuBindRefusal, X11GpuCadence, X11GpuCadenceAssociation, X11GpuCadenceCompletion,
+    X11GpuMonitorOutput, X11GpuOutput, X11GpuOutputError, X11GpuOutputFuture, X11GpuOutputStage,
+    X11GpuOutputStatus, X11GpuPreparedOutput, X11GpuPresentEventEffect, X11GpuPresentPollReport,
     X11GpuPresentPolledEvent, X11GpuPresentProgress, X11GpuPresentState, X11GpuPresented,
+    X11IccChangeRefusal,
+};
+#[cfg(target_os = "linux")]
+pub use gpu::{
+    X11GpuInterruptedTask, X11GpuPresentPollFuture, X11GpuPresentPollState, X11GpuRecoveredChild,
+    X11GpuRecovery, X11GpuWaitingScene, X11GpuWaitingStatistics, X11IccChange,
+    X11IccChangeEvidence, X11IccChangeFuture, X11IccChangeRecovery, X11IccChangeStage,
+    X11PreparedIccDiscovery, X11PreparedIccFuture, X11PreparedIccRefusal, X11PresentHistoryClaim,
 };
 
 #[cfg(target_os = "linux")]
 mod gpu {
     use super::*;
-    use crate::context::MainContext;
+    use crate::context::{MainContext, TaskId};
     use crate::frame_pacing::{
         FrameCompletionReport, FrameFeedback, FrameOpportunity, FramePacer, FramePacingConfig,
         FramePacingError, FramePacingMetrics, PacingDecision,
     };
-    use crate::frame_queue::FrameQueueMode;
-    use crate::vector_queue::{VectorAdmissionError, VectorFrameQueue, VectorQueueError};
+    use crate::frame_queue::{FrameQueueMode, FrameStatus};
+    use crate::vector_queue::{
+        VectorAdmissionError, VectorAdmissionFuture, VectorDmaBufFuture, VectorFrameQueue,
+        VectorQueueError, waker_hook,
+    };
     use crate::vector_render::VectorScene;
     use crate::vector_transform::LogicalVectorScene;
     use crate::vulkan::dma_buf::{
@@ -535,12 +546,14 @@ mod gpu {
     };
     use crate::x11::outputs::{X11OutputBinding, X11OutputTracker};
     use crate::x11::{
-        X11Dri3OutputTarget, X11Dri3Pixmap, X11Error, X11Event, X11PresentCompleteKind,
-        X11PresentEvent, X11PresentEventMask, X11PresentMscSchedule, X11PresentObservation,
-        X11PresentSelection, X11Request, X11ScreenIccState, X11ScreenIccSubscription,
-        X11ServerMessage,
+        X11Dri3OutputTarget, X11Dri3Pixmap, X11Error, X11Event, X11EventKind,
+        X11PresentCompleteKind, X11PresentEvent, X11PresentEventMask, X11PresentMscSchedule,
+        X11PresentObservation, X11PresentSelection, X11Request, X11ScreenIccState,
+        X11ScreenIccSubscription, X11ServerMessage,
     };
-    use crate::x11_worker::{X11AdmissionError, X11MessagePollReport};
+    use crate::x11_worker::{
+        X11AdmissionError, X11MessagePollReport, X11OperationFuture, X11OperationStatus,
+    };
     use std::cell::RefCell;
     use std::rc::{Rc, Weak};
 
@@ -591,6 +604,15 @@ mod gpu {
         AlreadySubmitted,
         NoSubmission,
         OutstandingOpportunity,
+        /// The context task stopped before its pipeline finished; see take_interrupted.
+        Interrupted,
+        /// A present-history claim holds this serial's slot.
+        HistoryClaimed,
+        /// The serial belongs to the waiting scene, which has no tracked slot yet.
+        NotPromoted,
+        /// Another present-poll observer is active or parked.
+        PresentPollBusy,
+        NoParkedPresentPoll,
     }
 
     impl fmt::Display for X11GpuOutputError {
@@ -725,6 +747,33 @@ mod gpu {
         pub events: Vec<X11GpuPresentPolledEvent>,
     }
 
+    /// Original request of the newest waiting scene, which holds no native work yet.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct X11GpuWaitingScene {
+        pub output_id: u64,
+        pub serial: u32,
+        pub schedule: X11PresentMscSchedule,
+    }
+
+    /// Waiting input versus promoted task leases (interrupted, quarantined included); saturating
+    /// lifetime counters, waker_panics counting contained caller waker clone/wake unwinds.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct X11GpuWaitingStatistics {
+        pub waiting: Option<X11GpuWaitingScene>,
+        pub promoted: usize,
+        pub entered_waiting: u64,
+        pub promoted_from_waiting: u64,
+        pub superseded: u64,
+        pub cancelled_waiting: u64,
+        pub closed_waiting: u64,
+        pub render_capacity_waits: u64,
+        pub waker_panics: u64,
+    }
+
+    fn bump(counter: &mut u64) {
+        *counter = counter.saturating_add(1);
+    }
+
     struct PendingScene {
         id: u64,
         scene: Arc<VectorScene>,
@@ -743,6 +792,12 @@ mod gpu {
         histories: Vec<X11GpuPresentProgress>,
         history_wakers: Vec<Waker>,
         waiting: Option<PendingScene>,
+        claims: Vec<u64>,
+        tasks: Vec<(u64, TaskId)>,
+        interrupted: Vec<SharedRecord>,
+        quarantined: Vec<SharedRecord>,
+        poll: PollSlot,
+        statistics: X11GpuWaitingStatistics,
     }
 
     impl GpuState {
@@ -771,15 +826,16 @@ mod gpu {
             let (waiting, wakers) = {
                 let mut state = self.state.borrow_mut();
                 state.closed = true;
-                (
-                    state.waiting.take(),
-                    std::mem::take(&mut state.history_wakers),
-                )
+                let waiting = state.waiting.take();
+                if waiting.is_some() {
+                    bump(&mut state.statistics.closed_waiting);
+                }
+                (waiting, std::mem::take(&mut state.history_wakers))
             };
             if let Some(job) = waiting {
                 finish(&job.completion, Err(GpuError::Closed));
             }
-            wakers.into_iter().for_each(Waker::wake);
+            self.wake(wakers);
         }
 
         fn update_history(&self, id: u64, update: impl FnOnce(&mut X11GpuPresentProgress)) {
@@ -790,22 +846,58 @@ mod gpu {
                 }
                 std::mem::take(&mut state.history_wakers)
             };
-            wakers.into_iter().for_each(Waker::wake);
+            self.wake(wakers);
+        }
+
+        /// Wakes outside the state borrow; a panicking waker is contained and counted.
+        fn wake(&self, wakers: Vec<Waker>) {
+            let panics = wakers
+                .into_iter()
+                .map(|waker| waker_hook(move || waker.wake()).is_none())
+                .filter(|panicked| *panicked)
+                .count();
+            if panics > 0 {
+                let statistics = &mut self.state.borrow_mut().statistics;
+                statistics.waker_panics = statistics.waker_panics.saturating_add(panics as u64);
+            }
+        }
+
+        /// Registers a clone of the context waker for history and closure wakes.
+        fn register(&self, context: &Context<'_>) {
+            match waker_hook(|| context.waker().clone()) {
+                Some(waker) => self.state.borrow_mut().history_wakers.push(waker),
+                None => bump(&mut self.state.borrow_mut().statistics.waker_panics),
+            }
         }
     }
 
-    /// Removes the first history for serial accepted by the filter, then admits a waiting scene.
+    /// Removes the first history accepted by the filter, then admits a waiting scene. Claimed
+    /// slots are taken only by their claim (claim is its output id), never by manual collectors.
     fn take_history(
         inner: &Rc<GpuInner>,
+        claim: Option<u64>,
         accept: impl Fn(&X11GpuPresentProgress) -> bool,
     ) -> Option<X11GpuPresentProgress> {
         let history = {
             let mut state = inner.state.borrow_mut();
-            let index = state.histories.iter().position(accept)?;
+            let state = &mut *state;
+            let claims = &state.claims;
+            let index = state.histories.iter().position(|slot| {
+                accept(slot) && claims.contains(&slot.output_id) == (claim == Some(slot.output_id))
+            })?;
+            state.claims.retain(|id| Some(*id) != claim);
             state.histories.remove(index)
         };
         promote(inner);
         Some(history)
+    }
+
+    fn claimed(inner: &GpuInner, accept: impl Fn(&X11GpuPresentProgress) -> bool) -> bool {
+        let state = inner.state.borrow();
+        state
+            .histories
+            .iter()
+            .any(|slot| accept(slot) && state.claims.contains(&slot.output_id))
     }
 
     fn promote(inner: &Rc<GpuInner>) {
@@ -814,28 +906,100 @@ mod gpu {
             if !state.has_capacity() {
                 return;
             }
-            state.waiting.take()
+            let job = state.waiting.take();
+            if job.is_some() {
+                bump(&mut state.statistics.promoted_from_waiting);
+            }
+            job
         };
         if let Some(job) = job {
             start(inner, job);
         }
     }
 
-    /// Releases the slot when the context task ends or is dropped with the context.
+    /// Native work one task accepted: its render job or worker operation.
+    enum AcceptedChild {
+        Render(VectorDmaBufFuture),
+        Native {
+            stage: X11GpuOutputStage,
+            future: X11OperationFuture,
+        },
+    }
+
+    /// Everything a task holds for recovery: the accepted child, an operation waiting for worker
+    /// capacity (it may own the exported frame), and an imported pixmap until it is freed.
+    struct TaskRecord {
+        id: u64,
+        serial: u32,
+        schedule: X11PresentMscSchedule,
+        scene: Arc<VectorScene>,
+        child: Option<AcceptedChild>,
+        unsubmitted: Option<(X11GpuOutputStage, X11Operation)>,
+        pixmap: Option<X11Dri3Pixmap>,
+        freed: bool,
+        finished: bool,
+    }
+
+    impl TaskRecord {
+        /// The accepted child has not completed, or an imported pixmap is not freed.
+        fn unresolved(&self) -> bool {
+            let child = match &self.child {
+                Some(AcceptedChild::Render(future)) => {
+                    matches!(future.status(), FrameStatus::Queued | FrameStatus::Running)
+                }
+                Some(AcceptedChild::Native { future, .. }) => matches!(
+                    future.status(),
+                    X11OperationStatus::Queued | X11OperationStatus::Running
+                ),
+                None => false,
+            };
+            child || (self.pixmap.is_some() && !self.freed)
+        }
+
+        fn holds_native_work(&self) -> bool {
+            self.child.is_some()
+                || self.unsubmitted.is_some()
+                || (self.pixmap.is_some() && !self.freed)
+        }
+    }
+
+    type SharedRecord = Rc<RefCell<TaskRecord>>;
+
+    /// Releases the slot when the context task ends. A task stopped mid-pipeline that holds
+    /// native work keeps its lease and record for take_interrupted instead.
     struct TaskGuard {
         inner: Rc<GpuInner>,
         id: u64,
         completion: GpuCompletion,
+        record: SharedRecord,
     }
 
     impl Drop for TaskGuard {
         fn drop(&mut self) {
-            finish(&self.completion, Err(GpuError::Closed));
-            self.inner.state.borrow_mut().unfinished -= 1;
             self.inner
-                .update_history(self.id, |slot| slot.pipeline_finished = true);
-            promote(&self.inner);
+                .state
+                .borrow_mut()
+                .tasks
+                .retain(|(id, _)| *id != self.id);
+            let interrupted = {
+                let record = self.record.borrow();
+                !record.finished && record.holds_native_work()
+            };
+            if interrupted {
+                finish(&self.completion, Err(GpuError::Interrupted));
+                let record = self.record.clone();
+                self.inner.state.borrow_mut().interrupted.push(record);
+                return;
+            }
+            finish(&self.completion, Err(GpuError::Closed));
+            release_lease(&self.inner, self.id);
         }
+    }
+
+    fn release_lease(inner: &Rc<GpuInner>, id: u64) {
+        inner.state.borrow_mut().unfinished -= 1;
+        inner.update_history(id, |slot| slot.pipeline_finished = true);
+        promote(inner);
     }
 
     fn start(inner: &Rc<GpuInner>, job: PendingScene) {
@@ -864,21 +1028,66 @@ mod gpu {
             schedule,
             completion,
         } = job;
+        let record = Rc::new(RefCell::new(TaskRecord {
+            id,
+            serial,
+            schedule,
+            scene: scene.clone(),
+            child: None,
+            unsubmitted: None,
+            pixmap: None,
+            freed: false,
+            finished: false,
+        }));
         let task = TaskGuard {
             inner: inner.clone(),
             id,
             completion,
+            record,
         };
-        inner.context.spawn_local(async move {
+        let task_id = inner.context.spawn_local(async move {
             if claim(&task.completion, X11GpuOutputStatus::Rendering) {
                 let result = present_scene(&task, scene, serial, schedule).await;
+                task.record.borrow_mut().finished = true;
                 finish(&task.completion, result);
             }
         });
+        inner.state.borrow_mut().tasks.push((id, task_id));
+    }
+
+    /// Polls the record's accepted render child, leaving it there until it completes.
+    fn await_render(
+        record: &RefCell<TaskRecord>,
+    ) -> impl Future<Output = Result<VulkanDmaBufFrame, VectorQueueError>> + '_ {
+        std::future::poll_fn(move |context| {
+            let mut record = record.borrow_mut();
+            let Some(AcceptedChild::Render(future)) = record.child.as_mut() else {
+                return Poll::Ready(Err(VectorQueueError::AlreadyTaken));
+            };
+            let result = std::task::ready!(Pin::new(future).poll(context));
+            record.child = None;
+            Poll::Ready(result)
+        })
+    }
+
+    /// Polls the record's accepted worker operation, leaving it there until it completes.
+    fn await_native(
+        record: &RefCell<TaskRecord>,
+    ) -> impl Future<Output = Result<X11OperationResult, X11WorkerError>> + '_ {
+        std::future::poll_fn(move |context| {
+            let mut record = record.borrow_mut();
+            let Some(AcceptedChild::Native { future, .. }) = record.child.as_mut() else {
+                return Poll::Ready(Err(X11WorkerError::AlreadyTaken));
+            };
+            let result = std::task::ready!(Pin::new(future).poll(context));
+            record.child = None;
+            Poll::Ready(result)
+        })
     }
 
     async fn render(
         inner: &GpuInner,
+        record: &RefCell<TaskRecord>,
         scene: Arc<VectorScene>,
     ) -> Result<VulkanDmaBufFrame, GpuError> {
         loop {
@@ -893,13 +1102,17 @@ mod gpu {
                     .submit_dma_buf_with_format(scene.clone(), inner.format),
             };
             match admitted {
-                Ok(future) => return future.await.map_err(GpuError::Render),
+                Ok(future) => {
+                    record.borrow_mut().child = Some(AcceptedChild::Render(future));
+                    return await_render(record).await.map_err(GpuError::Render);
+                }
                 Err(rejection) if matches!(rejection.error, VectorQueueError::Backpressure) => {
+                    bump(&mut inner.state.borrow_mut().statistics.render_capacity_waits);
                     let capacity = inner
                         .queue
                         .wait_for_capacity()
                         .map_err(GpuError::RenderCapacity)?;
-                    capacity.await.map_err(GpuError::RenderCapacity)?;
+                    render_capacity(inner, capacity).await?;
                     if inner.closed() {
                         return Err(GpuError::Closed);
                     }
@@ -909,10 +1122,33 @@ mod gpu {
         }
     }
 
-    /// Submits one worker operation, waiting for worker capacity on Backpressure; accepted
-    /// runs once the operation is admitted.
+    /// Parks on render capacity; output closure wakes the task through the closing wakers and
+    /// ends it Closed, leaving the caller's shared render queue open.
+    async fn render_capacity(
+        inner: &GpuInner,
+        capacity: VectorAdmissionFuture,
+    ) -> Result<(), GpuError> {
+        let mut capacity = pin!(capacity);
+        std::future::poll_fn(|context| {
+            if inner.closed() {
+                return Poll::Ready(Err(GpuError::Closed));
+            }
+            match capacity.as_mut().poll(context) {
+                Poll::Ready(result) => Poll::Ready(result.map_err(GpuError::RenderCapacity)),
+                Poll::Pending => {
+                    inner.register(context);
+                    Poll::Pending
+                }
+            }
+        })
+        .await
+    }
+
+    /// Submits one operation, waiting for capacity on Backpressure; accepted runs on admission.
+    /// A task record holds the waiting operation and accepted child for interruption.
     async fn native(
         worker: &X11Worker,
+        record: Option<&RefCell<TaskRecord>>,
         mut operation: X11Operation,
         stage: X11GpuOutputStage,
         accepted: impl FnOnce(),
@@ -921,16 +1157,33 @@ mod gpu {
             match worker.submit(operation) {
                 Ok(future) => {
                     accepted();
-                    return future
-                        .await
-                        .map_err(|error| GpuError::Native { stage, error });
+                    let result = match record {
+                        Some(record) => {
+                            record.borrow_mut().child =
+                                Some(AcceptedChild::Native { stage, future });
+                            await_native(record).await
+                        }
+                        None => future.await,
+                    };
+                    return result.map_err(|error| GpuError::Native { stage, error });
                 }
                 Err(rejection) if matches!(rejection.error, X11WorkerError::Backpressure) => {
-                    operation = rejection.operation;
                     let capacity = worker
                         .wait_for_capacity()
                         .map_err(GpuError::NativeCapacity)?;
-                    capacity.await.map_err(GpuError::NativeCapacity)?;
+                    operation = match record {
+                        Some(record) => {
+                            record.borrow_mut().unsubmitted = Some((stage, rejection.operation));
+                            let waited = capacity.await;
+                            let retained = record.borrow_mut().unsubmitted.take();
+                            waited.map_err(GpuError::NativeCapacity)?;
+                            retained.ok_or(GpuError::Interrupted)?.1
+                        }
+                        None => {
+                            capacity.await.map_err(GpuError::NativeCapacity)?;
+                            rejection.operation
+                        }
+                    };
                 }
                 Err(rejection) => {
                     return Err(GpuError::Native {
@@ -946,13 +1199,23 @@ mod gpu {
         worker: &X11Worker,
         operation: X11Operation,
     ) -> Result<X11OperationResult, GpuError> {
-        native(worker, operation, X11GpuOutputStage::Query, || ()).await
+        native(worker, None, operation, X11GpuOutputStage::Query, || ()).await
     }
 
-    async fn free_pixmap(inner: &GpuInner, pixmap: X11Dri3Pixmap) -> Result<X11Request, GpuError> {
+    async fn free_pixmap(
+        inner: &GpuInner,
+        record: Option<&RefCell<TaskRecord>>,
+        pixmap: X11Dri3Pixmap,
+    ) -> Result<X11Request, GpuError> {
         let operation = X11Operation::FreeDri3Pixmap(pixmap);
-        match native(&inner.worker, operation, X11GpuOutputStage::Cleanup, || ()).await? {
-            X11OperationResult::Dri3PixmapFreed(request) => Ok(request),
+        let stage = X11GpuOutputStage::Cleanup;
+        match native(&inner.worker, record, operation, stage, || ()).await? {
+            X11OperationResult::Dri3PixmapFreed(request) => {
+                if let Some(record) = record {
+                    record.borrow_mut().freed = true;
+                }
+                Ok(request)
+            }
             other => Err(GpuError::Unexpected(Box::new(other))),
         }
     }
@@ -965,18 +1228,20 @@ mod gpu {
         schedule: X11PresentMscSchedule,
     ) -> GpuResult {
         let inner = &task.inner;
+        let record = Some(&*task.record);
         if inner.closed() {
             return Err(GpuError::Closed);
         }
-        let frame = render(inner, scene).await?;
+        let frame = render(inner, &task.record, scene).await?;
         advance(&task.completion, X11GpuOutputStatus::Importing);
         let window = inner.selection.window();
         let operation = X11Operation::ImportDri3Frame { window, frame };
-        let pixmap =
-            match native(&inner.worker, operation, X11GpuOutputStage::Import, || ()).await? {
-                X11OperationResult::Dri3FrameImported(pixmap) => pixmap,
-                other => return Err(GpuError::Unexpected(Box::new(other))),
-            };
+        let stage = X11GpuOutputStage::Import;
+        let pixmap = match native(&inner.worker, record, operation, stage, || ()).await? {
+            X11OperationResult::Dri3FrameImported(pixmap) => pixmap,
+            other => return Err(GpuError::Unexpected(Box::new(other))),
+        };
+        task.record.borrow_mut().pixmap = Some(pixmap);
         inner.update_history(task.id, |slot| slot.pixmap = Some(pixmap));
         advance(&task.completion, X11GpuOutputStatus::Presenting);
         let present = if inner.closed() {
@@ -992,6 +1257,7 @@ mod gpu {
             let accepted = || inner.update_history(task.id, |slot| slot.dispatch_accepted = true);
             match native(
                 &inner.worker,
+                record,
                 operation,
                 X11GpuOutputStage::Present,
                 accepted,
@@ -1007,7 +1273,7 @@ mod gpu {
             }
         };
         advance(&task.completion, X11GpuOutputStatus::Freeing);
-        let cleanup = free_pixmap(inner, pixmap).await;
+        let cleanup = free_pixmap(inner, record, pixmap).await;
         Ok(X11GpuPresented {
             pixmap,
             present: present?,
@@ -1064,8 +1330,83 @@ mod gpu {
             }
             std::mem::take(&mut state.history_wakers)
         };
-        wakers.into_iter().for_each(Waker::wake);
+        inner.wake(wakers);
         Ok(effect)
+    }
+
+    /// Attributes every polled event; a worker error or other result is the original failure.
+    fn poll_report(
+        inner: &GpuInner,
+        result: Result<X11OperationResult, X11WorkerError>,
+    ) -> Result<X11GpuPresentPollReport, GpuError> {
+        let native = match result {
+            Ok(X11OperationResult::MessagesPolled(native)) => native,
+            Ok(other) => return Err(GpuError::Unexpected(Box::new(other))),
+            Err(error) => {
+                return Err(GpuError::Native {
+                    stage: X11GpuOutputStage::Query,
+                    error,
+                });
+            }
+        };
+        let events = native
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(message_index, message)| match message {
+                X11ServerMessage::Event(event) => Some(X11GpuPresentPolledEvent {
+                    message_index,
+                    effect: observe_present(inner, event),
+                }),
+                _ => None,
+            })
+            .collect();
+        Ok(X11GpuPresentPollReport { native, events })
+    }
+
+    /// Relay waker of a parked poll: it only records readiness, so it is safe on any thread.
+    struct PollRelay(AtomicBool);
+
+    impl Wake for PollRelay {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// The accepted PollMessages child of a dropped observer, or its already collected result.
+    enum ParkedPoll {
+        Pending(X11OperationFuture, Arc<PollRelay>),
+        Ready(Result<X11OperationResult, X11WorkerError>),
+    }
+
+    enum PollSlot {
+        Idle,
+        Active,
+        Parked(ParkedPoll),
+    }
+
+    /// Single present-poll observer state; Parked ready means the worker finished the poll.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum X11GpuPresentPollState {
+        Idle,
+        Active,
+        Parked { ready: bool },
+    }
+
+    impl Drop for GpuInner {
+        // Unresolved native children of a parked poll or quarantined task are retained forever:
+        // forgetting them keeps the worker completion and skips abandonment cancellation.
+        fn drop(&mut self) {
+            let state = self.state.get_mut();
+            if let PollSlot::Parked(ParkedPoll::Pending(child, _)) =
+                std::mem::replace(&mut state.poll, PollSlot::Idle)
+            {
+                std::mem::forget(child);
+            }
+            for record in state.quarantined.drain(..) {
+                std::mem::forget(record.borrow_mut().child.take());
+            }
+        }
     }
 
     struct GpuHandle(Rc<GpuInner>);
@@ -1140,6 +1481,12 @@ mod gpu {
                 histories: Vec::new(),
                 history_wakers: Vec::new(),
                 waiting: None,
+                claims: Vec::new(),
+                tasks: Vec::new(),
+                interrupted: Vec::new(),
+                quarantined: Vec::new(),
+                poll: PollSlot::Idle,
+                statistics: X11GpuWaitingStatistics::default(),
             };
             let inner = GpuInner {
                 context,
@@ -1194,34 +1541,40 @@ mod gpu {
         ) -> Result<X11GpuPresentProgress, GpuError> {
             let inner = self.inner().clone();
             std::future::poll_fn(move |context| {
-                if let Some(history) =
-                    take_history(&inner, |slot| slot.serial == serial && history_ready(slot))
-                {
+                if claimed(&inner, |slot| slot.serial == serial) {
+                    return Poll::Ready(Err(GpuError::HistoryClaimed));
+                }
+                if let Some(history) = take_history(&inner, None, |slot| {
+                    slot.serial == serial && history_ready(slot)
+                }) {
                     return Poll::Ready(Ok(history));
                 }
-                let mut state = inner.state.borrow_mut();
-                if !state.histories.iter().any(|slot| slot.serial == serial) {
-                    return Poll::Ready(Err(GpuError::MissingHistory));
+                {
+                    let state = inner.state.borrow();
+                    if !state.histories.iter().any(|slot| slot.serial == serial) {
+                        return Poll::Ready(Err(GpuError::MissingHistory));
+                    }
+                    if state.closed {
+                        return Poll::Ready(Err(GpuError::Closed));
+                    }
                 }
-                if state.closed {
-                    return Poll::Ready(Err(GpuError::Closed));
-                }
-                state.history_wakers.push(context.waker().clone());
+                inner.register(context);
                 Poll::Pending
             })
             .await
         }
 
-        /// Takes a finished Observed or NotSubmitted history, releasing its capacity.
+        /// Takes a finished Observed or NotSubmitted history, releasing its capacity; a claimed
+        /// history is left to its claim.
         pub fn take_present_progress(&self, serial: u32) -> Option<X11GpuPresentProgress> {
-            take_history(self.inner(), |slot| {
+            take_history(self.inner(), None, |slot| {
                 slot.serial == serial && history_ready(slot)
             })
         }
 
-        /// Takes any finished history, including Uncertain ones; serials are not reused.
+        /// Takes any finished unclaimed history, including Uncertain ones; serials are not reused.
         pub fn abandon_present_progress(&self, serial: u32) -> Option<X11GpuPresentProgress> {
-            take_history(self.inner(), |slot| {
+            take_history(self.inner(), None, |slot| {
                 slot.serial == serial && slot.pipeline_finished
             })
         }
@@ -1240,23 +1593,124 @@ mod gpu {
             maximum: usize,
         ) -> Result<X11GpuPresentPollReport, GpuError> {
             let inner = self.inner().clone();
-            let native = match query(&inner.worker, X11Operation::PollMessages { maximum }).await? {
-                X11OperationResult::MessagesPolled(native) => native,
-                other => return Err(GpuError::Unexpected(Box::new(other))),
+            let result = query(&inner.worker, X11Operation::PollMessages { maximum }).await?;
+            poll_report(&inner, Ok(result))
+        }
+
+        /// Claims the existing tracked history of serial; a serial still in the waiting scene is
+        /// NotPromoted. While claimed, manual takes and cadence completion refuse that slot.
+        pub fn claim_present_history(
+            &self,
+            serial: u32,
+        ) -> Result<X11PresentHistoryClaim, GpuError> {
+            let inner = self.inner();
+            let mut state = inner.state.borrow_mut();
+            let Some(slot) = state.histories.iter().find(|slot| slot.serial == serial) else {
+                let waiting = state.waiting.as_ref();
+                return Err(if waiting.is_some_and(|job| job.serial == serial) {
+                    GpuError::NotPromoted
+                } else {
+                    GpuError::MissingHistory
+                });
             };
-            let events = native
-                .messages
-                .iter()
-                .enumerate()
-                .filter_map(|(message_index, message)| match message {
-                    X11ServerMessage::Event(event) => Some(X11GpuPresentPolledEvent {
-                        message_index,
-                        effect: observe_present(&inner, event),
-                    }),
-                    _ => None,
+            let output_id = slot.output_id;
+            if state.claims.contains(&output_id) {
+                return Err(GpuError::HistoryClaimed);
+            }
+            state.claims.push(output_id);
+            Ok(X11PresentHistoryClaim {
+                inner: Rc::downgrade(inner),
+                output_id,
+                serial,
+                settled: false,
+            })
+        }
+
+        /// Submits one PollMessages job as the single present-poll observer; a refused admission
+        /// returns the original worker error and submits nothing.
+        pub fn begin_present_poll(
+            &self,
+            maximum: usize,
+        ) -> Result<X11GpuPresentPollFuture, GpuError> {
+            let inner = self.inner();
+            if !matches!(inner.state.borrow().poll, PollSlot::Idle) {
+                return Err(GpuError::PresentPollBusy);
+            }
+            let child = inner
+                .worker
+                .submit(X11Operation::PollMessages { maximum })
+                .map_err(|rejection| GpuError::Native {
+                    stage: X11GpuOutputStage::Query,
+                    error: rejection.error,
+                })?;
+            inner.state.borrow_mut().poll = PollSlot::Active;
+            let relay = Arc::new(PollRelay(AtomicBool::new(false)));
+            Ok(X11GpuPresentPollFuture {
+                inner: inner.clone(),
+                child: Some(ParkedPoll::Pending(child, relay)),
+            })
+        }
+
+        /// Resumes the exact parked poll child (or its retained result) as the active observer.
+        pub fn resume_present_poll(&self) -> Result<X11GpuPresentPollFuture, GpuError> {
+            let inner = self.inner();
+            let mut state = inner.state.borrow_mut();
+            let parked = match std::mem::replace(&mut state.poll, PollSlot::Active) {
+                PollSlot::Parked(parked) => parked,
+                other => {
+                    state.poll = other;
+                    return Err(GpuError::NoParkedPresentPoll);
+                }
+            };
+            Ok(X11GpuPresentPollFuture {
+                inner: inner.clone(),
+                child: Some(parked),
+            })
+        }
+
+        pub fn present_poll_state(&self) -> X11GpuPresentPollState {
+            match &self.inner().state.borrow().poll {
+                PollSlot::Idle => X11GpuPresentPollState::Idle,
+                PollSlot::Active => X11GpuPresentPollState::Active,
+                PollSlot::Parked(ParkedPoll::Ready(_)) => {
+                    X11GpuPresentPollState::Parked { ready: true }
+                }
+                PollSlot::Parked(ParkedPoll::Pending(_, relay)) => X11GpuPresentPollState::Parked {
+                    ready: relay.0.load(Ordering::Acquire),
+                },
+            }
+        }
+
+        pub fn waiting_statistics(&self) -> X11GpuWaitingStatistics {
+            let state = self.inner().state.borrow();
+            X11GpuWaitingStatistics {
+                waiting: state.waiting.as_ref().map(|job| X11GpuWaitingScene {
+                    output_id: job.id,
+                    serial: job.serial,
+                    schedule: job.schedule,
+                }),
+                promoted: state.unfinished,
+                ..state.statistics
+            }
+        }
+
+        /// Tasks whose context task stopped mid-pipeline; each keeps its lease until recovered
+        /// or abandoned. Shutdown does not release them.
+        pub fn take_interrupted(&self) -> Vec<X11GpuInterruptedTask> {
+            let records = std::mem::take(&mut self.inner().state.borrow_mut().interrupted);
+            records
+                .into_iter()
+                .map(|record| X11GpuInterruptedTask {
+                    inner: self.inner().clone(),
+                    record: Some(record),
                 })
-                .collect();
-            Ok(X11GpuPresentPollReport { native, events })
+                .collect()
+        }
+
+        /// Abandoned interrupted tasks whose native work was unresolved; their leases are never
+        /// reclaimed (at most MAX_X11_OUTPUT_FRAMES).
+        pub fn quarantined(&self) -> usize {
+            self.inner().state.borrow().quarantined.len()
         }
 
         /// Admits a scene with a caller-unique Present serial; tracked and LatestPending outputs
@@ -1299,7 +1753,12 @@ mod gpu {
                 if capacity {
                     (id, Some(job), None)
                 } else {
-                    (id, None, state.waiting.replace(job))
+                    bump(&mut state.statistics.entered_waiting);
+                    let superseded = state.waiting.replace(job);
+                    if superseded.is_some() {
+                        bump(&mut state.statistics.superseded);
+                    }
+                    (id, None, superseded)
                 }
             };
             if let Some(job) = superseded {
@@ -1351,12 +1810,29 @@ mod gpu {
             lock(&self.completion).status
         }
 
+        /// Cancels this scene's context task; a task holding native work becomes interrupted
+        /// (see take_interrupted) and this future ends Interrupted. False when no task runs.
+        pub fn interrupt(&self) -> bool {
+            let Some(inner) = self.inner.upgrade() else {
+                return false;
+            };
+            let task = inner
+                .state
+                .borrow()
+                .tasks
+                .iter()
+                .find(|(id, _)| *id == self.id)
+                .map(|(_, task)| *task);
+            task.is_some_and(|task| inner.context.cancel(task))
+        }
+
         /// Cancels a waiting or not yet started scene; started tasks keep running.
         pub fn cancel(&self) -> bool {
             if let Some(inner) = self.inner.upgrade() {
                 let mut state = inner.state.borrow_mut();
                 if state.waiting.as_ref().is_some_and(|job| job.id == self.id) {
                     state.waiting = None;
+                    bump(&mut state.statistics.cancelled_waiting);
                 }
             }
             cancel_queued(&self.completion, Err(GpuError::Cancelled))
@@ -1375,6 +1851,510 @@ mod gpu {
     impl Drop for X11GpuOutputFuture {
         fn drop(&mut self) {
             self.cancel();
+        }
+    }
+
+    /// Weak claim resolving with its finished Observed/NotSubmitted history (winning over closure
+    /// while the output exists; Closed once it is gone). Drop releases the claim.
+    pub struct X11PresentHistoryClaim {
+        inner: Weak<GpuInner>,
+        output_id: u64,
+        serial: u32,
+        settled: bool,
+    }
+
+    impl X11PresentHistoryClaim {
+        pub fn serial(&self) -> u32 {
+            self.serial
+        }
+
+        pub fn output_id(&self) -> u64 {
+            self.output_id
+        }
+    }
+
+    impl Future for X11PresentHistoryClaim {
+        type Output = Result<X11GpuPresentProgress, GpuError>;
+
+        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+            if self.settled {
+                return Poll::Ready(Err(GpuError::AlreadyTaken));
+            }
+            let Some(inner) = self.inner.upgrade() else {
+                self.settled = true;
+                return Poll::Ready(Err(GpuError::Closed));
+            };
+            let id = self.output_id;
+            let taken = take_history(&inner, Some(id), |slot| {
+                slot.output_id == id && history_ready(slot)
+            });
+            let result = match taken {
+                Some(history) => Ok(history),
+                None if inner.closed() => Err(GpuError::Closed),
+                None => {
+                    inner.register(context);
+                    return Poll::Pending;
+                }
+            };
+            self.settled = true;
+            inner.state.borrow_mut().claims.retain(|claim| *claim != id);
+            Poll::Ready(result)
+        }
+    }
+
+    impl Drop for X11PresentHistoryClaim {
+        fn drop(&mut self) {
+            if let Some(inner) = self.inner.upgrade() {
+                let id = self.output_id;
+                inner.state.borrow_mut().claims.retain(|claim| *claim != id);
+            }
+        }
+    }
+
+    /// Single present-poll observer; dropped unfinished, it parks the exact child (polled once
+    /// with a relay waker) for resume_present_poll. Repolled after its result: AlreadyTaken.
+    pub struct X11GpuPresentPollFuture {
+        inner: Rc<GpuInner>,
+        child: Option<ParkedPoll>,
+    }
+
+    impl Future for X11GpuPresentPollFuture {
+        type Output = Result<X11GpuPresentPollReport, GpuError>;
+
+        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+            let result = match self.child.as_mut() {
+                None => return Poll::Ready(Err(GpuError::AlreadyTaken)),
+                Some(ParkedPoll::Pending(child, _)) => {
+                    std::task::ready!(Pin::new(child).poll(context))
+                }
+                Some(ParkedPoll::Ready(_)) => match self.child.take() {
+                    Some(ParkedPoll::Ready(result)) => result,
+                    _ => return Poll::Ready(Err(GpuError::AlreadyTaken)),
+                },
+            };
+            self.child = None;
+            self.inner.state.borrow_mut().poll = PollSlot::Idle;
+            Poll::Ready(poll_report(&self.inner, result))
+        }
+    }
+
+    impl Drop for X11GpuPresentPollFuture {
+        fn drop(&mut self) {
+            let parked = match self.child.take() {
+                None => return,
+                Some(ParkedPoll::Pending(mut child, relay)) => {
+                    let waker = Waker::from(relay.clone());
+                    match Pin::new(&mut child).poll(&mut Context::from_waker(&waker)) {
+                        Poll::Ready(result) => ParkedPoll::Ready(result),
+                        Poll::Pending => ParkedPoll::Pending(child, relay),
+                    }
+                }
+                Some(ready) => ready,
+            };
+            self.inner.state.borrow_mut().poll = PollSlot::Parked(parked);
+        }
+    }
+
+    /// Original result of an interrupted task's retained child, or its operation that never
+    /// reached the worker (returned unexecuted; an Import operation owns the exported frame).
+    #[derive(Debug)]
+    pub enum X11GpuRecoveredChild {
+        Render(Result<VulkanDmaBufFrame, VectorQueueError>),
+        Native {
+            stage: X11GpuOutputStage,
+            result: Result<X11OperationResult, X11WorkerError>,
+        },
+        Unsubmitted {
+            stage: X11GpuOutputStage,
+            operation: X11Operation,
+        },
+    }
+
+    /// Direct recovery of one interrupted task: the scene, the retained child's original result,
+    /// the imported pixmap if any and the result of freeing it when it was still held.
+    #[derive(Debug)]
+    pub struct X11GpuRecovery {
+        pub output_id: u64,
+        pub serial: u32,
+        pub schedule: X11PresentMscSchedule,
+        pub scene: Arc<VectorScene>,
+        pub child: Option<X11GpuRecoveredChild>,
+        pub pixmap: Option<X11Dri3Pixmap>,
+        pub cleanup: Option<Result<X11Request, GpuError>>,
+    }
+
+    /// Interrupted task with lease, scene and native work: recover awaits the child, frees a held
+    /// pixmap, releases the lease; abandon/Drop quarantine it for good if work is unresolved.
+    pub struct X11GpuInterruptedTask {
+        inner: Rc<GpuInner>,
+        record: Option<SharedRecord>,
+    }
+
+    impl fmt::Debug for X11GpuInterruptedTask {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter
+                .debug_struct("X11GpuInterruptedTask")
+                .field("output_id", &self.output_id())
+                .field("stage", &self.stage())
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl X11GpuInterruptedTask {
+        fn record(&self) -> std::cell::Ref<'_, TaskRecord> {
+            self.record.as_ref().expect("held record").borrow()
+        }
+
+        pub fn output_id(&self) -> u64 {
+            self.record().id
+        }
+
+        pub fn serial(&self) -> u32 {
+            self.record().serial
+        }
+
+        pub fn scene(&self) -> Arc<VectorScene> {
+            self.record().scene.clone()
+        }
+
+        pub fn pixmap(&self) -> Option<X11Dri3Pixmap> {
+            self.record().pixmap.filter(|_| !self.record().freed)
+        }
+
+        /// Stage of the retained child or unsubmitted operation; Cleanup for a held pixmap only.
+        pub fn stage(&self) -> X11GpuOutputStage {
+            let record = self.record();
+            match (&record.child, &record.unsubmitted) {
+                (Some(AcceptedChild::Render(_)), _) => X11GpuOutputStage::Render,
+                (Some(AcceptedChild::Native { stage, .. }), _) | (None, Some((stage, _))) => *stage,
+                (None, None) => X11GpuOutputStage::Cleanup,
+            }
+        }
+
+        pub async fn recover(mut self) -> X11GpuRecovery {
+            let shared = self.record.take().expect("held record");
+            // An unsubmitted FreePixmap is redone below by the held-pixmap cleanup.
+            let child = match shared.borrow_mut().unsubmitted.take() {
+                Some((stage, operation)) if stage != X11GpuOutputStage::Cleanup => {
+                    Some(X11GpuRecoveredChild::Unsubmitted { stage, operation })
+                }
+                _ => None,
+            };
+            let stage = match &shared.borrow().child {
+                Some(AcceptedChild::Render(_)) => Some(None),
+                Some(AcceptedChild::Native { stage, .. }) => Some(Some(*stage)),
+                None => None,
+            };
+            let child = match stage {
+                Some(None) => Some(X11GpuRecoveredChild::Render(await_render(&shared).await)),
+                Some(Some(stage)) => {
+                    let result = await_native(&shared).await;
+                    let mut record = shared.borrow_mut();
+                    match &result {
+                        Ok(X11OperationResult::Dri3FrameImported(pixmap)) => {
+                            record.pixmap = Some(*pixmap);
+                        }
+                        Ok(X11OperationResult::Dri3PixmapFreed(_)) => record.freed = true,
+                        _ => {}
+                    }
+                    Some(X11GpuRecoveredChild::Native { stage, result })
+                }
+                None => child,
+            };
+            let held = {
+                let record = shared.borrow();
+                record.pixmap.filter(|_| !record.freed)
+            };
+            let cleanup = match held {
+                Some(pixmap) => Some(free_pixmap(&self.inner, Some(&*shared), pixmap).await),
+                None => None,
+            };
+            let record = shared.borrow();
+            release_lease(&self.inner, record.id);
+            X11GpuRecovery {
+                output_id: record.id,
+                serial: record.serial,
+                schedule: record.schedule,
+                scene: record.scene.clone(),
+                child,
+                pixmap: record.pixmap,
+                cleanup,
+            }
+        }
+
+        /// Whether the retained child is still queued or running, or a pixmap is unfreed.
+        pub fn unresolved(&self) -> bool {
+            self.record().unresolved()
+        }
+
+        /// Returns true when unresolved native work quarantined the task permanently.
+        pub fn abandon(mut self) -> bool {
+            self.settle()
+        }
+
+        fn settle(&mut self) -> bool {
+            let Some(record) = self.record.take() else {
+                return false;
+            };
+            let unresolved = record.borrow().unresolved();
+            if unresolved {
+                self.inner.state.borrow_mut().quarantined.push(record);
+            } else {
+                let id = record.borrow().id;
+                drop(record);
+                release_lease(&self.inner, id);
+            }
+            unresolved
+        }
+    }
+
+    impl Drop for X11GpuInterruptedTask {
+        fn drop(&mut self) {
+            self.settle();
+        }
+    }
+
+    /// A refused prepared binding: the error and the original qualified setup, whose target
+    /// and worker stay usable for a retry.
+    #[derive(Debug)]
+    pub struct X11GpuBindRefusal {
+        pub error: GpuError,
+        pub prepared: X11GpuPreparedOutput,
+    }
+
+    /// A refused or failed screen-profile reread with the caller's subscription and event.
+    #[derive(Debug)]
+    pub struct X11IccChangeRefusal {
+        pub error: GpuError,
+        pub subscription: X11ScreenIccSubscription,
+        pub event: X11Event,
+    }
+
+    /// Consuming ICC discovery refused at worker admission: the original worker error, the exact
+    /// rejected operation and the complete prepared setup.
+    #[derive(Debug)]
+    pub struct X11PreparedIccRefusal {
+        pub error: X11WorkerError,
+        pub operation: X11Operation,
+        pub prepared: X11GpuPreparedOutput,
+    }
+
+    /// Discovery outcome with the prepared setup transferred back: a native worker error (the
+    /// child's own, including Cancelled) or an unexpected result stays original.
+    #[derive(Debug)]
+    pub struct X11PreparedIccDiscovery {
+        pub prepared: X11GpuPreparedOutput,
+        pub result: Result<X11ScreenIccState, GpuError>,
+    }
+
+    /// Once-owned root ICC discovery on the setup's worker; cancel stops only a queued read. Drop
+    /// loses the setup and cancels a queued read (no rollback); await it to recover the setup.
+    pub struct X11PreparedIccFuture {
+        prepared: Option<X11GpuPreparedOutput>,
+        child: X11OperationFuture,
+    }
+
+    impl X11PreparedIccFuture {
+        pub fn status(&self) -> X11OperationStatus {
+            self.child.status()
+        }
+
+        pub fn cancel(&self) -> bool {
+            self.child.cancel()
+        }
+    }
+
+    impl Future for X11PreparedIccFuture {
+        type Output = Result<X11PreparedIccDiscovery, GpuError>;
+
+        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+            if self.prepared.is_none() {
+                return Poll::Ready(Err(GpuError::AlreadyTaken));
+            }
+            let result = std::task::ready!(Pin::new(&mut self.child).poll(context));
+            let result = match result {
+                Ok(X11OperationResult::ScreenIccProfileRead(state)) => Ok(state),
+                Ok(other) => Err(GpuError::Unexpected(Box::new(other))),
+                Err(error) => Err(GpuError::Native {
+                    stage: X11GpuOutputStage::Query,
+                    error,
+                }),
+            };
+            let prepared = self.prepared.take().expect("held prepared setup");
+            Poll::Ready(Ok(X11PreparedIccDiscovery { prepared, result }))
+        }
+    }
+
+    /// Ordered worker stages of one profile change: observe the event, read, observe again.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum X11IccChangeStage {
+        ObserveBefore,
+        Read,
+        ObserveAfter,
+    }
+
+    /// Completed stage evidence: each observation's original qualification and the discovery.
+    #[derive(Debug, Default)]
+    pub struct X11IccChangeEvidence {
+        pub before: Option<bool>,
+        pub discovery: Option<X11ScreenIccState>,
+        pub after: Option<bool>,
+    }
+
+    /// A qualified profile change: observed before and after the read on the live subscription.
+    #[derive(Debug)]
+    pub struct X11IccChange {
+        pub subscription: X11ScreenIccSubscription,
+        pub event: X11Event,
+        pub state: X11ScreenIccState,
+    }
+
+    /// Failed or cancelled change, never replayed: ending stage, original error (or Cancelled),
+    /// subscription, event and completed evidence; the prepared setup is never consumed.
+    #[derive(Debug)]
+    pub struct X11IccChangeRecovery {
+        pub stage: X11IccChangeStage,
+        pub error: GpuError,
+        pub subscription: X11ScreenIccSubscription,
+        pub event: X11Event,
+        pub evidence: X11IccChangeEvidence,
+    }
+
+    /// Once-only staged change; a refused submission ends it. cancel stops a queued stage, else
+    /// collects the accepted one and suppresses the rest. Drop cancels only a queued stage.
+    pub struct X11IccChangeFuture {
+        worker: X11Worker,
+        subscription: X11ScreenIccSubscription,
+        event: X11Event,
+        stage: X11IccChangeStage,
+        child: Option<X11OperationFuture>,
+        evidence: X11IccChangeEvidence,
+        cancel: bool,
+        done: bool,
+    }
+
+    impl X11IccChangeFuture {
+        pub fn stage(&self) -> X11IccChangeStage {
+            self.stage
+        }
+
+        /// Returns true when a queued stage was cancelled; otherwise the remainder after the
+        /// running stage is suppressed.
+        pub fn cancel(&mut self) -> bool {
+            self.cancel = true;
+            self.child.as_ref().is_some_and(X11OperationFuture::cancel)
+        }
+
+        fn operation(&self) -> X11Operation {
+            match self.stage {
+                X11IccChangeStage::Read => X11Operation::ReadScreenIccProfile,
+                _ => X11Operation::ObserveScreenIccEvent {
+                    subscription: self.subscription,
+                    event: self.event.clone(),
+                },
+            }
+        }
+
+        fn fail(&mut self, error: GpuError) -> X11IccChangeRecovery {
+            self.done = true;
+            X11IccChangeRecovery {
+                stage: self.stage,
+                error,
+                subscription: self.subscription,
+                event: self.event.clone(),
+                evidence: std::mem::take(&mut self.evidence),
+            }
+        }
+
+        // Records one completed stage; Err ends the change with that stage's failure.
+        fn record(
+            &mut self,
+            result: Result<X11OperationResult, X11WorkerError>,
+        ) -> Result<(), GpuError> {
+            let cancelled = self.cancel && matches!(result, Err(X11WorkerError::Cancelled));
+            match (self.stage, result) {
+                (_, Err(_)) if cancelled => Err(GpuError::Cancelled),
+                (_, Err(error)) => Err(GpuError::Native {
+                    stage: X11GpuOutputStage::Query,
+                    error,
+                }),
+                (X11IccChangeStage::Read, Ok(X11OperationResult::ScreenIccProfileRead(state))) => {
+                    self.evidence.discovery = Some(state);
+                    Ok(())
+                }
+                (stage, Ok(X11OperationResult::ScreenIccEventObserved(qualified)))
+                    if stage != X11IccChangeStage::Read =>
+                {
+                    if stage == X11IccChangeStage::ObserveBefore {
+                        self.evidence.before = Some(qualified);
+                    } else {
+                        self.evidence.after = Some(qualified);
+                    }
+                    if qualified {
+                        Ok(())
+                    } else {
+                        Err(GpuError::Unqualified)
+                    }
+                }
+                (_, Ok(other)) => Err(GpuError::Unexpected(Box::new(other))),
+            }
+        }
+    }
+
+    impl fmt::Debug for X11IccChangeFuture {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter
+                .debug_struct("X11IccChangeFuture")
+                .field("stage", &self.stage)
+                .field("evidence", &self.evidence)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl Future for X11IccChangeFuture {
+        type Output = Result<X11IccChange, X11IccChangeRecovery>;
+
+        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+            loop {
+                if self.done {
+                    return Poll::Ready(Err(self.fail(GpuError::AlreadyTaken)));
+                }
+                let Some(child) = self.child.as_mut() else {
+                    return Poll::Ready(Err(self.fail(GpuError::AlreadyTaken)));
+                };
+                let result = std::task::ready!(Pin::new(child).poll(context));
+                self.child = None;
+                if let Err(error) = self.record(result) {
+                    return Poll::Ready(Err(self.fail(error)));
+                }
+                let next = match self.stage {
+                    X11IccChangeStage::ObserveBefore => X11IccChangeStage::Read,
+                    X11IccChangeStage::Read => X11IccChangeStage::ObserveAfter,
+                    X11IccChangeStage::ObserveAfter => {
+                        self.done = true;
+                        let state = self.evidence.discovery.take().expect("read stage result");
+                        return Poll::Ready(Ok(X11IccChange {
+                            subscription: self.subscription,
+                            event: self.event.clone(),
+                            state,
+                        }));
+                    }
+                };
+                if self.cancel {
+                    return Poll::Ready(Err(self.fail(GpuError::Cancelled)));
+                }
+                self.stage = next;
+                match self.worker.submit(self.operation()) {
+                    Ok(child) => self.child = Some(child),
+                    Err(rejection) => {
+                        let error = GpuError::Native {
+                            stage: X11GpuOutputStage::Query,
+                            error: rejection.error,
+                        };
+                        return Poll::Ready(Err(self.fail(error)));
+                    }
+                }
+            }
         }
     }
 
@@ -1398,16 +2378,18 @@ mod gpu {
             self.target
         }
 
-        /// Starts a FIFO vector queue with Present tracking on the caller's context.
-        pub fn bind(self, context: MainContext) -> Result<X11GpuOutput, GpuError> {
+        /// Starts a FIFO vector queue with Present tracking on the caller's context; a refusal
+        /// returns this prepared setup for a retry.
+        pub fn bind(self, context: MainContext) -> Result<X11GpuOutput, X11GpuBindRefusal> {
             self.bind_with_policy(context, None)
         }
 
+        /// The caller keeps its profile policy; a refusal returns this prepared setup.
         pub fn bind_with_icc(
             self,
             context: MainContext,
             output: &VulkanDmaBufIccOutput,
-        ) -> Result<X11GpuOutput, GpuError> {
+        ) -> Result<X11GpuOutput, X11GpuBindRefusal> {
             self.bind_with_policy(context, Some(output.clone()))
         }
 
@@ -1415,14 +2397,27 @@ mod gpu {
             self,
             context: MainContext,
             icc: Option<VulkanDmaBufIccOutput>,
-        ) -> Result<X11GpuOutput, GpuError> {
-            let queue =
-                VectorFrameQueue::new(FrameQueueMode::Fifo).map_err(GpuError::RenderQueue)?;
+        ) -> Result<X11GpuOutput, X11GpuBindRefusal> {
+            let queue = match VectorFrameQueue::new(FrameQueueMode::Fifo) {
+                Ok(queue) => queue,
+                Err(error) => return Err(self.refuse(GpuError::RenderQueue(error))),
+            };
             let (selection, format) = (self.target.selection(), self.target.format());
-            let output =
-                X11GpuOutput::with_queue(context, queue, self.worker, selection, format, icc)?;
-            output.enable_present_tracking();
-            Ok(output)
+            let worker = self.worker.clone();
+            match X11GpuOutput::with_queue(context, queue, worker, selection, format, icc) {
+                Ok(output) => {
+                    output.enable_present_tracking();
+                    Ok(output)
+                }
+                Err(error) => Err(self.refuse(error)),
+            }
+        }
+
+        fn refuse(self, error: GpuError) -> X11GpuBindRefusal {
+            X11GpuBindRefusal {
+                error,
+                prepared: self,
+            }
         }
 
         /// Binds with a tracker binding's scale and profile; later submissions must still match it.
@@ -1442,11 +2437,69 @@ mod gpu {
                 .as_ref()
                 .map(VulkanDmaBufIccOutput::new)
                 .transpose();
-            let output = self.bind_with_policy(context, icc.map_err(GpuError::Packing)?)?;
+            let output = self
+                .bind_with_policy(context, icc.map_err(GpuError::Packing)?)
+                .map_err(|refusal| refusal.error)?;
             Ok(X11GpuMonitorOutput {
                 output,
                 binding: binding.clone(),
             })
+        }
+
+        /// Consumes the setup to submit selected-root ICC discovery on its own retained worker
+        /// without waiting for capacity; a refused admission returns everything unchanged.
+        pub fn discover_screen_icc(self) -> Result<X11PreparedIccFuture, X11PreparedIccRefusal> {
+            match self.worker.submit(X11Operation::ReadScreenIccProfile) {
+                Ok(child) => Ok(X11PreparedIccFuture {
+                    prepared: Some(self),
+                    child,
+                }),
+                Err(rejection) => Err(X11PreparedIccRefusal {
+                    error: rejection.error,
+                    operation: rejection.operation,
+                    prepared: self,
+                }),
+            }
+        }
+
+        /// Staged change after reread_screen_icc's event checks; refusals before any job or at
+        /// first-stage admission return subscription and event. The setup stays with the caller.
+        pub fn begin_icc_change(
+            &self,
+            subscription: X11ScreenIccSubscription,
+            event: X11Event,
+        ) -> Result<X11IccChangeFuture, X11IccChangeRefusal> {
+            if !names_profile(subscription, &event) {
+                return Err(X11IccChangeRefusal {
+                    error: GpuError::Unqualified,
+                    subscription,
+                    event,
+                });
+            }
+            let mut change = X11IccChangeFuture {
+                worker: self.worker.clone(),
+                subscription,
+                event,
+                stage: X11IccChangeStage::ObserveBefore,
+                child: None,
+                evidence: X11IccChangeEvidence::default(),
+                cancel: false,
+                done: false,
+            };
+            match self.worker.submit(change.operation()) {
+                Ok(child) => {
+                    change.child = Some(child);
+                    Ok(change)
+                }
+                Err(rejection) => Err(X11IccChangeRefusal {
+                    error: GpuError::Native {
+                        stage: X11GpuOutputStage::Query,
+                        error: rejection.error,
+                    },
+                    subscription,
+                    event: change.event.clone(),
+                }),
+            }
         }
 
         /// Reads the selected root's ICC property on this worker.
@@ -1457,17 +2510,31 @@ mod gpu {
             }
         }
 
-        /// Rereads after a caller-pumped event; the worker's subscription must qualify the event
-        /// as a change of its root profile both before and after the read.
+        /// Rereads after a root profile PropertyNotify, refusing other events before any job; the
+        /// worker qualifies it around the read. Refusals return the subscription and event.
         pub async fn reread_screen_icc(
             &self,
             subscription: X11ScreenIccSubscription,
             event: X11Event,
-        ) -> Result<X11ScreenIccState, GpuError> {
-            self.observe_icc_event(subscription, &event).await?;
-            let state = self.read_screen_icc().await?;
-            self.observe_icc_event(subscription, &event).await?;
-            Ok(state)
+        ) -> Result<X11ScreenIccState, X11IccChangeRefusal> {
+            let refuse = |error, event| X11IccChangeRefusal {
+                error,
+                subscription,
+                event,
+            };
+            if !names_profile(subscription, &event) {
+                return Err(refuse(GpuError::Unqualified, event));
+            }
+            let read = async {
+                self.observe_icc_event(subscription, &event).await?;
+                let state = self.read_screen_icc().await?;
+                self.observe_icc_event(subscription, &event).await?;
+                Ok(state)
+            };
+            match read.await {
+                Ok(state) => Ok(state),
+                Err(error) => Err(refuse(error, event)),
+            }
         }
 
         async fn observe_icc_event(
@@ -1486,19 +2553,31 @@ mod gpu {
             }
         }
 
-        /// Binds with the GPU final-pass encoding of a parsed discovered profile; absent,
-        /// incomplete, unsupported or rejected profiles refuse.
+        /// Binds with the GPU final-pass encoding of a parsed discovered profile; other states and
+        /// packing failures refuse and return this setup. The discovery stays borrowed.
         pub fn bind_with_screen_icc(
             self,
             context: MainContext,
             discovery: &X11ScreenIccState,
-        ) -> Result<X11GpuOutput, GpuError> {
+        ) -> Result<X11GpuOutput, X11GpuBindRefusal> {
             let X11ScreenIccState::Parsed(profile) = discovery else {
-                return Err(GpuError::Unqualified);
+                return Err(self.refuse(GpuError::Unqualified));
             };
-            let icc = VulkanDmaBufIccOutput::new(profile).map_err(GpuError::Packing)?;
-            self.bind_with_policy(context, Some(icc))
+            match VulkanDmaBufIccOutput::new(profile) {
+                Ok(icc) => self.bind_with_policy(context, Some(icc)),
+                Err(error) => Err(self.refuse(GpuError::Packing(error))),
+            }
         }
+    }
+
+    /// A genuine PropertyNotify for the subscription's root and profile atom.
+    fn names_profile(subscription: X11ScreenIccSubscription, event: &X11Event) -> bool {
+        !event.synthetic
+            && matches!(
+                event.kind,
+                X11EventKind::PropertyChanged { window, atom, .. }
+                    if window == subscription.root().id() && atom == subscription.atom().id()
+            )
     }
 
     /// GPU output pinned to one tracked monitor's scale and profile.
@@ -1700,6 +2779,9 @@ mod gpu {
                 .find(|slot| matches(slot))
                 .copied();
             let history = history.ok_or(GpuError::MissingHistory)?;
+            if claimed(self.output.inner(), matches) {
+                return Err(GpuError::HistoryClaimed);
+            }
             if !history.pipeline_finished || history.state() != expected {
                 return Err(GpuError::HistoryPending);
             }
@@ -1707,7 +2789,7 @@ mod gpu {
                 .pacer
                 .complete(association.opportunity.id, completed_ns, feedback)
                 .map_err(GpuError::Pacing)?;
-            let history = take_history(self.output.inner(), matches);
+            let history = take_history(self.output.inner(), None, matches);
             self.association = None;
             Ok(X11GpuCadenceCompletion {
                 pacing,
@@ -1723,13 +2805,21 @@ mod gpu {
                 .pacer
                 .outstanding()
                 .ok_or(GpuError::UnknownOpportunity)?;
+            let held = self.association.is_some_and(|association| {
+                claimed(self.output.inner(), |slot| {
+                    slot.output_id == association.output_id
+                })
+            });
+            if held {
+                return Err(GpuError::HistoryClaimed);
+            }
             let pacing = self
                 .pacer
                 .complete(opportunity.id, completed_ns, FrameFeedback::Dropped)
                 .map_err(GpuError::Pacing)?;
             let association = self.association.take();
             let history = association.and_then(|association| {
-                take_history(self.output.inner(), |slot| {
+                take_history(self.output.inner(), None, |slot| {
                     slot.output_id == association.output_id && slot.pipeline_finished
                 })
             });

@@ -1345,7 +1345,11 @@ impl ComboBox {
         self.0.button.clone()
     }
 
+    /// The entry child; a destroyed combo has no child, as GTK's destroyed bin.
     pub fn entry(&self) -> Option<Entry> {
+        if self.0.widget.is_destroyed() {
+            return None;
+        }
         self.0.entry.clone()
     }
 
@@ -1426,13 +1430,16 @@ impl ComboBox {
         drop(retired);
         self.0.active.set(None);
         self.refresh_button()?;
-        self.0.widget.notify_property("model");
-        if self.get_model().is_some() {
-            if let Some(index) = self.0.pending_active.take() {
-                return self.set_active(Some(index));
+        // gtk_combo_box_set_model applies a remembered active index first; "model" notifies last.
+        let result = match self.0.pending_active.take() {
+            Some(index) if self.get_model().is_some() => self.set_active(Some(index)),
+            pending => {
+                self.0.pending_active.set(pending);
+                self.synchronize()
             }
-        }
-        self.synchronize()
+        };
+        self.0.widget.notify_property("model");
+        result
     }
 
     // gtk_combo_box_model_row_deleted emits changed for every deletion that leaves no valid
@@ -1610,7 +1617,9 @@ impl ComboBox {
                 .layout
                 .set_attributes(&self.0.renderer.renderer(), attributes.as_slice())?;
         }
-        self.synchronize()
+        // GTK formats the entry text only when the active row changes: a new text column
+        // rebuilds the popup rows but leaves the entry and emits no format-entry-text.
+        self.refresh_popup()
     }
 
     // Callbacks run by a pass can request another; the pass repeats until none is pending.

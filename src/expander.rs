@@ -146,6 +146,9 @@ pub enum ExpanderError {
     ArithmeticOverflow,
     WrongProperty,
     Geometry(GeometryError),
+    /// A captured allocation no longer describes this expander: another expander, a committed
+    /// expander or child change (also reverted), reparenting, destruction or drop.
+    Stale(crate::widget_object::WidgetAncestryError),
 }
 
 impl From<WidgetError> for ExpanderError {
@@ -531,7 +534,15 @@ impl Expander {
             (ExpanderProperty::ResizeToplevel, Bool(value)) => self.set_resize_toplevel(value),
             (ExpanderProperty::Spacing, Spacing(value)) => self.set_spacing(value),
             (ExpanderProperty::Label, Label(value)) => self.set_label(value.as_deref()),
-            (ExpanderProperty::LabelWidget, Widget(value)) => self.set_label_widget(value),
+            // g_object_set notifies label-widget even when the setter refuses or keeps it.
+            (ExpanderProperty::LabelWidget, Widget(value)) => {
+                let result = self.set_label_widget(value);
+                if !self.widget().is_destroyed() {
+                    self.widget()
+                        .notify_property(ExpanderProperty::LabelWidget.name());
+                }
+                result
+            }
             _ => Err(ExpanderError::WrongProperty),
         }
     }
@@ -1516,6 +1527,50 @@ impl Expander {
         provider: &mut impl FnMut(&ExpanderMeasureQuery) -> Result<ExpanderRequest, ExpanderError>,
     ) -> Result<ExpanderGeometry, ExpanderError> {
         Operation::new(self, metrics)?.geometry(bounds, provider)
+    }
+
+    /// allocate retained with weak ownership, the expander's change source and guarded
+    /// ancestry; a change while the providers run refuses the geometry.
+    pub fn capture_allocation(
+        &self,
+        bounds: PixelRect,
+        metrics: ExpanderArrowMetrics,
+        provider: &mut impl FnMut(&ExpanderMeasureQuery) -> Result<ExpanderRequest, ExpanderError>,
+    ) -> Result<crate::widget_object::WidgetCapture<ExpanderGeometry>, ExpanderError> {
+        let children: Vec<WidgetState> = [ExpanderSlot::Label, ExpanderSlot::Content]
+            .into_iter()
+            .filter_map(|slot| self.child(slot))
+            .map(|child| child.widget_state())
+            .collect();
+        let capture = crate::widget_object::WidgetCapture::new(&self.widget(), &children, ())
+            .map_err(ExpanderError::Stale)?;
+        let weak = self.downgrade();
+        capture.connect_source(|latch| {
+            let handler = self.connect_changed(move |_| latch());
+            Box::new(move || {
+                if let Some(expander) = weak.upgrade() {
+                    expander.disconnect_changed(handler);
+                }
+            })
+        });
+        let geometry = self.allocate(bounds, metrics, provider)?;
+        capture
+            .check(&self.widget())
+            .map_err(ExpanderError::Stale)?;
+        Ok(capture.with_value(geometry))
+    }
+
+    /// activate_at over a captured allocation, admitted only while it is current.
+    pub fn activate_current(
+        &self,
+        capture: &crate::widget_object::WidgetCapture<ExpanderGeometry>,
+        x: i64,
+        y: i64,
+    ) -> Result<bool, ExpanderError> {
+        let geometry = *capture
+            .current(&self.widget())
+            .map_err(ExpanderError::Stale)?;
+        self.activate_at(&geometry, x, y)
     }
 
     /// Primary-title release activation (half-open logical pixels); returns whether the point hit

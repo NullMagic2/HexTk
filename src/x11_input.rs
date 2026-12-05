@@ -328,6 +328,44 @@ pub enum X11CoreTextRoutingOutcome {
     Observation(X11InputRoutingOutcome),
 }
 
+/// One key text route kept with the complete original native event and the exact expected
+/// registration it was checked against; the outcome never falls through to activation.
+#[derive(Debug, Eq, PartialEq)]
+pub struct X11TextRoutingReport {
+    pub event: X11Event,
+    pub expected: InputTargetId,
+    pub outcome: X11TextRoutingOutcome,
+}
+
+/// One core-text route with the complete original event, the focus mapping ran against and the
+/// mapper's own report (None when native gates refused first), beside the editing outcome.
+#[derive(Debug, Eq, PartialEq)]
+pub struct X11CoreTextRoutingReport {
+    pub event: X11Event,
+    pub focus: Option<InputTargetId>,
+    pub mapping: Option<Result<Option<X11CoreTextCommand>, X11KeyboardError>>,
+    pub outcome: X11CoreTextRoutingOutcome,
+}
+
+/// Owned-window TakeFocus metadata only (no focus taken): zero (CurrentTime) time is invalid;
+/// sequence is the low request sequence for confirmation ordering; synthetic is SendEvent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct X11TakeFocusOffer {
+    pub time_ms: u32,
+    pub timestamp_valid: bool,
+    pub sequence: Option<u16>,
+    pub synthetic: bool,
+}
+
+/// One routed event with its complete original event; take_focus is set only when the outcome
+/// is an offer addressed to the exact registered window.
+#[derive(Debug, Eq, PartialEq)]
+pub struct X11WmInputReport {
+    pub event: X11Event,
+    pub outcome: X11InputRoutingOutcome,
+    pub take_focus: Option<X11TakeFocusOffer>,
+}
+
 /// Wheel events without a local scroll dispatch remain explicit observations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum X11WheelIgnoreReason {
@@ -1032,6 +1070,23 @@ impl X11InputAdapter {
         )
     }
 
+    /// route_key_text retaining the original event and expected registration beside the result.
+    pub fn route_key_text_report<'a>(
+        &self,
+        id: X11InputWindowId,
+        source: X11Window,
+        event: &X11Event,
+        expected: InputTargetId,
+        map_key: impl FnOnce(&X11InputEvent) -> Option<InputTextAction<'a>>,
+    ) -> Result<X11TextRoutingReport, X11InputError> {
+        let outcome = self.route_key_text(id, source, event, expected, map_key)?;
+        Ok(X11TextRoutingReport {
+            event: event.clone(),
+            expected,
+            outcome,
+        })
+    }
+
     /// Cancels this window's local capture through an outside bounds move; local focus remains and
     /// no native grab/release is issued.
     pub fn cancel_local_capture(
@@ -1120,6 +1175,26 @@ impl X11InputAdapter {
         mapper: &mut X11TextKeyboardMapper,
         release: X11KeyReleaseDisposition,
     ) -> Result<X11CoreTextRoutingOutcome, X11InputError> {
+        self.route_with_text_keyboard_report(id, source, event, mapper, release)
+            .map(|report| report.outcome)
+    }
+
+    /// route_with_text_keyboard retaining the original event, the mapped focus and the mapper's
+    /// report beside the editing outcome; held-key retirement is unchanged.
+    pub fn route_with_text_keyboard_report(
+        &self,
+        id: X11InputWindowId,
+        source: X11Window,
+        event: &X11Event,
+        mapper: &mut X11TextKeyboardMapper,
+        release: X11KeyReleaseDisposition,
+    ) -> Result<X11CoreTextRoutingReport, X11InputError> {
+        let report = |focus, mapping, outcome| X11CoreTextRoutingReport {
+            event: event.clone(),
+            focus,
+            mapping,
+            outcome,
+        };
         let window = self.sourced(id, source)?;
         Self::retire_keys(&window, source, event, mapper.core_mut())?;
         let input = match &event.kind {
@@ -1133,19 +1208,23 @@ impl X11InputAdapter {
             }
             _ => {
                 let outcome = self.route_event(id, source, event, |_| X11KeyAction::Ignore)?;
-                return Ok(X11CoreTextRoutingOutcome::Observation(outcome));
+                let outcome = X11CoreTextRoutingOutcome::Observation(outcome);
+                return Ok(report(None, None, outcome));
             }
         };
         if let Some(reason) = Self::input_gate(&window, source, event.synthetic, input) {
-            return Ok(X11CoreTextRoutingOutcome::Ignored(reason));
+            return Ok(report(
+                None,
+                None,
+                X11CoreTextRoutingOutcome::Ignored(reason),
+            ));
         }
         let focus = window.router.focused();
-        let command = mapper
-            .map_event(source, input, focus, release)
-            .ok()
-            .flatten();
+        let mapping = mapper.map_event(source, input, focus, release);
+        let command = mapping.ok().flatten();
         let (Some(expected), Some(command)) = (focus, command) else {
-            return Ok(X11CoreTextRoutingOutcome::MappedWithoutCommand);
+            let outcome = X11CoreTextRoutingOutcome::MappedWithoutCommand;
+            return Ok(report(focus, Some(mapping), outcome));
         };
         let mut bytes = [0; char::MAX.len_utf8()];
         let action = match command {
@@ -1168,12 +1247,38 @@ impl X11InputAdapter {
         } else {
             &end[..1]
         };
-        Ok(
+        let outcome =
             match self.dispatch_text(id, source, event.synthetic, input, expected, actions) {
                 Ok(result) => X11CoreTextRoutingOutcome::Edited(result),
                 Err(reason) => X11CoreTextRoutingOutcome::Ignored(reason),
-            },
-        )
+            };
+        Ok(report(focus, Some(mapping), outcome))
+    }
+
+    /// route_event retaining the original event; a TakeFocus offer for the exact registered
+    /// window also yields its timestamp validity, sequence and synthetic metadata.
+    pub fn route_event_report(
+        &self,
+        id: X11InputWindowId,
+        source: X11Window,
+        event: &X11Event,
+        map_key: impl FnOnce(&X11InputEvent) -> X11KeyAction,
+    ) -> Result<X11WmInputReport, X11InputError> {
+        let outcome = self.route_event(id, source, event, map_key)?;
+        let take_focus = match outcome {
+            X11InputRoutingOutcome::TakeFocusRequested { time_ms } => Some(X11TakeFocusOffer {
+                time_ms,
+                timestamp_valid: time_ms != 0,
+                sequence: event.sequence,
+                synthetic: event.synthetic,
+            }),
+            _ => None,
+        };
+        Ok(X11WmInputReport {
+            event: event.clone(),
+            outcome,
+            take_focus,
+        })
     }
 
     /// Routes one sourced message; key mapping runs only for accepted raw key input and can

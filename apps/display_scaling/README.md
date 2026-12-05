@@ -1,11 +1,27 @@
 # HexTk Display Scaling
 
-> **Module:** `hex_toolkit.apps.display_scaling` · **Updated:** 26 November 2026.  
-> **Purpose:** Install and run native X11 scale restoration and settings.  
+> **Module:** `hex_toolkit.apps.display_scaling` · **Updated:** 27 November 2026.\
+> **Purpose:** Install and run native X11 scale restoration and settings.\
 > **Architecture:** Shared Rust application, atomic installer and XDG launchers.
 
 The native X11 controller restores saved per-connector scales at login and reconciles changes
-while the session runs. Its settings window edits the same preferences.
+while the session runs. One elected controller publishes policy across every X screen on the
+server. Its settings window and command-line editors merge changes into the same preferences.
+
+| Participant | Policy responsibility |
+| --- | --- |
+| Elected controller | Publish exact output scales and optional compatibility settings; reconcile drift and reconnects. |
+| Additional watchers | Follow the elected owner and take over after it exits. |
+| Settings and command-line editors | Serialize read-modify-write edits without overwriting unrelated connector or appearance changes. |
+| Native desktop and WM | Consume the owner's scale metadata and shared appearance profile. |
+| Installed session starter | Supervise the controller, restart it after a crash and suppress a duplicate autostart watcher. |
+
+The controller pins a canonical configuration path on the X server. A conflicting configuration
+is rejected before saving or publishing. The selection identifies the publisher; a kernel file
+lock preserves exclusion during external service calls, and ownership is rechecked around
+publication. Short server grabs protect native publication; D-Bus calls run outside those grabs.
+The pin survives an owner crash so a standby cannot silently substitute another configuration.
+Malformed preferences retain the last published state and are retried after repair.
 
 Build and install for the current user:
 
@@ -34,8 +50,9 @@ saved scales. The launchers use the installed executable; removing Cargo output 
 ```
 
 Removal disables login restoration and removes owned installed files, keeping preferences.
-An already running controller continues until its X server closes. Session ownership and live
-replacement of running controllers belong to D06.
+The selected native session stops its supervised controller when that executable is removed.
+A standalone watcher runs until it exits or its X connection terminates; a standby can then
+take over. Disabling autostart controls the next login and preserves current published values.
 
 For an isolated installation, supply `--prefix`, `--config` and `--autostart-file` paths. A custom
 prefix places its settings launcher under `PREFIX/share/applications`; `--applications-dir` can
@@ -47,6 +64,17 @@ The settings utility bootstraps a stable executable when run directly from a dev
 preserving disabled startup. `--list`, `--set`, `--reset` and `--watch` remain available; `--help`
 lists all arguments. Watch mode retries malformed preference files after repair and exits when
 its X connection terminates.
+
+```sh
+~/.local/bin/hextk-display-scaling --policy-status
+```
+
+This read-only diagnostic reports the canonical configuration, owner window and revision.
+An editor queues changes for a running owner. Without an owner it temporarily acquires ownership,
+applies the deliberate edit and releases ownership. Settings windows never become periodic
+publishers. Removing a saved connector preference clears its former native override, including
+when that connector later reconnects. Adjacent `.edit.lock` and `.publisher.lock` files are stable
+lock identities; leave them in place while participants may be running.
 
 Xfce consumes the generated entry through its normal
 [Application Autostart](https://docs.xfce.org/xfce/xfce4-session/preferences#application_autostart)
@@ -121,7 +149,8 @@ global-scale writer can still create an intermediate mismatch; the watcher retri
 No monitor scale is substituted for GTK's global factor and no GTK window scale is rounded.
 Malformed profiles are rejected before publication and watch mode retries after repair. Xfconf's
 individual property writes are not a transaction: errors report the applied prefix and a subsequent
-pass reads observed state before retrying. Per-session writer ownership remains D06.
+pass reads observed state before retrying. All participating HexTk desktop editors use the elected
+policy owner; unrelated external Xfconf writers retain their own behavior.
 
 The protocol follows [Xfconf's D-Bus interface](https://github.com/xfce-mirror/xfconf/blob/master/common/xfconf-dbus.xml.in).
 The capability boundary follows [GTK 3's X11 scaling contract](https://docs.gtk.org/gtk3/x11.html),
