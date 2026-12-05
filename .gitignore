@@ -6,6 +6,7 @@
 # Cargo output and local development/install scratch space.
 /target/
 /work/
+/dist/
 
 # Python bytecode and editor/OS temporary files.
 __pycache__/

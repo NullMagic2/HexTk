@@ -5,7 +5,7 @@
 # driver boundary loads the system graphics runtime. No native GTK dependency.
 [package]
 name = "hex-toolkit"
-version = "0.1.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.85"
 license = "LGPL-2.0-or-later"
