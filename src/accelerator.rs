@@ -1859,6 +1859,14 @@ impl AcceleratorLabelWidthClass {
 }
 
 impl WidgetClass for AcceleratorLabelWidthClass {
+    fn map<'a>(&'a self, widget: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> {
+        self.parent.map(widget)
+    }
+
+    fn unmap<'a>(&'a self, widget: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> {
+        self.parent.unmap(widget)
+    }
+
     fn get_request_mode(&self, widget: &WidgetState) -> crate::widget_layout::WidgetRequestMode {
         self.parent.get_request_mode(widget)
     }
@@ -1939,8 +1947,11 @@ impl WidgetClass for AcceleratorLabelWidthClass {
         }
     }
 
-    fn draw(&self, draw: &crate::widget::WidgetDraw) -> bool {
-        self.parent.draw(draw)
+    fn draw_checked(
+        &self,
+        draw: &crate::widget::WidgetDraw,
+    ) -> Result<bool, crate::widget::WidgetClassError> {
+        self.parent.draw_checked(draw)
     }
 
     fn destroy(&self, widget: &WidgetState) {

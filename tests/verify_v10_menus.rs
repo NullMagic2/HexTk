@@ -13,3 +13,6 @@ mod v10_smoke;
 
 #[path = "verify_v10_menus/items.rs"]
 mod v10_items;
+
+#[path = "verify_v10_menus/native_caption.rs"]
+mod v10_native_caption;
