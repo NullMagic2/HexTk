@@ -654,6 +654,19 @@ impl WindowEnvironment {
         let icon_theme = crate::icon_theme::IconTheme::new();
         let styles = crate::style_context::StyleEnvironment::new();
         styles.set_icon_theme(Some(&icon_theme));
+        Self::with_style_sources(icon_theme, styles)
+    }
+
+    // Automatic display tooltips share the application's theme, but must not retain its
+    // native event runtime: that runtime owns the tooltip service itself.
+    pub(crate) fn detached_popup_environment(&self) -> Self {
+        Self::with_style_sources(self.icon_theme(), self.style_environment())
+    }
+
+    fn with_style_sources(
+        icon_theme: crate::icon_theme::IconTheme,
+        styles: crate::style_context::StyleEnvironment,
+    ) -> Self {
         Self(Rc::new(EnvironmentInner {
             default_group: WindowGroup::new(),
             default_icons: RefCell::new(crate::window::WindowIconSource::Pixels(Vec::new())),

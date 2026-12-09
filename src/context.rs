@@ -1627,7 +1627,12 @@ impl EventRuntime {
         if !creates {
             return None;
         }
-        self.create_display_tooltip_service(&display)
+        let environment = event_widget
+            .containing_window()
+            .ok()
+            .flatten()
+            .map(|w| w.environment());
+        self.create_display_tooltip_service(&display, environment.as_ref())
     }
 
     /// The display's current tooltip, created with the focus-device position provider when the
@@ -1635,15 +1640,17 @@ impl EventRuntime {
     pub(crate) fn create_display_tooltip_service(
         &self,
         display: &crate::gdk_desktop::GdkDisplay,
+        environment: Option<&crate::window_group::WindowEnvironment>,
     ) -> Option<crate::widget::WidgetTooltipService> {
         if let Some(service) = self.display_tooltip_service(display) {
             return Some(service);
         }
         self.0.display_tooltips.borrow().as_ref()?;
-        let service = crate::widget::WidgetTooltipService::new(
+        let service = crate::widget::WidgetTooltipService::with_environment(
             display,
             self,
             crate::widget::WidgetTooltipService::focus_device_position,
+            environment,
         )
         .ok()?;
         if let Some(services) = self.0.display_tooltips.borrow_mut().as_mut() {

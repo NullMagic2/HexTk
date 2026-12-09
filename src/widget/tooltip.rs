@@ -411,11 +411,26 @@ impl WidgetTooltipService {
         runtime: &crate::context::EventRuntime,
         position: impl Fn(&WidgetState) -> Result<Option<(i32, i32)>, WidgetTooltipError> + 'static,
     ) -> Result<Self, WidgetTooltipError> {
+        Self::with_environment(display, runtime, position, None)
+    }
+
+    pub(crate) fn with_environment(
+        display: &crate::gdk_desktop::GdkDisplay,
+        runtime: &crate::context::EventRuntime,
+        position: impl Fn(&WidgetState) -> Result<Option<(i32, i32)>, WidgetTooltipError> + 'static,
+        environment: Option<&crate::window_group::WindowEnvironment>,
+    ) -> Result<Self, WidgetTooltipError> {
         if display.is_closed() {
             return Err(WidgetTooltipError::Stale);
         }
         let tooltip = crate::tooltip::Tooltip::new();
-        let window = crate::window::Window::new_with_type(crate::window::WindowType::Popup);
+        let window = crate::window::Window::with_type_environment(
+            crate::window::WindowType::Popup,
+            &environment
+                .map(|scope| scope.detached_popup_environment())
+                .unwrap_or_default(),
+        )
+        .map_err(source_error)?;
         window
             .set_child(Some(&OwnedWidget::new(tooltip.clone())))
             .map_err(source_error)?;
@@ -1026,6 +1041,19 @@ impl WidgetTooltipService {
             return Ok(());
         }
         let toplevel = widget.get_toplevel()?;
+        if window.widget().shares_state_with(&self.0.window.widget()) {
+            // The service-owned popup is outside the anchor's widget tree. Carry over its
+            // text services before measuring; custom tooltip windows retain their own policy.
+            window
+                .widget()
+                .set_label_render_services(toplevel.effective_label_render_services()?)?;
+            window
+                .widget()
+                .set_font_map(toplevel.get_font_map().as_ref())?;
+            window
+                .widget()
+                .set_font_options(toplevel.get_font_options().as_ref())?;
+        }
         let parent = toplevel.get_window().ok_or(WidgetTooltipError::Stale)?;
         let popup = match window.widget().get_window() {
             Some(popup) => popup,
@@ -1173,6 +1201,12 @@ impl WidgetTooltipService {
         .await
         .map_err(WidgetTooltipError::from_source)?;
         let native = popup.adapter().native_window();
+        // Binding a WindowNative only adopts the X window. Runtime registration also drives
+        // its frame clock and dispatches expose/layout/paint; without it the popup stays black.
+        self.runtime()?
+            .register_owned_native_window(&native, &window.widget())
+            .await
+            .map_err(WidgetTooltipError::from_source)?;
         drop(self.0.native_popup.replace(Some(popup)));
         Ok(native)
     }
@@ -1485,7 +1519,14 @@ impl WidgetState {
             None => self
                 .tooltip_runtime()
                 .zip(self.get_display().ok())
-                .and_then(|(runtime, display)| runtime.create_display_tooltip_service(&display))
+                .and_then(|(runtime, display)| {
+                    let environment = self
+                        .containing_window()
+                        .ok()
+                        .flatten()
+                        .map(|w| w.environment());
+                    runtime.create_display_tooltip_service(&display, environment.as_ref())
+                })
                 .ok_or(WidgetTooltipError::MissingService)?,
         };
         service.toggle(self)?;
