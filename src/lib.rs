@@ -82,6 +82,7 @@ pub mod gdk_gl;
 pub mod gdk_offscreen;
 pub mod gdk_program;
 pub mod gdk_window;
+pub mod wayland;
 pub mod gl_area;
 pub mod local_time;
 pub mod localization;

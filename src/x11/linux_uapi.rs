@@ -79,7 +79,7 @@ const DESCRIPTOR_CONTROL_SPACE: usize =
 /// Send rights with one nonempty byte prefix; a positive result is never retried with ancillary
 /// rights. Neither success nor the count qualifies server import or display.
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
-pub(super) fn send_fd(
+pub(crate) fn send_fd(
     stream: &UnixStream,
     bytes: &[u8],
     descriptor: BorrowedFd<'_>,
@@ -137,7 +137,7 @@ pub(super) fn send_fd(
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "64")))]
-pub(super) fn send_fd(
+pub(crate) fn send_fd(
     _stream: &UnixStream,
     _bytes: &[u8],
     _descriptor: BorrowedFd<'_>,

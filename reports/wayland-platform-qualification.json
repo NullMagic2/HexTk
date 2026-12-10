@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-10",
+  "component": "native Wayland background/output SDK",
+  "installed_package": "0.5.0-1+hexface4",
+  "package_file": "libhextk-dev_0.5.0-1+hexface4_all.deb",
+  "package_sha256": "29e9cf6ac1e2cf63fb6b1b694c0dcc4425b275c078932c7a590406f0de02ac82",
+  "sources": {
+    "src/wayland.rs": "9f9e22857708b0b33375afd6fbf8467b2bc130d1f59760e23c34265db66f0028",
+    "src/wayland/wire.rs": "ec06e2f6f2e643f9810b2c2ea224f11565752c8e2a7f1c49b3a7c7da522d6666",
+    "src/x11.rs": "fed9014d09772dd85158cb2923f1a6d905b990a959428dcc9e04e21e1979d059",
+    "src/x11/linux_uapi.rs": "7ebb30422825f42498e84a4f9b2e04f517d947e4d8cc998e331049e4c60b4e9a"
+  },
+  "checks": {
+    "sdk_cargo_check": "passed",
+    "independent_protocol_scenarios": 6,
+    "real_headless_sway_scenario": 1,
+    "real_observer": "Grim output screenshots",
+    "real_scales_percent": [
+      100,
+      125,
+      150,
+      175,
+      200
+    ],
+    "real_transforms": [
+      "normal",
+      "90",
+      "180",
+      "270",
+      "flipped-90"
+    ],
+    "native_display_dependency": false,
+    "xwayland": false,
+    "host_session_mutated": false
+  },
+  "limits": [
+    "Linux x86-64 FD transport",
+    "Background/output APIs; general widget, seat/popup, clipboard/DND, window/workspace and color-management APIs remain separate",
+    "Private virtual outputs do not qualify physical hardware",
+    "No automatic reconnection or unqualified X11 fallback",
+    "Testing adds no source implementation credit"
+  ]
+}

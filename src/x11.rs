@@ -17,7 +17,7 @@ pub mod drag_grab;
 pub mod error_trap;
 pub mod input;
 #[cfg(target_os = "linux")]
-mod linux_uapi;
+pub(crate) mod linux_uapi;
 pub use cursor::{
     MAX_X11_CURSOR_EDGE, MAX_X11_CURSOR_GLYPH, X11_CURSOR_REPLACEMENT_VERSION,
     X11CursorAnimationFrame, X11CursorCapabilities, X11CursorDither, X11CursorImage,
