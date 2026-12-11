@@ -5,10 +5,9 @@
 //! Rust D-Bus calls update only selected Xfconf properties; xfsettingsd retains XSETTINGS and
 //! RESOURCE_MANAGER ownership. Fractional, mixed and unmanaged layouts never get approximated.
 
-use crate::desktop_bus::{
-    BusMessage, BusMessageKind, BusValue, DesktopBusConnection, DesktopBusError,
-};
+use crate::desktop_bus::{BusValue, DesktopBusConnection, DesktopBusError};
 use crate::display_scaling::{OutputScaleConfig, OutputScaleConfigError, replace_private_file};
+use crate::xfconf::{XfconfChannel, XfconfError, XfconfValue};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -22,10 +21,7 @@ pub const MAX_FONT_DPI: u32 = 384;
 const DEFAULT_CURSOR_SIZE: u32 = 24;
 pub const MAX_LOGICAL_CURSOR_SIZE: u32 = 256;
 const MAX_PHYSICAL_CURSOR_SIZE: u32 = 4096;
-const BUS: &str = "org.freedesktop.DBus";
-const BUS_PATH: &str = "/org/freedesktop/DBus";
-const XFCONF: &str = "org.xfce.Xfconf";
-const XFCONF_PATH: &str = "/org/xfce/Xfconf";
+const MAX_BRIDGE_CHANGES_PER_PASS: usize = 64;
 const CHANNEL: &str = "xsettings";
 const SCALE: &str = "/Gdk/WindowScalingFactor";
 const DPI: &str = "/Xft/DPI";
@@ -299,6 +295,7 @@ impl XfceScaleSettings {
 pub enum DesktopScaleBridgeError {
     Profile(OutputScaleConfigError),
     Bus(DesktopBusError),
+    Configuration(XfconfError),
     Protocol(String),
     Publication {
         property: &'static str,
@@ -312,6 +309,7 @@ impl std::fmt::Display for DesktopScaleBridgeError {
         match self {
             Self::Profile(error) => write!(formatter, "appearance bridge: {error}"),
             Self::Bus(error) => write!(formatter, "Xfconf bridge: {error}"),
+            Self::Configuration(error) => write!(formatter, "Xfconf bridge: {error}"),
             Self::Protocol(message) => write!(formatter, "Xfconf bridge: {message}"),
             Self::Publication {
                 property,
@@ -333,6 +331,12 @@ impl From<DesktopBusError> for DesktopScaleBridgeError {
     }
 }
 
+impl From<XfconfError> for DesktopScaleBridgeError {
+    fn from(error: XfconfError) -> Self {
+        Self::Configuration(error)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AppearancePublication {
     pub gtk_window_scale: u32,
@@ -345,40 +349,17 @@ pub struct AppearancePublication {
 /// have applied a prefix; the error reports this and the controller retries from observed state.
 /// This client never owns an X selection, replaces RESOURCE_MANAGER or starts xfsettingsd.
 pub struct XfceScaleBridge {
-    bus: DesktopBusConnection,
-    owner: String,
+    channel: XfconfChannel,
 }
 
 impl XfceScaleBridge {
     pub fn connect_session() -> Result<Self, DesktopScaleBridgeError> {
-        let mut bus = DesktopBusConnection::connect_session()?;
-        let reply = checked(bus.call(
-            BUS,
-            BUS_PATH,
-            BUS,
-            "StartServiceByName",
-            vec![BusValue::String(XFCONF.into()), BusValue::U32(0)],
-        )?)?;
-        if !matches!(reply.body.as_slice(), [BusValue::U32(1 | 2)]) {
-            return Err(DesktopScaleBridgeError::Protocol(
-                "invalid service activation reply".into(),
-            ));
-        }
-        let reply = checked(bus.call(
-            BUS,
-            BUS_PATH,
-            BUS,
-            "GetNameOwner",
-            vec![BusValue::String(XFCONF.into())],
-        )?)?;
-        let [BusValue::String(owner)] = reply.body.as_slice() else {
-            return Err(DesktopScaleBridgeError::Protocol(
-                "invalid service owner reply".into(),
-            ));
-        };
+        Self::connect(DesktopBusConnection::connect_session()?)
+    }
+
+    pub fn connect(bus: DesktopBusConnection) -> Result<Self, DesktopScaleBridgeError> {
         Ok(Self {
-            owner: owner.clone(),
-            bus,
+            channel: XfconfChannel::connect(bus, CHANNEL)?,
         })
     }
 
@@ -386,6 +367,11 @@ impl XfceScaleBridge {
         &mut self,
         settings: &XfceScaleSettings,
     ) -> Result<usize, DesktopScaleBridgeError> {
+        for _ in 0..MAX_BRIDGE_CHANGES_PER_PASS {
+            if self.channel.poll(std::time::Duration::ZERO)?.is_none() {
+                break;
+            }
+        }
         let mut pending = Vec::new();
         for (property, value) in settings.properties() {
             let current = self.read(property)?;
@@ -397,27 +383,22 @@ impl XfceScaleBridge {
                 }
             }
             if current.as_ref() != Some(value) {
+                if self.channel.is_locked(property)? {
+                    return Err(XfconfError::Locked(property.into()).into());
+                }
                 pending.push((property, value.clone()));
             }
         }
         for (changed, (property, value)) in pending.iter().enumerate() {
-            let result = self.call(
-                "SetProperty",
-                property,
-                vec![BusValue::Variant(Box::new(value.clone()))],
-            );
-            match result {
-                Ok(reply) if reply.body.is_empty() => (),
-                result => {
-                    return Err(DesktopScaleBridgeError::Publication {
-                        property,
-                        changed,
-                        cause: match result {
-                            Ok(_) => "invalid setter reply; last update may have applied".into(),
-                            Err(error) => format!("{error}; last update may have applied"),
-                        },
-                    });
-                }
+            if let Err(error) = self
+                .channel
+                .set(property, XfconfValue::try_from(value.clone())?)
+            {
+                return Err(DesktopScaleBridgeError::Publication {
+                    property,
+                    changed,
+                    cause: format!("{error}; last update may have applied"),
+                });
             }
         }
         Ok(pending.len())
@@ -457,48 +438,10 @@ impl XfceScaleBridge {
     }
 
     fn read(&mut self, property: &str) -> Result<Option<BusValue>, DesktopScaleBridgeError> {
-        let exists = self.call("PropertyExists", property, vec![])?;
-        match exists.body.as_slice() {
-            [BusValue::Bool(false)] => Ok(None),
-            [BusValue::Bool(true)] => {
-                let reply = self.call("GetProperty", property, vec![])?;
-                let [BusValue::Variant(value)] = reply.body.as_slice() else {
-                    return Err(DesktopScaleBridgeError::Protocol(format!(
-                        "invalid value for {property}"
-                    )));
-                };
-                Ok(Some(*value.clone()))
-            }
-            _ => Err(DesktopScaleBridgeError::Protocol(
-                "invalid property-existence reply".into(),
-            )),
-        }
+        self.channel
+            .get(property)?
+            .map(|value| value.to_bus())
+            .transpose()
+            .map_err(Into::into)
     }
-
-    fn call(
-        &mut self,
-        member: &str,
-        property: &str,
-        tail: Vec<BusValue>,
-    ) -> Result<BusMessage, DesktopScaleBridgeError> {
-        let mut body = vec![
-            BusValue::String(CHANNEL.into()),
-            BusValue::String(property.into()),
-        ];
-        body.extend(tail);
-        checked(
-            self.bus
-                .call(&self.owner, XFCONF_PATH, XFCONF, member, body)?,
-        )
-    }
-}
-
-fn checked(reply: BusMessage) -> Result<BusMessage, DesktopScaleBridgeError> {
-    if reply.kind != BusMessageKind::MethodReturn {
-        return Err(DesktopScaleBridgeError::Protocol(format!(
-            "service rejected request: {:?} {:?}",
-            reply.error_name, reply.body
-        )));
-    }
-    Ok(reply)
 }

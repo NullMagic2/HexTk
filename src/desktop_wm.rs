@@ -713,7 +713,13 @@ impl DesktopWindowManager {
             check,
             name,
             utf8,
-            &X11PropertyData::from_bytes(b"HexTk Window Manager".to_vec())?,
+            &X11PropertyData::from_bytes(
+                format!(
+                    "{} Window Manager",
+                    crate::desktop_installation::DESKTOP_SESSION_NAME
+                )
+                .into_bytes(),
+            )?,
         )?;
         let supported: &[&[u8]] = &[
             b"_NET_SUPPORTING_WM_CHECK",

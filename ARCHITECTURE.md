@@ -360,3 +360,18 @@ HOME and maps passing tests to checks through reports/test_contracts.json.
 tools/merge_contract_reviews.py applies only explicitly reviewed existing catalog rows
 whose declared source dependencies still match their recorded fingerprints.
 ```
+
+
+## Shared desktop development services
+
+The library exports typed desktop panel layout/reservation/visibility, settings-provider
+leases, Xfconf values and locks, managed installation policy, and scale/appearance publication.
+These reusable services live under src/ and are part of libhextk-dev. Hexface application
+policy consumes the installed SDK separately. Source releases retain the library manifest;
+the Debian directory-source manifest disables automatic executable/test discovery and
+resolves its locked dependencies from the installed vendor directory.
+
+Native Wayland services own background surfaces, fractional output geometry, current-seat
+popups, bounded data-device streams, optional toplevel/workspace observations and declared
+working-color presentation. Compositor policy and output conversion remain external
+authorities. See docs/wayland.md for supported protocols and receipt/lifetime boundaries.

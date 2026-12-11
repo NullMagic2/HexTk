@@ -626,6 +626,20 @@ impl OutputScaleInstallation {
         source: &Path,
         enable_login: Option<bool>,
     ) -> Result<(), OutputScaleConfigError> {
+        let lock = self.installation_lock()?;
+        self.install_locked(source, enable_login, &lock)
+    }
+
+    pub(crate) fn installation_lock(&self) -> Result<PolicyFileLock, OutputScaleConfigError> {
+        PolicyFileLock::acquire(&self.receipt.with_extension("install.lock")).map_err(Into::into)
+    }
+
+    pub(crate) fn install_locked(
+        &self,
+        source: &Path,
+        enable_login: Option<bool>,
+        _lock: &PolicyFileLock,
+    ) -> Result<(), OutputScaleConfigError> {
         let previous = self.read_receipt()?;
         let existing_binary = regular_target(&self.executable)?;
         if existing_binary && previous.is_none() {
@@ -688,6 +702,7 @@ impl OutputScaleInstallation {
     /// Disable the recorded login entry first, then remove only owned installed files.
     /// Keep the Hidden=true entry to mask a system autostart entry and retain all preferences.
     pub fn uninstall(&self) -> Result<(), OutputScaleConfigError> {
+        let _lock = self.installation_lock()?;
         let Some(startup) = self.read_receipt()? else {
             if regular_target(&self.executable)? {
                 return Err(OutputScaleConfigError::Invalid(

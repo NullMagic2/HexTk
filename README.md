@@ -86,3 +86,8 @@ Third-party notices and provenance are retained in [reference/](reference/) and
 [vendor/harfrust/](vendor/harfrust/).
 
 The [native Wayland desktop API](docs/wayland.md) provides Rust layer surfaces, fractional output scaling, seat-authorized popups, bounded clipboard/DND streams, optional toplevel/workspace observations and declared working-color presentation. The compositor owns focus, policy and final output conversion. General widget toplevel windows and a native Hexface compositor remain separate work.
+
+Shared desktop SDK services include typed Xfconf settings and locks, panel layout and
+reservations, provider ownership, managed installation and scale publication. Hexface
+consumes these library services from the installed development package; its current
+application source lives in the separate [Hexface repository](https://github.com/NullMagic2/Hexface).

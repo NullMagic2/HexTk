@@ -239,8 +239,13 @@ impl DesktopWindowManager {
             // the picker before that lease can be retired; the picker never frees it.
             self.connection
                 .install_owned_window_cursor(window, cursor)?;
-            self.connection
-                .set_title(window, &X11WindowTitle::new("Snap layouts — HexTk".into())?)?;
+            self.connection.set_title(
+                window,
+                &X11WindowTitle::new(format!(
+                    "Snap layouts — {}",
+                    crate::desktop_installation::DESKTOP_SESSION_NAME
+                ))?,
+            )?;
             let request = self.connection.map_window(window)?;
             preview::complete_request(&mut self.connection, request)?;
             Ok(self

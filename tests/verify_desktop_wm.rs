@@ -404,6 +404,9 @@ fn picker_supports_hover_keyboard_disabled_choices_and_cancellation() {
     hints[6] = 100;
     set_words(c, window, b"WM_NORMAL_HINTS", b"WM_SIZE_HINTS", &hints);
     c.synchronize().unwrap();
+    until(c, "new minimum applied before picker targeting", |c| {
+        bounds(c, peer).width() >= 400
+    });
     right_open_picker(c, server, peer, root);
     let shape = picker_shape(c, peer, root);
     assert_eq!(
@@ -1810,9 +1813,8 @@ fn real_manager_tracks_mixed_dpi_panels_maximize_fullscreen_restore_and_hotplug(
         !words(c, root, OUTPUT_WORKAREAS_PROPERTY).is_empty()
     });
     assert!(manager.0.try_wait().unwrap().is_none());
-    let other = X11Connection::connect(display, None, TIMEOUT).unwrap();
     assert!(
-        DesktopWindowManager::new(other).is_err(),
+        DesktopWindowManager::connect(&server.name()).is_err(),
         "a competing WM must be refused"
     );
     let panel_left = panel(&mut connection, 0, 0, 45);
@@ -2400,8 +2402,9 @@ fn drag_out_waits_for_movement_keeps_pointer_grip_and_cancel_restores_history() 
         bounds(c, peer) == rect(435, 212, 384, 256)
     });
     server.tool_ok("xdotool", &["mouseup", "1"]);
+    // Border magnetism aligns the restored bottom edge with the target output after release.
     until(c, "release remains on pointer output", |c| {
-        bounds(c, peer) == rect(648, 212, 384, 256)
+        bounds(c, peer) == rect(648, 216, 384, 256)
             && words(c, peer, SNAP_STATE_PROPERTY) == DesktopSnapState::Free.words()
     });
     released_drag_channels(c, fixture.probe);

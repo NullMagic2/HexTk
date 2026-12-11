@@ -6,13 +6,15 @@
 //! display controller's file publisher. Removal retains appearance and output preferences.
 
 use crate::display_scaling::{
-    OutputScaleConfigError as Error, replace_file, replace_private_file, startup_argument,
+    OutputScaleConfigError as Error, OutputScaleInstallation, PolicyFileLock, replace_file,
+    replace_private_file, startup_argument,
 };
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const OWNER: &str = "X-HexTk-NativeDesktop=true";
 const PROGRAM: &str = "hextk-desktop-session";
+pub const DESKTOP_SESSION_NAME: &str = "Hexface";
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
 const EXECUTABLE_BITS: u32 = 0o111;
@@ -21,9 +23,11 @@ const EXECUTABLE_BITS: u32 = 0o111;
 /// Rust image; child PATH selection redirects headless Xfce services without GTK bindings.
 pub const DESKTOP_COMPONENT_COMMANDS: &[(&str, &str)] = &[
     ("xfwm4", "window-manager"),
-    ("xfce4-display-settings", "settings"),
+    ("xfce4-display-settings", "display-settings"),
     ("xfce4-appearance-settings", "appearance"),
+    ("xfwm4-workspace-settings", "workspace-preferences"),
     ("xfce4-settings-manager", "settings-manager"),
+    ("xfce4-color-settings", "color-settings"),
     ("xfdesktop-settings", "desktop-preferences"),
     ("xfce4-session-logout", "logout"),
     ("xfce4-appfinder", "applications"),
@@ -152,7 +156,7 @@ impl DesktopComponentInstallation {
         )?)
     }
 
-    fn records(&self) -> Result<Vec<(PathBuf, String)>, Error> {
+    pub(crate) fn records(&self) -> Result<Vec<(PathBuf, String)>, Error> {
         let executable = startup_argument(
             self.executable
                 .to_str()
@@ -169,11 +173,11 @@ impl DesktopComponentInstallation {
             .parent()
             .expect("applications has a data directory")
             .join("xsessions/hextk-xfce.desktop");
-        records.push((session_entry, format!("[Desktop Entry]\nType=Application\nName=HexTk Xfce\nComment=Native HexTk desktop components on X11\nExec={executable} --start-session --config {preferences}\nDesktopNames=XFCE;HexTk;\n{OWNER}\n")));
+        records.push((session_entry, format!("[Desktop Entry]\nType=Application\nName={DESKTOP_SESSION_NAME}\nComment=Native Rust desktop built with HexTk on X11\nExec={executable} --start-session --config {preferences}\nDesktopNames={DESKTOP_SESSION_NAME};XFCE;HexTk;\n{OWNER}\n")));
         for (file, name, role, icon) in [
             (
                 "hextk-native-desktop.desktop",
-                "HexTk Native Desktop",
+                DESKTOP_SESSION_NAME,
                 "--session",
                 "user-desktop",
             ),
@@ -184,9 +188,15 @@ impl DesktopComponentInstallation {
                 "preferences-desktop-theme",
             ),
             (
+                "xfce4-color-settings.desktop",
+                "Color Profiles",
+                "--color-settings",
+                "preferences-color",
+            ),
+            (
                 "xfce-display-settings.desktop",
-                "Display Scaling",
-                "--settings",
+                "Displays",
+                "--display-settings",
                 "preferences-desktop-display",
             ),
             (
@@ -223,7 +233,7 @@ impl DesktopComponentInstallation {
         }
         // Start the native host after failsafe XSMP registration has completed. Xfce 4.20's
         // D-Bus client search assumes initialized client IDs while starting failsafe clients.
-        records.push((self.config_root.join("autostart/hextk-native-desktop.desktop"), format!("[Desktop Entry]\nType=Application\nName=HexTk Native Desktop\nExec={executable} --session --config {preferences}\nOnlyShowIn=XFCE;\nStartupNotify=false\n{OWNER}\n")));
+        records.push((self.config_root.join("autostart/hextk-native-desktop.desktop"), format!("[Desktop Entry]\nType=Application\nName={DESKTOP_SESSION_NAME}\nExec={executable} --session --config {preferences}\nOnlyShowIn=XFCE;\nStartupNotify=false\n{OWNER}\n")));
         records.push((self.session_configuration(), format!(r#"<?xml version="1.0"?>
 <!-- {OWNER} -->
 <channel name="xfce4-session" version="1.0">
@@ -244,7 +254,7 @@ impl DesktopComponentInstallation {
             "xfdesktop.desktop",
             "xfce4-notifyd.desktop",
         ] {
-            records.push((self.config_root.join("autostart").join(file), format!("[Desktop Entry]\nType=Application\nName=Replaced by HexTk native desktop\nHidden=true\n{OWNER}\n")));
+            records.push((self.config_root.join("autostart").join(file), format!("[Desktop Entry]\nType=Application\nName=Replaced by {DESKTOP_SESSION_NAME}\nHidden=true\n{OWNER}\n")));
         }
         Ok(records)
     }
@@ -325,6 +335,64 @@ impl DesktopComponentInstallation {
     }
 
     pub fn install(&self, source: &Path) -> Result<(), Error> {
+        self.install_transaction(source, None)
+    }
+
+    /// Stage both companion and desktop targets under one desktop installation lock. A failed
+    /// operation restores every prior file and removes newly created targets. Preferences are
+    /// never rewritten. This is rollback on returned failures, not crash-atomic publication.
+    pub fn install_with_controller(
+        &self,
+        source: &Path,
+        controller: &OutputScaleInstallation,
+        controller_source: &Path,
+    ) -> Result<(), Error> {
+        self.install_transaction(source, Some((controller, controller_source)))
+    }
+
+    pub(crate) fn owned_paths(&self) -> Result<Vec<PathBuf>, Error> {
+        let mut paths: Vec<_> = self.records()?.into_iter().map(|(path, _)| path).collect();
+        paths.extend(self.command_paths());
+        paths.extend([self.executable.clone(), self.receipt.clone()]);
+        Ok(paths)
+    }
+
+    fn install_transaction(
+        &self,
+        source: &Path,
+        controller: Option<(&OutputScaleInstallation, &Path)>,
+    ) -> Result<(), Error> {
+        let _lock = PolicyFileLock::acquire(&self.receipt.with_extension("install.lock"))?;
+        self.check()?;
+        let controller_lock = controller
+            .map(|(controller, _)| controller.installation_lock())
+            .transpose()?;
+        let mut paths = self.owned_paths()?;
+        if let Some((controller, _)) = controller {
+            paths.extend([
+                controller.executable_path().to_owned(),
+                controller.application_entry_path().to_owned(),
+                controller.receipt_path().to_owned(),
+                controller.startup().entry_path().to_owned(),
+            ]);
+        }
+        let mut transaction = InstallationTransaction::begin(paths)?;
+        let result = (|| {
+            if let Some((controller, source)) = controller {
+                controller.install_locked(
+                    source,
+                    None,
+                    controller_lock
+                        .as_ref()
+                        .expect("companion installation lock"),
+                )?;
+            }
+            self.install_files(source)
+        })();
+        transaction.finish(result)
+    }
+
+    fn install_files(&self, source: &Path) -> Result<(), Error> {
         let owned = self.check()?;
         let metadata = std::fs::metadata(source)?;
         if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_EXECUTABLE_BYTES {
@@ -364,6 +432,14 @@ impl DesktopComponentInstallation {
                 let _ = std::fs::remove_file(temporary);
                 return Err(error.into());
             }
+            if let Ok(staged) = std::fs::symlink_metadata(&temporary) {
+                use std::os::unix::fs::MetadataExt;
+                let image = std::fs::metadata(&self.executable)?;
+                if !staged.is_file() || staged.dev() != image.dev() || staged.ino() != image.ino() {
+                    return Err(Error::Invalid("desktop staging link changed"));
+                }
+                std::fs::remove_file(&temporary)?;
+            }
         }
         Ok(())
     }
@@ -374,6 +450,15 @@ impl DesktopComponentInstallation {
     }
 
     pub fn uninstall(&self) -> Result<(), Error> {
+        let _lock = PolicyFileLock::acquire(&self.receipt.with_extension("install.lock"))?;
+        if !self.check()? {
+            return Err(Error::Invalid("no managed desktop installation"));
+        }
+        let mut transaction = InstallationTransaction::begin(self.owned_paths()?)?;
+        transaction.finish(self.uninstall_files())
+    }
+
+    fn uninstall_files(&self) -> Result<(), Error> {
         if !self.check()? {
             return Err(Error::Invalid("no managed desktop installation"));
         }
@@ -416,4 +501,114 @@ fn read_regular(path: &Path) -> Result<Option<Vec<u8>>, Error> {
         return Err(Error::Invalid("desktop record is too large"));
     }
     Ok(Some(bytes))
+}
+
+/// Same-directory hard links retain exact prior bytes, permissions and executable identities
+/// without copying large images or assuming that configuration and binary roots share a device.
+/// Empty parent directories and stable lock files may remain after rollback.
+pub(crate) struct InstallationTransaction {
+    backups: Vec<(PathBuf, Option<PathBuf>)>,
+    active: bool,
+}
+
+impl InstallationTransaction {
+    pub(crate) fn begin(paths: Vec<PathBuf>) -> Result<Self, Error> {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_TRANSACTION: AtomicU64 = AtomicU64::new(0);
+        let identity = NEXT_TRANSACTION.fetch_add(1, Ordering::Relaxed);
+        let mut transaction = Self {
+            backups: Vec::new(),
+            active: true,
+        };
+        let mut unique = BTreeSet::new();
+        for path in paths {
+            if !unique.insert(path.clone()) {
+                return Err(Error::Invalid("installation targets overlap"));
+            }
+            let backup = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_file() => {
+                    let name = path
+                        .file_name()
+                        .ok_or(Error::Invalid("installation file name"))?
+                        .to_string_lossy();
+                    let backup = path.with_file_name(format!(
+                        ".{name}.hextk-backup-{}-{identity}",
+                        std::process::id()
+                    ));
+                    std::fs::hard_link(&path, &backup)?;
+                    Some(backup)
+                }
+                Ok(_) => return Err(Error::Invalid("installation target is not a regular file")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            transaction.backups.push((path, backup));
+        }
+        Ok(transaction)
+    }
+
+    pub(crate) fn finish(&mut self, result: Result<(), Error>) -> Result<(), Error> {
+        match result {
+            Ok(()) => {
+                self.active = false;
+                let mut first_error = None;
+                for (_, backup) in &self.backups {
+                    if let Some(backup) = backup {
+                        if let Err(error) = std::fs::remove_file(backup) {
+                            first_error.get_or_insert(error);
+                        }
+                    }
+                }
+                if let Some(error) = first_error {
+                    return Err(std::io::Error::other(format!(
+                        "installation committed; backup cleanup failed: {error}"
+                    ))
+                    .into());
+                }
+                Ok(())
+            }
+            Err(cause) => {
+                if let Err(rollback) = self.rollback() {
+                    return Err(std::io::Error::other(format!(
+                        "{cause}; installation rollback failed: {rollback}"
+                    ))
+                    .into());
+                }
+                Err(cause)
+            }
+        }
+    }
+
+    fn rollback(&mut self) -> std::io::Result<()> {
+        let mut first_error = None;
+        for (path, backup) in self.backups.iter().rev() {
+            let result = match backup {
+                Some(backup) => std::fs::rename(backup, path).and_then(|()| {
+                    // POSIX rename is a no-op when both names still identify one inode.
+                    match std::fs::remove_file(backup) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        result => result,
+                    }
+                }),
+                None => match std::fs::remove_file(path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    result => result,
+                },
+            };
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        }
+        self.active = false;
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for InstallationTransaction {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.rollback();
+        }
+    }
 }

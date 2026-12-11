@@ -88,3 +88,9 @@ Additional protocol references: [xdg-shell](https://gitlab.freedesktop.org/wayla
 [foreign toplevel](https://gitlab.freedesktop.org/wlroots/wlr-protocols/-/blob/master/unstable/wlr-foreign-toplevel-management-unstable-v1.xml),
 [ext workspace](https://gitlab.freedesktop.org/wayland/wayland-protocols/-/blob/main/staging/ext-workspace/ext-workspace-v1.xml),
 [color management](https://gitlab.freedesktop.org/wayland/wayland-protocols/-/blob/main/staging/color-management/color-management-v1.xml).
+
+SDK core tests remain in this repository. Native panel UI tests use the separate
+Hexface application and are opt-in: set HEXFACE_BIN_DIR to that application's
+installed-SDK build directory, then run the explicitly ignored panel integration
+scenarios. An SDK build or a passing Wayland fixture does not qualify every desktop
+application UI behavior.

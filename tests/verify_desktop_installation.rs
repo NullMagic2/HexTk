@@ -41,6 +41,10 @@ fn installed_helpers_survive_source_removal_and_upgrade_preserves_rewritten_sess
     let source = dir.0.join("source");
     std::fs::copy(DESKTOP, &source).unwrap();
     layout.install(&source).unwrap();
+    let descriptor =
+        std::fs::read_to_string(dir.0.join("data/xsessions/hextk-xfce.desktop")).unwrap();
+    assert!(descriptor.contains("Name=Hexface\n"));
+    assert!(descriptor.contains("DesktopNames=Hexface;XFCE;HexTk;\n"));
     std::fs::remove_file(source).unwrap();
     let session = layout.session_configuration();
     let rewritten = std::fs::read_to_string(&session)
@@ -61,7 +65,12 @@ fn installed_helpers_survive_source_removal_and_upgrade_preserves_rewritten_sess
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("HexTk"));
+        let help = String::from_utf8_lossy(&output.stdout);
+        assert!(help.contains(if *name == "xfce4-session-logout" {
+            "Hexface session logout"
+        } else {
+            "HexTk"
+        }));
     }
     layout.uninstall().unwrap();
     assert!(!layout.executable().exists());
@@ -234,5 +243,155 @@ fn application_and_command_launch_preserve_arguments_without_inventing_uri_opera
         registry
             .launch_application("missing.desktop", &environment)
             .is_err()
+    );
+}
+
+#[test]
+fn failed_upgrade_rolls_back_desktop_and_controller_and_removes_backups() {
+    use hex_toolkit::display_scaling::OutputScaleInstallation;
+    use std::os::unix::fs::PermissionsExt;
+    fn executable(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fn no_backups(directory: &Path) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            assert!(
+                !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".hextk-backup-"),
+                "orphan backup: {}",
+                entry.path().display()
+            );
+            if entry.file_type().unwrap().is_dir() {
+                no_backups(&entry.path());
+            }
+        }
+    }
+    let dir = Directory::new("rollback");
+    let layout = dir.layout();
+    let controller = OutputScaleInstallation::new(
+        &dir.0.join("prefix space"),
+        &dir.0.join("data/applications"),
+        dir.0.join("config/autostart/hextk-display-scaling.desktop"),
+        dir.0.join("config/scales.json"),
+        None,
+    )
+    .unwrap();
+    let desktop_source = dir.0.join("desktop-image");
+    let controller_source = dir.0.join("controller-image");
+    executable(&desktop_source, b"first desktop image");
+    executable(&controller_source, b"first controller image");
+    layout
+        .install_with_controller(&desktop_source, &controller, &controller_source)
+        .unwrap();
+    controller.startup().set_enabled(false).unwrap();
+    let session = std::fs::read_to_string(layout.session_configuration())
+        .unwrap()
+        .replace(
+            "SaveOnExit\" type=\"bool\" value=\"false",
+            "SaveOnExit\" type=\"bool\" value=\"true",
+        );
+    std::fs::write(layout.session_configuration(), &session).unwrap();
+    let receipt = dir
+        .0
+        .join("prefix space/share/hextk/native-desktop-install.json");
+    let before_receipt = std::fs::read(&receipt).unwrap();
+    executable(&desktop_source, b"second desktop image");
+    executable(&controller_source, b"second controller image");
+    let blocked = layout
+        .executable()
+        .with_file_name("xfwm4")
+        .with_extension(format!("hextk-install-{}", std::process::id()));
+    std::fs::write(&blocked, "foreign temporary collision").unwrap();
+    assert!(
+        layout
+            .install_with_controller(&desktop_source, &controller, &controller_source)
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(layout.executable()).unwrap(),
+        b"first desktop image"
+    );
+    assert_eq!(
+        std::fs::read(controller.executable_path()).unwrap(),
+        b"first controller image"
+    );
+    assert_eq!(std::fs::read(&receipt).unwrap(), before_receipt);
+    assert_eq!(
+        std::fs::read_to_string(layout.session_configuration()).unwrap(),
+        session
+    );
+    assert!(!controller.startup().is_enabled().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(&blocked).unwrap(),
+        "foreign temporary collision"
+    );
+    no_backups(&dir.0);
+    std::fs::remove_file(blocked).unwrap();
+    layout
+        .install_with_controller(&desktop_source, &controller, &controller_source)
+        .unwrap();
+    assert_eq!(
+        std::fs::read(layout.executable()).unwrap(),
+        b"second desktop image"
+    );
+    assert_eq!(
+        std::fs::read(controller.executable_path()).unwrap(),
+        b"second controller image"
+    );
+    assert!(!controller.startup().is_enabled().unwrap());
+    no_backups(&dir.0);
+}
+
+#[test]
+fn failed_first_session_install_removes_created_targets_and_retains_preferences() {
+    use hex_toolkit::display_scaling::OutputScaleInstallation;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Directory::new("rollback-first");
+    let layout = dir.layout();
+    let preferences = dir.0.join("config/scales.json");
+    std::fs::create_dir_all(preferences.parent().unwrap()).unwrap();
+    std::fs::write(&preferences, "retained preference bytes").unwrap();
+    let controller = OutputScaleInstallation::new(
+        &dir.0.join("prefix space"),
+        &dir.0.join("data/applications"),
+        dir.0.join("config/autostart/hextk-display-scaling.desktop"),
+        preferences.clone(),
+        None,
+    )
+    .unwrap();
+    let source = dir.0.join("image");
+    std::fs::write(&source, "native executable fixture").unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let blocked = layout
+        .executable()
+        .with_file_name("xfwm4")
+        .with_extension(format!("hextk-install-{}", std::process::id()));
+    std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+    std::fs::write(&blocked, "foreign temporary collision").unwrap();
+    assert!(
+        layout
+            .install_with_controller(&source, &controller, &source)
+            .is_err()
+    );
+    assert!(!layout.executable().exists());
+    assert!(!layout.session_configuration().exists());
+    assert!(
+        !dir.0
+            .join("prefix space/share/hextk/native-desktop-install.json")
+            .exists()
+    );
+    assert!(!controller.is_installed().unwrap());
+    assert!(!controller.startup().entry_path().exists());
+    assert_eq!(
+        std::fs::read_to_string(preferences).unwrap(),
+        "retained preference bytes"
+    );
+    assert_eq!(
+        std::fs::read_to_string(blocked).unwrap(),
+        "foreign temporary collision"
     );
 }

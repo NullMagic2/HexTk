@@ -858,6 +858,10 @@ fn native_mixed_appearance_and_cursor_density_follow_exact_output_scales() {
 }
 
 fn run_isolated(test: &str, mixed: bool) {
+    let selected_test = module_path!().split_once("::").map_or_else(
+        || test.to_owned(),
+        |(_, module)| format!("{module}::{test}"),
+    );
     let directory = Directory::new(test);
     let xvfb = (!mixed).then(|| fakes::FakeX::start(fakes::FakeXOptions::screen(1280, 1024, 24)));
     let xorg = mixed.then(|| {
@@ -944,7 +948,7 @@ fn run_isolated(test: &str, mixed: bool) {
         .arg(bus_config)
         .arg("--")
         .arg(directory.0.join("bridge-tests"))
-        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .args(["--exact", &selected_test, "--nocapture", "--test-threads=1"])
         .env(ISOLATED, "1")
         .env("DISPLAY", display)
         .env("XDG_CONFIG_HOME", directory.0.join("config"))
@@ -975,5 +979,9 @@ fn run_isolated(test: &str, mixed: bool) {
         .unwrap();
     println!("{}", String::from_utf8_lossy(&output.stdout));
     println!("{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+        "private test selection did not execute its scenario"
+    );
     success(output);
 }
