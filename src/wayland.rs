@@ -1,9 +1,13 @@
 //! Module: hex_toolkit.wayland
-//! Purpose: Own a native Rust Wayland background client, output identities and configured buffers.
+//! Purpose: Own native Rust Wayland desktop surfaces, input, data and compositor observations.
 //! Created: 2026-12-10
 //! Architecture: An explicit registry admission barrier precedes layer surfaces. Configure/scale
-//! receipts fence commits; bounded SHM files remain owned until buffer release. The compositor
-//! supplies geometry, transforms and presentation; this API claims no seat, clipboard or WM service.
+//! receipts fence commits; bounded SHM files remain owned until buffer release. Seat grants and
+//! data/desktop/color receipts fence optional services; compositor policy owns final outcomes.
+pub mod color;
+pub mod data_device;
+pub mod desktop_protocols;
+pub mod input;
 mod wire;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -136,6 +140,10 @@ pub enum Event {
     Removed(u32),
     Configure(Configure),
     Closed(u32),
+    Input(input::InputEvent),
+    Data(data_device::DataEvent),
+    Desktop(desktop_protocols::DesktopEvent),
+    Color(color::ColorEvent),
 }
 
 #[derive(Clone, Copy)]
@@ -149,6 +157,10 @@ enum Object {
     Buffer,
     Surface,
     Other,
+    Input(input::Object),
+    Data(data_device::Object),
+    Desktop(desktop_protocols::Object),
+    Color(color::Object),
 }
 struct Surface {
     output: u32,
@@ -185,6 +197,10 @@ pub struct Client {
     runtime: PathBuf,
     argb: bool,
     alive: bool,
+    input: input::State,
+    data: data_device::State,
+    desktop: desktop_protocols::State,
+    color: color::State,
 }
 
 impl Client {
@@ -251,6 +267,10 @@ impl Client {
             runtime,
             argb: false,
             alive: true,
+            input: input::State::default(),
+            data: data_device::State::default(),
+            desktop: desktop_protocols::State::default(),
+            color: color::State::default(),
         };
         c.send(DISPLAY, 1, &[REGISTRY])?;
         c.roundtrip()?;
@@ -260,6 +280,10 @@ impl Client {
         c.viewport = c.bind_optional("wp_viewporter", 1, 1)?;
         c.fractional = c.bind_optional("wp_fractional_scale_manager_v1", 1, 1)?;
         c.logical = c.bind_optional("zxdg_output_manager_v1", 1, 3)?;
+        c.init_input()?;
+        c.init_data()?;
+        c.init_desktop()?;
+        c.init_color()?;
         let outputs = c
             .globals
             .values()
@@ -280,6 +304,15 @@ impl Client {
     }
     pub fn outputs(&self) -> Vec<Output> {
         self.outputs.values().cloned().collect()
+    }
+
+    /// Snapshot the latest admitted configure after dispatch; it grants no input authority.
+    pub fn configured(&self, surface: u32) -> Option<Configure> {
+        self.surfaces
+            .get(&surface)
+            .and_then(|s| s.configured.as_ref())
+            .filter(|t| self.is_current(t))
+            .cloned()
     }
     pub fn fractional_supported(&self) -> bool {
         self.viewport.is_some() && self.fractional.is_some()
@@ -346,6 +379,7 @@ impl Client {
             self.send(manager, 1, &[logical, id])?;
             self.logical_objects.insert(g.name, logical);
         }
+        self.color_output_added(g.name)?;
         Ok(())
     }
     fn roundtrip(&mut self) -> io::Result<()> {
@@ -364,6 +398,7 @@ impl Client {
         if !self.alive {
             return Err(bad("Wayland connection is retired"));
         }
+        self.pump_data()?;
         for _ in 0..256 {
             match self.receive() {
                 Ok(true) => (),
@@ -375,6 +410,7 @@ impl Client {
                 }
             }
         }
+        self.pump_data()?;
         Ok(self.events.drain(..).collect())
     }
     fn receive(&mut self) -> io::Result<bool> {
@@ -433,6 +469,9 @@ impl Client {
                         version,
                     };
                     self.globals.insert(name, g.clone());
+                    self.input_global_added(&g)?;
+                    self.data_global_added(&g)?;
+                    self.desktop_global_added(&g)?;
                     if self.compositor != 0 && g.interface == "wl_output" {
                         self.bind_output(g)?;
                     }
@@ -440,6 +479,9 @@ impl Client {
                 1 => {
                     let name = c.word()?;
                     if let Some(g) = self.globals.remove(&name) {
+                        self.input_global_removed(name)?;
+                        self.data_global_removed(name)?;
+                        self.desktop_global_removed(name)?;
                         if g.interface == "wl_output" {
                             self.remove_output(name)?;
                         } else if matches!(
@@ -563,6 +605,10 @@ impl Client {
                 }
                 c.word()?;
             }
+            Object::Input(_) => self.input_event(id, op, bytes)?,
+            Object::Data(_) => self.data_event(id, op, bytes)?,
+            Object::Desktop(_) => self.desktop_event(id, op, bytes)?,
+            Object::Color(_) => self.color_event(id, op, bytes)?,
             Object::Other => {
                 if id == self.shm && op == 0 {
                     if c.word()? == ARGB8888 {
@@ -573,7 +619,12 @@ impl Client {
                 }
             }
         }
-        c.end()?;
+        if !matches!(
+            object,
+            Object::Input(_) | Object::Data(_) | Object::Desktop(_) | Object::Color(_)
+        ) {
+            c.end()?;
+        }
         if self.events.len() > 1024 {
             return Err(bad("Wayland event budget exceeded"));
         }
@@ -649,7 +700,7 @@ impl Client {
         if self
             .surfaces
             .values()
-            .any(|s| s.output == output && !s.closed)
+            .any(|s| s.output == output && !s.closed && s.layer != 0)
         {
             return Err(bad("Output already has an owned background"));
         }
@@ -659,6 +710,24 @@ impl Client {
         let mut b = words(&[layer, surface, self.output_objects[&output], BACKGROUND]);
         b.extend(string("hex-desktop")?);
         self.wire.send(self.layer, 0, &b, None)?;
+        self.attach_surface_resources(surface, output, layer)?;
+        let region = self.id(Object::Other)?;
+        self.send(self.compositor, 1, &[region])?;
+        self.send(surface, 5, &[region])?;
+        self.send(region, 0, &[])?;
+        self.send(layer, 0, &[0, 0])?;
+        self.send(layer, 1, &[ALL_EDGES])?;
+        self.send(layer, 2, &[EXCLUSIVE_IGNORE])?;
+        self.send(layer, 4, &[KEYBOARD_NONE])?;
+        self.send(surface, 6, &[])?;
+        Ok(surface)
+    }
+    fn attach_surface_resources(
+        &mut self,
+        surface: u32,
+        output: u32,
+        layer: u32,
+    ) -> io::Result<()> {
         let viewport = if let Some(manager) = self.viewport {
             let v = self.id(Object::Other)?;
             self.send(manager, 1, &[v, surface])?;
@@ -676,14 +745,6 @@ impl Client {
         } else {
             None
         };
-        let region = self.id(Object::Other)?;
-        self.send(self.compositor, 1, &[region])?;
-        self.send(surface, 5, &[region])?;
-        self.send(region, 0, &[])?;
-        self.send(layer, 0, &[0, 0])?;
-        self.send(layer, 1, &[ALL_EDGES])?;
-        self.send(layer, 2, &[EXCLUSIVE_IGNORE])?;
-        self.send(layer, 4, &[KEYBOARD_NONE])?;
         self.surfaces.insert(
             surface,
             Surface {
@@ -697,8 +758,7 @@ impl Client {
                 generation: 0,
             },
         );
-        self.send(surface, 6, &[])?;
-        Ok(surface)
+        Ok(())
     }
     pub fn is_current(&self, ticket: &Configure) -> bool {
         self.alive
@@ -716,6 +776,7 @@ impl Client {
         {
             return Err(bad("Wayland configure/scale receipt is stale"));
         }
+        self.prepare_surface_color(ticket)?;
         let g = &ticket.geometry;
         let count = u64::from(g.pixels[0]) * u64::from(g.pixels[1]);
         if pixels.len() as u64 != count {
@@ -790,6 +851,8 @@ impl Client {
         self.send(ticket.surface, 6, &[])
     }
     pub fn retire_surface(&mut self, id: u32) -> io::Result<()> {
+        self.retire_input_surface(id)?;
+        self.retire_surface_color(id)?;
         if let Some(s) = self.surfaces.get_mut(&id) {
             if s.closed {
                 return Ok(());
@@ -800,7 +863,9 @@ impl Client {
             let layer = s.layer;
             let viewport = s.viewport;
             let fractional = s.fractional;
-            self.send(layer, 7, &[])?;
+            if layer != 0 {
+                self.send(layer, 7, &[])?;
+            }
             if let Some(v) = viewport {
                 self.send(v, 0, &[])?;
             }
@@ -824,6 +889,7 @@ impl Client {
         if let Some(id) = self.logical_objects.remove(&output) {
             self.send(id, 0, &[])?;
         }
+        self.color_output_removed(output)?;
         self.outputs.remove(&output);
         self.output_objects.remove(&output);
         self.events.push_back(Event::Removed(output));
@@ -835,6 +901,7 @@ impl Client {
             let _ = self.retire_surface(id);
         }
         self.alive = false;
+        self.data = data_device::State::default();
         self.buffers.clear();
     }
 }

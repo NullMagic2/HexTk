@@ -2034,7 +2034,7 @@ mod kernel_event_abi {
             length: u32,
         ) -> c_int;
 
-        pub(super) fn recvmsg(socket: c_int, message: *mut Message, flags: c_int) -> isize;
+        pub(super) fn recvmsg(socket: c_int, message: *mut c_void, flags: c_int) -> isize;
     }
 }
 
@@ -2152,7 +2152,13 @@ impl KernelEventSocket {
             };
             // SAFETY: all repr(C) records and payload/ancillary bytes are initialized and
             // exclusively live; one iovec covers the bounded array; no rights are requested.
-            let count = unsafe { recvmsg(self.file.as_raw_fd(), &mut message, MESSAGE_DONTWAIT) };
+            let count = unsafe {
+                recvmsg(
+                    self.file.as_raw_fd(),
+                    (&mut message as *mut Message).cast(),
+                    MESSAGE_DONTWAIT,
+                )
+            };
             if count < 0 {
                 let error = io::Error::last_os_error();
                 return if error.kind() == io::ErrorKind::WouldBlock {

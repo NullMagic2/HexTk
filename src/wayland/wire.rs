@@ -4,8 +4,12 @@
 //! Architecture: The client owns its Unix stream and object namespace. The existing isolated
 //! Linux sendmsg boundary sends borrowed FDs once; no libwayland or foreign protocol code runs.
 use std::{
-    io::{self, Read, Write},
-    os::{fd::BorrowedFd, unix::net::UnixStream},
+    collections::VecDeque,
+    io::{self, Write},
+    os::{
+        fd::{BorrowedFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     time::{Duration, Instant},
 };
 pub(super) const WORD: usize = 4;
@@ -63,6 +67,28 @@ impl<'a> Cursor<'a> {
             .ok_or_else(|| bad("String overflow"))?;
         Ok(std::str::from_utf8(&b[..n - 1]).map_err(bad)?.into())
     }
+    pub fn nullable_text(&mut self) -> io::Result<Option<String>> {
+        let before = self.at;
+        let n = self.word()?;
+        if n == 0 {
+            return Ok(None);
+        }
+        self.at = before;
+        self.text().map(Some)
+    }
+    pub fn array(&mut self) -> io::Result<Vec<u8>> {
+        let n = self.word()? as usize;
+        if n > 65536 {
+            return Err(bad("Wayland array budget exceeded"));
+        }
+        let value = self
+            .bytes
+            .get(self.at..self.at + n)
+            .ok_or_else(|| bad("Short Wayland array"))?
+            .to_vec();
+        self.at += n.next_multiple_of(WORD);
+        Ok(value)
+    }
     pub fn end(&self) -> io::Result<()> {
         if self.at == self.bytes.len() {
             Ok(())
@@ -75,6 +101,7 @@ pub(super) struct Wire {
     stream: UnixStream,
     pending: Vec<u8>,
     pub deadline: Duration,
+    descriptors: VecDeque<OwnedFd>,
 }
 impl Wire {
     pub fn new(stream: UnixStream, deadline: Duration) -> io::Result<Self> {
@@ -86,6 +113,7 @@ impl Wire {
         Ok(Self {
             stream,
             pending: vec![],
+            descriptors: VecDeque::new(),
             deadline,
         })
     }
@@ -117,9 +145,13 @@ impl Wire {
             return Ok(Some(frame));
         }
         let mut bytes = [0u8; 8192];
-        match self.stream.read(&mut bytes) {
-            Ok(0) => return Err(bad("Wayland compositor disconnected")),
-            Ok(n) => {
+        match crate::x11::linux_uapi::receive_fds(&self.stream, &mut bytes) {
+            Ok((0, _)) => return Err(bad("Wayland compositor disconnected")),
+            Ok((n, descriptors)) => {
+                if self.descriptors.len() + descriptors.len() > 64 {
+                    return Err(bad("Wayland pending descriptor budget exceeded"));
+                }
+                self.descriptors.extend(descriptors);
                 if self.pending.len() + n > MAX_PENDING {
                     return Err(bad("Wayland pending input budget exceeded"));
                 }
@@ -138,6 +170,11 @@ impl Wire {
             Err(e) => return Err(e),
         }
         self.extract()
+    }
+    pub fn take_fd(&mut self) -> io::Result<OwnedFd> {
+        self.descriptors
+            .pop_front()
+            .ok_or_else(|| bad("Wayland event has no transferred descriptor"))
     }
     fn extract(&mut self) -> io::Result<Option<(u32, u16, Vec<u8>)>> {
         if self.pending.len() < HEADER {

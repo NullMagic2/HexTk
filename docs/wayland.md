@@ -4,13 +4,14 @@ Purpose: Describe the native Wayland platform API and its qualified boundaries.
 Created: 2026-12-10
 Architecture: Public Rust services own protocol objects and SHM; a compositor owns presentation.
 -->
-# Native Wayland background and output services
+# Native Wayland desktop services
 
 `hex_toolkit::wayland` provides a Linux native background client without libwayland,
 GTK or layer-shell bindings. It connects to a named compositor Unix socket, discovers
 and admits protocol versions before creating surfaces, and reports the actual registry.
-This is a background/output platform API. General widget windows, seat/popup dispatch,
-clipboard/DND, window/workspace policy and compositor color management remain separate.
+The desktop API includes background surfaces, seats and native popup grabs, core
+clipboard/data-device transfers, optional window/workspace observations and declared
+working-color presentation. General widget toplevel windows remain a separate API.
 The current descriptor transport uses the existing Linux x86-64 system-runtime boundary.
 
 `Client::connect_environment` requires `XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY` and never
@@ -45,7 +46,45 @@ DISPLAY or XWayland. Test tools are external qualification fixtures, not SDK dep
 Physical hardware, full widget/input support and a native Hexface compositor are not
 inferred from those observations.
 
+`interactive_surface` opts a background into pointer events and layer-shell version 4
+on-demand keyboard focus. Input receipts identify one connection, seat, surface, focus
+generation and press serial. Root popups require a fresh receipt; nested popups inherit
+only an active compositor popup grab. Positioners let the compositor slide, flip and
+resize menus. Destroying a root retires its descendants before its own popup role.
+Keyboard maps arrive through owned descriptors and are read from offset zero. Only
+resolved symbol groups are admitted; unknown expressions expose unavailable keys rather
+than substituting a US layout. Full XKB compose/IME interpretation remains separate.
+
+Core `wl_data_device_manager` version 3 provides clipboard and DND data. Sources retain
+literal MIME payloads; bounded nonblocking descriptor streams retire on cancellation,
+offer replacement, seat/device changes, focus loss, timeout or surface retirement.
+Data receipts cannot cross client connections. A native drag additionally requires its
+still-active first-button implicit grab. Receiving a payload does not prove that a file
+operation completed: the caller must invoke `finish_drop` only after its operation's
+completion authority permits it. The SDK never deletes source files. DirectSave, primary
+selection, privileged clipboard management and XWayland bridging are not implied.
+
+Optional `zwlr_foreign_toplevel_manager_v1` version 3 and `ext_workspace_manager_v1`
+version 1 supply atomic `done` snapshots. Private handle receipts fence actions against
+closed objects, manager replacement and connection identity. Workspace capabilities are
+checked against both published and currently staged policy. Sending a request does not
+change observed state or prove compositor acceptance. Missing geometry, workspace
+membership and universal workareas remain unknown; no synthetic EWMH state is supplied.
+
+Optional color-management-v1 declares one shared working sRGB description only after
+the compositor admits its primaries, transfer and relative-colorimetric intent. The
+compositor owns output profiles and final conversion. Color receipts fence configured
+surface, working-description and output-description generations. Missing/rejected color
+support falls back recoverably to compositor-default interpretation with unified color
+support unavailable. Opaque output description identities and protocol checks do not
+qualify physical calibration or a compositor's ICC transform.
+
 Protocol references: [Wayland core](https://gitlab.freedesktop.org/wayland/wayland/-/blob/main/protocol/wayland.xml),
 [layer shell](https://gitlab.freedesktop.org/wlroots/wlr-protocols/-/blob/master/unstable/wlr-layer-shell-unstable-v1.xml),
 [fractional scale](https://gitlab.freedesktop.org/wayland/wayland-protocols/-/blob/main/staging/fractional-scale/fractional-scale-v1.xml),
 [viewporter](https://gitlab.freedesktop.org/wayland/wayland-protocols/-/blob/main/stable/viewporter/viewporter.xml).
+
+Additional protocol references: [xdg-shell](https://gitlab.freedesktop.org/wayland/wayland-protocols/-/blob/main/stable/xdg-shell/xdg-shell.xml),
+[foreign toplevel](https://gitlab.freedesktop.org/wlroots/wlr-protocols/-/blob/master/unstable/wlr-foreign-toplevel-management-unstable-v1.xml),
+[ext workspace](https://gitlab.freedesktop.org/wayland/wayland-protocols/-/blob/main/staging/ext-workspace/ext-workspace-v1.xml),
+[color management](https://gitlab.freedesktop.org/wayland/wayland-protocols/-/blob/main/staging/color-management/color-management-v1.xml).

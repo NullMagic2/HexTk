@@ -85,4 +85,4 @@ The original license text is also retained in [COPYING](COPYING).
 Third-party notices and provenance are retained in [reference/](reference/) and
 [vendor/harfrust/](vendor/harfrust/).
 
-The [native Wayland background/output API](docs/wayland.md) provides a Rust compositor connection, layer surfaces and output-scale negotiation. General Wayland widget/input support and a native Hexface compositor remain separate work.
+The [native Wayland desktop API](docs/wayland.md) provides Rust layer surfaces, fractional output scaling, seat-authorized popups, bounded clipboard/DND streams, optional toplevel/workspace observations and declared working-color presentation. The compositor owns focus, policy and final output conversion. General widget toplevel windows and a native Hexface compositor remain separate work.
