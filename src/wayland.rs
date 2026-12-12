@@ -205,6 +205,13 @@ pub struct Client {
 
 impl Client {
     pub fn connect_environment(deadline: Duration) -> io::Result<Self> {
+        Self::connect_mode(deadline, false)
+    }
+    /// Connect an ordinary xdg-shell client without acquiring desktop layer authority.
+    pub fn connect_application(deadline: Duration) -> io::Result<Self> {
+        Self::connect_mode(deadline, true)
+    }
+    fn connect_mode(deadline: Duration, application: bool) -> io::Result<Self> {
         if std::env::var_os("WAYLAND_SOCKET").is_some() {
             return Err(bad(
                 "Inherited WAYLAND_SOCKET is not admitted; use a named compositor socket",
@@ -228,13 +235,21 @@ impl Client {
         if !std::fs::symlink_metadata(&path)?.file_type().is_socket() {
             return Err(bad("Wayland endpoint is not a native Unix socket"));
         }
-        Self::from_stream(UnixStream::connect(path)?, runtime, deadline)
+        Self::admit(UnixStream::connect(path)?, runtime, deadline, application)
     }
     /// The supplied stream and scratch directory must belong to the admitted compositor/session.
     pub fn from_stream(
         stream: UnixStream,
         runtime: PathBuf,
         deadline: Duration,
+    ) -> io::Result<Self> {
+        Self::admit(stream, runtime, deadline, false)
+    }
+    fn admit(
+        stream: UnixStream,
+        runtime: PathBuf,
+        deadline: Duration,
+        application: bool,
     ) -> io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let metadata = std::fs::symlink_metadata(&runtime)?;
@@ -276,11 +291,16 @@ impl Client {
         c.roundtrip()?;
         c.compositor = c.bind_required("wl_compositor", 4, 4)?;
         c.shm = c.bind_required("wl_shm", 1, 1)?;
-        c.layer = c.bind_required("zwlr_layer_shell_v1", 1, 4)?;
+        if !application {
+            c.layer = c.bind_required("zwlr_layer_shell_v1", 1, 4)?;
+        }
         c.viewport = c.bind_optional("wp_viewporter", 1, 1)?;
         c.fractional = c.bind_optional("wp_fractional_scale_manager_v1", 1, 1)?;
         c.logical = c.bind_optional("zxdg_output_manager_v1", 1, 3)?;
         c.init_input()?;
+        if application && !c.has_shell() {
+            return Err(bad("Application requires xdg_wm_base"));
+        }
         c.init_data()?;
         c.init_desktop()?;
         c.init_color()?;
@@ -484,10 +504,9 @@ impl Client {
                         self.desktop_global_removed(name)?;
                         if g.interface == "wl_output" {
                             self.remove_output(name)?;
-                        } else if matches!(
-                            g.interface.as_str(),
-                            "wl_compositor" | "wl_shm" | "zwlr_layer_shell_v1"
-                        ) {
+                        } else if matches!(g.interface.as_str(), "wl_compositor" | "wl_shm")
+                            || (self.layer != 0 && g.interface == "zwlr_layer_shell_v1")
+                        {
                             return Err(bad("Required compositor global was removed"));
                         }
                     }
@@ -603,7 +622,16 @@ impl Client {
                 if op > 1 {
                     return Err(bad("Unknown surface event"));
                 }
-                c.word()?;
+                let output_id = c.word()?;
+                if op == 0 && self.is_application(id) {
+                    if let Some((&global, _)) = self
+                        .output_objects
+                        .iter()
+                        .find(|(_, obj)| **obj == output_id)
+                    {
+                        self.move_application(id, global)?;
+                    }
+                }
             }
             Object::Input(_) => self.input_event(id, op, bytes)?,
             Object::Data(_) => self.data_event(id, op, bytes)?,
@@ -694,7 +722,8 @@ impl Client {
         Ok(())
     }
     pub fn create_background(&mut self, output: u32) -> io::Result<u32> {
-        if !self.alive || !self.outputs.get(&output).is_some_and(|o| o.complete) {
+        if self.layer == 0 || !self.alive || !self.outputs.get(&output).is_some_and(|o| o.complete)
+        {
             return Err(bad("Output is not admitted/configured"));
         }
         if self
@@ -884,6 +913,17 @@ impl Client {
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
         for id in ids {
+            if self.is_application(id) {
+                if let Some(other) = self
+                    .outputs
+                    .values()
+                    .find(|o| o.complete && o.global != output)
+                {
+                    self.move_application(id, other.global)?;
+                    continue;
+                }
+                self.events.push_back(Event::Closed(id));
+            }
             self.retire_surface(id)?;
         }
         if let Some(id) = self.logical_objects.remove(&output) {

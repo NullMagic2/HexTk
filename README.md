@@ -6,7 +6,7 @@ rendering, text, input and Linux desktop integration, with exact fractional scal
 shared part of the toolkit.
 
 HexTk is in active development. GTK 3 behavioral compatibility, accessibility and platform
-coverage are still evolving. The current native desktop work targets X11.
+coverage are still evolving. The toolkit supports X11 widgets and native Wayland desktop and application surfaces.
 
 ## What it provides
 
@@ -85,7 +85,7 @@ The original license text is also retained in [COPYING](COPYING).
 Third-party notices and provenance are retained in [reference/](reference/) and
 [vendor/harfrust/](vendor/harfrust/).
 
-The [native Wayland desktop API](docs/wayland.md) provides Rust layer surfaces, fractional output scaling, seat-authorized popups, bounded clipboard/DND streams, optional toplevel/workspace observations and declared working-color presentation. The compositor owns focus, policy and final output conversion. General widget toplevel windows and a native Hexface compositor remain separate work.
+The [native Wayland desktop API](docs/wayland.md) provides Rust xdg-shell application windows, layer surfaces, fractional output scaling, seat-authorized popups, bounded clipboard/DND streams, optional toplevel/workspace observations and declared working-color presentation. The compositor owns focus, policy and final output conversion. General widget toplevel windows and a native Hexface compositor remain separate work.
 
 Shared desktop SDK services include typed Xfconf settings and locks, panel layout and
 reservations, provider ownership, managed installation and scale publication. Hexface

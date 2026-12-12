@@ -6,7 +6,7 @@ Architecture: Public Rust services own protocol objects and SHM; a compositor ow
 -->
 # Native Wayland desktop services
 
-`hex_toolkit::wayland` provides a Linux native background client without libwayland,
+`hex_toolkit::wayland` provides native Linux desktop and application clients without libwayland,
 GTK or layer-shell bindings. It connects to a named compositor Unix socket, discovers
 and admits protocol versions before creating surfaces, and reports the actual registry.
 The desktop API includes background surfaces, seats and native popup grabs, core
@@ -20,6 +20,27 @@ Both require a private runtime directory and finite I/O deadlines. Inherited
 `WAYLAND_SOCKET` ownership is refused explicitly. Required protocols are `wl_compositor`
 version 4, `wl_shm` with ARGB8888, and `zwlr_layer_shell_v1`. Missing or invalid required
 support returns an error before background surfaces are created.
+
+## Application windows
+
+Use `Client::connect_application` for a normal application. This path requires
+`xdg_wm_base`, a compositor, shared memory and an admitted output. It does not
+bind the desktop layer shell. Call `create_toplevel` with a title, application
+ID and preferred logical size. Wait for a current `Event::Configure` before
+painting. A compositor can choose the size and placement. Surface enter events
+update the output identity and invalidate previous presentation receipts.
+
+An incoming activation token can be passed to `activate_toplevel`. To launch
+another application, use `launch_token` with a recent focused seat press and
+pass the result only to the child through `XDG_ACTIVATION_TOKEN`. Missing
+activation support yields no token. The compositor determines focus.
+`create_popup` accepts a configured application parent and a current press.
+Retiring the parent retires its popup children first.
+
+This API accepts client-rendered frames. Porting the general widget window
+adapter and integrating an external accessibility bridge are separate tasks.
+
+## Desktop backgrounds
 
 Each admitted output has a distinct compositor identity. `create_background` selects
 the background layer, all four anchors, full-output exclusive-zone behavior and no

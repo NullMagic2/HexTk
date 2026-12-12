@@ -127,6 +127,8 @@ pub(super) enum Object {
     Keyboard(u32),
     Shell,
     XdgSurface(u32),
+    Toplevel(u32),
+    Token,
     Popup(u32),
 }
 struct SeatState {
@@ -145,6 +147,11 @@ struct SeatState {
     consumed: Option<u32>,
     grab: Option<u32>,
 }
+struct Application {
+    role: u32,
+    xdg: u32,
+    size: [u32; 2],
+}
 struct PopupState {
     info: Popup,
     xdg: u32,
@@ -158,6 +165,9 @@ pub(super) struct State {
     seats: BTreeMap<u32, SeatState>,
     shell: Option<u32>,
     shell_global: Option<u32>,
+    apps: BTreeMap<u32, Application>,
+    token: Option<(u32, Option<String>)>,
+    activation: Option<u32>,
     popups: BTreeMap<u32, PopupState>,
 }
 impl Default for State {
@@ -168,6 +178,9 @@ impl Default for State {
             seats: BTreeMap::new(),
             shell: None,
             shell_global: None,
+            apps: BTreeMap::new(),
+            activation: None,
+            token: None,
             popups: BTreeMap::new(),
         }
     }
@@ -490,6 +503,10 @@ impl Client {
     }
     pub(super) fn input_global_removed(&mut self, name: u32) -> io::Result<()> {
         if self.input.shell_global == Some(name) {
+            for surface in self.input.apps.keys().copied().collect::<Vec<_>>() {
+                self.retire_surface(surface)?;
+                self.events.push_back(Event::Closed(surface));
+            }
             let shell = self.input.shell.take();
             self.input.shell_global = None;
             let ids = self.input.popups.keys().copied().collect::<Vec<_>>();
@@ -901,12 +918,50 @@ impl Client {
                     _ => return Err(bad("Unknown keyboard event")),
                 }
             }
+            Object::Token => {
+                if opcode != 0 {
+                    return Err(bad("Unknown activation token event"));
+                }
+                let token = c.text()?;
+                if let Some((pending, out)) = &mut self.input.token {
+                    if *pending == id && token.len() <= 4096 {
+                        *out = Some(token);
+                    }
+                }
+            }
+            Object::Toplevel(surface) => match opcode {
+                0 => {
+                    let dimensions = [c.word()? as i32, c.word()? as i32];
+                    let states = c.array()?;
+                    if states.len() % 4 != 0 || dimensions.iter().any(|n| *n < 0) {
+                        return Err(bad("Invalid xdg_toplevel configure"));
+                    }
+                    if let Some(app) = self.input.apps.get_mut(&surface) {
+                        for (size, n) in app.size.iter_mut().zip(dimensions) {
+                            if n > 0 {
+                                *size = n as u32;
+                            }
+                        }
+                    }
+                }
+                1 => {
+                    if self.is_application(surface) {
+                        self.retire_surface(surface)?;
+                        self.events.push_back(Event::Closed(surface));
+                    }
+                }
+                _ => return Err(bad("Unknown xdg_toplevel event")),
+            },
             Object::XdgSurface(surface) => {
                 if opcode != 0 {
                     return Err(bad("Unknown xdg surface event"));
                 }
                 let serial = c.word()?;
-                if let Some(p) = self.input.popups.get(&surface).filter(|p| p.xdg == id) {
+                if let Some(app) = self.input.apps.get(&surface).filter(|p| p.xdg == id) {
+                    let size = app.size;
+                    self.send(id, 4, &[serial])?;
+                    self.configure(surface, serial, Some(size))?;
+                } else if let Some(p) = self.input.popups.get(&surface).filter(|p| p.xdg == id) {
                     let size = p.info.logical;
                     self.send(id, 4, &[serial])?;
                     self.configure(surface, serial, Some(size))?;
@@ -1055,6 +1110,7 @@ impl Client {
             .popups
             .get(&parent.surface)
             .map(|p| p.xdg)
+            .or_else(|| self.input.apps.get(&parent.surface).map(|a| a.xdg))
             .unwrap_or(0);
         self.send(xdg, 2, &[role, parent_xdg, positioner])?;
         if parent_xdg == 0 {
@@ -1098,6 +1154,10 @@ impl Client {
             self.events
                 .push_back(Event::Input(InputEvent::PopupDone(id)));
         }
+        if let Some(app) = self.input.apps.remove(&surface) {
+            self.send(app.role, 0, &[])?;
+            self.send(app.xdg, 0, &[])?;
+        }
         if let Some(p) = self.input.popups.remove(&surface) {
             self.send(p.role, 0, &[])?;
             self.send(p.xdg, 0, &[])?;
@@ -1121,5 +1181,109 @@ impl Client {
             }
         }
         Ok(())
+    }
+}
+
+impl Client {
+    pub(super) fn has_shell(&self) -> bool {
+        self.input.shell.is_some()
+    }
+    pub(super) fn is_application(&self, surface: u32) -> bool {
+        self.input.apps.contains_key(&surface)
+    }
+    pub(super) fn move_application(&mut self, id: u32, output: u32) -> io::Result<()> {
+        if !self.outputs.get(&output).is_some_and(|o| o.complete) {
+            return Ok(());
+        }
+        if let Some(s) = self
+            .surfaces
+            .get_mut(&id)
+            .filter(|s| !s.closed && s.output != output)
+        {
+            s.output = output;
+            if let Some(t) = s.configured.clone() {
+                self.configure(id, t.serial, Some(t.geometry.logical))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Allocate a normal application surface. Wait for Configure before attaching pixels.
+    pub fn create_toplevel(
+        &mut self,
+        title: &str,
+        app_id: &str,
+        size: [u32; 2],
+    ) -> io::Result<u32> {
+        if !self.alive
+            || self.input.apps.len() >= 32
+            || title.len() > 4096
+            || app_id.is_empty()
+            || app_id.len() > 256
+        {
+            return Err(bad("Invalid application window"));
+        }
+        let shell = self.input.shell.ok_or_else(|| bad("No xdg shell"))?;
+        let output = self
+            .outputs
+            .values()
+            .find(|o| o.complete)
+            .ok_or_else(|| bad("No configured output"))?
+            .global;
+        super::Geometry::new(size, 120, 0, false)?;
+        let title = super::wire::string(title)?;
+        let app_id = super::wire::string(app_id)?;
+        let surface = self.id(BaseObject::Surface)?;
+        self.send(self.compositor, 0, &[surface])?;
+        let xdg = self.id(BaseObject::Input(Object::XdgSurface(surface)))?;
+        self.send(shell, 2, &[xdg, surface])?;
+        let role = self.id(BaseObject::Input(Object::Toplevel(surface)))?;
+        self.send(xdg, 1, &[role])?;
+        self.wire.send(role, 2, &title, None)?;
+        self.wire.send(role, 3, &app_id, None)?;
+        self.attach_surface_resources(surface, output, 0)?;
+        self.input
+            .apps
+            .insert(surface, Application { role, xdg, size });
+        self.send(surface, 6, &[])?;
+        Ok(surface)
+    }
+    fn activation_manager(&mut self) -> io::Result<Option<u32>> {
+        if self.input.activation.is_none() {
+            self.input.activation = self.bind_optional("xdg_activation_v1", 1, 1)?;
+        }
+        Ok(self.input.activation)
+    }
+    /// Hand off an incoming token. Focus is decided exclusively by the compositor.
+    pub fn activate_toplevel(&mut self, surface: u32, token: &str) -> io::Result<bool> {
+        if !self.is_application(surface) || token.is_empty() || token.len() > 4096 {
+            return Ok(false);
+        }
+        let Some(manager) = self.activation_manager()? else {
+            return Ok(false);
+        };
+        let mut body = super::wire::string(token)?;
+        body.extend(surface.to_ne_bytes());
+        self.wire.send(manager, 2, &body, None)?;
+        Ok(true)
+    }
+    /// Obtain one launch token using the focused seat's current press.
+    pub fn launch_token(&mut self, r: &InputReceipt) -> io::Result<Option<String>> {
+        if !self.input_current(r) || !self.is_application(r.surface) {
+            return Ok(None);
+        }
+        let Some(manager) = self.activation_manager()? else {
+            return Ok(None);
+        };
+        let seat = self.input_seat_object(r.seat)?;
+        let id = self.id(BaseObject::Input(Object::Token))?;
+        self.input.token = Some((id, None));
+        self.send(manager, 1, &[id])?;
+        self.send(id, 0, &[r.serial, seat])?;
+        self.send(id, 2, &[r.surface])?;
+        self.send(id, 3, &[])?;
+        self.roundtrip()?;
+        self.send(id, 4, &[])?;
+        Ok(self.input.token.take().and_then(|(_, v)| v))
     }
 }
