@@ -1,10 +1,49 @@
-# X11 HiDPI · Window snapping
+# XFCE roadmap for Hexface and HexTk
 
-> **Scope:** Minimum X11 work for desktop-wide HiDPI and window snapping.  
-> **Progress:** Delivered **100%** · Partial **50%** · Planned **0%**. Testing excluded.  
-> **Updated:** 28 November 2026.
+Updated 12 December 2026
 
-## Implementation progress
+## X11 and native Wayland
+
+Make **Wayland** the primary long-term target. Keep **Hexface (X11)** available alongside
+**Hexface (Wayland)** at login. Share Rust behavior and preferences through HexTk.
+Preserve the selected session across upgrades and report unavailable backends explicitly.
+
+| Goal | X11 | Native Wayland | Next work |
+| --- | ---: | ---: | --- |
+| DP01 · HexTk adapters | 100% | 50% | Extend desktop surfaces and input to application windows, dialogs and text input. |
+| DP02 · Compositor | 100% | 0% | Replace Sway with the Rust Hexface compositor. |
+| DP03 · Window management | 100% | 0% | Reuse floating placement, decorations, focus, workspaces and restore. |
+| DP04 · Snapping | 100% | 0% | Port the layout solver, previews, picker, resistance and output transfers. |
+| DP05 · Fractional scaling | 100% | 50% | Extend per-output desktop scaling to all windows, panels and input. |
+| DP06 · Unified color | 100% | 50% | Connect ICC profiles and calibration to the native compositor. |
+| DP07 · Panel and plugins | 100% | 0% | Replace Swaybar with the Rust bottom panel and its plugins. |
+| DP08 · Settings | 100% | 0% | Connect display and device preferences to the compositor’s controls. |
+| DP09 · Desktop | 100% | 50% | Finish layout import, positions, spanning, media, thumbnails and accessibility. |
+| DP10 · Login and session | 100% | 50% | Extend managed desktop startup to panel supervision, save, restore and logout. |
+| **Implementation across ten goals** | **100%** | **25%** | **Testing excluded** |
+
+Each goal earns 100% for an implemented path, 50% for partial support or 0% for planned work.
+These are equally weighted implementation estimates for this scope. Sway and Swaybar remain
+development tools. Their features earn no Hexface implementation credit.
+
+**XW01 · Optional XWayland compatibility.** A separate guest can run under Sway. Add guest
+startup, window management, scaling, clipboard and drag transfers to the Hexface compositor.
+Track this separately from native scores.
+
+### Delivery and acceptance
+
+1. Pin remaining protocol and plugin baselines under U08. Preserve the X11 session and extend HexTk.
+2. Build the compositor and window manager, then integrate snapping, scaling and color.
+3. Port the panel, plugins, settings and remaining desktop and session features.
+4. Check X11 without a Wayland socket and native Wayland without DISPLAY, Sway or XWayland.
+   Repeat with optional XWayland guests. Qualify mixed displays and real login before changing defaults.
+
+The Hexface repository tracks these goals in `reports/xfce-rust-behavior-matrix.html#platform-roadmap`.
+The X11 baseline below uses its original local identifiers.
+
+## X11 HiDPI and snapping baseline
+
+Minimum X11 scope, recorded 28 November 2026. Testing excluded.
 
 | Area | Implementation · tests excluded |
 | --- | ---: |
