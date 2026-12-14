@@ -77,6 +77,14 @@ Copy `/usr/share/doc/libhextk-dev/examples/cargo-config.toml` into your project'
 `.cargo/config.toml` and add `hex-toolkit = "=0.5.1"` to `Cargo.toml` to build completely
 offline against `/usr/share/hextk/rust-vendor`.
 
+## Optional native Wayland support
+
+For native Wayland clients on Linux x86-64, install
+[`libhextk-wayland-dev`](https://github.com/NullMagic2/HexTk/releases/tag/hextk-wayland-v0.5.1)
+alongside `libhextk-dev` 0.5.1. The [Wayland crate](hextk-wayland/)
+provides surfaces, input, clipboard and per-output scaling. The base toolkit
+can still be installed and used independently.
+
 ## License
 
 Licensed under the LGPL-2.0-or-later. See [LICENSE](LICENSE) and [COPYING](COPYING).
