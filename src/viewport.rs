@@ -1286,7 +1286,9 @@ impl Viewport {
         let events = widget.get_events();
         // gtk_viewport_realize: outer = events + scroll, view = none, bin = events (touch and
         // smooth scroll stay unselected: core input reports neither).
-        let outer_events = events.union(GdkEventMask::SCROLL);
+        let outer_events = events
+            .union(GdkEventMask::SCROLL)
+            .union(GdkEventMask::SMOOTH_SCROLL);
         let allocation = widget.allocation();
         let backend = parent.native_display();
         let windows = backend

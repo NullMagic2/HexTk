@@ -3275,31 +3275,49 @@ impl WidgetState {
             (
                 bounds,
                 logical_clip,
-                (clip.rectangles().len() > 1).then(|| Rc::new(clip.clone())),
+                (gpu_2d.is_none() && clip.rectangles().len() > 1).then(|| Rc::new(clip.clone())),
             )
         };
+        if !self.is_toplevel() && target.get_background_pattern().is_none() {
+            self.sync_window_background_from_css(&target);
+        }
+        let clear_bg = if target.get_background_pattern().is_some()
+            || !output.has_alpha().unwrap_or(true)
+        {
+            Some(target.opaque_clear_pixel())
+        } else {
+            None
+        };
         let gpu_list = gpu_2d.as_ref().map(|_| {
-            Rc::new(RefCell::new(crate::gpu::GpuDrawList::new(
+            let mut list = crate::gpu::GpuDrawList::new(
                 dimensions.width(),
                 dimensions.height(),
                 bounds,
-            )))
+            );
+            if let Some(color) = clear_bg {
+                list.push(crate::gpu::GpuDrawOp::FillRect {
+                    rect: bounds,
+                    color,
+                });
+            }
+            Rc::new(RefCell::new(list))
         });
         // Take ownership before callbacks. A nested paint or retained draw
         // context must never borrow or overwrite another frame's pixels.
         let cache = &self.inner.frame.native_pixels;
+        let cpu_clear = clear_bg.unwrap_or(crate::surface::RgbaPixel::TRANSPARENT);
         let pixels = match cache
             .take()
             .filter(|pixels| pixels.dimensions() == dimensions)
         {
             Some(mut pixels) => {
                 if gpu_list.is_none() {
-                    pixels.fill_rect(bounds, crate::surface::RgbaPixel::TRANSPARENT);
+                    pixels.fill_rect(bounds, cpu_clear);
                 }
                 pixels
             }
             None => {
-                crate::surface::CpuSurface::new(dimensions, crate::surface::RgbaPixel::TRANSPARENT)
+                crate::surface::CpuSurface::new(dimensions, cpu_clear)
                     .map_err(GdkWindowError::Surface)?
             }
         };

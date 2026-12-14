@@ -289,6 +289,40 @@ mod tests {
         }));
         assert!(m_edit.shell().is_active());
 
+        // A submenu belonging to a parent shell must not be intercepted by sibling widget-menu
+        // switching (which would deactivate the child and dismiss the entire popup chain).
+        let sub_item = MenuItem::new_with_label("More").unwrap();
+        let sub_menu = Menu::new(&menv).unwrap();
+        sub_menu
+            .shell()
+            .append(&MenuItem::new_with_label("Sub Action").unwrap())
+            .unwrap();
+        sub_item.set_submenu(Some(&sub_menu)).unwrap();
+        m_edit.shell().append(&sub_item).unwrap();
+        sub_menu.widget().show_all().unwrap();
+        sub_menu
+            .shell()
+            .set_popup_parent_for_test(Some(&m_edit.shell()))
+            .unwrap();
+        sub_menu.shell().select_first(false).unwrap();
+        assert!(sub_menu.shell().get_parent_shell().is_some());
+        win.set_active_widget_menu(Some(crate::window::ActiveWidgetMenu {
+            menu: sub_menu.downgrade(),
+            anchor: b_edit.widget().downgrade(),
+            widget_anchor: GdkGravity::SouthWest,
+            menu_anchor: GdkGravity::NorthWest,
+        }));
+        assert!(!runtime
+            .try_switch_sibling_widget_menu(&b_file.widget())
+            .unwrap());
+        assert!(sub_menu.shell().is_active());
+        win.set_active_widget_menu(Some(crate::window::ActiveWidgetMenu {
+            menu: m_edit.downgrade(),
+            anchor: b_edit.widget().downgrade(),
+            widget_anchor: GdkGravity::SouthWest,
+            menu_anchor: GdkGravity::NorthWest,
+        }));
+
         // Window loses focus -> active Edit menu dismisses immediately and hover-switch is gated.
         win.observe_wm_focus_state_for_test(false);
         assert!(!win.is_focused_for_input());
@@ -355,5 +389,150 @@ mod tests {
 
         // Restore clean default state for other tests.
         reset_gpu_preference();
+    }
+
+    #[test]
+    fn shortcut_and_clipboard_interception_apis() {
+        use crate::accelerator::{ACCEL_CONTROL, ACCEL_LOCK};
+        use crate::css::CssStylesheet;
+        use crate::text_view::{TextView, TextViewAction};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        // Verify stylesheet sibling/opacity capability detection.
+        let plain = CssStylesheet::parse("button { color: #111111; }", 0).unwrap();
+        assert!(!plain.uses_sibling_nodes());
+        assert!(!plain.uses_sibling_position());
+        assert!(!plain.uses_opacity());
+
+        let pos = CssStylesheet::parse("button:first-child { border-radius: 4px; }", 0).unwrap();
+        assert!(!pos.uses_sibling_nodes());
+        assert!(pos.uses_sibling_position());
+
+        let adj = CssStylesheet::parse("button + button { margin-left: 4px; }", 0).unwrap();
+        assert!(adj.uses_sibling_nodes());
+
+        let op = CssStylesheet::parse("button { opacity: 0.5; }", 0).unwrap();
+        assert!(op.uses_opacity());
+
+        // Verify TextView::connect_before_paste_clipboard stops default paste when returning true.
+        let tv = TextView::new().unwrap();
+        tv.widget().show().unwrap();
+        let intercepted = Rc::new(Cell::new(0usize));
+        let after_count = Rc::new(Cell::new(0usize));
+        let ic = intercepted.clone();
+        tv.connect_before_paste_clipboard(move |_| {
+            ic.set(ic.get() + 1);
+            true
+        });
+        let ac = after_count.clone();
+        tv.connect_action_after(TextViewAction::PasteClipboard, move |_| {
+            ac.set(ac.get() + 1);
+        });
+        tv.emit_action(TextViewAction::PasteClipboard, false)
+            .unwrap();
+        assert_eq!(intercepted.get(), 1);
+        assert_eq!(after_count.get(), 0);
+
+        // Verify WidgetState::intercept_shortcut attaches and detaches cleanly (ignoring CapsLock).
+        let hits = Rc::new(Cell::new(0usize));
+        let h = hits.clone();
+        let guard = tv
+            .widget()
+            .intercept_shortcut(ACCEL_CONTROL, b'v' as u32, move || {
+                h.set(h.get() + 1);
+                true
+            })
+            .unwrap();
+        let mut key_event =
+            crate::gdk_event::GdkEvent::new(crate::gdk_event::GdkEventType::KeyPress);
+        key_event
+            .set_payload(crate::gdk_event::GdkEventPayload::Key {
+                time: 0,
+                state: ACCEL_CONTROL | ACCEL_LOCK,
+                keyval: b'V' as u32,
+                hardware_keycode: 0,
+                group: 0,
+                is_modifier: false,
+                text: Vec::new(),
+            })
+            .unwrap();
+        let handled = crate::event_controller::dispatch_widget(
+            &tv.widget(),
+            &key_event,
+            crate::event_controller::PropagationPhase::Capture,
+        );
+        assert!(handled);
+        assert_eq!(hits.get(), 1);
+        assert!(guard.detach().unwrap());
+    }
+
+    #[test]
+    fn rounded_overlay_shape_and_textbox_mouse_scrolling() {
+        use crate::gdk_event::{GdkEvent, GdkEventPayload, GdkEventType, GdkScrollDirection};
+        use crate::gdk_window::rounded_rect_scanlines;
+        use crate::scrolled_window::ScrolledWindow;
+        use crate::text_view::TextView;
+
+        // 1. Rounded bounding shape clips outer corner pixels and merges full-width interior rows.
+        let rects = rounded_rect_scanlines(100, 36, [8.0, 8.0, 8.0, 8.0]);
+        assert!(!rects.is_empty());
+        // Top row y=0 must inset both left and right by ~5px for r=8.
+        let top = rects.first().unwrap();
+        assert_eq!(top.y(), 0);
+        assert!(top.x() >= 4 && top.width() <= 92);
+        // Bottom row ends at y=35 and is symmetric with the top row.
+        let bottom = rects.last().unwrap();
+        assert_eq!(bottom.y() + i64::from(bottom.height()), 36);
+        assert_eq!(bottom.x(), top.x());
+        assert_eq!(bottom.width(), top.width());
+        // Contiguous full-width interior band (y=8..28) should merge into a single tall rect.
+        assert!(rects.iter().any(|r| r.x() == 0 && r.width() == 100 && r.height() >= 20));
+        // Zero radii collapse into a single full rectangle.
+        let square = rounded_rect_scanlines(100, 36, [0.0; 4]);
+        assert_eq!(square.len(), 1);
+        assert_eq!(square[0].width(), 100);
+        assert_eq!(square[0].height(), 36);
+
+        // 2. ScrolledWindow scrolls overflowing content on smooth scroll events even before
+        // scrollbar visibility has toggled.
+        let sw = ScrolledWindow::new().unwrap();
+        let tv = TextView::new().unwrap();
+        sw.add(crate::OwnedWidget::new(tv.clone())).unwrap();
+        sw.vadjustment()
+            .configure(0.0, 0.0, 500.0, 20.0, 100.0, 120.0)
+            .unwrap();
+
+        let mut smooth_down = GdkEvent::new(GdkEventType::Scroll);
+        smooth_down
+            .set_payload(GdkEventPayload::Scroll {
+                pointer: crate::gdk_event::GdkPointerEvent::default(),
+                direction: GdkScrollDirection::Smooth,
+                delta: crate::gdk_event::GdkEventPoint { x: 0.0, y: 1.0 },
+                is_stop: false,
+            })
+            .unwrap();
+        let handled = sw.widget().emit_event(&smooth_down, true);
+        assert!(handled);
+        assert!(sw.vadjustment().get_value() > 0.0);
+
+        // 3. Standalone TextView (outside a ScrolledWindow) scrolls its own vadjustment on wheel.
+        let standalone = TextView::new().unwrap();
+        standalone
+            .get_vadjustment()
+            .configure(0.0, 0.0, 400.0, 16.0, 80.0, 100.0)
+            .unwrap();
+        let mut wheel_down = GdkEvent::new(GdkEventType::Scroll);
+        wheel_down
+            .set_payload(GdkEventPayload::Scroll {
+                pointer: crate::gdk_event::GdkPointerEvent::default(),
+                direction: GdkScrollDirection::Down,
+                delta: crate::gdk_event::GdkEventPoint::default(),
+                is_stop: false,
+            })
+            .unwrap();
+        let handled = standalone.widget().emit_event(&wheel_down, true);
+        assert!(handled);
+        assert!(standalone.get_vadjustment().get_value() > 0.0);
     }
 }

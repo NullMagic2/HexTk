@@ -553,7 +553,12 @@ impl WidgetState {
     }
 
     pub(super) fn refresh_css_opacity(&self) -> Result<bool, WidgetStyleError> {
-        let opacity = self.get_style_context()?.capture()?.opacity();
+        let style = self.get_style_context()?;
+        let opacity = if style.may_use_css_opacity() {
+            style.capture()?.opacity()
+        } else {
+            1.0
+        };
         Ok(self.commit_effective_opacity(opacity)?)
     }
 

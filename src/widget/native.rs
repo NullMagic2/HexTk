@@ -688,7 +688,11 @@ impl WidgetState {
             first = first.or(request);
         }
         if let (true, Some(window)) = (mapped, window) {
-            window.show().await?;
+            if window.is_child_kind() {
+                window.show_unraised().await?;
+            } else {
+                window.show().await?;
+            }
         }
         Ok(first)
     }
@@ -717,7 +721,11 @@ impl WidgetState {
             }
         }
         if let Some(window) = window {
-            window.show().await?;
+            if window.is_child_kind() {
+                window.show_unraised().await?;
+            } else {
+                window.show().await?;
+            }
         }
         Ok(None)
     }
@@ -1523,20 +1531,26 @@ impl WidgetState {
         if window.is_destroyed() {
             return;
         }
-        let Ok(style) = self.get_style_context() else {
-            return;
-        };
-        let Ok(capture) = style.capture() else {
-            return;
-        };
-        let bg = capture
-            .computed()
-            .background
-            .convert(crate::color::RgbProfile::Srgb)
-            .color
-            .to_pixel();
-        if bg.alpha == u8::MAX {
-            let _ = window.set_background_pixel(Some(bg));
+        // Transparent child windows (e.g. Paned/Viewport panes) inherit the nearest
+        // opaque ancestor's CSS background so X11 clears match the window theme instead
+        // of defaulting to solid black.
+        let mut current = Some(self.clone());
+        while let Some(widget) = current {
+            if let Ok(style) = widget.get_style_context()
+                && let Ok(capture) = style.capture()
+            {
+                let bg = capture
+                    .computed()
+                    .background
+                    .convert(crate::color::RgbProfile::Srgb)
+                    .color
+                    .to_pixel();
+                if bg.alpha == u8::MAX {
+                    let _ = window.set_background_pixel(Some(bg));
+                    return;
+                }
+            }
+            current = widget.container_parent();
         }
     }
 

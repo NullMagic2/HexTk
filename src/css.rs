@@ -1956,7 +1956,35 @@ pub struct CssStylesheet {
     binding_sets: Arc<[CssBindingSetDefinition]>,
     priority: u32,
     selectors: usize,
+    uses_sibling_nodes: bool,
+    uses_sibling_position: bool,
+    uses_opacity: bool,
     document: CssSection,
+}
+
+impl Filter {
+    fn uses_sibling_position(&self) -> bool {
+        match self {
+            Self::Position(_) => true,
+            Self::Not(inner) => inner.uses_sibling_position(),
+            _ => false,
+        }
+    }
+}
+
+impl Selector {
+    fn uses_sibling_nodes(&self) -> bool {
+        self.parts
+            .iter()
+            .skip(1)
+            .any(|part| matches!(part.from_previous, Relation::Adjacent | Relation::Sibling))
+    }
+
+    fn uses_sibling_position(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|part| part.filters.iter().any(Filter::uses_sibling_position))
+    }
 }
 
 impl CssStylesheet {
@@ -1997,6 +2025,25 @@ impl CssStylesheet {
         };
         let section = document.parse_document(source, file.map(Arc::from), None);
         let tables = document.tables;
+        let uses_sibling_nodes = document
+            .rules
+            .iter()
+            .any(|rule| rule.selectors.iter().any(Selector::uses_sibling_nodes));
+        let uses_sibling_position = document
+            .rules
+            .iter()
+            .any(|rule| rule.selectors.iter().any(Selector::uses_sibling_position));
+        let uses_opacity = document.rules.iter().any(|rule| {
+            rule.declarations
+                .iter()
+                .any(|decl| matches!(decl, Declaration::Opacity(_)))
+        }) || tables.keyframes.iter().any(|kf| {
+            kf.frames.iter().any(|(_, decls)| {
+                decls
+                    .iter()
+                    .any(|decl| matches!(decl, Declaration::Opacity(_)))
+            })
+        });
         let sheet = Self {
             image_owner: owner,
             image_urls: Arc::from(tables.image_urls),
@@ -2015,9 +2062,24 @@ impl CssStylesheet {
             binding_sets: Arc::from(tables.binding_sets),
             priority,
             selectors: document.selectors,
+            uses_sibling_nodes,
+            uses_sibling_position,
+            uses_opacity,
             document: section,
         };
         (sheet, document.issues)
+    }
+
+    pub(crate) fn uses_sibling_nodes(&self) -> bool {
+        self.uses_sibling_nodes
+    }
+
+    pub(crate) fn uses_sibling_position(&self) -> bool {
+        self.uses_sibling_position
+    }
+
+    pub(crate) fn uses_opacity(&self) -> bool {
+        self.uses_opacity
     }
 
     /// True when the sheet declares a widget style property (-GtkWidget-focus-line-width).

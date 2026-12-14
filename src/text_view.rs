@@ -833,6 +833,13 @@ impl crate::widget::WidgetClass for TextViewWidgetClass {
         view.record(result);
         drawn
     }
+
+    fn scroll_event(&self, event: &crate::widget::WidgetEvent) -> bool {
+        let Some(view) = self.0.borrow().upgrade() else {
+            return false;
+        };
+        view.handle_standalone_scroll(&event.event)
+    }
 }
 
 struct TextViewSelectionClipboard {
@@ -2619,6 +2626,52 @@ impl TextView {
         self.0.actions[&action].stop()
     }
 
+    /// Intercepts paste actions (`Ctrl+V`, `Shift+Insert`, context-menu Paste, or
+    /// programmatic `PasteClipboard`) before the default text paste runs. Returning
+    /// `true` consumes the action; returning `false` falls through to default text paste.
+    pub fn connect_before_paste_clipboard(
+        &self,
+        callback: impl Fn(&TextView) -> bool + 'static,
+    ) -> HandlerId {
+        self.connect_action(TextViewAction::PasteClipboard, move |request| {
+            if callback(&request.view) {
+                request
+                    .view
+                    .stop_action_emission(TextViewAction::PasteClipboard);
+            }
+        })
+    }
+
+    /// Intercepts copy actions (`Ctrl+C`, `Ctrl+Insert`, context-menu Copy) before
+    /// the default text copy runs. Returning `true` consumes the action.
+    pub fn connect_before_copy_clipboard(
+        &self,
+        callback: impl Fn(&TextView) -> bool + 'static,
+    ) -> HandlerId {
+        self.connect_action(TextViewAction::CopyClipboard, move |request| {
+            if callback(&request.view) {
+                request
+                    .view
+                    .stop_action_emission(TextViewAction::CopyClipboard);
+            }
+        })
+    }
+
+    /// Intercepts cut actions (`Ctrl+X`, `Shift+Delete`, context-menu Cut) before
+    /// the default text cut runs. Returning `true` consumes the action.
+    pub fn connect_before_cut_clipboard(
+        &self,
+        callback: impl Fn(&TextView) -> bool + 'static,
+    ) -> HandlerId {
+        self.connect_action(TextViewAction::CutClipboard, move |request| {
+            if callback(&request.view) {
+                request
+                    .view
+                    .stop_action_emission(TextViewAction::CutClipboard);
+            }
+        })
+    }
+
     pub fn connect_preedit_changed(&self, callback: impl Fn(&String) + 'static) -> HandlerId {
         self.0.preedit_changed.connect(callback)
     }
@@ -3644,7 +3697,10 @@ impl TextView {
         let widget = self.widget();
         let window = crate::container::realize_own_window(
             &widget,
-            GdkEventMask::VISIBILITY_NOTIFY.union(GdkEventMask::EXPOSURE),
+            GdkEventMask::VISIBILITY_NOTIFY
+                .union(GdkEventMask::EXPOSURE)
+                .union(GdkEventMask::SCROLL)
+                .union(GdkEventMask::SMOOTH_SCROLL),
         )?;
         let created = TEXT_VIEW_NATIVE_KINDS
             .into_iter()
@@ -3687,6 +3743,7 @@ impl TextView {
         let local = GdkRectangle { x: 0, y: 0, ..area };
         let events = GdkEventMask::EXPOSURE
             .union(GdkEventMask::SCROLL)
+            .union(GdkEventMask::SMOOTH_SCROLL)
             .union(GdkEventMask::KEY_PRESS)
             .union(GdkEventMask::BUTTON_PRESS)
             .union(GdkEventMask::BUTTON_RELEASE)
@@ -3751,6 +3808,62 @@ impl TextView {
             }
         }
         Ok(())
+    }
+
+    fn has_scrolled_window_ancestor(&self) -> bool {
+        self.widget().has_ancestor_type("GtkScrolledWindow")
+    }
+
+    // Fallback mouse wheel / smooth scrolling for TextViews not wrapped in a ScrolledWindow.
+    fn handle_standalone_scroll(&self, event: &crate::gdk_event::GdkEvent) -> bool {
+        use crate::gdk_event::GdkScrollDirection as Direction;
+        if self.has_scrolled_window_ancestor() {
+            return false;
+        }
+        let shifted = event.get_state().unwrap_or(0) & 1 != 0;
+        let (dx, dy) = if let Some(delta) = event.get_scroll_deltas() {
+            if shifted {
+                (delta.y, delta.x)
+            } else {
+                (delta.x, delta.y)
+            }
+        } else if let Some(direction) = event.get_scroll_direction() {
+            let (raw_x, raw_y) = match direction {
+                Direction::Up => (0.0, -1.0),
+                Direction::Down => (0.0, 1.0),
+                Direction::Left => (-1.0, 0.0),
+                Direction::Right => (1.0, 0.0),
+                Direction::Smooth => (0.0, 0.0),
+            };
+            if shifted {
+                (raw_y, raw_x)
+            } else {
+                (raw_x, raw_y)
+            }
+        } else {
+            return false;
+        };
+        let mut handled = false;
+        for (delta, adjustment) in [(dx, self.get_hadjustment()), (dy, self.get_vadjustment())] {
+            if delta == 0.0 || !delta.is_finite() {
+                continue;
+            }
+            let snap = adjustment.snapshot();
+            let high = (snap.upper - snap.page_size).max(snap.lower);
+            if high <= snap.lower + 0.5 {
+                continue;
+            }
+            let step = if snap.step_increment > 0.0 {
+                snap.step_increment * 3.0
+            } else {
+                (snap.page_size.powf(2.0 / 3.0)).clamp(24.0, 120.0)
+            };
+            let target = (snap.value + delta * step).clamp(snap.lower, high);
+            if (target - snap.value).abs() > f64::EPSILON && adjustment.set_value(target).is_ok() {
+                handled = true;
+            }
+        }
+        handled
     }
 
     // GTK map: visible children first, then the widget window; text windows show at realize.
@@ -4397,7 +4510,7 @@ impl TextView {
         // Line boundaries and bidi direction belong to the buffer revision.
         // A new strip of the same document only needs fresh glyph positions.
         let previous = self.layout_snapshot().ok();
-        if let Some(layout) = previous.as_ref().filter(|_| self.0.viewport_only.get()) {
+        if let Some(layout) = previous.as_ref() {
             let (old_width, old_top, old_bottom) = layout.viewport;
             if old_width == width && (!fixed_rows || (old_top <= top && bottom <= old_bottom)) {
                 return Ok(layout.clone());

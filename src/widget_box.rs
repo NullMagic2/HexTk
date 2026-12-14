@@ -859,6 +859,47 @@ impl WidgetBox {
         self.css_observation(Some(id))
     }
 
+    /// Zero-allocation sibling position for positional pseudo-classes (`:first-child`,
+    /// `:last-child`, `:nth-child`, `:only-child`) when no `+`/`~` sibling combinators exist.
+    pub(crate) fn css_child_position(
+        &self,
+        child: &WidgetState,
+    ) -> Result<crate::css::CssSiblingPosition, WidgetBoxError> {
+        let state = self.inner.state.borrow();
+        let children = &state.snapshot.children;
+        let target = children
+            .iter()
+            .find(|entry| entry.widget.shares_state_with(child))
+            .map(|entry| entry.id)
+            .ok_or(WidgetBoxError::MissingChild)?;
+        let mut by_id: Option<BTreeMap<WidgetBoxChildId, usize>> = None;
+        let mut index = None;
+        let mut count: u32 = 0;
+        for (pos, id) in state.css_order.iter().enumerate() {
+            let entry = if let Some(direct) = children.get(pos).filter(|c| c.id == *id) {
+                direct
+            } else {
+                let map = by_id.get_or_insert_with(|| {
+                    children
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| (c.id, i))
+                        .collect()
+                });
+                let child_idx = *map.get(id).ok_or(WidgetBoxError::MissingChild)?;
+                &children[child_idx]
+            };
+            if *id == target {
+                index = Some(count);
+                count += 1;
+            } else if shown(&entry.widget) {
+                count += 1;
+            }
+        }
+        let index = index.ok_or(WidgetBoxError::MissingChild)?;
+        crate::css::CssSiblingPosition::new(index, count).map_err(|_| WidgetBoxError::Style)
+    }
+
     /// A target is positioned among the visible siblings in CSS order, counting itself.
     pub(crate) fn css_observation(
         &self,
@@ -869,9 +910,23 @@ impl WidgetBox {
         let mut position = None;
         if let Some(target) = target {
             Self::child_index(&state, target)?;
+            let children = &state.snapshot.children;
+            let mut by_id: Option<BTreeMap<WidgetBoxChildId, usize>> = None;
             let mut index = None;
-            for id in &state.css_order {
-                let child = &state.snapshot.children[Self::child_index(&state, *id)?];
+            for (pos, id) in state.css_order.iter().enumerate() {
+                let child = if let Some(direct) = children.get(pos).filter(|c| c.id == *id) {
+                    direct
+                } else {
+                    let map = by_id.get_or_insert_with(|| {
+                        children
+                            .iter()
+                            .enumerate()
+                            .map(|(i, c)| (c.id, i))
+                            .collect()
+                    });
+                    let child_idx = *map.get(id).ok_or(WidgetBoxError::MissingChild)?;
+                    &children[child_idx]
+                };
                 if *id == target {
                     index = Some(nodes.len() as u32);
                 } else if !shown(&child.widget) {

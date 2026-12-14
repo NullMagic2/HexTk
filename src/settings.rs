@@ -2090,6 +2090,9 @@ window.popup { background-color: transparent; }
 button { border-radius: 6px; }
 button:hover { background-color: #e5f1fb; border-color: #0078d4; }
 button:active { background-color: #cce4f7; border-color: #005a9e; }
+scrollbar button { min-width: 12px; min-height: 12px; padding: 1px; border: 0; border-radius: 3px; background-color: transparent; }
+scrollbar button:hover { background-color: #e2e5ea; border: 0; }
+scrollbar button:active { background-color: #cfd4dc; border: 0; }
 menu { background-color: #ffffff; color: #2e3436; border: 1px solid #d5d7dc; border-radius: 12px; padding: 6px; }
 menuitem { background-color: transparent; color: #2e3436; border-radius: 6px; padding: 6px 12px; margin: 1px 0; }
 menuitem:hover, menuitem:selected { background-color: #ebebee; color: #1e2226; }
@@ -2105,6 +2108,9 @@ window.popup { background-color: transparent; }
 button { border-radius: 6px; }
 button:hover { background-color: #294360; border-color: #4cc2ff; }
 button:active { background-color: #1f3650; border-color: #38a8e8; }
+scrollbar button { min-width: 12px; min-height: 12px; padding: 1px; border: 0; border-radius: 3px; background-color: transparent; }
+scrollbar button:hover { background-color: #363c46; border: 0; }
+scrollbar button:active { background-color: #454d5a; border: 0; }
 menu { background-color: #2e3239; color: #eceff4; border: 1px solid #454b56; border-radius: 12px; padding: 6px; }
 menuitem { background-color: transparent; color: #eceff4; border-radius: 6px; padding: 6px 12px; margin: 1px 0; }
 menuitem:hover, menuitem:selected { background-color: #3f4550; color: #ffffff; }

@@ -2358,6 +2358,12 @@ impl EventRuntime {
         else {
             return Ok(false);
         };
+        // A submenu belongs to its parent shell. Let normal menu motion
+        // select the next row and retire only the old child. Deactivating a
+        // child here would propagate up and dismiss the entire popup chain.
+        if active_menu.shell().get_parent_shell().is_some() {
+            return Ok(false);
+        }
         if !active_menu.shell().is_active() {
             return Ok(false);
         }

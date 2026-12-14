@@ -4326,6 +4326,11 @@ impl MenuShell {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_popup_parent_for_test(&self, parent: Option<&MenuShell>) -> Result<(), MenuError> {
+        self.set_popup_parent(parent)
+    }
+
     pub fn get_popup_delay(&self) -> u32 {
         self.0.class.get_popup_delay(self)
     }

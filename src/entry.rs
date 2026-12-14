@@ -69,7 +69,9 @@ const ENTRY_TEXT_AREA_EVENTS: crate::gdk_event::GdkEventMask =
         .union(crate::gdk_event::GdkEventMask::BUTTON3_MOTION)
         .union(crate::gdk_event::GdkEventMask::POINTER_MOTION)
         .union(crate::gdk_event::GdkEventMask::ENTER_NOTIFY)
-        .union(crate::gdk_event::GdkEventMask::LEAVE_NOTIFY);
+        .union(crate::gdk_event::GdkEventMask::LEAVE_NOTIFY)
+        .union(crate::gdk_event::GdkEventMask::SCROLL)
+        .union(crate::gdk_event::GdkEventMask::SMOOTH_SCROLL);
 /// Smallest native extent of the text area window; X windows cannot be empty.
 const ENTRY_TEXT_AREA_MIN_EXTENT: i32 = 1;
 /// The cursor name GTK gives a sensitive Entry's text area and plain icons.
@@ -1286,6 +1288,7 @@ struct Inner {
     inner_border: Cell<Option<crate::widget_layout::Border>>,
     shadow_type: Cell<crate::widget_layout::FrameShadowType>,
     scroll_offset: Cell<i32>,
+    manual_scroll: Cell<bool>,
     recompute_pending: Cell<bool>,
     /// Open scopes that hold the edit-driven recompute until they end (GTK recomputes after
     /// set_positions thaws and after the buffer's text and length notifications).
@@ -1477,6 +1480,7 @@ impl Entry {
                 inner_border: Cell::new(None),
                 shadow_type: Cell::new(crate::widget_layout::FrameShadowType::In),
                 scroll_offset: Cell::new(0),
+                manual_scroll: Cell::new(false),
                 recompute_pending: Cell::new(false),
                 recompute_deferrals: Cell::new(0),
                 recompute_wanted: Cell::new(false),
@@ -4547,6 +4551,7 @@ impl Entry {
     /// gtk_entry_recompute (3.24.52) runs at once: its IM cursor update lays the text out,
     /// creating a lazy buffer, and a realized entry adjusts its scroll offset.
     fn recompute(&self) {
+        self.inner.manual_scroll.set(false);
         self.record(self.refresh_cursor_blink());
         if self.widget().is_destroyed() {
             return;
@@ -4654,26 +4659,28 @@ impl Entry {
             (aligned, aligned)
         };
         let mut offset = i64::from(previous).clamp(minimum, maximum);
-        let (strong, weak) = match geometry.dragged_selection_bound_x {
-            Some(bound) => (i64::from(bound), i64::from(bound)),
-            None => (
-                i64::from(geometry.strong_cursor_x),
-                i64::from(geometry.weak_cursor_x),
-            ),
-        };
-        let mut strong_visible = strong - offset;
-        if strong_visible < 0 {
-            offset += strong_visible;
-            strong_visible = 0;
-        } else if strong_visible > width {
-            offset += strong_visible - width;
-            strong_visible = width;
-        }
-        let weak_visible = weak - offset;
-        if weak_visible < 0 && strong_visible - weak_visible <= width {
-            offset += weak_visible;
-        } else if weak_visible > width && strong_visible - (weak_visible - width) >= 0 {
-            offset += weak_visible - width;
+        if !self.inner.manual_scroll.get() {
+            let (strong, weak) = match geometry.dragged_selection_bound_x {
+                Some(bound) => (i64::from(bound), i64::from(bound)),
+                None => (
+                    i64::from(geometry.strong_cursor_x),
+                    i64::from(geometry.weak_cursor_x),
+                ),
+            };
+            let mut strong_visible = strong - offset;
+            if strong_visible < 0 {
+                offset += strong_visible;
+                strong_visible = 0;
+            } else if strong_visible > width {
+                offset += strong_visible - width;
+                strong_visible = width;
+            }
+            let weak_visible = weak - offset;
+            if weak_visible < 0 && strong_visible - weak_visible <= width {
+                offset += weak_visible;
+            } else if weak_visible > width && strong_visible - (weak_visible - width) >= 0 {
+                offset += weak_visible - width;
+            }
         }
         let offset = pixel(offset)?;
         if offset != previous {
@@ -4682,6 +4689,63 @@ impl Entry {
             self.widget().queue_draw()?;
         }
         Ok(offset)
+    }
+
+    /// Scroll an overflowing single-line Entry horizontally in response to mouse wheel / smooth
+    /// scroll events. Returns false when text fits or scroll is already at the boundary so an
+    /// enclosing ScrolledWindow can continue handling the event.
+    fn handle_scroll_event(&self, event: &crate::gdk_event::GdkEvent) -> bool {
+        use crate::gdk_event::GdkScrollDirection as Direction;
+        if !self.widget().get_realized() {
+            return false;
+        }
+        let delta = if let Some(deltas) = event.get_scroll_deltas() {
+            if deltas.x != 0.0 {
+                deltas.x
+            } else {
+                deltas.y
+            }
+        } else if let Some(direction) = event.get_scroll_direction() {
+            match direction {
+                Direction::Left | Direction::Up => -1.0,
+                Direction::Right | Direction::Down => 1.0,
+                Direction::Smooth => 0.0,
+            }
+        } else {
+            return false;
+        };
+        if delta == 0.0 || !delta.is_finite() {
+            return false;
+        }
+        let Ok(renderer) = EntryRenderer::new(self.clone(), true) else {
+            return false;
+        };
+        let Ok((bounds, text)) = renderer.allocated_text_geometry() else {
+            return false;
+        };
+        let Ok(paint) = renderer.text_paint(bounds, text, renderer.style.computed().color) else {
+            return false;
+        };
+        let Ok(geometry) = paint.entry_scroll_geometry() else {
+            return false;
+        };
+        if geometry.text_width <= geometry.viewport_width || geometry.viewport_width <= 0 {
+            return false;
+        }
+        let max_offset = i64::from(geometry.text_width - geometry.viewport_width);
+        let step = (f64::from(geometry.viewport_width) * 0.25).clamp(24.0, 96.0);
+        let previous = self.get_scroll_offset();
+        let next = (f64::from(previous) + delta * step)
+            .round()
+            .clamp(0.0, max_offset as f64) as i32;
+        if next == previous {
+            return false;
+        }
+        self.inner.manual_scroll.set(true);
+        self.inner.scroll_offset.set(next);
+        self.notify_property(EntryProperty::ScrollOffset);
+        let _ = self.widget().queue_draw();
+        true
     }
 
     /// Scroll a prepared paint by the realized offset; unrealized entries keep the paint as is.
@@ -6383,6 +6447,11 @@ impl crate::widget::WidgetClass for EntryWidgetClass {
             entry.update_cached_style_values();
             entry.recompute();
         }
+    }
+
+    fn scroll_event(&self, event: &crate::widget::WidgetEvent) -> bool {
+        self.entry()
+            .is_some_and(|entry| entry.handle_scroll_event(&event.event))
     }
 
     /// GObject dispose disconnects every handler: the action, clipboard, popup, preedit and
@@ -8922,14 +8991,14 @@ impl Entry {
     // gtk_entry_map: the text area, then the icon windows whose icon shows an image.
     async fn show_input_windows(&self) -> Result<(), crate::widget::WidgetNativeError> {
         if let Some(window) = self.text_area_window() {
-            window.show().await?;
+            window.show_unraised().await?;
         }
         for position in EntryIconPosition::ALL {
             if let Some(window) = self
                 .icon_window(position)
                 .filter(|_| self.icon_shows_image(position))
             {
-                window.show().await?;
+                window.show_unraised().await?;
             }
         }
         Ok(())

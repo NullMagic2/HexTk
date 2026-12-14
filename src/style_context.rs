@@ -1282,16 +1282,29 @@ impl StyleContext {
             .transpose()
     }
 
-    // Sibling nodes and position of this context's widget inside its container's CSS order.
+    // Sibling position (and optionally full sibling nodes) of this context's widget in CSS order.
     fn css_siblings(
         &self,
-    ) -> Result<Option<(Vec<CssNode>, CssSiblingPosition)>, StyleContextError> {
+        mode: CssSiblingsMode,
+    ) -> Result<Option<CssSiblingData>, StyleContextError> {
+        if mode == CssSiblingsMode::None {
+            return Ok(None);
+        }
         let Some(widget) = self.widget().filter(|widget| !widget.is_destroyed()) else {
             return Ok(None);
         };
         let Some(parent) = widget.checked_container_parent()? else {
             return Ok(None);
         };
+        if mode == CssSiblingsMode::PositionOnly
+            && let Some(owner) = parent.box_style_owner()
+        {
+            return match owner.css_child_position(&widget) {
+                Ok(position) => Ok(Some(CssSiblingData::PositionOnly(position))),
+                Err(crate::widget_box::WidgetBoxError::MissingChild) => Ok(None),
+                Err(_) => Err(StyleContextError::SourceMismatch),
+            };
+        }
         let (nodes, position) = if let Some(owner) = parent.paned_style_owner() {
             let observation = owner
                 .css_child_observation(&widget)
@@ -1312,22 +1325,40 @@ impl StyleContext {
         } else {
             return Ok(None);
         };
-        Ok(position.map(|position| (nodes, position)))
+        Ok(position.map(|position| CssSiblingData::Full(nodes, position)))
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum CssSiblingsMode {
+    None,
+    PositionOnly,
+    Full,
+}
+
+enum CssSiblingData {
+    PositionOnly(CssSiblingPosition),
+    Full(Vec<CssNode>, CssSiblingPosition),
 }
 
 fn apply_siblings(
     node: &mut CssNode,
-    siblings: Option<(Vec<CssNode>, CssSiblingPosition)>,
+    siblings: Option<CssSiblingData>,
 ) -> Result<(), StyleContextError> {
-    let Some((nodes, position)) = siblings else {
-        return Ok(());
-    };
-    if nodes.len() != position.count() as usize {
-        return Err(StyleContextError::SourceMismatch);
+    match siblings {
+        None => Ok(()),
+        Some(CssSiblingData::PositionOnly(position)) => {
+            node.set_sibling_position(Some(position));
+            Ok(())
+        }
+        Some(CssSiblingData::Full(nodes, position)) => {
+            if nodes.len() != position.count() as usize {
+                return Err(StyleContextError::SourceMismatch);
+            }
+            node.set_owned_siblings(nodes, position.index() as usize)?;
+            Ok(())
+        }
     }
-    node.set_owned_siblings(nodes, position.index() as usize)?;
-    Ok(())
 }
 
 // Property queries resolve through a capture; temporary states notify no observers.
@@ -1716,6 +1747,7 @@ pub struct StyleCapture {
     style_inputs: Vec<crate::css::CssStyleInputs>,
     style_owner_node: usize,
     sources: Vec<(crate::css::WeakCssProvider, u64)>,
+    siblings_mode: CssSiblingsMode,
     computed: CssComputedStyle,
 }
 
@@ -1800,6 +1832,7 @@ struct StylePath {
     modifiers: Vec<Option<StyleModifierCapture>>,
     style_inputs: Vec<crate::css::CssStyleInputs>,
     sources: Vec<(crate::css::WeakCssProvider, u64)>,
+    siblings_mode: CssSiblingsMode,
 }
 
 impl From<StyleCapture> for StylePath {
@@ -1811,6 +1844,7 @@ impl From<StyleCapture> for StylePath {
             modifiers: capture.modifiers,
             style_inputs: capture.style_inputs,
             sources: capture.sources,
+            siblings_mode: capture.siblings_mode,
         }
     }
 }
@@ -1822,16 +1856,18 @@ impl StyleCapture {
         if standalone {
             return Self::standalone_path(leaf, parent);
         }
+        let siblings_mode = leaf.siblings_mode();
         // Font resolution walks from root to leaf. Extend the capture it just
         // made instead of rebuilding all ancestor nodes at every level. Saved
         // nodes and standalone paths use different rules as ancestors.
         let parent = parent.filter(|capture| {
-            capture.contexts.last().is_some_and(|last| {
-                leaf.get_parent().is_some_and(|actual| actual.id() == last.id())
-                    && last.inner.state.borrow().saved.is_empty()
-                    && last.inner.state.borrow().path.is_none()
-                    && last.inner.standalone_owner.borrow().is_none()
-            })
+            capture.siblings_mode >= siblings_mode
+                && capture.contexts.last().is_some_and(|last| {
+                    leaf.get_parent().is_some_and(|actual| actual.id() == last.id())
+                        && last.inner.state.borrow().saved.is_empty()
+                        && last.inner.state.borrow().path.is_none()
+                        && last.inner.standalone_owner.borrow().is_none()
+                })
         });
         let (contexts, mut nodes, mut scopes, mut style_inputs, mut modifiers, mut sources) =
             if let Some(mut parent) = parent {
@@ -1849,7 +1885,7 @@ impl StyleCapture {
         for context in &contexts[nodes.len()..] {
             let defaults = context.style_inputs(context.get_state())?;
             let providers = context.provider_sheets();
-            let siblings = context.css_siblings()?;
+            let siblings = context.css_siblings(siblings_mode)?;
             let relief = context.derived_relief()?;
             sources.extend(context.css_sources());
             let state = context.inner.state.borrow();
@@ -1893,6 +1929,7 @@ impl StyleCapture {
             modifiers,
             style_inputs,
             sources,
+            siblings_mode,
         })
     }
 
@@ -1900,15 +1937,17 @@ impl StyleCapture {
         leaf: &StyleContext,
         known_parent: Option<StylePath>,
     ) -> Result<StylePath, StyleContextError> {
-        let siblings = leaf.css_siblings()?;
+        let siblings_mode = leaf.siblings_mode();
+        let siblings = leaf.css_siblings(siblings_mode)?;
         let relief = leaf.derived_relief()?;
         let parent = match leaf.get_parent() {
             Some(parent) => Some(
                 match known_parent.filter(|known| {
-                    known
-                        .contexts
-                        .last()
-                        .is_some_and(|last| last.id() == parent.id())
+                    known.siblings_mode >= siblings_mode
+                        && known
+                            .contexts
+                            .last()
+                            .is_some_and(|last| last.id() == parent.id())
                 }) {
                     Some(known) => known,
                     None => parent.style_path()?,
@@ -1996,6 +2035,7 @@ impl StyleCapture {
             modifiers,
             style_inputs,
             sources,
+            siblings_mode,
         })
     }
 
@@ -2007,6 +2047,7 @@ impl StyleCapture {
             modifiers,
             style_inputs,
             sources,
+            siblings_mode,
         } = path;
         let values = leaf.style_properties();
         let computed = memoized_style(
@@ -2027,6 +2068,7 @@ impl StyleCapture {
             scopes,
             style_inputs,
             sources,
+            siblings_mode,
             computed,
         };
         if capture.computed.background_image.is_some() {
@@ -3039,6 +3081,60 @@ impl StyleContext {
     /// The style environment whose screen providers this context resolves, if bound.
     pub fn get_style_environment(&self) -> Option<StyleEnvironment> {
         self.inner.services.borrow().environment.clone()
+    }
+
+    fn any_sheet(&self, mut predicate: impl FnMut(&CssStylesheet) -> bool) -> bool {
+        let mut current = Some(self.clone());
+        while let Some(context) = current {
+            {
+                let services = context.inner.services.borrow();
+                if let (Some(screen), Some(environment)) = (&services.screen, &services.environment)
+                {
+                    if predicate(&environment.0.defaults) {
+                        return true;
+                    }
+                    let providers = environment.0.providers.borrow();
+                    if providers
+                        .iter()
+                        .filter(|entry| &entry.screen == screen)
+                        .any(|entry| predicate(&entry.provider.sheet()))
+                    {
+                        return true;
+                    }
+                }
+            }
+            if context
+                .inner
+                .state
+                .borrow()
+                .providers
+                .iter()
+                .any(|provider| predicate(&provider.sheet()))
+            {
+                return true;
+            }
+            current = context.get_parent();
+        }
+        false
+    }
+
+    pub(crate) fn may_use_css_opacity(&self) -> bool {
+        self.any_sheet(CssStylesheet::uses_opacity)
+    }
+
+    fn siblings_mode(&self) -> CssSiblingsMode {
+        let mut mode = CssSiblingsMode::None;
+        let _ = self.any_sheet(|sheet| {
+            if sheet.uses_sibling_nodes() {
+                mode = CssSiblingsMode::Full;
+                return true;
+            }
+            if sheet.uses_sibling_position() {
+                mode = CssSiblingsMode::PositionOnly;
+            }
+            false
+        });
+        mode
     }
 
     fn screen_providers(&self) -> Vec<Arc<CssStylesheet>> {

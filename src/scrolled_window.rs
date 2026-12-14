@@ -102,6 +102,7 @@ fn scrolled_window_events() -> GdkEventMask {
         GdkEventMask::ENTER_NOTIFY,
         GdkEventMask::LEAVE_NOTIFY,
         GdkEventMask::SCROLL,
+        GdkEventMask::SMOOTH_SCROLL,
     ]
     .into_iter()
     .fold(GdkEventMask::EXPOSURE, GdkEventMask::union)
@@ -3629,7 +3630,8 @@ impl ScrolledWindow {
         }
     }
 
-    /// Whether touch motion may move this axis: External policy or a displayed scrollbar.
+    /// Whether scroll/touch motion may move this axis: non-Never policy with External, a
+    /// displayed scrollbar, or overflowing content (`upper - lower > page_size`).
     fn may_kinetic_scroll(&self, index: usize) -> bool {
         let state = self.state();
         let (axis, visible) = match (index, state.allocation) {
@@ -3642,7 +3644,15 @@ impl ScrolledWindow {
                 allocation.is_some_and(|allocation| allocation.visibility.vertical),
             ),
         };
-        state.policy(axis) == ScrolledWindowPolicy::External || visible
+        let policy = state.policy(axis);
+        if policy == ScrolledWindowPolicy::Never {
+            return false;
+        }
+        if policy == ScrolledWindowPolicy::External || visible {
+            return true;
+        }
+        let adjustment = self.axis(index).snapshot();
+        adjustment.upper - adjustment.lower > adjustment.page_size + 0.5
     }
 
     fn cancel_kinetic_activity(&self) {
@@ -4621,7 +4631,11 @@ impl ScrolledWindow {
             self.scroll_history_push(delta, event.get_time());
             for (index, delta) in delta.into_iter().enumerate() {
                 if delta != 0.0 && self.may_kinetic_scroll(index) {
-                    let position = self.inner.kinetic.positions.get()[index];
+                    let position = if self.kinetic_overshoot()[index] != 0.0 {
+                        self.inner.kinetic.positions.get()[index]
+                    } else {
+                        self.axis(index).snapshot().value
+                    };
                     let target = position + delta * self.scroll_unit(index);
                     self.set_kinetic_position(index, target, true)?;
                     handled = true;
@@ -4653,6 +4667,9 @@ impl ScrolledWindow {
                 // GTK moves by a wheel step at once. Only keys and the
                 // scrollbar trough animate.
                 adjustment.set_value(value)?;
+                let mut positions = self.inner.kinetic.positions.get();
+                positions[index] = adjustment.snapshot().value;
+                self.inner.kinetic.positions.set(positions);
                 handled = true;
             }
         }

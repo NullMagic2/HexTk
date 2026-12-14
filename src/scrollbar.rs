@@ -32,7 +32,7 @@ pub const SCROLLBAR_STEPPER_COUNT: usize = 4;
 const WARP_AVERAGE_DIVISOR: f64 = 2.0;
 const CENTER_DIVISOR: i64 = 2;
 /// GtkBuiltinIcon's stepper size when the button node sets no CSS min-width or min-height.
-const STEPPER_DEFAULT_SIZE: u32 = 16;
+const STEPPER_DEFAULT_SIZE: u32 = 12;
 // CSS node names and classes of GTK's range gadget tree (gtkrange.c).
 const CONTENTS_NODE: &str = "contents";
 const TROUGH_NODE: &str = "trough";

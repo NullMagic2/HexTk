@@ -102,6 +102,7 @@ const TREE_NATIVE_HEADER: usize = 2;
 const TREE_NATIVE_WINDOW_COUNT: usize = 3;
 const TREE_NATIVE_BIN_EVENTS: crate::gdk_event::GdkEventMask =
     crate::gdk_event::GdkEventMask::SCROLL
+        .union(crate::gdk_event::GdkEventMask::SMOOTH_SCROLL)
         .union(crate::gdk_event::GdkEventMask::POINTER_MOTION)
         .union(crate::gdk_event::GdkEventMask::ENTER_NOTIFY)
         .union(crate::gdk_event::GdkEventMask::LEAVE_NOTIFY)
@@ -109,6 +110,7 @@ const TREE_NATIVE_BIN_EVENTS: crate::gdk_event::GdkEventMask =
         .union(crate::gdk_event::GdkEventMask::BUTTON_RELEASE);
 const TREE_NATIVE_HEADER_EVENTS: crate::gdk_event::GdkEventMask =
     crate::gdk_event::GdkEventMask::SCROLL
+        .union(crate::gdk_event::GdkEventMask::SMOOTH_SCROLL)
         .union(crate::gdk_event::GdkEventMask::ENTER_NOTIFY)
         .union(crate::gdk_event::GdkEventMask::LEAVE_NOTIFY)
         .union(crate::gdk_event::GdkEventMask::BUTTON_PRESS)

@@ -1442,19 +1442,27 @@ impl GdkWindow {
             .submit(operation)
             .map_err(|error| GdkWindowError::Worker(error.error))?;
         if let Some((width, height)) = size {
-            let unchanged = self
-                .0
-                .raster
-                .surface
-                .borrow()
-                .as_ref()
-                .is_some_and(|surface| {
-                    let dimensions = surface.borrow().dimensions();
-                    dimensions.width() == u32::from(width)
-                        && dimensions.height() == u32::from(height)
-                });
+            let known = self.0.raster.backing_dimensions.get().or_else(|| {
+                self.0
+                    .raster
+                    .surface
+                    .borrow()
+                    .as_ref()
+                    .map(|surface| surface.borrow().dimensions())
+            });
+            let unchanged = known.is_some_and(|dimensions| {
+                dimensions.width() == u32::from(width)
+                    && dimensions.height() == u32::from(height)
+            });
             if !unchanged {
                 self.invalidate_raster_backing();
+                if !self.is_toplevel_kind() {
+                    if let Ok(dimensions) =
+                        PixelDimensions::new(u32::from(width), u32::from(height))
+                    {
+                        self.0.raster.backing_dimensions.set(Some(dimensions));
+                    }
+                }
             }
         }
         if position.is_some() {
@@ -1507,6 +1515,11 @@ impl GdkWindow {
 
     pub async fn show_unraised(&self) -> Result<X11Request, GdkWindowError> {
         self.live()?;
+        if self.0.window_type.get() == GdkNativeWindowType::Child && self.is_logically_mapped() {
+            if let Some(request) = self.0.raster.last_map_request.get() {
+                return Ok(request);
+            }
+        }
         let first_map = !self.is_logically_mapped() && self.is_toplevel_kind();
         if first_map {
             self.publish_initial_hints().await?;
@@ -1533,6 +1546,9 @@ impl GdkWindow {
             X11OperationResult::Mapped(request) => request,
             _ => return Err(GdkWindowError::WrongReply),
         };
+        if self.0.window_type.get() == GdkNativeWindowType::Child {
+            self.0.raster.last_map_request.set(Some(request));
+        }
         if self.get_fullscreen_mode() == GdkFullscreenMode::AllMonitors {
             self.apply_fullscreen_mode().await?;
         }
@@ -1546,12 +1562,24 @@ impl GdkWindow {
     }
 
     pub async fn hide(&self) -> Result<X11Request, GdkWindowError> {
+        if self.0.window_type.get() == GdkNativeWindowType::Child
+            && !self.is_destroyed()
+            && !self.is_logically_mapped()
+        {
+            if let Some(request) = self.0.raster.last_unmap_request.get() {
+                return Ok(request);
+            }
+        }
         if !self.is_destroyed() {
             self.get_display()
                 .end_window_grabs_on_hide(&self.downgrade());
         }
         self.synthesize_withdrawn()?;
-        self.sent(X11CoreWindowOperation::Unmap).await
+        let request = self.sent(X11CoreWindowOperation::Unmap).await?;
+        if self.0.window_type.get() == GdkNativeWindowType::Child {
+            self.0.raster.last_unmap_request.set(Some(request));
+        }
+        Ok(request)
     }
 
     fn is_toplevel_kind(&self) -> bool {
@@ -1559,6 +1587,10 @@ impl GdkWindow {
             self.0.window_type.get(),
             GdkNativeWindowType::Toplevel | GdkNativeWindowType::Temporary
         )
+    }
+
+    pub(crate) fn is_child_kind(&self) -> bool {
+        self.0.window_type.get() == GdkNativeWindowType::Child
     }
 
     // GDK's hide and withdraw of a mapped toplevel set WITHDRAWN with one window-state event
@@ -2403,17 +2435,31 @@ impl GdkWindow {
     }
 
     async fn configure(&self, geometry: X11WindowGeometry) -> Result<X11Request, GdkWindowError> {
+        if self.0.window_type.get() == GdkNativeWindowType::Child {
+            if let Some((last, request)) = self.0.raster.last_configured.get() {
+                if last == geometry {
+                    self.live()?;
+                    return Ok(request);
+                }
+            }
+        }
         let window = self.native_window();
         match self
             .execute(X11Operation::Configure { window, geometry })
             .await?
         {
-            X11OperationResult::Configured(request) => Ok(request),
+            X11OperationResult::Configured(request) => {
+                if self.0.window_type.get() == GdkNativeWindowType::Child {
+                    self.0.raster.last_configured.set(Some((geometry, request)));
+                }
+                Ok(request)
+            }
             _ => Err(GdkWindowError::WrongReply),
         }
     }
 
     pub async fn move_window(&self, x: f64, y: f64) -> Result<X11Request, GdkWindowError> {
+        self.0.raster.last_configured.set(None);
         let scale = self.position_scale_factor();
         let x = native_coordinate(scale, x)?;
         let y = native_coordinate(scale, y)?;
@@ -2421,6 +2467,7 @@ impl GdkWindow {
     }
 
     pub async fn resize(&self, width: f64, height: f64) -> Result<X11Request, GdkWindowError> {
+        self.0.raster.last_configured.set(None);
         let width = native_size(self.get_scale_factor(), width)?;
         let height = native_size(self.get_scale_factor(), height)?;
         self.sent(X11CoreWindowOperation::Resize { width, height })
@@ -3099,11 +3146,14 @@ impl GdkWindow {
             }
             X11EventKind::Configure { geometry, .. } => {
                 if !event.synthetic {
+                    self.0.raster.last_configured.set(None);
                     self.observe_raster_size(geometry.width, geometry.height);
                 }
                 // A new size retired the pixels above; a move or an echo of the size they
                 // already have loses none of them.
-                if self.0.raster.surface.borrow().is_none() {
+                if self.0.raster.surface.borrow().is_none()
+                    && self.0.raster.backing_dimensions.get().is_none()
+                {
                     self.0.raster.full_damage.set(true);
                 }
             }
@@ -3113,6 +3163,7 @@ impl GdkWindow {
                 self.set_map_frozen(matches!(event.kind, X11EventKind::Unmap { .. }))?;
             }
             X11EventKind::Reparent { parent, .. } if !event.synthetic => {
+                self.0.raster.last_configured.set(None);
                 self.0.native_parent.set(Some(*parent));
                 self.0.raster.full_damage.set(true);
             }
@@ -3622,7 +3673,7 @@ impl GdkWindow {
     }
 
     /// GDK_WINDOW_IS_MAPPED: shown and not withdrawn, whether or not the WM iconified it.
-    fn is_logically_mapped(&self) -> bool {
+    pub(crate) fn is_logically_mapped(&self) -> bool {
         self.0.state_flags.get() & GDK_WINDOW_STATE_WITHDRAWN == 0
     }
 
@@ -4844,6 +4895,45 @@ impl GdkWindow {
             .detach())
     }
 
+    /// Clip a native child window's bounding shape to a rounded rectangle at physical device
+    /// resolution so transparent corners outside CSS `border-radius` reveal underlying siblings.
+    pub(crate) fn queue_rounded_bounding_shape(
+        &self,
+        logical_width: u32,
+        logical_height: u32,
+        logical_radii: [f64; 4],
+    ) -> Result<crate::x11_worker::X11DetachedOperation, GdkWindowError> {
+        self.live()?;
+        let scale = self.get_scale_factor();
+        let factor = f64::from(scale.numerator()) / f64::from(scale.denominator());
+        let has_radius = logical_radii
+            .iter()
+            .any(|radius| radius.is_finite() && *radius * factor > 0.5);
+        let rectangles = if has_radius && logical_width > 0 && logical_height > 0 {
+            let phys_w = u32::from(native_size(scale, f64::from(logical_width))?);
+            let phys_h = u32::from(native_size(scale, f64::from(logical_height))?);
+            let phys_radii = logical_radii.map(|radius| radius * factor);
+            Some(rounded_rect_scanlines(phys_w, phys_h, phys_radii))
+        } else {
+            None
+        };
+        let operation = X11DesktopOperation::Native(X11NativeDesktopOperation::ShapeSet {
+            window: self.native_window(),
+            kind: X11ShapeKind::Bounding,
+            rectangles,
+            x: 0,
+            y: 0,
+        });
+        Ok(self
+            .0
+            .display
+            .0
+            .worker
+            .submit(X11Operation::Desktop(operation))
+            .map_err(|error| GdkWindowError::Worker(error.error))?
+            .detach())
+    }
+
     pub async fn shape_combine_region(
         &self,
         rectangles: Option<&[PixelRect]>,
@@ -5910,6 +6000,10 @@ enum GpuWindowSlot {
 #[derive(Default)]
 struct GdkWindowRaster {
     backing_epoch: Cell<u64>,
+    backing_dimensions: Cell<Option<PixelDimensions>>,
+    last_configured: Cell<Option<(X11WindowGeometry, X11Request)>>,
+    last_map_request: Cell<Option<X11Request>>,
+    last_unmap_request: Cell<Option<X11Request>>,
     generation: Cell<u64>,
     active: Cell<Option<u64>>,
     active_clip: RefCell<Option<GdkWindowRegion>>,
@@ -6320,6 +6414,7 @@ impl GdkWindow {
         raster
             .backing_epoch
             .set(raster.backing_epoch.get().wrapping_add(1));
+        raster.backing_dimensions.set(None);
         let paint = raster.current.borrow_mut().take();
         if let Some(paint) = paint.and_then(|paint| paint.upgrade()) {
             paint.abort();
@@ -6333,31 +6428,40 @@ impl GdkWindow {
     }
 
     fn observe_raster_size(&self, width: u16, height: u16) {
-        let changed = self
-            .0
-            .raster
-            .surface
-            .borrow()
-            .as_ref()
-            .is_some_and(|surface| {
-                let dimensions = surface.borrow().dimensions();
-                dimensions.width() != u32::from(width) || dimensions.height() != u32::from(height)
-            });
+        let known = self.0.raster.backing_dimensions.get().or_else(|| {
+            self.0
+                .raster
+                .surface
+                .borrow()
+                .as_ref()
+                .map(|surface| surface.borrow().dimensions())
+        });
+        let changed = known.is_some_and(|dimensions| {
+            dimensions.width() != u32::from(width) || dimensions.height() != u32::from(height)
+        });
         if changed {
             self.invalidate_raster_backing();
+        }
+        if let Ok(dimensions) = PixelDimensions::new(u32::from(width), u32::from(height)) {
+            self.0.raster.backing_dimensions.set(Some(dimensions));
         }
     }
 
     // Native queries can yield to a scale/size change. Never allocate from a superseded read.
     async fn raster_backing(&self) -> Result<GdkRasterBacking, GdkWindowError> {
-        if let (Some(surface), Some(visual)) = (
-            self.0.raster.surface.borrow().as_ref().cloned(),
-            self.0.native_visual.get(),
-        ) {
+        let cached_dimensions = self.0.raster.backing_dimensions.get().or_else(|| {
+            self.0
+                .raster
+                .surface
+                .borrow()
+                .as_ref()
+                .map(|surface| surface.borrow().dimensions())
+        });
+        if let (Some(dimensions), Some(visual)) = (cached_dimensions, self.0.native_visual.get()) {
             self.live()?;
             return Ok(GdkRasterBacking {
                 epoch: self.0.raster.backing_epoch.get(),
-                dimensions: surface.borrow().dimensions(),
+                dimensions,
                 alpha: visual.is_rgba_8888(),
             });
         }
@@ -6374,6 +6478,7 @@ impl GdkWindow {
                 u32::from(geometry.native.geometry.height),
             )
             .map_err(|_| GdkWindowError::CoordinateRange)?;
+            self.0.raster.backing_dimensions.set(Some(dimensions));
             return Ok(GdkRasterBacking {
                 epoch,
                 dimensions,
@@ -6568,7 +6673,7 @@ impl GdkWindow {
         }
     }
 
-    fn opaque_clear_pixel(&self) -> RgbaPixel {
+    pub(crate) fn opaque_clear_pixel(&self) -> RgbaPixel {
         self.0
             .raster
             .background
@@ -6790,6 +6895,7 @@ impl GdkWindow {
         {
             return Err(GdkWindowError::WrongReply);
         }
+        let clear_bg = self.opaque_clear_pixel();
         let mut pixels = Vec::with_capacity(dimensions.pixel_count() as usize);
         for y in clip.y()..clip.bottom() {
             let start = y as usize * width + clip.x() as usize;
@@ -6797,7 +6903,7 @@ impl GdkWindow {
             if alpha || RgbaPixel::all_opaque(row) {
                 pixels.extend_from_slice(row);
             } else {
-                pixels.extend(row.iter().map(|pixel| pixel.source_over(RgbaPixel::BLACK)));
+                pixels.extend(row.iter().map(|pixel| pixel.source_over(clear_bg)));
             }
         }
         Ok(X11Operation::UploadSurface {
@@ -11957,4 +12063,71 @@ impl GdkWindow {
         events.push(event);
         Ok(events)
     }
+}
+
+/// Build 1-pixel scanline rectangles covering a rounded rectangle in physical pixels.
+/// Corner radii are `[top_left, top_right, bottom_right, bottom_left]` in physical pixels.
+pub(crate) fn rounded_rect_scanlines(width: u32, height: u32, radii: [f64; 4]) -> Vec<PixelRect> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let w = f64::from(width);
+    let h = f64::from(height);
+    let mut r = radii.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+    let ratio = |extent: f64, sum: f64| {
+        if sum > extent && sum > 0.0 {
+            extent / sum
+        } else {
+            1.0
+        }
+    };
+    let factor = ratio(w, r[0] + r[1])
+        .min(ratio(w, r[3] + r[2]))
+        .min(ratio(h, r[0] + r[3]))
+        .min(ratio(h, r[1] + r[2]));
+    for value in &mut r {
+        *value *= factor;
+    }
+    let [tl, tr, br, bl] = r;
+    let mut rects: Vec<PixelRect> = Vec::new();
+    let corner_inset = |dy_from_edge: f64, radius: f64| -> u32 {
+        if radius <= 0.5 || dy_from_edge >= radius {
+            return 0;
+        }
+        let dy = radius - dy_from_edge;
+        let dx = (radius * radius - dy * dy).max(0.0).sqrt();
+        (radius - dx).round().max(0.0) as u32
+    };
+    for y in 0..height {
+        let cy = f64::from(y) + 0.5;
+        let top_dy = cy;
+        let bot_dy = h - cy;
+        let left_inset = corner_inset(top_dy, tl).max(corner_inset(bot_dy, bl));
+        let right_inset = corner_inset(top_dy, tr).max(corner_inset(bot_dy, br));
+        let x0 = left_inset.min(width);
+        let x1 = width.saturating_sub(right_inset);
+        if x1 <= x0 {
+            continue;
+        }
+        let run_w = x1 - x0;
+        let x0_i = i64::from(x0);
+        let y_i = i64::from(y);
+        if let Some(last) = rects.last_mut() {
+            if last.x() == x0_i
+                && last.width() == run_w
+                && last.y() + i64::from(last.height()) == y_i
+            {
+                if let Ok(merged) =
+                    PixelRect::new(last.x(), last.y(), last.width(), last.height() + 1)
+                {
+                    *last = merged;
+                    continue;
+                }
+            }
+        }
+        if let Ok(rect) = PixelRect::new(x0_i, y_i, run_w, 1) {
+            rects.push(rect);
+        }
+    }
+    rects
 }

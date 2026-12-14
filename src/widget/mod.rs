@@ -2139,6 +2139,17 @@ impl WidgetState {
         self.legacy_path(true)
     }
 
+    pub(crate) fn has_ancestor_type(&self, type_name: &str) -> bool {
+        let mut current = self.checked_container_parent().ok().flatten();
+        while let Some(widget) = current {
+            if widget.style_class().0.type_.name() == type_name {
+                return true;
+            }
+            current = widget.checked_container_parent().ok().flatten();
+        }
+        false
+    }
+
     fn legacy_path(&self, class_names: bool) -> Result<WidgetLegacyPath, WidgetError> {
         let mut names: Vec<Rc<str>> = Vec::new();
         let mut current = Some(self.clone());

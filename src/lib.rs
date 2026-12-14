@@ -128,6 +128,7 @@ pub mod window_group;
 pub use event_controller::{
     ControllerError, ControllerInputMethod, ControllerKeyEvent, ControllerProperty,
     ControllerScrollFlags, EventController, EventControllerClass, EventControllerKey,
+    ShortcutInterceptor,
     EventControllerMotion, EventControllerScroll, PadActionEntry, PadActionType, PadController,
     PadControllerProperty, PadControllerPropertyValue, PropagationPhase, WeakEventController,
 };
