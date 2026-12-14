@@ -297,9 +297,19 @@ impl WidgetState {
             if let Some(parent) = self.checked_container_parent()? {
                 parent.queue_resize()?;
             }
-            self.queue_allocate()?;
+            // The parent redraws the exposed area. Hiding leaves our own pixels intact.
+            self.queue_layout_request(false)?;
         }
         self.synchronize_tick_clock()?;
+        // A queued navigation action may run after the input event was delivered.
+        if visible
+            && self.inner.frame.retain_revision.get().is_some()
+            && let Some(clock) = self.bound_frame_clock()?
+        {
+            clock
+                .flush_input_frame()
+                .map_err(|_| WidgetError::HierarchyUnavailable)?;
+        }
         if self.is_visible() && self.inner.styling.pending_update.get().is_some() {
             self.request_widget_phase(crate::frame_pacing::GdkFramePhase::Layout)?;
         }
@@ -543,8 +553,8 @@ impl WidgetState {
     }
 
     pub(super) fn refresh_css_opacity(&self) -> Result<bool, WidgetStyleError> {
-        let computed = self.get_style_context()?.capture()?.computed();
-        Ok(self.commit_effective_opacity(computed.opacity)?)
+        let opacity = self.get_style_context()?.capture()?.opacity();
+        Ok(self.commit_effective_opacity(opacity)?)
     }
 
     pub fn set_redraw_on_allocate(&self, value: bool) -> Result<(), WidgetError> {
@@ -802,7 +812,10 @@ impl WidgetState {
         if current == previous {
             return Ok(());
         }
-        if !self.is_destroyed() {
+        // A window going inactive flags every widget in it. That alone changes no
+        // pixel: where the theme styles :backdrop, the style update queues the draw.
+        let backdrop_only = previous.0 ^ current.0 == WidgetStateFlags::BACKDROP.0;
+        if !self.is_destroyed() && !backdrop_only {
             match self.queue_draw() {
                 // Retained focus/default cleanup still delivers state signals
                 // when the old root can no longer accept a frame participant.
@@ -854,6 +867,11 @@ impl WidgetState {
     ) -> Result<HandlerId, WidgetError> {
         self.ensure_live()?;
         Ok(self.inner.frame.flags_changed.connect(callback))
+    }
+
+    pub fn disconnect_state_flags_changed(&self, handler: HandlerId) -> bool {
+        self.inner.frame.flags_changed.disconnect(handler)
+            || self.inner.frame.flags_changed_after.disconnect(handler)
     }
 
     pub fn connect_state_changed(

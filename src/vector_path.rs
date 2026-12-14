@@ -348,13 +348,13 @@ impl PathSnapshot {
                     Ok(())
                 }
                 PathCommand::Quadratic { control, end } => {
-                    work.curve(Curve::Quadratic([start, control, end]))
+                    work.curve(Curve::Quadratic([start, control, end]), 0)
                 }
                 PathCommand::Cubic {
                     control_one,
                     control_two,
                     end,
-                } => work.curve(Curve::Cubic([start, control_one, control_two, end])),
+                } => work.curve(Curve::Cubic([start, control_one, control_two, end]), 0),
                 PathCommand::Close => {
                     work.finish(true);
                     Ok(())
@@ -520,15 +520,28 @@ impl Curve {
     }
 
     fn flat(self, tolerance: f64) -> bool {
-        match self {
-            Self::Quadratic(points) => {
-                distance_to_chord(points[1], points[0], points[2]) <= tolerance
-            }
-            Self::Cubic(points) => {
-                distance_to_chord(points[1], points[0], points[3]) <= tolerance
-                    && distance_to_chord(points[2], points[0], points[3]) <= tolerance
-            }
-        }
+        let points = match &self {
+            Self::Quadratic(p) => p.as_slice(),
+            Self::Cubic(p) => p.as_slice(),
+        };
+        let start = points[0];
+        let end = self.end();
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        let length2 = dx * dx + dy * dy;
+        // Coordinates are bounded by MAX_PATH_COORDINATE. Compare squared
+        // distances to the segment without normalizing it for every control.
+        points[1..points.len() - 1].iter().all(|p| {
+            let x = p.x - start.x;
+            let y = p.y - start.y;
+            let t = if length2 == 0.0 {
+                0.0
+            } else {
+                ((x * dx + y * dy) / length2).clamp(0.0, 1.0)
+            };
+            let (x, y) = (x - t * dx, y - t * dy);
+            x * x + y * y <= tolerance * tolerance
+        })
     }
 
     fn split(self) -> (Self, Self) {
@@ -557,19 +570,6 @@ impl Curve {
             }
         }
     }
-}
-
-fn distance_to_chord(point: PathPoint, start: PathPoint, end: PathPoint) -> f64 {
-    let dx = end.x - start.x;
-    let dy = end.y - start.y;
-    let length = dx.hypot(dy);
-    if length == 0.0 {
-        return (point.x - start.x).hypot(point.y - start.y);
-    }
-    let ux = dx / length;
-    let uy = dy / length;
-    let projection = ((point.x - start.x) * ux + (point.y - start.y) * uy).clamp(0.0, length);
-    (point.x - (start.x + ux * projection)).hypot(point.y - (start.y + uy * projection))
 }
 
 struct FlattenWork {
@@ -611,30 +611,27 @@ impl FlattenWork {
         }
     }
 
-    fn curve(&mut self, curve: Curve) -> Result<(), PathError> {
-        let mut stack = vec![(curve, 0)];
-        while let Some((curve, depth)) = stack.pop() {
-            if curve.flat(self.options.tolerance) {
-                self.append(curve.end());
-                continue;
-            }
-            if depth >= self.options.maximum_depth {
-                return Err(PathError::SubdivisionLimit);
-            }
-            let (left, right) = curve.split();
-            if left == curve || right == curve {
-                return Err(PathError::PrecisionLimit);
-            }
-            // Right is deferred so left subdivision endpoints always precede right endpoints.
-            stack.push((right, depth + 1));
-            stack.push((left, depth + 1));
+    // FlattenOptions bounds recursion by MAX_PATH_FLATTEN_DEPTH. Visit the
+    // left branch first without allocating a work stack for each glyph.
+    fn curve(&mut self, curve: Curve, depth: u8) -> Result<(), PathError> {
+        if curve.flat(self.options.tolerance) {
+            self.append(curve.end());
+            return Ok(());
         }
-        Ok(())
+        if depth >= self.options.maximum_depth {
+            return Err(PathError::SubdivisionLimit);
+        }
+        let (left, right) = curve.split();
+        if left == curve || right == curve {
+            return Err(PathError::PrecisionLimit);
+        }
+        self.curve(left, depth + 1)?;
+        self.curve(right, depth + 1)
     }
 }
 
 /// Physical order of a display's color stripes for subpixel coverage, horizontal or vertical.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PathSubpixelOrder {
     Rgb,
     Bgr,
@@ -644,7 +641,7 @@ pub enum PathSubpixelOrder {
 
 /// Per-path coverage policy: Area follows the scene sampling, Center samples each pixel center
 /// once (aliased glyphs) and Subpixel filters stripe coverage into separate color channels.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum PathCoverageMask {
     #[default]
     Area,
@@ -661,6 +658,10 @@ pub struct FlattenedPath {
     tolerance: f64,
     bounds: Option<PathBounds>,
     coverage_mask: PathCoverageMask,
+    pub(crate) glyph_origin: Option<PathPoint>,
+    // Nonzero for an unmodified cached glyph outline: equal ids at equal scale
+    // and subpixel phase rasterize to the same coverage mask.
+    pub(crate) glyph_shape: u64,
 }
 
 impl FlattenedPath {
@@ -672,7 +673,86 @@ impl FlattenedPath {
             tolerance,
             bounds: None,
             coverage_mask: PathCoverageMask::Area,
+            glyph_origin: None,
+            glyph_shape: 0,
         }
+    }
+
+    /// The same contours moved by a whole-path offset. Bounds move with the points, so a
+    /// cached glyph outline can be placed without flattening its curves again.
+    pub(crate) fn translated(&self, dx: f64, dy: f64) -> Result<Self, PathError> {
+        let move_point = |point: &PathPoint| PathPoint::new(point.x + dx, point.y + dy);
+        let mut points = Vec::with_capacity(self.points.len());
+        for point in &self.points {
+            points.push(move_point(point)?);
+        }
+        let bounds = match &self.bounds {
+            Some(bounds) => Some(PathBounds {
+                minimum: move_point(&bounds.minimum)?,
+                maximum: move_point(&bounds.maximum)?,
+            }),
+            None => None,
+        };
+        Ok(Self {
+            points,
+            contours: self.contours.clone(),
+            edge_count: self.edge_count,
+            tolerance: self.tolerance,
+            bounds,
+            coverage_mask: self.coverage_mask,
+            glyph_origin: self.glyph_origin.as_ref().map(move_point).transpose()?,
+            glyph_shape: self.glyph_shape,
+        })
+    }
+
+    /// Every closed contour grown outward by dx and dy on each side (holes shrink), as
+    /// FT_Outline_EmboldenXY does: vertices move along the bisector of their two edges.
+    pub(crate) fn emboldened(&self, dx: f64, dy: f64) -> Result<Self, PathError> {
+        let contour_points =
+            |contour: &PathContour| &self.points[contour.first..contour.first + contour.count];
+        let mut twice = 0.0;
+        for contour in &self.contours {
+            let points = contour_points(contour);
+            for (index, point) in points.iter().enumerate() {
+                let next = points[(index + 1) % points.len()];
+                twice += point.x * next.y - next.x * point.y;
+            }
+        }
+        // The larger (outer) contours decide which side of an edge is outside.
+        let side = if twice >= 0.0 { 1.0 } else { -1.0 };
+        let unit = |from: PathPoint, to: PathPoint| {
+            let (x, y) = (to.x - from.x, to.y - from.y);
+            let length = x.hypot(y);
+            (length > 0.0).then(|| (x / length, y / length))
+        };
+        let mut path = Self::empty(self.tolerance).with_coverage_mask(self.coverage_mask);
+        path.points.reserve_exact(self.points.len());
+        for contour in &self.contours {
+            let points = contour_points(contour);
+            let count = points.len();
+            for (index, point) in points.iter().enumerate() {
+                let incoming = (1..count)
+                    .find_map(|step| unit(points[(index + count - step) % count], *point));
+                let outgoing =
+                    (1..count).find_map(|step| unit(*point, points[(index + step) % count]));
+                let moved = match (incoming, outgoing) {
+                    (Some(a), Some(b)) if contour.closed => {
+                        // Exact mitre up to a right-angle spike, shortened beyond it.
+                        let reach = side / (1.0 + a.0 * b.0 + a.1 * b.1).max(0.5);
+                        PathPoint::new(
+                            point.x + (a.1 + b.1) * reach * dx,
+                            point.y - (a.0 + b.0) * reach * dy,
+                        )?
+                    }
+                    _ => *point,
+                };
+                path.push_point(moved);
+            }
+        }
+        path.contours.clone_from(&self.contours);
+        path.edge_count = self.edge_count;
+        path.glyph_origin = self.glyph_origin;
+        Ok(path)
     }
 
     /// The same geometry carrying a rasterizer coverage policy; transforms and clips keep it.
@@ -715,9 +795,12 @@ impl FlattenedPath {
             return Err(crate::vector_transform::VectorTransformError::ArithmeticOverflow);
         }
         let mut path = Self::empty(tolerance).with_coverage_mask(self.coverage_mask);
+        path.points.reserve_exact(self.points.len());
         for point in &self.points {
             path.push_point(transform.apply(*point)?);
         }
+        path.glyph_origin = self.glyph_origin.map(|p| transform.apply(p)).transpose()?;
+        path.glyph_shape = self.glyph_shape;
         path.contours.clone_from(&self.contours);
         path.edge_count = self.edge_count;
         Ok(path)
@@ -727,6 +810,7 @@ impl FlattenedPath {
     // contours carry no area. Tolerance is unchanged; intersections use binary64 math.
     pub(crate) fn clipped_fill(&self, clip: PathBounds) -> Result<Self, PathError> {
         let mut result = Self::empty(self.tolerance).with_coverage_mask(self.coverage_mask);
+        result.glyph_origin = self.glyph_origin;
         let minimum = clip.minimum;
         let maximum = clip.maximum;
         if minimum.x >= maximum.x || minimum.y >= maximum.y {
@@ -964,27 +1048,12 @@ impl FlattenedPath {
     /// Boundary uses exact binary64 orientation, no epsilon. Beziers are not evaluated exactly.
     pub fn evaluate(&self, point: PathPoint, rule: PathFillRule) -> PathPointEvaluation {
         let mut winding = 0i32;
-        let mut parity = false;
         let mut boundary = false;
         for edge in self.fill_edges() {
-            let upward = edge.start.y <= point.y && edge.end.y > point.y;
-            let downward = edge.start.y > point.y && edge.end.y <= point.y;
-            let within = point.x >= edge.start.x.min(edge.end.x)
-                && point.x <= edge.start.x.max(edge.end.x)
-                && point.y >= edge.start.y.min(edge.end.y)
-                && point.y <= edge.start.y.max(edge.end.y);
-            if !upward && !downward && !within {
-                continue;
-            }
-            let sign = exact_orientation(edge.start, edge.end, point);
-            boundary |= within && sign == PathOrientation::Collinear;
-            if (upward && sign == PathOrientation::Left)
-                || (downward && sign == PathOrientation::Right)
-            {
-                winding += if upward { 1 } else { -1 };
-                parity = !parity;
-            }
+            boundary |= add_crossing(edge.start, edge.end, point, &mut winding);
         }
+        // Each crossing changes the winding by one in either direction.
+        let parity = winding & 1 != 0;
         let inside = match rule {
             PathFillRule::NonZero => winding != 0,
             PathFillRule::EvenOdd => parity,
@@ -1268,9 +1337,52 @@ fn product(
     }
 }
 
-/// Exact orientation sign from six bounded dyadic products; cancellation or subnormal underflow
-/// cannot change the sign, unlike floating cross products. CPU arithmetic, not a GPU predicate.
+/// Count a crossing of the positive x ray, returning true for a boundary hit.
+/// Both endpoints belong to the boundary. Only the lower one counts for winding.
+#[inline]
+pub(crate) fn add_crossing(a: PathPoint, b: PathPoint, p: PathPoint, winding: &mut i32) -> bool {
+    let (low, high, step) = if a.y <= b.y { (a, b, 1) } else { (b, a, -1) };
+    if p.y < low.y || p.y > high.y || (p.x > low.x && p.x > high.x) {
+        return false;
+    }
+    // Wholly rightward edges cross without a determinant. Inside the edge
+    // bounds, horizontal and vertical segments always contain the sample.
+    if p.x >= low.x || p.x >= high.x {
+        if low.x == high.x || low.y == high.y {
+            return true;
+        }
+        match exact_orientation(low, high, p) {
+            PathOrientation::Collinear => return true,
+            PathOrientation::Right => return false,
+            PathOrientation::Left => {}
+        }
+    }
+    if p.y < high.y {
+        *winding += step;
+    }
+    false
+}
+
+/// Exact sign for bounded binary64 points. Each product rounds two differences
+/// and one multiply. Allow four full epsilons of relative error including the
+/// final subtraction, with a floor for underflow. Close calls use exact integers.
+#[inline]
 pub fn exact_orientation(a: PathPoint, b: PathPoint, c: PathPoint) -> PathOrientation {
+    const SIGN_ERROR: f64 = 4.0 * f64::EPSILON;
+    let left = (a.x - c.x) * (b.y - c.y);
+    let right = (a.y - c.y) * (b.x - c.x);
+    let det = left - right;
+    let error = SIGN_ERROR * (left.abs() + right.abs()) + f64::MIN_POSITIVE;
+    if det > error {
+        PathOrientation::Left
+    } else if det < -error {
+        PathOrientation::Right
+    } else {
+        dyadic_orientation(a, b, c)
+    }
+}
+
+fn dyadic_orientation(a: PathPoint, b: PathPoint, c: PathPoint) -> PathOrientation {
     let mut positive = [0u64; ORIENTATION_LIMBS];
     let mut negative = [0u64; ORIENTATION_LIMBS];
     // det = ax*by + bx*cy + cx*ay - ay*bx - by*cx - cy*ax.

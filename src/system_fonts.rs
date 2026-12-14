@@ -149,12 +149,6 @@ impl InstalledFace {
             && self.face().is_some()
     }
 
-    fn declares(&self, family: &str) -> bool {
-        self.families
-            .iter()
-            .any(|name| crate::fontconfig::same_family(name, family))
-    }
-
     // fontconfig lists a language in the face's langset when its charset covers the language's
     // orthography; the sample characters approximate it.
     fn supports(&self, sample: &LanguageSample) -> bool {
@@ -167,14 +161,14 @@ impl InstalledFace {
             })
     }
 
-    fn face(&self) -> Option<FontFace> {
+    fn face(&self) -> Option<&FontFace> {
         self.loaded
             .get_or_init(|| {
                 let bytes = std::fs::read(&self.path).ok()?;
                 let font = Font::from_bytes_at_index(bytes.into(), self.index).ok()?;
                 FontFace::new(Arc::new(font), self.description.clone(), &self.name).ok()
             })
-            .clone()
+            .as_ref()
     }
 }
 
@@ -204,6 +198,7 @@ struct FallbackOrder {
 /// Shared process-wide; later only load-once caches and the locked fallback decisions change.
 pub struct SystemFontIndex {
     faces: Vec<InstalledFace>,
+    by_family: HashMap<String, Vec<usize>>,
     config: Option<&'static FontConfig>,
     language: String,
     generic: Vec<Option<String>>,
@@ -250,8 +245,19 @@ impl SystemFontIndex {
                     }),
             );
         }
+        // Index every localized family name once. Preserve directory order for style ties.
+        let mut by_family: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, face) in faces.iter().enumerate() {
+            for name in &face.families {
+                let matches = by_family.entry(comparable_family(name)).or_default();
+                if matches.last() != Some(&index) {
+                    matches.push(index);
+                }
+            }
+        }
         let mut index = Self {
             faces,
+            by_family,
             config,
             language: crate::fontconfig::default_language(),
             generic: Vec::new(),
@@ -263,6 +269,14 @@ impl SystemFontIndex {
             index.generic.push(chosen);
         }
         index
+    }
+
+    fn family_faces(&self, name: &str) -> impl Iterator<Item = &FontFace> {
+        self.by_family
+            .get(&comparable_family(name))
+            .into_iter()
+            .flatten()
+            .filter_map(|&index| self.faces[index].face())
     }
 
     // FcFontMatch for the generic under the configuration, else its first loadable preferred
@@ -287,11 +301,7 @@ impl SystemFontIndex {
                 return self.faces[*face].description.family.clone();
             }
         }
-        let loadable = |family: &str| {
-            self.faces
-                .iter()
-                .any(|face| face.declares(family) && face.face().is_some())
-        };
+        let loadable = |family: &str| self.family_faces(family).next().is_some();
         if let Some(family) = generic.preferred.iter().find(|family| loadable(family)) {
             return Some((*family).to_owned());
         }
@@ -536,22 +546,23 @@ impl SystemFontIndex {
     }
 
     /// The installed family a requested name selects: a generic alias maps to its chosen family.
-    fn family_for(&self, requested: &str) -> Option<String> {
+    fn family_for<'a>(&'a self, requested: &'a str) -> Option<&'a str> {
         for (generic, chosen) in GENERIC_FAMILIES.iter().zip(&self.generic) {
             if generic
                 .aliases
                 .iter()
                 .any(|alias| alias.eq_ignore_ascii_case(requested))
             {
-                return chosen.clone();
+                return chosen.as_deref();
             }
         }
-        Some(requested.to_owned())
+        Some(requested)
     }
 
     /// The installed face of the first requested family that exists, nearest in style as
     /// FontMap ranks faces; None when no requested family is installed.
     pub fn resolve(&self, description: &TextFontDescription) -> Option<FontFace> {
+        FontMap::validate_map_description(description).ok()?;
         let families = description.family.as_deref()?;
         for requested in families.split(',') {
             let requested = requested.trim_matches(|character: char| {
@@ -560,17 +571,11 @@ impl SystemFontIndex {
             let Some(family) = self.family_for(requested) else {
                 continue;
             };
-            let candidates: Vec<FontFace> = self
-                .faces
-                .iter()
-                .filter(|face| face.declares(&family))
-                .filter_map(InstalledFace::face)
-                .collect();
-            if let Ok(face) = FontMap::new(candidates).resolve(&TextFontDescription {
-                family: None,
-                ..description.clone()
-            }) {
-                return Some(face);
+            if let Some(face) = self
+                .family_faces(family)
+                .min_by_key(|face| face.style_distance(description))
+            {
+                return Some(face.clone());
             }
         }
         None
@@ -582,12 +587,7 @@ impl SystemFontIndex {
         let Some(Some(family)) = self.generic.first() else {
             return Vec::new();
         };
-        let loaded: Vec<FontFace> = self
-            .faces
-            .iter()
-            .filter(|face| face.declares(family))
-            .filter_map(InstalledFace::face)
-            .collect();
+        let loaded: Vec<_> = self.family_faces(family).cloned().collect();
         let mut faces = loaded.clone();
         for alias in GENERIC_FAMILIES[SANS_GENERIC].aliases {
             for face in &loaded {

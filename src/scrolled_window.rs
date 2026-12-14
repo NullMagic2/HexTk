@@ -13,7 +13,7 @@ use crate::adjustment::{Adjustment, AdjustmentAnimationError, AdjustmentError};
 use crate::box_layout::BoxOrientation;
 use crate::container::{Container, ContainerClass, ContainerError, CssBoxExtents};
 use crate::event_controller::{ControllerError, PropagationPhase};
-use crate::frame::FrameShadowType;
+use crate::widget_layout::FrameShadowType;
 use crate::gdk_event::GdkEventMask;
 use crate::gdk_window::GdkWindow;
 use crate::geometry::{GdkRectangle, GeometryError, PixelRect};
@@ -2005,6 +2005,10 @@ impl ScrolledWindowWidgetClass {
 }
 
 impl crate::widget::WidgetClass for ScrolledWindowWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
+
     fn realize(&self, widget: &WidgetState) -> Result<(), WidgetNativeError> {
         let owner = self.owner().ok_or(WidgetNativeError::StaleOperation)?;
         owner.realize_class(widget)
@@ -4254,8 +4258,7 @@ impl ScrolledWindow {
         }
     }
 
-    /// GTK indicator_start_fade: fade toward target with a one-second ease-out-cubic tick on
-    /// the scrollbar when it should animate; otherwise jump there.
+    /// Reveal immediately. Only a visible fade-out needs frame callbacks.
     fn indicator_start_fade(&self, index: usize, target: f64) {
         {
             let mut indicator = self.inner.indicators[index].borrow_mut();
@@ -4264,16 +4267,18 @@ impl ScrolledWindow {
             }
             indicator.target = target;
         }
-        if target != 0.0 {
-            self.indicator_set_fade(index, target);
-        }
         let scrollbar = self.inner.scrollbars[index].widget();
-        let animate = scrollbar.get_mapped()
+        let animate = target == 0.0
+            && scrollbar.get_mapped()
             && scrollbar.setting_boolean(
                 SCROLLED_WINDOW_ANIMATION_SETTING,
                 DEFAULT_SCROLLED_WINDOW_ANIMATIONS,
             );
         if !animate {
+            let tick = self.inner.indicators[index].borrow_mut().tick.take();
+            if let Some(tick) = tick {
+                scrollbar.remove_tick_callback(tick);
+            }
             self.indicator_set_fade(index, target);
             return;
         }
@@ -4583,13 +4588,22 @@ impl ScrolledWindow {
 
     /// Smooth deltas move unclamped positions (overshoot may emit edge-overshot), wheel steps
     /// animate; a stop event decelerates by history and an overshoot springs back after 50 ms.
+    // As in GTK, only the overshoot glow changes with a scroll step. The
+    // scrollbars redraw themselves when their value moves.
+    fn invalidate_overshoot(&self) -> Result<(), ScrolledWindowError> {
+        if self.kinetic_overshoot() != [0.0; 2] {
+            self.widget().queue_draw()?;
+        }
+        Ok(())
+    }
+
     fn scroll_event_class(
         &self,
         event: &crate::gdk_event::GdkEvent,
     ) -> Result<bool, ScrolledWindowError> {
         use crate::gdk_event::GdkScrollDirection as Direction;
         let shifted = event.get_state().unwrap_or(0) & SCROLL_SHIFT_MASK != 0;
-        self.widget().queue_draw()?;
+        self.invalidate_overshoot()?;
         let mut handled = false;
         let mut start_deceleration = false;
         if let Some(delta) = event.get_scroll_deltas() {
@@ -4636,14 +4650,16 @@ impl ScrolledWindow {
                 } else {
                     value
                 };
-                adjustment.animate_to_value(value)?;
+                // GTK moves by a wheel step at once. Only keys and the
+                // scrollbar trough animate.
+                adjustment.set_value(value)?;
                 handled = true;
             }
         }
         if !handled {
             return Ok(false);
         }
-        self.widget().queue_draw()?;
+        self.invalidate_overshoot()?;
         drop(self.inner.kinetic.overshoot_timer.take());
         let velocity = if start_deceleration {
             self.scroll_history_finish()

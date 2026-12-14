@@ -17,7 +17,7 @@ use crate::range::{
     RangeTextDirection,
 };
 use crate::range_input::RangeLocation;
-use crate::scale_input::{ScaleInputKey, ScaleTroughAction, key_action};
+use crate::css_paint::{CssBoxPainter, CssGadget, StylePaintError};
 use crate::signal::{HandlerId, Signal};
 use crate::widget::{WidgetError, WidgetState};
 use crate::widget_layout::WidgetAxisSize;
@@ -530,7 +530,7 @@ impl Scrollbar {
         snapshot.range.adjustment.value = finite(value)?;
         let orientation = snapshot.range.orientation;
         let content = |style: &CssComputedStyle, margin_box: PixelRect| {
-            crate::legacy_style::css_gadget_insets(style.clone())
+            crate::css_paint::css_gadget_insets(style.clone())
                 .map_err(|_| ScrollbarError::Style)?
                 .inner_box(margin_box)
                 .map_err(ScrollbarError::Geometry)
@@ -659,7 +659,7 @@ impl Scrollbar {
             context: widget
                 .get_style_context()
                 .map_err(|_| ScrollbarError::Style)?,
-            painter: crate::scale::ScalePainter::new(
+            painter: CssBoxPainter::new(
                 draw.context.clip,
                 crate::vector_path::FlattenOptions::default(),
             )?,
@@ -755,11 +755,16 @@ impl Scrollbar {
         }
     }
 
-    /// Emit the change and queue a redraw (value) or resize (everything else). Queueing on a
-    /// destroyed widget is a harmless no-op.
+    /// Emit the change and queue a redraw or, when the adjustment itself or the range policy
+    /// was replaced, a resize. The slider is placed while drawing, so a new value or range
+    /// leaves the size request alone, as in GTK. Queueing on a destroyed widget is a harmless
+    /// no-op.
     fn emit_changed(&self, kind: ScrollbarChangeKind) {
         self.inner.changed.emit(&kind);
-        let _ = if kind == ScrollbarChangeKind::Value {
+        let _ = if matches!(
+            kind,
+            ScrollbarChangeKind::Value | ScrollbarChangeKind::Parameters
+        ) {
             self.inner.widget.queue_draw()
         } else {
             self.inner.widget.queue_resize()
@@ -1337,7 +1342,7 @@ enum ScrollbarNodeInk {
 /// captured and painted in its own frame so computed styles never pile up on the stack.
 struct ScrollbarDrawPass<'a> {
     context: crate::style_context::StyleContext,
-    painter: crate::scale::ScalePainter,
+    painter: CssBoxPainter,
     draw: &'a crate::widget::WidgetDraw,
     origin: (i64, i64),
 }
@@ -1356,7 +1361,7 @@ impl ScrollbarDrawPass<'_> {
                 .child(name, classes, *state)
                 .map_err(|_| ScrollbarError::Style)?;
         }
-        let gadget = crate::scale::ScaleGadget::new(capture.computed())?;
+        let gadget = CssGadget::new(capture.computed())?;
         let margin_box = local.translated(self.origin.0, self.origin.1)?;
         if let ScrollbarNodeInk::Focus = ink {
             self.painter.outline(&gadget, margin_box)?;
@@ -1372,7 +1377,7 @@ impl ScrollbarDrawPass<'_> {
         }
         let clip = crate::vector_render::VectorClipRect::from_rect(self.draw.context.clip)
             .map_err(|_| ScrollbarError::InvalidBoxes)?;
-        let request = crate::legacy_style::CssIconPaintRequest {
+        let request = crate::css_paint::CssIconPaintRequest {
             bounds: crate::geometry::LogicalRect {
                 x: content.x() as f64,
                 y: content.y() as f64,
@@ -1390,7 +1395,7 @@ impl ScrollbarDrawPass<'_> {
         };
         let ink = request
             .paint_arrow_indicator(&capture, angle)
-            .map_err(ScrollbarDrawError::Icon)?;
+            .map_err(ScrollbarDrawError::Paint)?;
         self.painter.extend(ink.clipped_fills);
         Ok(())
     }
@@ -1407,20 +1412,18 @@ struct ScrollbarBoxes {
     styles: ScrollbarStyles,
 }
 
-/// Why a scrollbar draw failed: its layout, a gadget box paint or a stepper icon.
+/// Why a scrollbar draw failed: its layout or a CSS box/icon paint error.
 #[derive(Debug)]
 enum ScrollbarDrawError {
     Layout(ScrollbarError),
-    Paint(crate::scale::ScaleError),
-    Icon(crate::legacy_style::StylePaintError),
+    Paint(StylePaintError),
 }
 
 impl fmt::Display for ScrollbarDrawError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Layout(error) => write!(formatter, "scrollbar layout: {error:?}"),
-            Self::Paint(error) => write!(formatter, "scrollbar gadget paint: {error:?}"),
-            Self::Icon(error) => write!(formatter, "scrollbar stepper icon: {error:?}"),
+            Self::Paint(error) => write!(formatter, "scrollbar paint: {error:?}"),
         }
     }
 }
@@ -1439,8 +1442,8 @@ impl From<GeometryError> for ScrollbarDrawError {
     }
 }
 
-impl From<crate::scale::ScaleError> for ScrollbarDrawError {
-    fn from(error: crate::scale::ScaleError) -> Self {
+impl From<StylePaintError> for ScrollbarDrawError {
+    fn from(error: StylePaintError) -> Self {
         Self::Paint(error)
     }
 }
@@ -1464,25 +1467,24 @@ impl ScrollbarStyles {
             .map_err(|_| ScrollbarError::Style)?;
         let flags = WidgetPathState::from_bits(widget.get_state_flags().bits())
             .map_err(|_| ScrollbarError::Style)?;
-        let style = |path: &[(&str, &[&str])]| -> Result<CssComputedStyle, ScrollbarError> {
-            let mut capture = context.capture().map_err(|_| ScrollbarError::Style)?;
-            for (name, classes) in path {
-                capture = capture
-                    .child(name, classes, flags)
-                    .map_err(|_| ScrollbarError::Style)?;
-            }
-            Ok(capture.computed())
+        // Resolve each node of the range once, sharing its actual parent.
+        let root = context.capture().map_err(|_| ScrollbarError::Style)?;
+        let child = |parent: &crate::style_context::StyleCapture, name: &str, classes: &[&str]| {
+            parent
+                .clone()
+                .child(name, classes, flags)
+                .map_err(|_| ScrollbarError::Style)
         };
+        let contents = child(&root, CONTENTS_NODE, &[])?;
+        let trough = child(&contents, TROUGH_NODE, &[])?;
         let snapshot = scrollbar.snapshot();
-        let contents: (&str, &[&str]) = (CONTENTS_NODE, &[]);
-        let trough: (&str, &[&str]) = (TROUGH_NODE, &[]);
         let fill_class = if snapshot.range.effective_inverted {
             FILL_BOTTOM_CLASS
         } else {
             FILL_TOP_CLASS
         };
         let fill = match snapshot.range.show_fill_level {
-            true => Some(style(&[contents, trough, (FILL_NODE, &[fill_class])])?),
+            true => Some(child(&trough, FILL_NODE, &[fill_class])?.computed()),
             false => None,
         };
         let mut steppers = Vec::with_capacity(SCROLLBAR_STEPPER_COUNT);
@@ -1493,14 +1495,14 @@ impl ScrollbarStyles {
                 } else {
                     FORWARD_STEPPER_CLASS
                 };
-                steppers.push(style(&[contents, (STEPPER_NODE, &[class])])?);
+                steppers.push(child(&contents, STEPPER_NODE, &[class])?.computed());
             }
         }
         Ok(Self {
-            root: style(&[])?,
-            contents: style(&[contents])?,
-            trough: style(&[contents, trough])?,
-            slider: style(&[contents, trough, (SLIDER_NODE, &[])])?,
+            root: root.computed(),
+            contents: contents.computed(),
+            trough: trough.computed(),
+            slider: child(&trough, SLIDER_NODE, &[])?.computed(),
             fill,
             steppers,
         })
@@ -1580,7 +1582,7 @@ fn gadget_extent(
     content: u32,
 ) -> Result<u32, ScrollbarError> {
     let insets =
-        crate::legacy_style::css_gadget_insets(style.clone()).map_err(|_| ScrollbarError::Style)?;
+        crate::css_paint::css_gadget_insets(style.clone()).map_err(|_| ScrollbarError::Style)?;
     let extra = match axis {
         BoxOrientation::Horizontal => insets.horizontal(),
         BoxOrientation::Vertical => insets.vertical(),
@@ -1649,6 +1651,9 @@ impl ScrollbarWidgetClass {
 }
 
 impl crate::widget::WidgetClass for ScrollbarWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
     fn get_preferred_width(&self, _widget: &WidgetState) -> WidgetAxisSize {
         self.measure(BoxOrientation::Horizontal)
     }
@@ -1751,4 +1756,73 @@ impl crate::widget::WidgetClass for ScrollbarWidgetClass {
             input.grab_notify(was_shadowed);
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScaleTroughAction {
+    Warp,
+    Page,
+}
+
+impl ScaleTroughAction {
+    pub fn from_settings(
+        widget: &crate::widget::WidgetState,
+        source: crate::gdk_device::GdkInputSource,
+        button: u32,
+        shift_pressed: bool,
+    ) -> Option<Self> {
+        let primary_warps = widget.setting_boolean(
+            crate::settings::PRIMARY_BUTTON_WARPS_SLIDER_SETTING,
+            crate::settings::DEFAULT_PRIMARY_BUTTON_WARPS_SLIDER,
+        );
+        let warp = if source == crate::gdk_device::GdkInputSource::Touchscreen {
+            true
+        } else if button == crate::gdk_event::GDK_BUTTON_PRIMARY {
+            primary_warps != shift_pressed
+        } else if button == crate::gdk_event::GDK_BUTTON_MIDDLE {
+            !primary_warps
+        } else {
+            return None;
+        };
+        Some(if warp { Self::Warp } else { Self::Page })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScaleInputKey {
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Plus,
+    Minus,
+    Home,
+    End,
+    Escape,
+}
+
+fn key_action(key: ScaleInputKey, control: bool) -> Option<RangeAction> {
+    Some(match (key, control) {
+        (ScaleInputKey::Left, false) => RangeAction::StepLeft,
+        (ScaleInputKey::Left, true) => RangeAction::PageLeft,
+        (ScaleInputKey::Right, false) => RangeAction::StepRight,
+        (ScaleInputKey::Right, true) => RangeAction::PageRight,
+        (ScaleInputKey::Up, false) => RangeAction::StepUp,
+        (ScaleInputKey::Up, true) => RangeAction::PageUp,
+        (ScaleInputKey::Down, false) => RangeAction::StepDown,
+        (ScaleInputKey::Down, true) => RangeAction::PageDown,
+        (ScaleInputKey::PageUp, false) => RangeAction::PageUp,
+        (ScaleInputKey::PageUp, true) => RangeAction::PageLeft,
+        (ScaleInputKey::PageDown, false) => RangeAction::PageDown,
+        (ScaleInputKey::PageDown, true) => RangeAction::PageRight,
+        (ScaleInputKey::Plus, false) => RangeAction::StepForward,
+        (ScaleInputKey::Plus, true) => RangeAction::PageForward,
+        (ScaleInputKey::Minus, false) => RangeAction::StepBackward,
+        (ScaleInputKey::Minus, true) => RangeAction::PageBackward,
+        (ScaleInputKey::Home, false) => RangeAction::Start,
+        (ScaleInputKey::End, false) => RangeAction::End,
+        _ => return None,
+    })
 }

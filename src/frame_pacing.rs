@@ -726,6 +726,7 @@ pub struct GdkRefreshInfo {
 }
 
 struct GdkFrameClockInner {
+    output_interval_us: Cell<i64>,
     counter: Cell<i64>,
     history: RefCell<VecDeque<GdkFrameTimings>>,
     requested: Cell<GdkFramePhases>,
@@ -773,6 +774,7 @@ impl GdkFrameClock {
     /// Use a caller monotonic microsecond source; negative readings are rejected.
     pub fn with_source(source: impl Fn() -> i64 + 'static) -> Self {
         Self(Rc::new(GdkFrameClockInner {
+            output_interval_us: Cell::new(GDK_DEFAULT_REFRESH_INTERVAL_US),
             counter: Cell::new(-1),
             history: RefCell::new(VecDeque::new()),
             requested: Cell::new(GdkFramePhases::NONE),
@@ -840,8 +842,24 @@ impl GdkFrameClock {
             .cloned()
     }
 
+    /// Monitor cadence for clocks without presentation feedback. A zero
+    /// rate restores the default, as on virtual outputs with no mode timing.
+    pub fn set_output_refresh_millihz(&self, rate: i32) -> Result<(), GdkFrameClockError> {
+        const MICROSECONDS_PER_MILLIHERTZ_PERIOD: i64 = 1_000_000_000;
+        let rate = i64::from(rate);
+        let interval = if rate > 0 {
+            ((MICROSECONDS_PER_MILLIHERTZ_PERIOD + rate / 2) / rate).max(1)
+        } else {
+            GDK_DEFAULT_REFRESH_INTERVAL_US
+        };
+        if self.0.output_interval_us.replace(interval) != interval {
+            self.schedule_unless_driving()?;
+        }
+        Ok(())
+    }
+
     pub fn get_refresh_info(&self, base_time_us: i64) -> GdkRefreshInfo {
-        let mut refresh = GDK_DEFAULT_REFRESH_INTERVAL_US;
+        let mut refresh = self.0.output_interval_us.get();
         for timings in self.0.history.borrow().iter().rev() {
             let timings = timings.0.get();
             if timings.refresh_interval_us != 0 {
@@ -895,6 +913,30 @@ impl GdkFrameClock {
         } else {
             None
         };
+        self.set_deadline(deadline);
+        Ok(())
+    }
+
+    /// Bring a pending paint forward after a discrete user action. Never create
+    /// extra work, interrupt a frame or advance an animation-only wakeup.
+    pub fn flush_input_frame(&self) -> Result<(), GdkFrameClockError> {
+        let pending = self.0.requested.get();
+        if self.0.driving.get()
+            || self.is_frozen()
+            || !(pending.contains(GdkFramePhase::Layout) || pending.contains(GdkFramePhase::Paint))
+        {
+            return Ok(());
+        }
+        if let Some(deadline) = self.0.deadline.get() {
+            let now = self.observe_monotonic_time()?;
+            if deadline > now {
+                self.set_deadline(Some(now));
+            }
+        }
+        Ok(())
+    }
+
+    fn set_deadline(&self, deadline: Option<i64>) {
         if self.0.deadline.replace(deadline) != deadline {
             // A nested reschedule delivers its newer deadline itself, so stale delivery stops.
             let ids = self.0.scheduling.snapshot_ids();
@@ -903,7 +945,6 @@ impl GdkFrameClock {
                 .scheduling
                 .emit_in(&deadline, &ids, |_, ()| false, changed);
         }
-        Ok(())
     }
 
     fn schedule_unless_driving(&self) -> Result<(), GdkFrameClockError> {
@@ -970,7 +1011,12 @@ impl GdkFrameClock {
     }
 
     pub fn request_phase(&self, phases: GdkFramePhases) -> Result<(), GdkFrameClockError> {
+        // Multiple invalidations before the same deadline only add phase
+        // bits. The next drive drains them together, preserving input order.
         self.0.requested.set(self.0.requested.get().union(phases));
+        if self.0.deadline.get().is_some() {
+            return Ok(());
+        }
         self.schedule_unless_driving()
     }
 

@@ -1316,6 +1316,38 @@ pub enum LabelLayout {
 }
 
 // Resolved style, fonts and services for one measurement, hit test or paint of a snapshot.
+// Natural measurement and the latest constrained width must coexist:
+// height-for-width queries alternate between the two during allocation.
+#[derive(Default)]
+struct LabelLayoutCache {
+    natural: Option<MeasuredLabel>,
+    constrained: Option<MeasuredLabel>,
+    paint: Option<Rc<PaintedLabel>>,
+}
+
+struct MeasuredLabel {
+    source: Rc<LabelSnapshot>,
+    font: Arc<crate::font::Font>,
+    shaping: crate::text_run::TextShapingConfig,
+    layout: Rc<crate::text_layout::ShapedTextLayout>,
+}
+
+struct PaintedLabel {
+    source: Rc<LabelSnapshot>,
+    services: Rc<LabelRenderServices>,
+    font: Arc<crate::font::Font>,
+    base_font: Arc<crate::font::Font>,
+    description: crate::text_attributes::TextFontDescription,
+    css: crate::css::CssComputedStyle,
+    bounds: crate::geometry::PixelRect,
+    baseline: i32,
+    direction: crate::widget_layout::WidgetLayoutDirection,
+    scale: crate::scaling::ScaleFactor,
+    flags: WidgetStateFlags,
+    fills: Vec<crate::vector_render::VectorClippedFill>,
+    linear: bool,
+}
+
 struct LabelRender {
     label: Label,
     source: Rc<LabelSnapshot>,
@@ -1483,6 +1515,50 @@ impl LabelRender {
         .map_err(stage("allocation bounds"))
     }
 
+    fn measured_layout(
+        &self,
+        width: Option<f64>,
+    ) -> Result<Rc<crate::text_layout::ShapedTextLayout>, LabelRenderError> {
+        let width =
+            width.filter(|_| self.source.wrap || self.source.ellipsize != TextEllipsizeMode::None);
+        let cache = &self.label.inner.layouts;
+        {
+            let slots = cache.borrow();
+            let slot = if width.is_some() {
+                &slots.constrained
+            } else {
+                &slots.natural
+            };
+            if let Some(entry) = slot {
+                let options = entry.layout.options();
+                if Rc::ptr_eq(&entry.source, &self.source)
+                    && Arc::ptr_eq(&entry.font, &self.font)
+                    && entry.shaping == self.shaping
+                    && options.width == width.unwrap_or(f64::from(MAX_PIXEL_COUNT))
+                    && options.font_size == self.font_size
+                    && options.direction == self.direction
+                    && options.missing_glyphs == self.services.missing_glyphs
+                {
+                    return Ok(entry.layout.clone());
+                }
+            }
+        }
+        let layout = Rc::new(self.layout(width)?);
+        let entry = MeasuredLabel {
+            source: self.source.clone(),
+            font: self.font.clone(),
+            shaping: self.shaping.clone(),
+            layout: layout.clone(),
+        };
+        let mut slots = cache.borrow_mut();
+        if width.is_some() {
+            slots.constrained = Some(entry);
+        } else {
+            slots.natural = Some(entry);
+        }
+        Ok(layout)
+    }
+
     fn layout(
         &self,
         width: Option<f64>,
@@ -1559,7 +1635,7 @@ impl LabelRender {
         };
         self.label
             .horizontal_request(metrics, |width| -> Result<f64, LabelRenderError> {
-                Ok(Self::layout_width(&self.layout(width)?))
+                Ok(Self::layout_width(self.measured_layout(width)?.as_ref()))
             })
             .map_err(stage("horizontal request"))
     }
@@ -1580,7 +1656,7 @@ impl LabelRender {
         let css = self.style.computed();
         let overflow = || LabelRenderError::Overflow;
         if self.source.effective_angle() != 0.0 {
-            let height = self.layout(None)?.height();
+            let height = self.measured_layout(None)?.height();
             let extents = |width: u32| {
                 self.source
                     .rotated_extents(f64::from(width), height)
@@ -1630,7 +1706,7 @@ impl LabelRender {
                 } else {
                     f64::from(horizontal.natural())
                 };
-                let layout = self.layout(Some(width))?;
+                let layout = self.measured_layout(Some(width))?;
                 let height = label_render_pixels(layout.height())?;
                 let baseline = label_render_pixels(layout.line_metrics().ascent.floor())?
                     .checked_add(top as u32)
@@ -1784,16 +1860,11 @@ impl LabelRender {
         &self,
         draw: &WidgetDraw,
         bounds: crate::geometry::PixelRect,
-        text: Vec<crate::vector_render::VectorClippedFill>,
+        text: &[crate::vector_render::VectorClippedFill],
         linear: bool,
     ) -> Result<(), LabelRenderError> {
         use crate::vector_render::{VectorClippedFill, VectorCompositing};
         let css = self.style.computed();
-        let fill = |rect, color| {
-            crate::widget_paint::rectangle_fill(rect, color, self.services.flatten)
-                .map(|fill| VectorClippedFill { fill, clip: None })
-        };
-        let mut fills = vec![fill(bounds, css.background).map_err(stage("background paint"))?];
         let context = WidgetDrawContext {
             clip: draw
                 .context
@@ -1802,49 +1873,40 @@ impl LabelRender {
                 .expect("visible bounds were checked above"),
             ..draw.context.clone()
         };
-        // CSS background layers (color and images) paint before the border and the text.
-        if css.background_image.is_some() {
-            let layers = css
-                .background_fills(bounds, None)
-                .map_err(stage("background image"))?;
-            context
-                .paint_vector_paints(&layers)
-                .map_err(stage("background image"))?;
-            fills.clear();
-        }
-        let border = css
-            .border_width
-            .min(bounds.width() / 2)
-            .min(bounds.height() / 2);
-        let inner_height = bounds.height() - border * 2;
-        for (x, y, width, height) in [
-            (bounds.x(), bounds.y(), bounds.width(), border),
-            (
-                bounds.x(),
-                bounds.bottom() - i64::from(border),
-                bounds.width(),
-                border,
-            ),
-            (
-                bounds.x(),
-                bounds.y() + i64::from(border),
-                border,
-                inner_height,
-            ),
-            (
-                bounds.right() - i64::from(border),
-                bounds.y() + i64::from(border),
-                border,
-                inner_height,
-            ),
-        ] {
-            if width != 0 && height != 0 {
-                let edge = crate::geometry::PixelRect::new(x, y, width, height)
-                    .map_err(stage("border bounds"))?;
-                fills.push(fill(edge, css.border).map_err(stage("border paint"))?);
+        let has_background = css.background.alpha() > 0.0 || css.background_image.is_some();
+        let has_border = css.border_width != 0 && css.border.alpha() > 0.0;
+        let mut fills = Vec::new();
+        if has_background || has_border {
+            if !css.border_radii.is_right_angled() || css.background_image.is_some() {
+                crate::css_paint::paint_css_box(&css, &context, bounds)
+                    .map_err(stage("background paint"))?;
+            } else {
+                let fill = |rect, color| {
+                    crate::widget_paint::rectangle_fill(rect, color, self.services.flatten)
+                        .map(|fill| VectorClippedFill { fill, clip: None })
+                };
+                if css.background.alpha() > 0.0 {
+                    fills.push(fill(bounds, css.background).map_err(stage("background paint"))?);
+                }
+                if has_border {
+                    for edge in crate::css_paint::border_strip_rects(bounds, css.border_width)
+                        .map_err(stage("border bounds"))?
+                        .into_iter()
+                        .flatten()
+                    {
+                        fills.push(fill(edge, css.border).map_err(stage("border paint"))?);
+                    }
+                }
             }
         }
-        fills.extend(text);
+        if !linear
+            && context
+                .paint_gray_text(&fills, text)
+                .map_err(stage("grayscale text"))?
+        {
+            return Ok(());
+        }
+        fills.extend_from_slice(text);
         context
             .paint_vector_fills_with_compositing(
                 &fills,
@@ -1895,11 +1957,33 @@ impl LabelRender {
                     .ok()
                     .map(|regions| self.geometry(regions))
             };
-            self.paint_frame(draw, bounds, text, linear)?;
+            self.paint_frame(draw, bounds, &text, linear)?;
             self.label.inner.link_geometry.replace(geometry);
             return Ok(());
         }
+        // Keep logical outlines, never a clipped bitmap. A new damage clip can
+        // expose different glyphs. Selection and links depend on live input.
         let widget = self.label.widget();
+        let reusable = !self.source.selectable && self.source.links.is_empty();
+        if reusable {
+            let cached = self.label.inner.layouts.borrow().paint.clone();
+            if let Some(last) = cached {
+                if Rc::ptr_eq(&last.source, &self.source)
+                    && Rc::ptr_eq(&last.services, &self.services)
+                    && Arc::ptr_eq(&last.font, &self.font)
+                    && Arc::ptr_eq(&last.base_font, &self.base_font)
+                    && last.bounds == bounds
+                    && last.baseline == widget.allocated_baseline()
+                    && last.direction == widget.direction()
+                    && last.flags == widget.get_state_flags()
+                    && last.scale == draw.context.device_scale()
+                    && last.description == self.base_font_description
+                    && last.css == css
+                {
+                    return self.paint_frame(draw, bounds, &last.fills, last.linear);
+                }
+            }
+        }
         let painted = crate::widget_paint::WidgetPaintSnapshot::capture_label_with_direction(
             &self.label,
             bounds,
@@ -1934,7 +2018,25 @@ impl LabelRender {
                     .flatten(),
             });
         }
-        self.paint_frame(draw, bounds, text, painted.requires_linear_samples())?;
+        let linear = painted.requires_linear_samples();
+        self.paint_frame(draw, bounds, &text, linear)?;
+        if reusable {
+            self.label.inner.layouts.borrow_mut().paint = Some(Rc::new(PaintedLabel {
+                source: self.source.clone(),
+                services: self.services.clone(),
+                font: self.font.clone(),
+                base_font: self.base_font.clone(),
+                description: self.base_font_description.clone(),
+                css,
+                bounds,
+                baseline: widget.allocated_baseline(),
+                direction: widget.direction(),
+                scale: draw.context.device_scale(),
+                flags: widget.get_state_flags(),
+                fills: text,
+                linear,
+            }));
+        }
         // Painted geometry also serves pointer hits until the snapshot or allocation changes.
         let geometry = if self.source.links.is_empty() {
             None
@@ -2279,18 +2381,30 @@ impl LabelRender {
     ) -> Result<(crate::widget_layout::WidgetAxisSize, i32), LabelRenderError> {
         let [left, top, right, bottom] = self.insets()?;
         let overflow = || LabelRenderError::Overflow;
-        let metrics = LabelWidthMetrics::from_font(
-            self.base_font.clone(),
-            self.base_font_size,
-            &self.services.shaping,
-            self.services.missing_glyphs,
-        )?;
-        let horizontal = self
-            .label
-            .horizontal_request(metrics, |width| -> Result<f64, LabelRenderError> {
-                Ok(self.rich_layout(rich, width)?.width())
-            })
-            .map_err(stage("horizontal request"))?;
+        // A vertical request at a supplied wrap width never needs the
+        // natural width. Avoid shaping the paragraph and metric samples twice.
+        let horizontal = || {
+            let flexible = self.source.wrap || self.source.ellipsize != TextEllipsizeMode::None;
+            let metrics =
+                if self.source.width_chars > 0 || (flexible && self.source.max_width_chars > 0) {
+                    LabelWidthMetrics::from_font(
+                        self.base_font.clone(),
+                        self.base_font_size,
+                        &self.services.shaping,
+                        self.services.missing_glyphs,
+                    )?
+                } else {
+                    LabelWidthMetrics {
+                        approximate_character_width: 0.0,
+                        approximate_digit_width: 0.0,
+                    }
+                };
+            self.label
+                .horizontal_request(metrics, |width| -> Result<f64, LabelRenderError> {
+                    Ok(self.rich_layout(rich, width)?.width())
+                })
+                .map_err(stage("horizontal request"))
+        };
         let css = self.style.computed();
         let angle = self.source.effective_angle();
         let (css_minimum, insets) = match axis {
@@ -2321,6 +2435,7 @@ impl LabelRender {
                     crate::widget_layout::NO_WIDGET_BASELINE,
                 ));
             }
+            let horizontal = horizontal()?;
             let rectangle = |width: u32| -> Result<(f64, f64), LabelRenderError> {
                 let height = self.rich_layout(rich, Some(f64::from(width)))?.height();
                 let (mut x, mut y) = self
@@ -2344,21 +2459,28 @@ impl LabelRender {
             return Ok((request, crate::widget_layout::NO_WIDGET_BASELINE));
         }
         match axis {
-            WidgetLayoutAxis::Horizontal => Ok((
-                pair(
-                    f64::from(horizontal.minimum()),
-                    f64::from(horizontal.natural()),
-                )?,
-                -1,
-            )),
+            WidgetLayoutAxis::Horizontal => {
+                let horizontal = horizontal()?;
+                Ok((
+                    pair(
+                        f64::from(horizontal.minimum()),
+                        f64::from(horizontal.natural()),
+                    )?,
+                    -1,
+                ))
+            }
             WidgetLayoutAxis::Vertical => {
                 let flexible = self.source.wrap || self.source.ellipsize != TextEllipsizeMode::None;
-                let width = if flexible && for_size >= 0 {
-                    f64::from(for_size.saturating_sub(left).saturating_sub(right).max(0))
+                let width = if !flexible {
+                    None
+                } else if for_size >= 0 {
+                    Some(f64::from(
+                        for_size.saturating_sub(left).saturating_sub(right).max(0),
+                    ))
                 } else {
-                    f64::from(horizontal.natural())
+                    Some(f64::from(horizontal()?.natural()))
                 };
-                let layout = self.rich_layout(rich, Some(width))?;
+                let layout = self.rich_layout(rich, width)?;
                 let ascent = layout
                     .lines()
                     .first()
@@ -3079,6 +3201,10 @@ impl LabelWidgetClass {
 }
 
 impl WidgetClass for LabelWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
+
     /// GObject dispose disconnects every handler: the action and link signals die with the
     /// label, also mid-emission.
     fn retire_signal_handlers(&self, _widget: &WidgetState) {
@@ -3318,7 +3444,9 @@ impl Label {
             if let Some(rich) = &render.rich {
                 return label_render_pixels(render.rich_layout(rich, None)?.width());
             }
-            label_render_pixels(LabelRender::layout_width(&render.layout(None)?))
+            label_render_pixels(LabelRender::layout_width(
+                render.measured_layout(None)?.as_ref(),
+            ))
         })
     }
 
@@ -3458,6 +3586,7 @@ pub(super) struct LabelInner {
     mnemonic_registration: RefCell<Option<LabelMnemonicRegistration>>,
     last_markup_error: RefCell<Option<crate::text_markup::TextMarkupError>>,
     render_services: RefCell<Option<Rc<LabelRenderServices>>>,
+    layouts: RefCell<LabelLayoutCache>,
     render_error: RefCell<Option<LabelRenderError>>,
     selection_input: RefCell<Option<LabelSelectionInput>>,
     pointer_selection: Cell<LabelPointerSelection>,
@@ -3562,6 +3691,7 @@ impl Label {
                 mnemonic_registration: RefCell::new(None),
                 last_markup_error: RefCell::new(None),
                 render_services: RefCell::new(None),
+                layouts: RefCell::default(),
                 render_error: RefCell::new(None),
                 selection_input: RefCell::new(None),
                 pointer_selection: Cell::new(LabelPointerSelection::default()),
@@ -5040,7 +5170,10 @@ impl Label {
     }
 
     pub(super) fn set_mnemonics_visible(&self, visible: bool) -> Result<(), WidgetError> {
-        if self.inner.mnemonics_visible.replace(visible) != visible {
+        // Only an underlined mnemonic looks different; a plain label is left alone.
+        if self.inner.mnemonics_visible.replace(visible) != visible
+            && self.mnemonic().is_some()
+        {
             self.widget().queue_resize()?;
             self.widget().queue_draw()?;
         }

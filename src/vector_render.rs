@@ -109,8 +109,6 @@ pub(crate) const VECTOR_GRADIENT_BLUE_WORD: usize = 3;
 pub(crate) const VECTOR_GRADIENT_ALPHA_WORD: usize = 4;
 pub(crate) const VECTOR_RULE_WORD: usize = 6;
 pub(crate) const VECTOR_PAINT_FIRST_WORD: usize = 7;
-pub(crate) const VECTOR_PAINT_COUNT_WORD: usize = 8;
-pub(crate) const VECTOR_GRADIENT_OUTPUT_P3_WORD: usize = VECTOR_PAINT_COUNT_WORD + 1;
 pub(crate) const VECTOR_GRADIENT_PAD: u32 = 0;
 pub(crate) const VECTOR_GRADIENT_REPEAT: u32 = 1;
 pub(crate) const VECTOR_GRADIENT_REFLECT: u32 = 2;
@@ -320,6 +318,9 @@ impl VectorFill {
     /// Copies transformed immutable path geometry preserving paint and winding. A failed
     /// transformation publishes nothing and leaves this fill unchanged.
     pub fn transformed(&self, transform: VectorTransform) -> Result<Self, VectorTransformError> {
+        if transform == VectorTransform::IDENTITY {
+            return Ok(self.clone());
+        }
         Ok(Self {
             path: Arc::new(self.path.transformed(transform)?),
             color: self.color,
@@ -985,7 +986,7 @@ impl std::error::Error for VectorRenderError {}
 
 /// Immutable GPU-ready fill storage, with private validated packed fields.
 /// No original paths or colors are borrowed after preparation returns.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct VectorScene {
     dimensions: PixelDimensions,
     background: RgbaPixel,
@@ -994,7 +995,7 @@ pub struct VectorScene {
     compositing: VectorCompositing,
     jobs: usize,
     edges: usize,
-    words: Vec<u32>,
+    words: Arc<Vec<u32>>,
 }
 
 impl VectorScene {
@@ -1253,7 +1254,7 @@ impl VectorScene {
             compositing: VectorCompositing::QuantizedLayers,
             jobs: fills.len(),
             edges,
-            words,
+            words: Arc::new(words),
         })
     }
 
@@ -1298,7 +1299,7 @@ impl VectorScene {
     /// default QuantizedLayers. An uncovered same-profile background keeps its bytes.
     pub fn with_compositing(mut self, compositing: VectorCompositing) -> Self {
         let footer = self.bin_footer();
-        let mode = &mut self.words[footer + VECTOR_BIN_MODE_WORD];
+        let mode = &mut Arc::make_mut(&mut self.words)[footer + VECTOR_BIN_MODE_WORD];
         *mode &= !VECTOR_LINEAR_SAMPLES;
         if compositing == VectorCompositing::LinearSamples {
             *mode |= VECTOR_LINEAR_SAMPLES;

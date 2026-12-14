@@ -1031,9 +1031,9 @@ impl WidgetState {
     /// notifications; a failed widget stays dirty for the next refresh.
     pub fn refresh_scale_subtree(&self) -> Result<(), WidgetNativeError> {
         self.ensure_ancestry_live()?;
-        // Realization commits the flag before the window: defer until the window is adopted.
+        // Realization commits the flag before the window: the refresh that ends realization
+        // compares the scale once the window is adopted.
         if self.get_realized() && self.get_window().is_none() {
-            self.inner.scale_observation.dirty.set(true);
             return Ok(());
         }
         for node in self.subtree()? {
@@ -1484,28 +1484,29 @@ impl WidgetState {
         }
         let owner = Rc::new(self.downgrade());
         let weak = owner.clone();
-        let draw = window.connect_draw(move |draw| {
-            let Some(widget) = weak.upgrade() else {
-                draw.context.abort();
-                return;
-            };
-            let result = if widget.owns_registered_window(&draw.window) {
-                draw.window
-                    .native_display()
-                    .worker()
-                    .wait_native(widget.draw_native_frame(&draw.context))
-                    .map_err(|error| WidgetNativeError::Native(GdkWindowError::Worker(error)))
-                    .and_then(|result| result)
-            } else {
-                Err(WidgetNativeError::WrongWindow)
-            };
-            if let Err(error) = result {
-                let old = widget.inner.native.borrow_mut().draw_error.replace(error);
-                drop(old);
-                draw.context.abort();
+        let draw = window.connect_native_draw(move |draw| {
+            let widget = weak.upgrade();
+            async move {
+                let Some(widget) = widget else {
+                    draw.context.abort();
+                    return;
+                };
+                let result = if widget.owns_registered_window(&draw.window) {
+                    widget.draw_native_frame(&draw.context).await
+                } else {
+                    Err(WidgetNativeError::WrongWindow)
+                };
+                if let Err(error) = result {
+                    let old = widget.inner.native.borrow_mut().draw_error.replace(error);
+                    drop(old);
+                    draw.context.abort();
+                }
             }
         });
         window.set_user_data(Some(owner.clone()));
+        if window.get_background_pattern().is_none() {
+            self.sync_window_background_from_css(&window);
+        }
         self.inner
             .native
             .borrow_mut()
@@ -1516,6 +1517,27 @@ impl WidgetState {
                 draw,
             });
         Ok(())
+    }
+
+    pub(crate) fn sync_window_background_from_css(&self, window: &GdkWindow) {
+        if window.is_destroyed() {
+            return;
+        }
+        let Ok(style) = self.get_style_context() else {
+            return;
+        };
+        let Ok(capture) = style.capture() else {
+            return;
+        };
+        let bg = capture
+            .computed()
+            .background
+            .convert(crate::color::RgbProfile::Srgb)
+            .color
+            .to_pixel();
+        if bg.alpha == u8::MAX {
+            let _ = window.set_background_pixel(Some(bg));
+        }
     }
 
     pub fn unregister_window(&self, window: &GdkWindow) -> Result<(), WidgetNativeError> {
@@ -2154,7 +2176,10 @@ impl WidgetState {
         }
         let _body = self.capture_owned_body()?;
         let (emission, event) = self.native_emission(WidgetNativeLifecycleKind::Realize);
-        match self.inner.class.realize(self) {
+        let children = self.style_traversal();
+        let realized = self.inner.class.realize(self);
+        drop(children);
+        match realized {
             Err(error) if self.raster_fallback(&error) => self.set_realized(true)?,
             result => result?,
         }
@@ -2168,7 +2193,6 @@ impl WidgetState {
                 }
             }
         }
-        self.refresh_css_opacity()?;
         self.refresh_scale_subtree()?;
         self.connect_realized_frame_clock()?;
         self.queue_native_opacity();
@@ -2733,15 +2757,6 @@ impl WidgetState {
         Err(error)
     }
 
-    /// gtk_widget_set_child_visible's synchronous (bounded) map or unmap: the child ends mapped
-    /// exactly when its parent is mapped and it is shown and child-visible.
-    pub(crate) fn finish_child_visibility(&self) -> Result<(), WidgetParentError> {
-        let Some(parent) = self.checked_container_parent()? else {
-            return Ok(());
-        };
-        let target = parent.get_mapped() && self.is_visible() && self.is_child_visible();
-        Ok(self.finish_mapping(target)?)
-    }
 
     /// Maps or unmaps before returning, driven like finish_parent_native. A class error is
     /// returned as is; on timeout the subtree is forced unrealized (so unmapped) first.

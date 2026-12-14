@@ -48,8 +48,19 @@ impl RgbaPixel {
         }
     }
 
+    // Reduce contiguous words, then inspect alpha once. Loading only the
+    // fourth byte makes the vectorizer gather and shuffle every channel.
+    #[inline]
+    pub(crate) fn all_opaque(pixels: &[Self]) -> bool {
+        let channels = pixels.iter().fold(u32::MAX, |bits, p| {
+            bits & u32::from_ne_bytes([p.red, p.green, p.blue, p.alpha])
+        });
+        channels.to_ne_bytes()[RGBA_CHANNEL_COUNT - 1] == u8::MAX
+    }
+
     /// Composite this source over a destination with nearest-integer rounding; transparent sources
     /// keep the destination, opaque sources replace it. Intermediate products fit within u32.
+    #[inline]
     pub fn source_over(self, destination: Self) -> Self {
         if self.alpha == 0 {
             return destination;
@@ -393,6 +404,25 @@ impl CpuSurface {
         &self.pixels
     }
 
+    // Move the picture by whole rows; the rows left behind keep stale pixels.
+    pub(crate) fn shift_rows(&mut self, rows: u32, up: bool) {
+        let count = (rows as usize * self.dimensions.width() as usize).min(self.pixels.len());
+        let kept = self.pixels.len() - count;
+        if up {
+            self.pixels.copy_within(count.., 0);
+        } else {
+            self.pixels.copy_within(..kept, count);
+        }
+    }
+
+    // Replace whole rows starting at first with a strip of the same width.
+    pub(crate) fn replace_rows(&mut self, strip: &Self, first: u32) {
+        debug_assert_eq!(self.dimensions.width(), strip.dimensions.width());
+        let start = (first as usize * self.dimensions.width() as usize).min(self.pixels.len());
+        let count = strip.pixels.len().min(self.pixels.len() - start);
+        self.pixels[start..start + count].copy_from_slice(&strip.pixels[..count]);
+    }
+
     /// Read an in-bounds pixel; coordinates outside either dimension return None.
     pub fn pixel(&self, x: u32, y: u32) -> Option<RgbaPixel> {
         self.index(x, y).map(|index| self.pixels[index])
@@ -411,8 +441,21 @@ impl CpuSurface {
         self.paint_rect(rectangle, |_: RgbaPixel| pixel)
     }
 
+    /// Composite a single coverage sample without building a rectangle.
+    /// One clipped run of a row for callers that composite many adjacent pixels.
+    pub(crate) fn row_mut(&mut self, x: u32, y: u32, width: usize) -> Option<&mut [RgbaPixel]> {
+        if y >= self.dimensions.height() || x as usize + width > self.dimensions.width() as usize {
+            return None;
+        }
+        let start = self.row_index(x, y);
+        self.pixels.get_mut(start..start + width)
+    }
+
     /// Source-over composite inside the clipped rectangle and return its area.
     pub fn composite_rect(&mut self, rectangle: PixelRect, source: RgbaPixel) -> usize {
+        if source.alpha == u8::MAX {
+            return self.fill_rect(rectangle, source);
+        }
         self.paint_rect(rectangle, |destination| source.source_over(destination))
     }
 
@@ -424,6 +467,17 @@ impl CpuSurface {
         source_rectangle: PixelRect,
         destination_x: i64,
         destination_y: i64,
+    ) -> Result<usize, SurfaceError> {
+        self.blit_with_opacity(source, source_rectangle, destination_x, destination_y, 1.0)
+    }
+
+    pub(crate) fn blit_with_opacity(
+        &mut self,
+        source: &Self,
+        source_rectangle: PixelRect,
+        destination_x: i64,
+        destination_y: i64,
+        opacity: f64,
     ) -> Result<usize, SurfaceError> {
         let Some(source_clip) = source_rectangle.intersection(source.dimensions.bounds()) else {
             return Ok(0);
@@ -454,19 +508,56 @@ impl CpuSurface {
         let source_x = source_clip.x() + (target_clip.x() - target.x());
         let source_y = source_clip.y() + (target_clip.y() - target.y());
         // Both coordinate ranges lie within validated nonnegative surface bounds.
+        let width = target_clip.width() as usize;
         for row in 0..target_clip.height() {
-            for column in 0..target_clip.width() {
-                let source_index =
-                    source.row_index((source_x as u32) + column, (source_y as u32) + row);
-                let target_index = self.row_index(
-                    (target_clip.x() as u32) + column,
-                    (target_clip.y() as u32) + row,
-                );
-                self.pixels[target_index] =
-                    source.pixels[source_index].source_over(self.pixels[target_index]);
+            let input = source.row_index(source_x as u32, source_y as u32 + row);
+            let output = self.row_index(target_clip.x() as u32, target_clip.y() as u32 + row);
+            let source = &source.pixels[input..input + width];
+            let target = &mut self.pixels[output..output + width];
+            if opacity == 1.0 {
+                if RgbaPixel::all_opaque(source) {
+                    target.copy_from_slice(source);
+                    continue;
+                }
+                // Rounded controls have long opaque interiors and transparent
+                // margins. Composite only blocks containing mixed coverage.
+                const BLOCK_PIXELS: usize = 32;
+                for (src, dst) in source
+                    .chunks(BLOCK_PIXELS)
+                    .zip(target.chunks_mut(BLOCK_PIXELS))
+                {
+                    if RgbaPixel::all_opaque(src) {
+                        dst.copy_from_slice(src);
+                    } else if src.iter().fold(0, |alpha, pixel| alpha | pixel.alpha) != 0 {
+                        for (pixel, destination) in src.iter().zip(dst) {
+                            *destination = pixel.source_over(*destination);
+                        }
+                    }
+                }
+            } else {
+                for (mut pixel, destination) in source.iter().copied().zip(target) {
+                    pixel.alpha = (f64::from(pixel.alpha) * opacity).round() as u8;
+                    *destination = pixel.source_over(*destination);
+                }
             }
         }
         Ok(target_clip.width() as usize * target_clip.height() as usize)
+    }
+
+    /// Copy into a device rectangle, preserving alpha. The caller clips both surfaces.
+    pub(crate) fn copy_rect_from(
+        &mut self,
+        source: &Self,
+        origin: (u32, u32),
+        rectangle: PixelRect,
+    ) {
+        let width = rectangle.width() as usize;
+        for (row, y) in (rectangle.y()..rectangle.bottom()).enumerate() {
+            let input = source.row_index(origin.0, origin.1 + row as u32);
+            let output = self.row_index(rectangle.x() as u32, y as u32);
+            self.pixels[output..output + width]
+                .copy_from_slice(&source.pixels[input..input + width]);
+        }
     }
 
     fn index(&self, x: u32, y: u32) -> Option<usize> {

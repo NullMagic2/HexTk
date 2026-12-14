@@ -1028,6 +1028,13 @@ impl StyleAnimator {
         (shown, running)
     }
 
+    // Preserve the last base for a possible transition on the next state change.
+    pub(crate) fn unchanged_static(&self, style: &CssComputedStyle) -> bool {
+        self.transitions.is_empty()
+            && self.animations.is_empty()
+            && self.base.as_ref() == Some(style)
+    }
+
     pub(crate) fn running(&self) -> bool {
         self.running
     }

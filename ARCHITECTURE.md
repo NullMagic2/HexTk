@@ -93,6 +93,14 @@ hex-toolkit/
 │   ├── dialog_buttons.rs Actual owning buttons, explicit responses, local input and paint captures
 │   ├── context.rs       Local futures, main loops, nested waits, priority sources, timer/wait cancellation, event histories and native window registrations
 │   ├── desktop_bus.rs   Safe bounded D-Bus wire messages and explicit session transport
+│   ├── desktop_settings.rs Hexface settings-provider leases and retained/native capability handoff
+│   ├── xfconf.rs        Typed Xfconf values, locks, resets, default bindings and polled changes
+│   ├── desktop_scale_bridge.rs Selected appearance/scale publication through the typed Xfconf client
+│   ├── desktop_installation.rs Managed Hexface installation, owned targets and failure rollback
+│   ├── desktop_panel.rs Native panel control requests, completion and persistent launcher items
+│   ├── desktop_shell.rs Display-qualified tasks, workspace actions and component preferences
+│   ├── desktop_wm.rs    Native Hexface X11 frames, client states, workareas and snap integration
+│   ├── desktop_snap.rs  Typed layouts, constrained placement, previews and floating restoration
 │   ├── uri_launcher.rs Asynchronous portal URI opening, parent identity, response codes and Close on cancellation
 │   ├── desktop_notifications.rs Owned notification images/actions, futures and global/product suppression
 │   ├── system_tray.rs   Native StatusNotifierItem registration, properties and deferred input
@@ -333,9 +341,12 @@ hex-toolkit/
 ├── tools/               Review merge, test verification and report regeneration
 │   ├── merge_contract_reviews.py Explicit existing-row decisions and finite source hashes
 │   ├── verify_contracts.py Xvfb test runs mapped to contract checks and catalog evidence
+│   ├── xfce_behavior_matrix.py Frozen-source validation and the Hexface HTML behavior matrices
 │   └── refresh_progress.py Current matrices, source identity and verified-check counts
 ├── reports/
 │   ├── behavior_catalog.json         Generated upstream inventory plus enhancements
+│   ├── xfce-rust-behavior-matrix.json Hexface contracts, source evidence and implementation-only scoring
+│   ├── xfce-rust-behavior-matrix.html Searchable Hexface matrices and scoped validation records
 │   ├── test_contracts.json           Explicit test-to-acceptance mappings
 │   ├── test_suite_inventory.json     Retained fixtures, consolidation and historical evidence
 │   ├── test_results.json             Source fingerprints and actual execution evidence
@@ -361,17 +372,366 @@ tools/merge_contract_reviews.py applies only explicitly reviewed existing catalo
 whose declared source dependencies still match their recorded fingerprints.
 ```
 
+## Hexface installed development SDK boundary
 
-## Shared desktop development services
+The desktop application package is `apps/hexface`, separate from the toolkit package. Its Cargo
+directory source is `/usr/share/hextk/rust-vendor` supplied by `libhextk-dev 0.5.0-1`;
+`tools/build_hexface.py` checks dependency provenance before an offline build. Shared desktop
+application modules import the application facade, which reexports the installed SDK and owns
+new Xfconf/settings/panel services, installation locking, scale-bridge publication and branding.
+Root desktop binary targets are forwarding launchers, with no UI implementation. Toolkit
+source changes are not implicitly incorporated into Hexface: a new SDK package must be installed
+to change toolkit behavior.
 
-The library exports typed desktop panel layout/reservation/visibility, settings-provider
-leases, Xfconf values and locks, managed installation policy, and scale/appearance publication.
-These reusable services live under src/ and are part of libhextk-dev. Hexface application
-policy consumes the installed SDK separately. Source releases retain the library manifest;
-the Debian directory-source manifest disables automatic executable/test discovery and
-resolves its locked dependencies from the installed vendor directory.
+Panel, desktop and notification roles have separate lifetime ownership. The default coordinator
+retains desktop/notifications and starts a panel child. Panel restart uses exec after releasing
+its resources; plain panel termination leaves the coordinator alive. Native clock/separator
+extensions are child processes behind a versioned bounded JSON stream, timed by a worker.
+Generations retire stale views; malformed/stalled children are killed and reaped, with three
+bounded restarts. The parent owns all native widgets. Legacy GTK/GObject plugin ABI is excluded.
 
-Native Wayland services own background surfaces, fractional output geometry, current-seat
-popups, bounded data-device streams, optional toplevel/workspace observations and declared
-working-color presentation. Compositor policy and output conversion remain external
-authorities. See docs/wayland.md for supported protocols and receipt/lifetime boundaries.
+## Application WM contracts
+
+The Hexface manager owns screen WM selection/announcement/conversion and save-set lifecycle,
+separate mapping/stacking publications, filtered EWMH states and per-client allowed actions.
+`tools/hexface_wm_protocols.py` checks the downloaded supported-atom inventory against native
+capability declarations; unavailable synchronization/startup and opaque-region optimization hints remain unadvertised.
+The shared typed `wm_preferences` model reads the existing `xfwm4` channel. It supplies decoration
+layout and title actions plus click/sloppy focus, independent raise delays and serial-time activation
+policy. Actual nonzero server timestamps support ICCCM input models and selection conversion.
+Owned core button grabs and replay live on a separate authenticated `focus_clicks` wire connection;
+structured wire errors distinguish harmless disappeared resources from transport failure. Disconnection
+releases these grants and a bounded retry observes current clients again. Frames and root redirection
+remain on the primary installed-SDK connection. Cleanup preserves a superseding owner's identity.
+
+`window_decoration` owns bounded theme discovery and decoded PNG/XPM parts over installed SDK image,
+text and surface primitives. The same validated control geometry drives painting, hit testing and
+picker anchors. Release commits/cancellation, pressed/hover feedback and native window-menu actions
+stay in application WM policy. `window_magnetism` owns deterministic outer-frame attraction and
+resistance separately from tiling; current visibility/layers, reserving panels and size hints bound
+its native drag integration, including detached snap/maximize release. Full theme metrics/palette,
+synchronized resize and physical hardware certification remain separate.
+`window_groups` resolves bounded parent/group snapshots, detaches cycles and caches ancestry.
+A stable topological stack inherits ancestor layers; raise/lower moves families, and active
+fullscreen families rise above docks. Relationships also drive modal focus, initial dialog
+placement, workspace/minimize inheritance and safe detachment when a parent disappears.
+`window_geometry` owns explicit ICCCM gravity and strict installed-SDK legal-size fitting.
+Keyboard move/resize, pointer edges and Alt/Control/Super modifier drags use the same SDK leases,
+constraint solver, snapshot cancellation and release paths. The click adapter thaws and releases
+its synchronous pointer grab before handing a modifier gesture to the primary SDK connection.
+Absent legacy gravity retains native content-origin positioning; explicit gravities cover all
+ten anchors. Alt+F7/F8, native menu actions and EWMH keyboard directions enter the same controller.
+`window_placement` owns ratio-selected center/mouse placement and deterministic smart overlap
+minimization, with at most 128 sampled edge candidates per axis and all visible obstacles scored.
+Physical workareas retain legal oversized dimensions and a reachable frame grip. Explicit client
+positions, adopted windows and dialog relationships bypass automatic placement. Absent legacy
+placement preferences preserve native positioning; configured placement selects the pointer output.
+Fullscreen monitor requests use the installed SDK's native Xinerama ordering, with validated spans,
+invalid-index reset and topology invalidation. Fullscreen exit selects the floating restore output
+before reinstating per-axis maximize/snap state. Panel reservations affect maximization, not fullscreen.
+`wm_actions` validates the WM-only Xfconf catalog and shared Motif/role/geometry capabilities.
+Menus, title controls, keyboard dispatch and EWMH state requests use the same supported actions.
+Urgency is acknowledged on activation without overwriting client-owned WM_HINTS; explicit attention
+and new urgency transitions remain independent and draw a theme-independent title indicator.
+`shortcut_bindings` projects semantic modifier roles, shifted symbols and lock variants for both
+WM and application commands. WM reconciliation retains exact existing tuples, acquires complete
+variant groups and rolls back only fresh grants after a conflict. Native diagnostic epochs identify
+completed reconciliations. Interactive cancel/direction bindings do not capture bare application keys.
+`window_cycle` resolves current-workspace/hidden/skip/modal filters, application grouping and
+MRU/stack/creation order. Its native controller leases both input channels, draws a density-aware
+scrolling switcher and optional frame outline/readback preview, and changes focus/visibility only on
+commit. Cancellation restores surviving stack order; changing maps/configuration retires the lease.
+Readback previews are bounded and explicitly unavailable for occluded, hidden or oversized targets;
+full composited thumbnails remain with the compositor contracts. Menu viewports keep every desktop
+action reachable at high DPI, and map-change dismissal restores focus with a fresh server timestamp.
+No installed SDK source or root toolkit implementation is changed by these application contracts.
+
+## Native desktop compositor
+
+`apps/hexface/src/compositor.rs` owns typed xfwm4 compositor/effect settings and a worker tied to
+this WM's supporting-window identity. Absence of `use_compositing` preserves existing ownership;
+explicit true selects the native implementation. A foreign compositor is refused. The installed
+SDK still owns authentication, keyboard/output discovery and public platform types. An exclusive
+`compositor/native.rs` connection supplies missing Composite/Damage/Render requests through the
+shared bounded `native_wire` framing, with no C/GTK/GLX binding or new dependency.
+
+The native owner atomically claims `_NET_WM_CM_Sn`, announces a server timestamp, redirects root
+children, acquires the Composite overlay and makes its input region empty. Named window pixmaps,
+visual-qualified Render pictures, Damage objects and separately redirected ARGB child content
+have explicit lifetimes. Ordinary managed child content shares the redirected frame backing;
+frame and client clips receive independent opacity. Bounding shapes clip actual physical drawing,
+and override windows participate in root stacking. Damage coalesces into conservative full-scene
+repaints, with an offscreen scene and presentation buffer. Root wallpapers use validated pixmap
+geometry. Scene/window/shape/request bounds fail closed into ordinary uncomposited X11 output.
+Server redirection transitions use the standard client Expose/redraw contract.
+
+Percentage settings cover frame, inactive, move, resize and popup opacity; the WM publishes its
+current interaction owner separately from the compositor connection. Native opacity and lock hints
+stay client-owned. Layered soft shadows follow per-output exact scale, including live changes.
+Desktop zoom uses a checked fixed transform and optional pointer following, with exact modifier/lock
+wheel grabs; conflicts roll back fresh grants and ordinary wheel events remain available. The native
+hardware cursor stays at physical size. Fully opaque root-covering fullscreen/bypass clients may use
+ordinary X11 output; shaped, translucent, zoomed or covered scenes resume composition. Hint value 2
+prevents bypass. Restoring composition reacquires current pixmaps instead of reusing stale backing.
+
+`auto` chooses native Present when available; `xpresent` uses its real Complete/Idle notifications,
+with no presentation-buffer writes before Idle. `off` copies a completed offscreen scene and makes
+no vblank claim. Missing Present and requested GLX have explicit copy fallback; a 750ms Idle deadline
+retires the context before the worker retries in copy mode. Selection loss, transport/render failure,
+disable and process exit release native resources through the exclusive connection. Diagnostic
+status includes owner/output identities, scene/resource/damage/frame counts, zoom, mode, completion
+count and fallback flags. Cleanup checks its own status marker and never clears a foreign selection.
+Hardware timing, GPU/GLX backends, exact upstream shadow kernels, enlarged cursor sprites and unified
+per-output ICC transformations remain separate; server-encoded XRender blending is explicit.
+
+## Native workspace policy
+
+`apps/hexface/src/workspaces.rs` owns the typed count/name history, revisioned D-Bus editor
+protocol, per-display/screen lease, Xfconf reconciliation and checked public X11 publication.
+A read-only bootstrap snapshot preserves legacy settings before SDK default publication, and
+commits only after WM ownership succeeds. The application WM policy supplies selection/count/client placement over installed SDK primitives; an application worker repairs
+relocated client desktop properties and publishes UTF-8 names. The native workspace editor
+uses the same typed service, with all blocking calls off the UI thread. Native intent is one
+Xfconf property in `hexface-workspaces`; the `xfwm4` count/names remain compatibility mirrors
+and accept legacy settings edits. Pending intent survives acknowledgement failure. Mirrors,
+root/client properties and saved intent are not a distributed atomic transaction. A settings-record
+lease prevents competing native writers on other displays sharing the same session bus.
+
+The retained settings daemon's workspace observer cannot be unloaded independently. It may
+observe the legacy mirror but is not required by the native policy. Source equality prevents
+feedback writes; WM identity and per-display service ownership fence native writers. Malformed
+or stale state is rejected, inactive names are retained across native count changes, and sticky
+clients retain their all-workspaces identity. W10 adds revision-fenced Insert/Delete and layout/cycle
+navigation. The WM relocates selection and all non-sticky desktops in one event before acknowledging
+count; the service publishes names and clears its durable pending descriptor. An uncached root
+receipt survives WM replacement so an acknowledged edit cannot shift clients twice after a crash.
+Startup seeds the correct count before adopting surviving clients. Normal count edits retain name
+history; indexed deletion removes that name. Topology requests use a checked 32-bit operation serial
+within the existing 64-bit settings revision and refuse serial exhaustion before saving intent.
+EWMH orientation, corner and incomplete layout cells drive navigation; live wrap_layout/wrap_cycle
+settings independently govern grid and sequential movement. Ctrl+Alt+arrows share current native
+modifier-role/grab ownership with the WM shortcuts. The editor exposes Insert/Delete and requires
+unsaved count/name edits to be applied or reloaded before a topology action.
+
+
+## Panel registry and native settings views
+
+`apps/hexface/src/panel_plugins.rs` owns the bounded compiled catalog, versioned instance
+registry, clock preferences and separator preferences. Persistent IDs are distinct from child
+process generations. `apps/xfce_session/plugins.rs` reconciles that registry with per-output
+providers and edits current disk observations before saving. Only acknowledged settings supply
+visible plugin content. The parent owns widgets, expansion and logical sizing; children supply
+bounded clock/separator state through the native process protocol. Full panel layout and legacy
+binary-plugin compatibility are outside this registry.
+
+`settings_editor.rs` owns typed Xfconf observations, persistable forms and conflict/lock checks;
+`device_policy.rs` owns read-only XI2 inventory and explicit mutation availability. Their native
+views live in `apps/xfce_session/device_settings.rs`, with blocking transport on workers.
+Configuration reset failures preserve the backend cause and freshly observed state because
+Xfconf may mutate before returning an error. The editor cannot provide atomic compare-and-swap.
+Unsupported persistence types remain inspect/reset-only. Device IDs are ephemeral, identity can
+be ambiguous, and physical policy remains retained under the existing ownership group.
+Standalone native dialogs pump the installed runtime through its public bounded display-sync
+API while application lifecycle stays on the session loop. Input summaries use fixed lines to
+avoid repeated wrapped-label layout in the installed SDK; no SDK sources are modified.
+
+
+## Settings catalog and display transactions
+
+`apps/hexface/src/settings_catalog.rs` reuses the bounded XDG application catalog for localized
+settings discovery, category/search filtering and fresh standalone launch validation. Its native
+view is `apps/xfce_session/settings_dashboard.rs`; legacy plug/socket ABI is not implemented.
+`display_modes.rs` plans coherent mode/rotation/reflection/CRTC/primary layouts from advertised
+capabilities. Its `wire.rs` adapter uses installed SDK authentication/setup, then exclusively owns
+the bounded RandR connection because that SDK exposes no modeset method. `display_transaction.rs`
+owns the per-screen lease, independent ten-second guardian and server-qualified recovery journal.
+`apps/xfce_session/display_settings.rs` presents worker snapshots and confirmation controls using
+installed SDK widgets and exact scale metadata. No installed toolkit sources are patched.
+`display_profiles.rs` owns strict private saved identities, portable mode specifications and
+unambiguous matching. `display_policy.rs` owns debounce, new-output and internal lid intent, typed
+UPower/logind observations and the explicit native service. `settings_publication.rs` uses installed
+SDK tokens for per-screen XSETTINGS managers, serials and owned-resource merging. The service
+reserves both settings bus names before mutation and refuses existing owners. The default session
+keeps retained input helpers; starting the native service requires a separate explicit handoff.
+
+## Appearance, external toolkit and core keyboard policy
+
+`appearance_policy.rs` validates SDK font/assets and strict private theme/rendering overrides;
+`apps/xfce_session/appearance_settings.rs` owns native selection/reset controls. SDK Settings
+bindings consume those overrides, while typed Xfconf edits preflight locks and types and retain
+unselected keys. Canonical font/cursor policy stays separate from rendering extras and global
+compatibility scale is preserved. Default/reset removes the owning application origin.
+`gtk_propagation.rs` owns decoration translation and acknowledged two-way scalar GSettings
+synchronization. The optional installed gsettings endpoint configures external consumers; it is
+not a linked GTK implementation. Source-change detection and equality suppress feedback.
+`keyboard_policy.rs` owns validated XKB repeat controls, modifier-derived one-time NumLock
+restoration and observed-state persistence. `native_wire.rs` centralizes SDK-authenticated setup,
+bounded exclusive framing, serials and deadlines shared with the RandR adapter. Failed wire
+requests close their stream, releasing server grabs. None of these modules patch the installed
+SDK. Native input and settings access policy is described below.
+
+## Layout, application accelerator and pointer policy
+
+`apps/hexface/src/keyboard_layout.rs` owns opt-in typed evdev policy and compile-before-load XKB
+transactions through installed X.Org endpoints. Per-master/slave rollback maps, published rules
+metadata and fresh mapping/topology observations prevent stale slave maps and silent invalid
+variants. `platform_command.rs` centralizes bounded endpoint execution with private output files,
+deadlines and child reaping for both XKB and external GSettings configuration.
+
+`application_shortcuts.rs` uses installed accelerator, keymap, exact passive-grab and event APIs.
+It derives virtual/lock modifiers from observed maps, refuses ambiguous or conflicting command
+grants, and retires only successful owned tuples. A dedicated worker separates dispatch from
+modeset waits; literal argv, rate limits and a bounded reaped child pool define launch semantics.
+Map notifications refresh both application and existing WM snap bindings.
+
+`pointer_policy.rs` owns per-device profiles; `pointer_policy/wire.rs` supplies guarded XI2 property
+and XI1 button/feedback/mode setters absent from the SDK. Fresh identity checks and bounded server
+grabs protect ID reuse; complete property type/size validation precedes writes and readback checks
+acceptance. Unsupported properties remain explicit. In-process baselines restore only unchanged
+owned values. `pointer_policy/typing.rs` handles legacy Synaptics suppression in an independent Rust
+process, with raw-key idle timing, parent EOF cleanup and device-local crash recovery markers.
+Libinput retains driver-managed typing suppression. All of these are application policy over the
+installed development package; no installed SDK source, GTK binding or C helper is modified.
+
+
+## Accessibility, association editing and settings navigation
+
+`keyboard_accessibility.rs` reuses the SDK-authenticated keyboard control connection and applies
+masked AccessX policy with actual readback. It preserves independent repeat/layout/lock controls,
+converts mouse units, observes gesture/timeout changes without continuous override and supplies
+optional SDK notification feedback. Native editor publication preflights owned values and Xfconf
+locks; stale or partially failed multi-key writes require explicit reload.
+
+`default_applications.rs` delegates MIME lookup and launches to the installed registry. Application
+policy validates fresh entries and edits only selected user association keys, including advanced
+user defaults and reset of legacy user overrides. Bounded parsing preserves unrelated/future data;
+cooperative file leases, fresh observations and private atomic replacements guard writes. A failed
+multi-file publication attempts comparison-based restoration and reports uncertainty. No retained
+helper executable or GTK binding is used for these native association paths.
+
+`apps/xfce_session/settings_access.rs` is shared with the standalone scale utility. Preparation
+adds keyboard help/Close before mapping; navigation and accessibility inspection start after mapping.
+Logical traversal skips unavailable/hidden controls, reveals targets through SDK adjustments and
+defers focus updates out of input callbacks. Dialog bounds are constrained by exact per-output
+scale as well as reported workarea. Accessible labels preserve explicit names, contextual relations
+and Unicode metadata. Application-only dependency optimization keeps Rust SDK text shaping usable
+in development builds without changing installed code or the toolkit workspace.
+
+
+## Panel placement and sizing policy
+
+`src/desktop_panel/layout.rs` is application-owned policy shared by the panel record and UI.
+It resolves persistent binding/edge/mode/position, contiguous same-density spanning, drag locks,
+logical row dimensions, bounded content length and icon size into checked physical geometry.
+`PanelItems` version 4 embeds placement and visibility preferences while preserving versions 1–3 on import.
+Disconnected bindings retain their identity and record; a surface exists only while its target
+is available. Native provider IDs stay with the panel's home key when its output changes.
+
+The native grid redistributes existing sections across rows or columns without destroying
+focused widgets. Measurement drives automatic length; the output bounds cap the native owner
+viewport and scrolling exposes overflow. Complete item ordering and packing use the composition
+sidecar described below.
+All geometry and property operations use installed-SDK APIs. General edge reservations now
+use the application protocol described below; legacy top reservations and outer-root EWMH struts
+remain compatibility paths. No SDK patch or legacy UI is linked.
+
+
+## Autohide and arbitrary-edge reservations
+
+`desktop_panel/visibility.rs` owns validated visibility preferences, explicit monotonic deadlines
+and generation-scoped freeze tokens. Each native surface owns its controller and reveal window;
+there are no detached hide callbacks. Geometry/settings replacement invalidates old generations.
+Separate menu, native-grab and drag leases prevent premature thaw. Active frame geometry and
+pointer state come from bounded installed-SDK worker queries. Unknown pointer state fails open.
+Autohide overlays usable space even while visible; fixed panels can disable reservation explicitly.
+
+`desktop_panel/reservation.rs` defines one bounded six-word native property and canonical empty
+record. A mapped dock's property is authoritative: malformed records release native reservation
+and do not resurrect stale legacy struts. Absent native records retain legacy top/EWMH support.
+The WM derives per-output workareas and client placement together; no policy worker races its
+root properties. Global EWMH rectangles remain distinct from per-output workareas at internal edges.
+
+The installed SDK WM lacks an injection hook for non-top reservations. Hexface therefore owns
+an adapted Rust policy and its keyboard/picker/preview helpers under `apps/hexface/src/desktop_wm`.
+`reports/hexface-wm-policy-baseline.json` pins all four original SDK source hashes. The policy
+uses public installed-SDK X11, surface/text, exact-scale and snapping APIs. Its private SDK font-DPI
+constant is an application baseline constant; no private API access or SDK file edits are required.
+The branding/workspace wrapper retains its ownership and lifetime rules. Inherited WM regression
+fixtures now execute this application policy through the installed-SDK package boundary.
+
+
+## Panel appearance and composition sidecar
+
+`apps/hexface/src/panel_customization.rs` owns the bounded schema-3 sidecar: per-panel appearance,
+stable launcher identities, full item order, row packing, locks and checked cross-panel membership.
+`apps/xfce_session/customization.rs` owns native grids, scoped CSS providers, compositor ownership
+observations and physical drag markers. Existing boxes stage new launcher/provider objects before
+capture; controls retain their identity within a panel. Native base size requests survive overrides,
+and stale or unavailable provider views retire instead of leaving a prior generation visible.
+Provider and launcher record reorders update their existing sidecar slots, preserving full-bar
+interleaving, per-item packing and stable identities. Dragged providers mirror order back to their
+registry so both native control paths agree.
+
+Rows/mode changes invalidate placement independently of item changes. Markers are override-redirect
+Tooltip windows excluded from task/pager lists and focus. Native menu/grab/drag ownership remains
+compatible with P03; customization updates precede the final visibility/reservation step. Appearance
+falls back to opaque without a compositor and to configured color without a usable PNG.
+
+Cross-file moves serialize/validate candidates before publication, compare observed records and
+track attempted writes. Selective returned-error rollback preserves intervening edits and reports
+uncertain conflicts. It does not provide crash atomicity or filesystem compare-and-swap. The policy
+and UI continue to use only the installed SDK's public APIs, with no new dependencies or SDK edits.
+
+## Reviewed panel profiles and current task intents
+
+`apps/hexface/src/panel_profiles.rs` owns bounded Xfconf XML/native bundle parsing, explicit mapping,
+unsupported-source retention, preview snapshots and exact input/replaced-record archives. The XML
+subset accepts nested Xfconf properties and typed arrays without DTD/entity resolution. Native
+record loaders validate/migrate supported schemas, and their save paths back up older input first.
+`panel_customization::publish_records` shares optimistic checked publication and selective rollback
+between item moves and four-record profile replacement. Native preferences expose preview/apply
+and create-new export through `apps/xfce_session/profiles.rs`; assets remain external references.
+The owned profile-editor process has its own installed-SDK runtime and bounded diagnostic status.
+Its caller retains the hidden preferences draft and restores it after reaping the editor. Panel
+refresh drains native events and accepts superseded monitor observations while the display remains
+open, rather than abandoning all native updates for a newer monitor generation.
+
+`native_plugins` transports typed event values through the installed D-Bus codec inside a bounded
+hex envelope. Child echoes verify decoding; request sequence, provider generation and expiry fence
+acknowledgements and queued effects. The panel fans out under one deadline without a live registry
+borrow during waits. `panel_tasks` resolves primary/explicit actions from a fresh installed-SDK EWMH
+snapshot. `panel_tasks` also owns deterministic grouping/filtering/five sort policies, overflow
+packing, wheel boundaries and generation-fenced drag dwell. `apps/xfce_session/tasks.rs` observes
+bounded WM_CLASS/urgency metadata and physical monitor intersections through public SDK workers;
+per-surface task views own native menus, serialized wheel input and weak XDND contexts. Callbacks
+revalidate current eligibility before actions or manual-order writes. Menus defer widget replacement
+and suspend cycling/dwell. Logical overflow packing reserves its menu control and shares P02
+viewports. Composition versions 1–2 migrate to 3 with exact backups and defaults for added preferences;
+profile exports carry the new settings without introducing another sidecar or native dependency.
+
+
+## Panel workspace navigation and desktop visibility
+
+`apps/hexface/src/panel_navigation.rs` owns validated composition preferences, pager cell ordering,
+clipped physical-to-logical thumbnail projection, scroll endpoints and monotonic hover ownership.
+`apps/xfce_session/navigation.rs` renders native grids/buttons and schematic window miniatures,
+serializes wheel actions, revalidates workspace selection and observes external Show Desktop state.
+It reuses task frame observations and public installed-SDK drawing/X11 APIs. Show Desktop adopts
+explicit ownership on primary press, and physical pointer observations control hover retirement;
+native grab-induced Leave crossings cannot invert the subsequent click. Composition schema 3
+backs up versions 1–2 exactly; the existing profile bundle transports all preferences.
+
+The application WM tracks show-desktop hiding independently of ordinary minimization, preserving
+restore membership across workspace changes. Explicit activation/new clients cancel that set into
+ordinary minimized state, and normal exit restores only surviving eligible clients and focus.
+EWMH shading collapses only the decorated frame; client geometry and normal/snap restore records
+remain intact. Plain middle-click on Show Desktop owns shade dispatch; Ctrl+middle-drag retains
+composition movement. Pending temporary hover effects are cancelled when a surface retires.
+
+
+The installed Grid class supplies layout/map without child draw chaining. The application's
+`paint_panel_grid` adapter paints clipped windowless children sharing the current drawable, using
+public WidgetDrawContext/WidgetState APIs. Native-window children retain their own expose path.
+Both composition and pager grids install this adapter; a private 200% framebuffer check verifies
+the resulting miniature pixels. Miniatures use managed sRGB Image surfaces and repaint only when
+scene, workspace, layout or settings change; unchanged captions/tooltips are retained.

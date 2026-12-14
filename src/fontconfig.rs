@@ -641,15 +641,18 @@ fn edit_values<T>(
 
 /// FcStrCmpIgnoreBlanksAndCase equality of two family names.
 pub fn same_family(first: &str, second: &str) -> bool {
-    comparable_family(first) == comparable_family(second)
+    family_chars(first).eq(family_chars(second))
 }
 
 /// A family name as fontconfig compares it: blanks dropped and case folded.
 pub fn comparable_family(name: &str) -> String {
+    family_chars(name).collect()
+}
+
+fn family_chars(name: &str) -> impl Iterator<Item = char> + '_ {
     name.chars()
         .filter(|character| *character != ' ')
         .flat_map(char::to_lowercase)
-        .collect()
 }
 
 // Shell-style glob over a whole path: * spans any run, ? one character.

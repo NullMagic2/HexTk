@@ -554,15 +554,28 @@ impl ProfiledColor {
         Self::encode_output(channels, alpha, output)
     }
 
+    fn decode_channel(value: f64) -> f64 {
+        if value <= ENCODED_BREAKPOINT {
+            value / LINEAR_SLOPE
+        } else {
+            ((value + GAMMA_OFFSET) / GAMMA_SCALE).powf(GAMMA_EXPONENT)
+        }
+    }
+
+    // Image filtering revisits the same eight-bit channels for every sample.
+    // Tabulate the exact transfer function, leaving higher precision colors alone.
+    pub(crate) fn linear_pixel(pixel: RgbaPixel) -> [f64; CHANNEL_COUNT] {
+        const LEVELS: usize = u8::MAX as usize + 1;
+        static LINEAR: std::sync::LazyLock<[f64; LEVELS]> = std::sync::LazyLock::new(|| {
+            std::array::from_fn(|i| ProfiledColor::decode_channel(i as f64 / f64::from(MAX_COLOR_CHANNEL)))
+        });
+        let table = &*LINEAR;
+        [pixel.red, pixel.green, pixel.blue].map(|value| table[usize::from(value)])
+    }
+
     /// Return destination-primary linear RGB without gamut clipping for shader input.
     pub(crate) fn linear_in(self, output: RgbProfile) -> [f64; CHANNEL_COUNT] {
-        let linear = self.channels.map(|value| {
-            if value <= ENCODED_BREAKPOINT {
-                value / LINEAR_SLOPE
-            } else {
-                ((value + GAMMA_OFFSET) / GAMMA_SCALE).powf(GAMMA_EXPONENT)
-            }
-        });
+        let linear = self.channels.map(Self::decode_channel);
         if self.profile == output {
             return linear;
         }
@@ -1038,22 +1051,6 @@ fn matrix_product(left: Matrix, right: Matrix) -> Matrix {
                 .sum()
         })
     })
-}
-
-/// Shared built-in linear-primary transform for native shader coefficients; channels stay
-/// unclipped, transfer encoding and gamut clipping belong to the renderer. No native calls.
-pub(crate) fn linear_profile_matrix(
-    source: RgbProfile,
-    destination: RgbProfile,
-) -> [[f64; CHANNEL_COUNT]; CHANNEL_COUNT] {
-    if source == destination {
-        return std::array::from_fn(|row| {
-            std::array::from_fn(|column| if row == column { 1.0 } else { 0.0 })
-        });
-    }
-    let to_xyz = source.to_xyz();
-    let from_xyz = destination.from_xyz();
-    matrix_product(from_xyz, to_xyz)
 }
 
 /// Shared unclipped builtin linear RGB to media-relative D50 XYZ coefficients, with the same

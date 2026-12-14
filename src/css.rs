@@ -26,9 +26,7 @@ use crate::geometry::{LogicalRect, PixelRect};
 use crate::surface::RgbaPixel;
 use crate::vector_render::VectorGradientError;
 use crate::widget::ButtonRelief;
-use crate::widget_paint::{
-    WidgetPaintKind, WidgetPaintPadding, WidgetPaintPalette, WidgetPaintSnapshot, WidgetPaintStyle,
-};
+use crate::widget_paint::{WidgetPaintPadding, WidgetPaintPalette, WidgetPaintStyle};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -158,16 +156,21 @@ impl CssNode {
     /// Captures one complete sibling list without recursive ownership; the selected node keeps its
     /// own state/classes. Sibling predicates use the supplied order, never a bare position.
     pub fn set_siblings(&mut self, siblings: &[CssNode], index: usize) -> Result<(), CssError> {
-        let count = u32::try_from(siblings.len()).map_err(|_| CssError::InvalidContext)?;
-        if index >= siblings.len() {
+        self.set_owned_siblings(siblings.to_vec(), index)
+    }
+
+    pub(crate) fn set_owned_siblings(
+        &mut self,
+        mut owned: Vec<CssNode>,
+        index: usize,
+    ) -> Result<(), CssError> {
+        let count = u32::try_from(owned.len()).map_err(|_| CssError::InvalidContext)?;
+        if index >= owned.len() {
             return Err(CssError::InvalidContext);
         }
-        let mut owned = Vec::with_capacity(siblings.len());
-        for (position, node) in siblings.iter().enumerate() {
-            let mut node = node.clone();
+        for (position, node) in owned.iter_mut().enumerate() {
             node.siblings = None;
             node.sibling_position = Some(CssSiblingPosition::new(position as u32, count)?);
-            owned.push(node);
         }
         self.sibling_position = Some(CssSiblingPosition::new(index as u32, count)?);
         self.siblings = Some(owned.into());
@@ -634,12 +637,6 @@ impl CssBorderImageSlice {
         }
     }
 
-    pub(crate) fn pixels(self, extent: u32) -> u32 {
-        (match self {
-            Self::Pixels(value) => value,
-            Self::Percent(value) => value * f64::from(extent) / CSS_PERCENT_SCALE,
-        }) as u32
-    }
 }
 
 /// Computed widths retain unitless border-width multipliers, logical pixels or
@@ -658,13 +655,6 @@ impl CssBorderImageWidth {
         }
     }
 
-    pub(crate) fn resolve(self, area: f64, border: f64) -> f64 {
-        match self {
-            Self::Multiplier(value) => value * border,
-            Self::Pixels(value) => value,
-            Self::Percent(value) => value * area / CSS_PERCENT_SCALE,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -3141,44 +3131,6 @@ impl CssComputedStyle {
     }
 }
 
-/// Build an owned CSS node from captured sensitivity and toggle state: disabled overrides state;
-/// toggle/check/radio/Switch override checked, check/radio override indeterminate. No widget kept.
-pub fn widget_paint_css_node(
-    snapshot: &WidgetPaintSnapshot,
-    name: &str,
-    id: Option<&str>,
-    classes: &[&str],
-    mut state: CssState,
-) -> Result<CssNode, CssError> {
-    state.disabled = !snapshot.is_sensitive();
-    if matches!(
-        snapshot.kind(),
-        WidgetPaintKind::ToggleButton
-            | WidgetPaintKind::Switch
-            | WidgetPaintKind::CheckButton
-            | WidgetPaintKind::RadioButton
-    ) {
-        state.checked = snapshot.is_active();
-    }
-    if let Some(indicator) = snapshot.indicator() {
-        state.indeterminate = indicator.state.presentation.inconsistent;
-    }
-    CssNode::new(name, id, classes, state)
-}
-
-/// Relief-authoritative Button node from immutable paint history; caller classes stay intact and
-/// no theme palette is supplied (unlike generic widget_paint_css_node).
-pub fn button_paint_css_node(
-    snapshot: &WidgetPaintSnapshot,
-    id: Option<&str>,
-    classes: &[&str],
-    state: CssState,
-) -> Result<CssNode, CssError> {
-    let button = snapshot.button().ok_or(CssError::InvalidContext)?;
-    let node = widget_paint_css_node(snapshot, "button", id, classes, state)?;
-    button_relief_node(node, button.relief)
-}
-
 pub(crate) fn button_relief_node(
     mut node: CssNode,
     relief: ButtonRelief,
@@ -3226,6 +3178,12 @@ pub fn resolve_css_bindings_scoped(
         let mut winner: Option<(Rank, &CssBindingValue)> = None;
         for (provider_index, provider) in scope.iter().enumerate() {
             for (rule_index, rule) in provider.rules.iter().enumerate() {
+                // Match selectors only for the few rules that set key bindings.
+                let binds =
+                    |declaration: &Declaration| matches!(declaration, Declaration::KeyBindings(_));
+                if !rule.declarations.iter().any(binds) {
+                    continue;
+                }
                 let Some(specificity) = rule.specificity(&path[..=depth]) else {
                     continue;
                 };
@@ -3280,13 +3238,54 @@ impl CssPropertyOverride {
     }
 }
 
-pub(crate) fn resolve_css_scoped_with_overrides(
+/// What one level of the cascade hands to the next. Each level depends only on the path,
+/// sheets, overrides and inputs up to it, so a node's cascade can continue from its parent's
+/// instead of resolving every ancestor again.
+#[derive(Clone)]
+pub(crate) struct CssCascade {
+    depth: usize,
+    result: CssComputedStyle,
+    color: ProfiledColor,
+    size: f64,
+    extras: Vec<Arc<str>>,
+    layer_images: Vec<Option<CssImage>>,
+}
+
+impl CssCascade {
+    /// Number of path nodes resolved.
+    pub(crate) fn depth(&self) -> usize {
+        self.depth
+    }
+
+    pub(crate) fn computed(&self) -> &CssComputedStyle {
+        &self.result
+    }
+}
+
+/// The scoped cascade with overrides, continuing from `resume` when it covers a proper
+/// prefix of the path. The caller vouches that the prefix inputs are the ones it was made of.
+pub(crate) fn resolve_css_scoped_resuming(
     providers: &[&[&CssStylesheet]],
     overrides: &[Option<CssPropertyOverride>],
     style_inputs: &[CssStyleInputs],
     path: &[CssNode],
-) -> Result<CssComputedStyle, CssError> {
-    resolve_css_scoped_with_final_color(providers, overrides, style_inputs, path, None)
+    resume: Option<&CssCascade>,
+) -> Result<CssCascade, CssError> {
+    if providers.len() != path.len()
+        || overrides.len() != path.len()
+        || style_inputs.len() != path.len()
+    {
+        return Err(CssError::InvalidContext);
+    }
+    resolve_css_cascade(
+        &[],
+        Some(providers),
+        Some(overrides),
+        Some(style_inputs),
+        path,
+        None,
+        resume,
+    )
 }
 
 pub(crate) fn resolve_css_scoped_with_final_color(
@@ -3535,6 +3534,11 @@ pub(crate) fn resolve_css_font_properties(
         [None; CSS_FONT_PROPERTY_COUNT];
     for (provider_index, provider) in providers.iter().enumerate() {
         for (rule_index, rule) in provider.rules.iter().enumerate() {
+            // Few rules set a font. Match selectors only for those that do.
+            let sets_font = |declaration: &Declaration| matches!(declaration, Declaration::Font(_));
+            if !rule.declarations.iter().any(sets_font) {
+                continue;
+            }
             let Some(specificity) = rule.specificity(path) else {
                 continue;
             };
@@ -3642,6 +3646,27 @@ fn resolve_css_internal(
     path: &[CssNode],
     final_color: Option<ProfiledColor>,
 ) -> Result<CssComputedStyle, CssError> {
+    let cascade = resolve_css_cascade(
+        providers,
+        scopes,
+        overrides,
+        style_inputs,
+        path,
+        final_color,
+        None,
+    )?;
+    Ok(cascade.result)
+}
+
+fn resolve_css_cascade(
+    providers: &[&CssStylesheet],
+    scopes: Option<&[&[&CssStylesheet]]>,
+    overrides: Option<&[Option<CssPropertyOverride>]>,
+    style_inputs: Option<&[CssStyleInputs]>,
+    path: &[CssNode],
+    final_color: Option<ProfiledColor>,
+    resume: Option<&CssCascade>,
+) -> Result<CssCascade, CssError> {
     if path.is_empty() {
         return Err(CssError::InvalidContext);
     }
@@ -3707,7 +3732,22 @@ fn resolve_css_internal(
     let initial_extras = css_extra_initial_values();
     let mut extras = initial_extras.clone();
     let mut inherited_layer_images: Vec<Option<CssImage>> = vec![None];
-    for depth in 1..=path.len() {
+    let mut first = 1;
+    if let Some(resume) = resume.filter(|resume| (1..path.len()).contains(&resume.depth)) {
+        // The state the loop below leaves after level resume.depth.
+        first = resume.depth + 1;
+        result = resume.result.clone();
+        inherited_color = resume.color;
+        inherited_size = resume.size;
+        inherited_dpi = result.dpi;
+        inherited_opacity = result.opacity;
+        inherited_icon_effect = result.icon_effect;
+        inherited_shadows = result.box_shadows;
+        inherited_caret_colors = Some([result.caret_color, result.secondary_caret_color]);
+        extras = resume.extras.clone();
+        inherited_layer_images = resume.layer_images.clone();
+    }
+    for depth in first..=path.len() {
         let providers = scopes.map_or(providers, |contexts| contexts[depth - 1]);
         let color_scope = CssColorScope::new(providers);
         let mut winners: [Option<Winner>; PROPERTY_COUNT] = [None; PROPERTY_COUNT];
@@ -4402,7 +4442,14 @@ fn resolve_css_internal(
         inherited_shadows = result.box_shadows;
         inherited_caret_colors = Some([result.caret_color, result.secondary_caret_color]);
     }
-    Ok(result)
+    Ok(CssCascade {
+        depth: path.len(),
+        result,
+        color: inherited_color,
+        size: inherited_size,
+        extras,
+        layer_images: inherited_layer_images,
+    })
 }
 
 fn resolve_shadows(
@@ -9128,7 +9175,7 @@ impl CssProvider {
         source: &str,
         priority: u32,
         file: Option<&str>,
-        resources: Option<&crate::builder::BuilderResources>,
+        resources: Option<&crate::resource_registry::BuilderResources>,
         propagate: bool,
     ) -> Result<(), CssProviderError> {
         let mut loader = |url: &str, base: Option<&str>| css_import_source(url, base, resources);
@@ -9200,7 +9247,7 @@ impl CssProvider {
     /// imports of the stylesheet search the bundle first too.
     pub fn load_from_resource_bundle(
         &self,
-        resources: &crate::builder::BuilderResources,
+        resources: &crate::resource_registry::BuilderResources,
         path: &str,
         priority: u32,
     ) -> Result<(), CssProviderError> {
@@ -9213,7 +9260,7 @@ impl CssProvider {
         path: &str,
         source: Option<String>,
         priority: u32,
-        bundle: Option<&crate::builder::BuilderResources>,
+        bundle: Option<&crate::resource_registry::BuilderResources>,
     ) -> Result<(), CssProviderError> {
         let origin = match crate::file_chooser::encode_uri_path(path.as_bytes()) {
             Ok(escaped) => format!(
@@ -9321,7 +9368,7 @@ impl CssProvider {
 fn css_import_source(
     url: &str,
     base: Option<&str>,
-    resources: Option<&crate::builder::BuilderResources>,
+    resources: Option<&crate::resource_registry::BuilderResources>,
 ) -> Result<(String, String), String> {
     let resource_root = format!("{CSS_RESOURCE_URI_PREFIX}/");
     let absolute = if css_uri_scheme(url).is_some() {
@@ -9374,7 +9421,7 @@ pub struct CssProviders {
     default: CssProvider,
     named: Rc<RefCell<BTreeMap<String, CssProvider>>>,
     directories: crate::settings::SettingsDirectories,
-    resources: Option<crate::builder::BuilderResources>,
+    resources: Option<crate::resource_registry::BuilderResources>,
 }
 
 impl Default for CssProviders {
@@ -9395,7 +9442,7 @@ impl CssProviders {
     /// /org/gtk/libgtk/theme/NAME/gtk[-VARIANT].css before the registered resources.
     pub fn with_locations(
         directories: crate::settings::SettingsDirectories,
-        resources: Option<crate::builder::BuilderResources>,
+        resources: Option<crate::resource_registry::BuilderResources>,
     ) -> Self {
         Self {
             default: CssProvider::new(),

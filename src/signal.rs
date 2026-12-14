@@ -138,6 +138,20 @@ impl<T, R> Signal<T, R> {
             .collect()
     }
 
+    // Drop the registry borrow before calling user code. A previous callback
+    // may have disconnected or blocked this member, even across an await.
+    pub(crate) fn invoke(&self, id: HandlerId, value: &T) -> Option<R> {
+        let callback = self
+            .registry
+            .handlers
+            .borrow()
+            .get(&id)
+            .filter(|handler| !handler.blocked)?
+            .callback
+            .clone();
+        Some(callback(value))
+    }
+
     /// Delivers to the given membership snapshot, skipping handlers removed or blocked since.
     /// Stops when stop returns true for a result or interrupted returns true after a handler.
     pub(crate) fn emit_in(
@@ -148,15 +162,10 @@ impl<T, R> Signal<T, R> {
         mut interrupted: impl FnMut() -> bool,
     ) {
         for &id in ids {
-            let callback = self
-                .registry
-                .handlers
-                .borrow()
-                .get(&id)
-                .filter(|handler| !handler.blocked)
-                .map(|handler| handler.callback.clone());
-            let Some(callback) = callback else { continue };
-            if stop(id, callback(value)) || interrupted() {
+            let Some(result) = self.invoke(id, value) else {
+                continue;
+            };
+            if stop(id, result) || interrupted() {
                 break;
             }
         }

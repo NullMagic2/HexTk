@@ -10,7 +10,7 @@
 use crate::adjustment::{Adjustment, AdjustmentError, AdjustmentSnapshot};
 use crate::box_layout::BoxOrientation;
 use crate::container::{Container, ContainerClass, ContainerDrawFailure, ContainerError};
-use crate::frame::FrameShadowType;
+use crate::widget_layout::FrameShadowType;
 use crate::gdk_event::GdkEventMask;
 use crate::gdk_window::{GdkWindow, GdkWindowError};
 use crate::geometry::{GdkRectangle, GeometryError, PixelRect};
@@ -696,6 +696,10 @@ impl ViewportWidgetClass {
 }
 
 impl crate::widget::WidgetClass for ViewportWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
+
     fn draw(&self, draw: &crate::widget::WidgetDraw) -> bool {
         if let Some(owner) = self.owner() {
             if let Err(error) = owner.draw_class(draw) {

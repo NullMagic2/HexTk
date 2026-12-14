@@ -188,32 +188,7 @@ impl GdkWindow {
             .await
     }
 
-    // The worker sends press and release as one job, so a release follows even a failed press.
-    pub(crate) async fn simulate_key_pair(
-        &self,
-        x: i32,
-        y: i32,
-        keyval: u32,
-        modifiers: u32,
-    ) -> Result<(), GdkWindowError> {
-        let press = GdkEventType::KeyPress;
-        let detail = GdkInputSimulationDetail::Key(keyval);
-        self.simulate_input([x, y], detail, modifiers, press, None, true)
-            .await
-    }
 
-    pub(crate) async fn simulate_button_pair(
-        &self,
-        x: i32,
-        y: i32,
-        button: u32,
-        modifiers: u32,
-    ) -> Result<(), GdkWindowError> {
-        let press = GdkEventType::ButtonPress;
-        let detail = GdkInputSimulationDetail::Button(button);
-        self.simulate_input([x, y], detail, modifiers, press, None, true)
-            .await
-    }
 
     async fn simulation_keymap(
         &self,
@@ -769,6 +744,7 @@ impl GdkWindowDisplay {
             placement: Signal::new(),
             cursor_notify: Signal::new(),
             event_mask: Cell::new(GdkEventMask::default()),
+            applied_selection: Cell::new(None),
             native_parent: Cell::new(parent),
             logical_parent: Cell::new(parent),
             native_position: Cell::new(None),
@@ -866,6 +842,7 @@ struct GdkWindowInner {
     placement: Signal<GdkWindowMovedToRect>,
     cursor_notify: Signal<GdkWindow>,
     event_mask: Cell<GdkEventMask>,
+    applied_selection: Cell<Option<(X11EventMask, Option<GdkEventMask>)>>,
     native_parent: Cell<Option<u32>>,
     logical_parent: Cell<Option<u32>>,
     // GDK's window x and y: the native position last requested through this window (creation,
@@ -1312,6 +1289,10 @@ impl GdkWindow {
         let Some(monitor) = monitor.filter(|monitor| monitor.is_valid()) else {
             return Ok(false);
         };
+        self.0
+            .frame_clock
+            .set_output_refresh_millihz(monitor.get_refresh_rate())
+            .map_err(GdkWindowError::FrameClock)?;
         self.apply_scale_factor(monitor.get_scale_factor())
     }
 
@@ -1346,6 +1327,57 @@ impl GdkWindow {
             return Err(GdkWindowError::Destroyed);
         }
         self.0.display.ensure_open()
+    }
+
+    // Child positions are already in device pixels. Leave foreign and reparented
+    // windows to the server, which owns their actual placement.
+    fn child_position(&self) -> Option<[i64; 2]> {
+        if self.is_toplevel_kind()
+            || self.0.foreign_parent.get().is_some()
+            || self.0.native_parent.get() != self.0.logical_parent.get()
+        {
+            return None;
+        }
+        let (x, y) = self.0.native_position.get()?;
+        Some([i64::from(x), i64::from(y)])
+    }
+
+    pub(crate) async fn damage_position(&self) -> Result<[i64; 2], GdkWindowError> {
+        if let Some(position) = self.child_position() {
+            return Ok(position);
+        }
+        let geometry = self.get_geometry().await?.native;
+        let border = i64::from(geometry.border_width);
+        Ok([
+            i64::from(geometry.geometry.x) + border,
+            i64::from(geometry.geometry.y) + border,
+        ])
+    }
+
+    pub(crate) async fn drawing_offset_to(
+        &self,
+        ancestor: &Self,
+    ) -> Result<Option<[i64; 2]>, GdkWindowError> {
+        let mut node = self.clone();
+        let mut offset = [0, 0];
+        while !node.shares_object_with(ancestor) {
+            let (Some([x, y]), Some(parent)) =
+                (node.child_position(), node.logical_parent_window())
+            else {
+                let observed = self.observe_native_ancestry(ancestor).await?;
+                return Ok(observed.reached.then_some(observed.offset));
+            };
+            if node.get_scale_factor() != ancestor.get_scale_factor() {
+                return Err(GdkWindowError::CoordinateScaleMismatch {
+                    expected: ancestor.get_scale_factor(),
+                    actual: node.get_scale_factor(),
+                });
+            }
+            offset[0] += x;
+            offset[1] += y;
+            node = parent;
+        }
+        Ok(Some(offset))
     }
 
     pub(crate) fn logical_parent_window(&self) -> Option<GdkWindow> {
@@ -1714,6 +1746,7 @@ impl GdkWindow {
         if self.0.native_retirement_queued.get() {
             return Ok(None);
         }
+        self.0.raster.gpu.borrow_mut().take();
         self.retire_logical_subtree();
         if let Some(focus) = self.0.user_time_window.take() {
             drop(self.0.display.0.worker.retire_window(focus));
@@ -1762,6 +1795,7 @@ impl GdkWindow {
             y: 0,
         })
         .await?;
+        self.0.raster.gpu.borrow_mut().take();
         self.0.native_retirement_queued.set(true);
         self.retire_logical_subtree();
         self.0.native_parent.set(Some(root.id()));
@@ -1859,15 +1893,6 @@ impl GdkWindow {
     pub async fn get_screen(&self) -> Result<crate::x11::X11Screen, GdkWindowError> {
         match self.core(X11CoreWindowOperation::Screen).await? {
             X11CoreWindowResult::Screen(screen) => Ok(screen),
-            _ => Err(GdkWindowError::WrongReply),
-        }
-    }
-
-    pub(crate) async fn gl_visual_config(
-        &self,
-    ) -> Result<crate::x11::X11GlxVisualConfig, GdkWindowError> {
-        match self.core(X11CoreWindowOperation::GlxVisualConfig).await? {
-            X11CoreWindowResult::GlxVisualConfig(config) => Ok(config),
             _ => Err(GdkWindowError::WrongReply),
         }
     }
@@ -1983,8 +2008,19 @@ impl GdkWindow {
         &self,
         events: GdkEventMask,
     ) -> Result<(), GdkWindowError> {
-        self.apply_event_mask(self.get_events().union(events), true)
-            .await
+        self.live()?;
+        let current = self.get_events();
+        let merged = current.union(events);
+        // X11 retains subscriptions on unmap. Remapping an unchanged child
+        // needs neither a server mask query nor another XI2 selection.
+        if self.0.window_type.get() == GdkNativeWindowType::Child
+            && merged == current
+            && !merged.contains(GdkEventMask::POINTER_MOTION_HINT)
+            && self.0.applied_selection.get() == Some(self.native_selection(merged))
+        {
+            return Ok(());
+        }
+        self.apply_event_mask(merged, true).await
     }
 
     /// This client's raw server selection, including routing interests outside the logical mask.
@@ -1997,6 +2033,7 @@ impl GdkWindow {
         &self,
         events: X11EventMask,
     ) -> Result<X11Request, GdkWindowError> {
+        self.0.applied_selection.set(None);
         self.sent(X11CoreWindowOperation::SetEvents(events)).await
     }
 
@@ -3038,8 +3075,21 @@ impl GdkWindow {
                     u32::from(*height),
                 )
                 .map_err(|_| GdkWindowError::CoordinateRange)?;
-                self.invalidate_local_region(&GdkWindowRegion::new([rectangle]))?;
+                let region = GdkWindowRegion::new([rectangle]);
                 swallowed = self.0.raster.freeze.get() != 0 || self.toplevel_updates_frozen()?;
+                // The server lost pixels this window still holds: send them again. Only a
+                // window without its finished picture has to render the exposed part. A frame
+                // in progress answers when its pixels are uploaded.
+                if !swallowed
+                    && self.0.raster.active.get().is_some()
+                    && self.accepts_invalidation(&region)?
+                {
+                    self.0.raster.exposed.borrow_mut().push(rectangle);
+                } else if swallowed {
+                    self.render_exposed(&region)?;
+                } else {
+                    self.answer_exposed(&region)?;
+                }
             }
             X11EventKind::Damage(damage) => {
                 let current = self.0.composite.snapshot();
@@ -3051,7 +3101,11 @@ impl GdkWindow {
                 if !event.synthetic {
                     self.observe_raster_size(geometry.width, geometry.height);
                 }
-                self.0.raster.full_damage.set(true);
+                // A new size retired the pixels above; a move or an echo of the size they
+                // already have loses none of them.
+                if self.0.raster.surface.borrow().is_none() {
+                    self.0.raster.full_damage.set(true);
+                }
             }
             X11EventKind::Map { .. } | X11EventKind::Unmap { .. }
                 if !event.synthetic && self.is_toplevel_kind() =>
@@ -5073,25 +5127,6 @@ impl GdkWindow {
         .map_err(GdkWindowError::Event)
     }
 
-    /// Read the native HexTk WM placement contract. An absent property denotes a floating
-    /// window; malformed or unsupported wire state is rejected without assuming placement.
-    pub async fn get_snap_state(
-        &self,
-    ) -> Result<crate::desktop_snap::DesktopSnapState, GdkWindowError> {
-        let Some(words) = self
-            .words(
-                crate::desktop_snap::SNAP_STATE_PROPERTY,
-                WINDOW_CARDINAL_ATOM,
-            )
-            .await?
-        else {
-            return Ok(crate::desktop_snap::DesktopSnapState::Free);
-        };
-        let words = words.try_into().map_err(|_| GdkWindowError::WrongReply)?;
-        crate::desktop_snap::DesktopSnapState::from_words(words)
-            .map_err(|_| GdkWindowError::WrongReply)
-    }
-
     pub async fn get_state(&self) -> Result<GdkWindowState, GdkWindowError> {
         let attributes = self.attributes().await?;
         let atoms = self
@@ -5569,6 +5604,16 @@ impl GdkWindowRegion {
         if rectangle.is_empty() {
             return;
         }
+        // Parent damage often arrives after the individual child clips.
+        if self
+            .rectangles
+            .iter()
+            .all(|r| r.intersection(rectangle) == Some(*r))
+        {
+            self.rectangles.clear();
+            self.rectangles.push(rectangle);
+            return;
+        }
         let mut additions = vec![rectangle];
         for existing in &self.rectangles {
             additions = additions
@@ -5855,6 +5900,13 @@ fn pixel_rgba(color: RgbaPixel) -> GdkRgba {
 // both direct and buffered access. Generation separately identifies the paint/upload owner.
 const MAX_RASTER_BACKING_READS: usize = 3;
 
+type NativeDrawFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>;
+
+enum GpuWindowSlot {
+    Active(crate::gpu::GpuPresenter),
+    Disabled,
+}
+
 #[derive(Default)]
 struct GdkWindowRaster {
     backing_epoch: Cell<u64>,
@@ -5865,10 +5917,19 @@ struct GdkWindowRaster {
     dirty: RefCell<GdkWindowRegion>,
     full_damage: Cell<bool>,
     surface: RefCell<Option<Rc<RefCell<CpuSurface>>>>,
+    // Set, with the surface's alpha, once a frame covering the whole surface was uploaded:
+    // from then on the surface holds the window's picture.
+    whole: Cell<Option<bool>>,
+    // Rectangles the server exposed while a frame was in progress, answered when it ends.
+    exposed: RefCell<Vec<PixelRect>>,
     graphics: Cell<Option<crate::x11::X11GraphicsContext>>,
+    gpu: RefCell<Option<GpuWindowSlot>>,
+    gpu_preference: Cell<Option<crate::gpu::GpuPreference>>,
+    gpu_applied: Cell<Option<crate::gpu::GpuPreference>>,
+    gpu_epoch: Cell<u64>,
     background: RefCell<Option<GdkBackgroundPattern>>,
     invalidate: RefCell<Option<Rc<dyn Fn(&mut GdkWindowRegion)>>>,
-    draw: Signal<GdkWindowDraw>,
+    draw: Signal<GdkWindowDraw, Option<NativeDrawFuture>>,
     current: RefCell<Option<WeakGdkDrawingContext>>,
 }
 
@@ -5883,6 +5944,7 @@ struct GdkDrawingContextInner {
     requested_clip: GdkWindowRegion,
     valid: Cell<bool>,
     cairo: RefCell<Option<crate::gdk_cairo::GdkRasterContext>>,
+    gpu_draw_list: RefCell<Option<crate::gpu::GpuDrawList>>,
 }
 
 impl GdkDrawingContextInner {
@@ -5897,14 +5959,34 @@ impl GdkDrawingContextInner {
 
 // Ending a paint revokes caller access before awaiting native work, retaining its upload claim.
 // Cancellation must release that claim even when external context clones still exist.
-struct GdkFrameUpload<'a> {
-    context: &'a GdkDrawingContext,
+struct GdkFrameUpload {
+    context: GdkDrawingContext,
     complete: bool,
 }
 
-impl Drop for GdkFrameUpload<'_> {
+impl GdkFrameUpload {
+    async fn submit(mut self) -> Result<(), GdkWindowError> {
+        let window = &self.context.0.window;
+        let result = window.upload_frame(&self.context).await;
+        self.complete = result.is_ok();
+        let bounds = self.context.0.surface.borrow().dimensions().bounds();
+        if self.complete && self.context.0.clip.rectangles() == [bounds] {
+            window.0.raster.whole.set(Some(self.context.0.alpha));
+        }
+        let exposed = std::mem::take(&mut *window.0.raster.exposed.borrow_mut());
+        if self.complete && !exposed.is_empty() {
+            self.context.0.end_frame();
+            window.answer_exposed(&GdkWindowRegion::new(exposed))?;
+        }
+        result
+    }
+}
+
+impl Drop for GdkFrameUpload {
     fn drop(&mut self) {
         self.context.0.end_frame();
+        // An incomplete upload repaints everything; a complete one answered these.
+        self.context.0.window.0.raster.exposed.borrow_mut().clear();
         if !self.complete && !self.context.0.window.is_destroyed() {
             self.context.0.window.0.raster.full_damage.set(true);
         }
@@ -5932,6 +6014,14 @@ impl WeakGdkDrawingContext {
 }
 
 impl GdkDrawingContext {
+    pub(crate) fn set_gpu_draw_list(&self, list: crate::gpu::GpuDrawList) {
+        self.0.gpu_draw_list.replace(Some(list));
+    }
+
+    pub(crate) fn take_gpu_draw_list(&self) -> Option<crate::gpu::GpuDrawList> {
+        self.0.gpu_draw_list.borrow_mut().take()
+    }
+
     pub fn get_cairo_context(&self) -> Result<crate::gdk_cairo::GdkRasterContext, GdkRasterError> {
         use crate::gdk_cairo::GdkRasterContext;
         if !self.is_valid() {
@@ -6237,6 +6327,7 @@ impl GdkWindow {
         raster.active.set(None);
         raster.active_clip.borrow_mut().take();
         raster.surface.borrow_mut().take();
+        raster.whole.set(None);
         *raster.dirty.borrow_mut() = GdkWindowRegion::default();
         raster.full_damage.set(true);
     }
@@ -6259,6 +6350,17 @@ impl GdkWindow {
 
     // Native queries can yield to a scale/size change. Never allocate from a superseded read.
     async fn raster_backing(&self) -> Result<GdkRasterBacking, GdkWindowError> {
+        if let (Some(surface), Some(visual)) = (
+            self.0.raster.surface.borrow().as_ref().cloned(),
+            self.0.native_visual.get(),
+        ) {
+            self.live()?;
+            return Ok(GdkRasterBacking {
+                epoch: self.0.raster.backing_epoch.get(),
+                dimensions: surface.borrow().dimensions(),
+                alpha: visual.is_rgba_8888(),
+            });
+        }
         for _ in 0..MAX_RASTER_BACKING_READS {
             let epoch = self.0.raster.backing_epoch.get();
             let geometry = self.get_geometry().await?;
@@ -6295,6 +6397,14 @@ impl GdkWindow {
             return Err(GdkWindowError::InvalidDrawingContext);
         }
         let backing = self.raster_backing().await?;
+        self.begin_frame_with_backing(region, backing)
+    }
+
+    fn begin_frame_with_backing(
+        &self,
+        region: &GdkWindowRegion,
+        backing: GdkRasterBacking,
+    ) -> Result<GdkDrawingContext, GdkWindowError> {
         if self.0.raster.active.get().is_some() {
             return Err(GdkWindowError::InvalidDrawingContext);
         }
@@ -6302,7 +6412,7 @@ impl GdkWindow {
         let clear = if alpha {
             RgbaPixel::TRANSPARENT
         } else {
-            RgbaPixel::BLACK
+            self.opaque_clear_pixel()
         };
         let dimensions = backing.dimensions;
         let previous = self.0.raster.surface.borrow().clone();
@@ -6313,6 +6423,7 @@ impl GdkWindow {
                     CpuSurface::new(dimensions, clear).map_err(GdkWindowError::Surface)?;
                 let surface = Rc::new(RefCell::new(surface));
                 *self.0.raster.surface.borrow_mut() = Some(surface.clone());
+                self.0.raster.whole.set(None);
                 surface
             }
         };
@@ -6336,6 +6447,7 @@ impl GdkWindow {
             requested_clip: region.clone(),
             valid: Cell::new(true),
             cairo: RefCell::new(None),
+            gpu_draw_list: RefCell::new(None),
         }));
         *self.0.raster.current.borrow_mut() = Some(context.downgrade());
         let background = self.0.raster.background.borrow().clone();
@@ -6368,18 +6480,19 @@ impl GdkWindow {
     /// Revoke paint access, then upload while retaining the backing claim. Failed or canceled
     /// uploads leave full damage; superseded backing identities cannot submit later rectangles.
     pub async fn end_draw_frame(&self, context: GdkDrawingContext) -> Result<(), GdkWindowError> {
+        self.finish_drawing(context)?.submit().await
+    }
+
+    fn finish_drawing(&self, context: GdkDrawingContext) -> Result<GdkFrameUpload, GdkWindowError> {
         self.live()?;
         if !context.is_valid() || !Rc::ptr_eq(&context.0.window.0, &self.0) {
             return Err(GdkWindowError::InvalidDrawingContext);
         }
         context.0.valid.set(false);
-        let mut upload = GdkFrameUpload {
-            context: &context,
+        Ok(GdkFrameUpload {
+            context,
             complete: false,
-        };
-        let result = self.upload_frame(&context).await;
-        upload.complete = result.is_ok();
-        result
+        })
     }
 
     async fn graphics_context(&self) -> Result<crate::x11::X11GraphicsContext, GdkWindowError> {
@@ -6408,37 +6521,312 @@ impl GdkWindow {
         Ok(())
     }
 
+    /// Returns the effective hardware acceleration preference for this window
+    /// (per-window override if set, otherwise the global [`crate::gpu::gpu_preference`]).
+    pub fn gpu_preference(&self) -> crate::gpu::GpuPreference {
+        self.0
+            .raster
+            .gpu_preference
+            .get()
+            .unwrap_or_else(crate::gpu::gpu_preference)
+    }
+
+    /// Returns this window's explicit per-window hardware acceleration override, if any.
+    pub fn gpu_preference_override(&self) -> Option<crate::gpu::GpuPreference> {
+        self.0.raster.gpu_preference.get()
+    }
+
+    /// Overrides the hardware acceleration backend for this window (`Some(Auto | Vulkan | OpenGl | Cpu)`),
+    /// or clears the override (`None`) to follow the global [`crate::gpu::set_gpu_preference`] setting.
+    /// Any active GPU surface is cleanly released so the next frame switches immediately.
+    pub fn set_gpu_preference(&self, preference: Option<crate::gpu::GpuPreference>) {
+        self.0.raster.gpu_preference.set(preference);
+        self.reset_gpu_presenter();
+    }
+
+    pub(crate) fn reset_gpu_presenter(&self) {
+        self.0.raster.gpu.borrow_mut().take();
+        self.0.raster.gpu_applied.set(None);
+        self.0.raster.gpu_epoch.set(0);
+        self.0.raster.full_damage.set(true);
+        self.0.raster.whole.set(None);
+    }
+
+    /// Returns the active GPU presentation backend for this window, if initialized.
+    pub fn active_gpu_backend(&self) -> Option<crate::gpu::GpuBackendKind> {
+        match self.0.raster.gpu.borrow().as_ref() {
+            Some(GpuWindowSlot::Active(presenter)) => Some(presenter.backend()),
+            _ => None,
+        }
+    }
+
+    /// Returns full device/driver info for this window's active GPU backend, if accelerated.
+    pub fn gpu_device_info(&self) -> Option<crate::gpu::GpuDeviceInfo> {
+        match self.0.raster.gpu.borrow().as_ref() {
+            Some(GpuWindowSlot::Active(presenter)) => Some(presenter.device_info().clone()),
+            _ => None,
+        }
+    }
+
+    fn opaque_clear_pixel(&self) -> RgbaPixel {
+        self.0
+            .raster
+            .background
+            .borrow()
+            .as_ref()
+            .and_then(GdkBackgroundPattern::rgba_color)
+            .map(|color| {
+                let channel = |v: f64| (v.clamp(0.0, 1.0) * f64::from(u8::MAX)).round() as u8;
+                RgbaPixel::new(
+                    channel(color.red),
+                    channel(color.green),
+                    channel(color.blue),
+                    u8::MAX,
+                )
+            })
+            .unwrap_or(RgbaPixel::BLACK)
+    }
+
+    pub(crate) fn mark_tree_full_damage(&self) {
+        self.0.raster.full_damage.set(true);
+        let registered = self.0.display.registered();
+        let mut pending = vec![self.native_window().id()];
+        while let Some(parent_id) = pending.pop() {
+            for child in &registered {
+                if child.0.logical_parent.get() == Some(parent_id) && !child.is_destroyed() {
+                    if !child.0.input_only {
+                        child.0.raster.full_damage.set(true);
+                    }
+                    pending.push(child.native_window().id());
+                }
+            }
+        }
+    }
+
+    fn ensure_gpu_presenter(&self, width: u32, height: u32, alpha: bool) -> bool {
+        if self.0.input_only
+            || alpha
+            || width < 64
+            || height < 64
+            || self.0.window_type.get() != GdkNativeWindowType::Toplevel
+        {
+            return false;
+        }
+        let pref = self.gpu_preference();
+        let epoch = crate::gpu::gpu_preference_epoch();
+        let mut slot = self.0.raster.gpu.borrow_mut();
+        if slot.is_some()
+            && (self.0.raster.gpu_applied.get() != Some(pref)
+                || self.0.raster.gpu_epoch.get() != epoch)
+        {
+            // Cleanly drop the previous Vulkan/OpenGL presenter before creating the new backend.
+            *slot = None;
+            self.0.raster.full_damage.set(true);
+            self.0.raster.whole.set(None);
+        }
+        if slot.is_none() {
+            self.0.raster.gpu_applied.set(Some(pref));
+            self.0.raster.gpu_epoch.set(epoch);
+            if pref == crate::gpu::GpuPreference::Cpu {
+                *slot = Some(GpuWindowSlot::Disabled);
+                return false;
+            }
+            let display_name = self.0.display.0.display.name();
+            let display_opt = (!display_name.is_empty()).then_some(display_name);
+            match crate::gpu::GpuPresenter::for_x11_window(
+                display_opt,
+                self.native_window().id(),
+                width,
+                height,
+                pref,
+            ) {
+                Ok(presenter) => *slot = Some(GpuWindowSlot::Active(presenter)),
+                Err(_) => {
+                    *slot = Some(GpuWindowSlot::Disabled);
+                    return false;
+                }
+            }
+        }
+        matches!(slot.as_ref(), Some(GpuWindowSlot::Active(_)))
+    }
+
+    /// Prepares GPU 2D widget rendering for this window when a hardware 2D shader backend
+    /// is available. Returns `Some(needs_full_redraw)` when GPU 2D should record the frame,
+    /// or `None` to fall back cleanly to smooth CPU rendering.
+    pub(crate) fn begin_gpu_2d_frame(
+        &self,
+        width: u32,
+        height: u32,
+        alpha: bool,
+    ) -> Option<bool> {
+        if !self.ensure_gpu_presenter(width, height, alpha) {
+            return None;
+        }
+        let slot = self.0.raster.gpu.borrow();
+        match slot.as_ref() {
+            Some(GpuWindowSlot::Active(presenter)) if presenter.supports_draw_list() => {
+                Some(presenter.needs_full_redraw(width, height))
+            }
+            _ => None,
+        }
+    }
+
+    fn try_gpu_render_list(&self, list: &crate::gpu::GpuDrawList) -> bool {
+        let mut slot = self.0.raster.gpu.borrow_mut();
+        let rendered = match slot.as_mut() {
+            Some(GpuWindowSlot::Active(presenter)) if presenter.supports_draw_list() => {
+                presenter.render_draw_list(list).is_ok()
+            }
+            _ => return false,
+        };
+        if !rendered {
+            *slot = Some(GpuWindowSlot::Disabled);
+        }
+        rendered
+    }
+
+    fn try_gpu_present(
+        &self,
+        source: &CpuSurface,
+        alpha: bool,
+        dirty: Option<PixelRect>,
+    ) -> bool {
+        let dims = source.dimensions();
+        if !self.ensure_gpu_presenter(dims.width(), dims.height(), alpha) {
+            return false;
+        }
+        let mut slot = self.0.raster.gpu.borrow_mut();
+        let presented = match slot.as_mut() {
+            Some(GpuWindowSlot::Active(presenter)) => presenter
+                .present_rgba_region(source.pixels(), dims.width(), dims.height(), alpha, dirty)
+                .is_ok(),
+            _ => return false,
+        };
+        if !presented {
+            *slot = Some(GpuWindowSlot::Disabled);
+        }
+        presented
+    }
+
     async fn upload_frame(&self, context: &GdkDrawingContext) -> Result<(), GdkWindowError> {
         self.check_upload_backing(context)?;
-        let geometry = self.get_geometry().await?;
-        self.check_upload_backing(context)?;
+        if let Some(list) = context.take_gpu_draw_list() {
+            if self.try_gpu_render_list(&list) {
+                return Ok(());
+            }
+            // GPU rendering failed mid-frame: mark full damage so the next frame repaints
+            // cleanly on CPU without visual artifacts.
+            self.0.raster.full_damage.set(true);
+        }
         let dimensions = context.0.surface.borrow().dimensions();
-        if dimensions.width() != u32::from(geometry.native.geometry.width)
-            || dimensions.height() != u32::from(geometry.native.geometry.height)
-        {
-            return Err(GdkWindowError::InvalidDrawingContext);
+        let backing_matches = self
+            .0
+            .raster
+            .surface
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.borrow().dimensions() == dimensions);
+        if !backing_matches {
+            let geometry = self.get_geometry().await?;
+            self.check_upload_backing(context)?;
+            if dimensions.width() != u32::from(geometry.native.geometry.width)
+                || dimensions.height() != u32::from(geometry.native.geometry.height)
+            {
+                return Err(GdkWindowError::InvalidDrawingContext);
+            }
+        }
+        // Prefer direct Vulkan -> OpenGL/EGL hardware presentation; fall back to X11 PutImage.
+        let dirty = context.0.clip.rectangles().iter().fold(None, |acc: Option<PixelRect>, r| {
+            Some(match acc {
+                None => *r,
+                Some(a) => {
+                    let x0 = a.x().min(r.x());
+                    let y0 = a.y().min(r.y());
+                    let x1 = (a.x() + i64::from(a.width())).max(r.x() + i64::from(r.width()));
+                    let y1 = (a.y() + i64::from(a.height())).max(r.y() + i64::from(r.height()));
+                    PixelRect::new(x0, y0, (x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32)
+                        .unwrap_or(a)
+                }
+            })
+        });
+        if self.try_gpu_present(&context.0.surface.borrow(), context.0.alpha, dirty) {
+            return Ok(());
         }
         let graphics = self.graphics_context().await?;
+        self.check_upload_backing(context)?;
         for clip in context.0.clip.rectangles() {
-            self.check_upload_backing(context)?;
-            let surface = crop_surface(&context.0.surface.borrow(), *clip, context.0.alpha)?;
-            let operation = X11Operation::UploadSurface {
-                window: self.native_window(),
-                context: graphics,
-                surface,
-                position: image_position(*clip)?,
-            };
-            match self.execute(operation).await? {
-                X11OperationResult::SurfaceUploaded(_) => {}
-                _ => return Err(GdkWindowError::WrongReply),
+            let operation = self.surface_upload(
+                graphics,
+                &context.0.surface.borrow(),
+                *clip,
+                context.0.alpha,
+            )?;
+            if !matches!(
+                self.execute(operation).await?,
+                X11OperationResult::SurfaceUploaded(_)
+            ) {
+                return Err(GdkWindowError::WrongReply);
             }
             self.check_upload_backing(context)?;
         }
-        self.check_upload_backing(context)
+        Ok(())
+    }
+
+    fn surface_upload(
+        &self,
+        context: crate::x11::X11GraphicsContext,
+        source: &CpuSurface,
+        clip: PixelRect,
+        alpha: bool,
+    ) -> Result<X11Operation, GdkWindowError> {
+        // Copy only the damaged pixels. RGB windows flatten translucent colors over black.
+        let dimensions = PixelDimensions::new(clip.width(), clip.height())
+            .map_err(|_| GdkWindowError::CoordinateRange)?;
+        let width = source.dimensions().width() as usize;
+        if clip.x() < 0
+            || clip.y() < 0
+            || clip.right() > width as i64
+            || clip.bottom() > i64::from(source.dimensions().height())
+        {
+            return Err(GdkWindowError::WrongReply);
+        }
+        let mut pixels = Vec::with_capacity(dimensions.pixel_count() as usize);
+        for y in clip.y()..clip.bottom() {
+            let start = y as usize * width + clip.x() as usize;
+            let row = &source.pixels()[start..start + clip.width() as usize];
+            if alpha || RgbaPixel::all_opaque(row) {
+                pixels.extend_from_slice(row);
+            } else {
+                pixels.extend(row.iter().map(|pixel| pixel.source_over(RgbaPixel::BLACK)));
+            }
+        }
+        Ok(X11Operation::UploadSurface {
+            window: self.native_window(),
+            context,
+            surface: CpuSurface::from_pixels(dimensions, pixels)
+                .map_err(GdkWindowError::Surface)?,
+            position: crate::x11::X11ImagePosition {
+                x: i16::try_from(clip.x()).map_err(|_| GdkWindowError::CoordinateRange)?,
+                y: i16::try_from(clip.y()).map_err(|_| GdkWindowError::CoordinateRange)?,
+            },
+        })
     }
 
     pub fn connect_draw(&self, callback: impl Fn(&GdkWindowDraw) + 'static) -> HandlerId {
-        self.0.raster.draw.connect(callback)
+        self.0.raster.draw.connect(move |draw| {
+            callback(draw);
+            None
+        })
+    }
+
+    pub(crate) fn connect_native_draw<F: std::future::Future<Output = ()> + 'static>(
+        &self,
+        callback: impl Fn(GdkWindowDraw) -> F + 'static,
+    ) -> HandlerId {
+        self.0
+            .raster
+            .draw
+            .connect(move |draw| Some(Box::pin(callback(draw.clone()))))
     }
 
     pub fn disconnect_draw(&self, handler: HandlerId) -> bool {
@@ -6555,10 +6943,111 @@ impl GdkWindow {
     }
 
     fn commit_invalidation(&self, region: GdkWindowRegion) {
+        // Ancestor damage is translated into every child, including windows it
+        // misses entirely. A resize retires the backing and requests full damage.
+        let bounds = self.backing_bounds();
         let mut dirty = self.0.raster.dirty.borrow_mut();
         for rectangle in region.rectangles {
-            dirty.union_rectangle(rectangle);
+            if let Some(bounds) = bounds {
+                if let Some(clip) = rectangle.intersection(bounds) {
+                    dirty.union_rectangle(clip);
+                }
+            } else {
+                dirty.union_rectangle(rectangle);
+            }
         }
+    }
+
+    fn backing_bounds(&self) -> Option<PixelRect> {
+        self.0.raster.surface.borrow().as_ref().and_then(|surface| {
+            surface
+                .try_borrow()
+                .ok()
+                .map(|pixels| pixels.dimensions().bounds())
+        })
+    }
+
+    pub(crate) fn invalidate_backing(&self) -> Result<bool, GdkWindowError> {
+        let Some(bounds) = self.backing_bounds() else {
+            return Ok(false);
+        };
+        self.invalidate_local_region(&GdkWindowRegion::new([bounds]))?;
+        Ok(true)
+    }
+
+    // Damage only some pixel rows of the backing surface, across its width.
+    pub(crate) fn invalidate_backing_rows(
+        &self,
+        top: u32,
+        rows: u32,
+    ) -> Result<bool, GdkWindowError> {
+        let Some(bounds) = self.backing_bounds() else {
+            return Ok(false);
+        };
+        let band = PixelRect::new(bounds.x(), i64::from(top), bounds.width(), rows)
+            .ok()
+            .and_then(|band| band.intersection(bounds));
+        if let Some(band) = band {
+            self.invalidate_local_region(&GdkWindowRegion::new([band]))?;
+        }
+        Ok(true)
+    }
+
+    // An exposure is answered from the retained pixels or, without a finished picture, rendered.
+    fn answer_exposed(&self, region: &GdkWindowRegion) -> Result<(), GdkWindowError> {
+        if self.resend_retained(region)? {
+            return Ok(());
+        }
+        self.render_exposed(region)
+    }
+
+    fn render_exposed(&self, region: &GdkWindowRegion) -> Result<(), GdkWindowError> {
+        self.invalidate_local_region(region)?;
+        // An uncovered window may have no widget changes to schedule a paint.
+        if let Some(clock) = self.frame_clock_snapshot()? {
+            clock
+                .request_phase(crate::frame_pacing::GdkFramePhases::phase(
+                    crate::frame_pacing::GdkFramePhase::Paint,
+                ))
+                .map_err(GdkWindowError::FrameClock)?;
+        }
+        Ok(())
+    }
+
+    // Uploads the retained pixels of `region` again; false when the window has no finished
+    // picture to send. A frame being drawn owns the surface, one being uploaded no longer
+    // changes it. Pending damage stays pending and paints over this later.
+    fn resend_retained(&self, region: &GdkWindowRegion) -> Result<bool, GdkWindowError> {
+        let raster = &self.0.raster;
+        let (Some(alpha), Some(graphics)) = (raster.whole.get(), raster.graphics.get()) else {
+            return Ok(false);
+        };
+        if raster.full_damage.get()
+            || raster.invalidate.borrow().is_some()
+            || self.current_paint().is_some()
+            || self.0.display.0.debug_updates.get()
+            || !self.accepts_invalidation(region)?
+        {
+            return Ok(false);
+        }
+        let Some(surface) = raster.surface.borrow().clone() else {
+            return Ok(false);
+        };
+        let source = surface.borrow();
+        for clip in region
+            .intersection(source.dimensions().bounds())
+            .rectangles()
+        {
+            let operation = self.surface_upload(graphics, &source, *clip, alpha)?;
+            self.0
+                .display
+                .0
+                .worker
+                .submit(operation)
+                .map_err(|error| GdkWindowError::Worker(error.error))?
+                .detach();
+        }
+        Ok(true)
     }
 
     fn invalidate_local_region(&self, region: &GdkWindowRegion) -> Result<(), GdkWindowError> {
@@ -6570,11 +7059,15 @@ impl GdkWindow {
         Ok(())
     }
 
-    // Public invalidation clips to the window bounds after the handler has edited the region.
+    // Only the debug flash needs immediate clipping. Normal painting clips
+    // accumulated damage once against the frame's backing dimensions.
     async fn invalidate_observed_region(
         &self,
         region: &GdkWindowRegion,
     ) -> Result<(), GdkWindowError> {
+        if !self.0.display.0.debug_updates.get() {
+            return self.invalidate_local_region(region);
+        }
         if !self.accepts_invalidation(region)? {
             return Ok(());
         }
@@ -6638,12 +7131,8 @@ impl GdkWindow {
             {
                 continue;
             }
-            let geometry = child.get_geometry().await?;
-            let border = i64::from(geometry.native.border_width);
-            let region = parent_region.translated(
-                -(i64::from(geometry.native.geometry.x) + border),
-                -(i64::from(geometry.native.geometry.y) + border),
-            )?;
+            let [x, y] = child.damage_position().await?;
+            let region = parent_region.translated(-x, -y)?;
             if child.accepts_invalidation(&region)? {
                 pending.push(Work {
                     children: child.get_children().await?.into_iter(),
@@ -6658,11 +7147,15 @@ impl GdkWindow {
     /// Take the dirty area clipped to the window, or the whole window after full damage.
     pub async fn get_update_area(&self) -> Result<GdkWindowRegion, GdkWindowError> {
         let bounds = self.get_geometry().await?.native_bounds()?;
+        Ok(self.take_damage(bounds))
+    }
+
+    fn take_damage(&self, bounds: PixelRect) -> GdkWindowRegion {
         let dirty = std::mem::take(&mut *self.0.raster.dirty.borrow_mut());
         if self.0.raster.full_damage.replace(false) {
-            Ok(GdkWindowRegion::new([bounds]))
+            GdkWindowRegion::new([bounds])
         } else {
-            Ok(dirty.intersection(bounds))
+            dirty.intersection(bounds)
         }
     }
 
@@ -6684,38 +7177,76 @@ impl GdkWindow {
 
     /// Paint the update area of this window, and of its descendants when requested.
     pub async fn process_updates(&self, update_children: bool) -> Result<(), GdkWindowError> {
+        self.live()?;
+        // Paint the window tree before publishing any part of it. Repainting a
+        // scrollable child can take much longer than uploading the parent.
+        // Each guard retains the existing backing and restores damage on cancellation.
+        // Collect the affected windows before any native query yields. A tab
+        // mapped while painting a hover frame belongs to the next frame.
+        // Snapshot the registry once, keeping the existing child paint order.
+        let registered = update_children
+            .then(|| self.0.display.registered())
+            .unwrap_or_default();
+        let mut affected = Vec::new();
         let mut pending = vec![self.clone()];
         while let Some(window) = pending.pop() {
-            if update_children {
-                pending.extend(window.get_children().await?);
+            let id = window.native_window().id();
+            pending.extend(
+                registered
+                    .iter()
+                    .rev()
+                    .filter(|child| {
+                        child.0.logical_parent.get() == Some(id) && !child.is_destroyed()
+                    })
+                    .cloned(),
+            );
+            // A clean child has no damage to clip, so it needs no geometry round trip.
+            if !window.0.raster.full_damage.get() && window.0.raster.dirty.borrow().is_empty() {
+                continue;
             }
-            if window.0.input_only
+            affected.push(window);
+        }
+        let mut uploads = Vec::with_capacity(affected.len());
+        for window in affected {
+            if window.is_destroyed()
+                || window.0.input_only
                 || window.0.raster.freeze.get() != 0
                 || window.toplevel_updates_frozen()?
                 || window.0.raster.active.get().is_some()
             {
                 continue;
             }
-            let region = window.get_update_area().await?;
-            if region.is_empty() {
-                continue;
-            }
             if window.0.display.0.debug_updates.get() {
                 window.synchronize().await?;
                 std::thread::sleep(DEBUG_UPDATES_PAUSE);
             }
-            let context = match window.begin_draw_frame(&region).await {
+            let backing = window.raster_backing().await?;
+            let region = window.take_damage(backing.dimensions.bounds());
+            if region.is_empty() {
+                continue;
+            }
+            let context = match window.begin_frame_with_backing(&region, backing) {
                 Ok(context) => context,
                 Err(error) => {
                     window.0.raster.full_damage.set(true);
                     return Err(error);
                 }
             };
-            window.0.raster.draw.emit(&GdkWindowDraw {
+            let draw = GdkWindowDraw {
                 window: window.clone(),
                 context: context.clone(),
-            });
-            window.end_draw_frame(context).await?;
+            };
+            // Keep handler order while native geometry and opacity queries yield.
+            let handlers = &window.0.raster.draw;
+            for id in handlers.snapshot_ids() {
+                if let Some(pending) = handlers.invoke(id, &draw).flatten() {
+                    pending.await;
+                }
+            }
+            uploads.push(window.finish_drawing(context)?);
+        }
+        for upload in uploads {
+            upload.submit().await?;
         }
         Ok(())
     }
@@ -6762,12 +7293,7 @@ impl GdkDirectDrawing {
             .intersection(source.dimensions().bounds())
             .rectangles()
         {
-            let operation = X11Operation::UploadSurface {
-                window: window.native_window(),
-                context: self.graphics,
-                surface: crop_surface(&source, *clip, self.alpha)?,
-                position: image_position(*clip)?,
-            };
+            let operation = window.surface_upload(self.graphics, &source, *clip, self.alpha)?;
             window
                 .0
                 .display
@@ -6833,12 +7359,13 @@ impl GdkWindow {
                 let clear = if alpha {
                     RgbaPixel::TRANSPARENT
                 } else {
-                    RgbaPixel::BLACK
+                    self.opaque_clear_pixel()
                 };
                 let surface =
                     CpuSurface::new(dimensions, clear).map_err(GdkWindowError::Surface)?;
                 let surface = Rc::new(RefCell::new(surface));
                 *self.0.raster.surface.borrow_mut() = Some(surface.clone());
+                self.0.raster.whole.set(None);
                 surface
             }
         };
@@ -7696,38 +8223,6 @@ impl GdkWindowDisplay {
 
 const GDK_NATIVE_XDND_VERSION: u32 = 5;
 
-fn image_position(clip: PixelRect) -> Result<crate::x11::X11ImagePosition, GdkWindowError> {
-    Ok(crate::x11::X11ImagePosition {
-        x: i16::try_from(clip.x()).map_err(|_| GdkWindowError::CoordinateRange)?,
-        y: i16::try_from(clip.y()).map_err(|_| GdkWindowError::CoordinateRange)?,
-    })
-}
-
-// The clip's pixels for upload. Without alpha only colour is kept, as on a cairo RGB24 surface:
-// translucent pixels (as the default transparent background) are flattened over black.
-fn crop_surface(
-    source: &CpuSurface,
-    clip: PixelRect,
-    alpha: bool,
-) -> Result<CpuSurface, GdkWindowError> {
-    let dimensions = PixelDimensions::new(clip.width(), clip.height())
-        .map_err(|_| GdkWindowError::CoordinateRange)?;
-    let mut pixels = Vec::with_capacity(dimensions.pixel_count() as usize);
-    for y in clip.y()..clip.bottom() {
-        for x in clip.x()..clip.right() {
-            let pixel = source
-                .pixel(x as u32, y as u32)
-                .ok_or(GdkWindowError::WrongReply)?;
-            pixels.push(if alpha {
-                pixel
-            } else {
-                pixel.source_over(RgbaPixel::BLACK)
-            });
-        }
-    }
-    CpuSurface::from_pixels(dimensions, pixels).map_err(GdkWindowError::Surface)
-}
-
 fn logical_native_float(scale: ScaleFactor, value: f64) -> Result<f64, GdkWindowError> {
     let converted = scaled_native(scale, value);
     if value.is_finite() && converted.is_finite() {
@@ -7902,6 +8397,10 @@ impl GdkAnchorHints {
         Self(self.0 | other.0)
     }
 
+    pub fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
@@ -8027,29 +8526,62 @@ fn placement_rectangle(
 fn placement_workarea(
     monitor: &crate::gdk_desktop::GdkMonitor,
 ) -> Result<PixelRect, GdkWindowError> {
-    placement_area(monitor, monitor.get_workarea())
+    if !monitor.is_valid() {
+        return Err(GdkWindowError::InvalidMonitor);
+    }
+    Ok(monitor.get_native_workarea())
 }
 
-fn placement_area(
+fn placement_monitor_geometry(
     monitor: &crate::gdk_desktop::GdkMonitor,
-    area: crate::gdk_desktop::GdkMonitorGeometry,
 ) -> Result<PixelRect, GdkWindowError> {
     if !monitor.is_valid() {
         return Err(GdkWindowError::InvalidMonitor);
     }
-    let integer = |value: f64| {
-        if value.is_finite() && value >= f64::from(i32::MIN) && value <= f64::from(i32::MAX) {
-            Ok(value.round() as i64)
-        } else {
-            Err(GdkWindowError::CoordinateRange)
+    Ok(monitor.get_native_geometry())
+}
+
+fn nearest_monitor_native(
+    screen: &crate::gdk_desktop::GdkNativeScreen,
+    point: (i64, i64),
+) -> Option<crate::gdk_desktop::GdkMonitor> {
+    let mut nearest = None;
+    let mut best_distance = i128::MAX;
+    for index in 0..screen.get_n_monitors() {
+        let Some(monitor) = screen.get_monitor(index) else {
+            continue;
+        };
+        if !monitor.is_valid() {
+            continue;
         }
-    };
-    placement_rectangle(
-        integer(area.x)?,
-        integer(area.y)?,
-        integer(area.width)?,
-        integer(area.height)?,
-    )
+        let geom = monitor.get_native_geometry();
+        let x0 = i128::from(geom.x());
+        let y0 = i128::from(geom.y());
+        let x1 = x0 + i128::from(geom.width());
+        let y1 = y0 + i128::from(geom.height());
+        let px = i128::from(point.0);
+        let py = i128::from(point.1);
+        let dx = if px < x0 {
+            x0 - px
+        } else if px > x1 {
+            px - x1
+        } else {
+            0
+        };
+        let dy = if py < y0 {
+            y0 - py
+        } else if py > y1 {
+            py - y1
+        } else {
+            0
+        };
+        let distance = dx * dx + dy * dy;
+        if distance < best_distance {
+            best_distance = distance;
+            nearest = Some(monitor);
+        }
+    }
+    nearest
 }
 
 impl GdkWindow {
@@ -8127,7 +8659,7 @@ impl GdkWindow {
             let monitor = screen
                 .get_monitor(index)
                 .ok_or(GdkWindowError::InvalidMonitor)?;
-            let geometry = placement_area(&monitor, monitor.get_geometry())?;
+            let geometry = placement_monitor_geometry(&monitor)?;
             if let Some(overlap) = geometry.intersection(anchor) {
                 let area = u64::from(overlap.width()) * u64::from(overlap.height());
                 if area > largest {
@@ -8141,11 +8673,7 @@ impl GdkWindow {
             anchor.y() + i64::from(anchor.height()) / WINDOW_PLACEMENT_ANCHOR_DIVISOR,
         );
         let monitor = best
-            .or_else(|| {
-                screen
-                    .get_monitor_at_point(center.0 as f64, center.1 as f64)
-                    .and_then(|index| screen.get_monitor(index))
-            })
+            .or_else(|| nearest_monitor_native(&screen, center))
             .ok_or(GdkWindowError::InvalidMonitor)?;
         if self.follows_output_scale() && self.get_scale_factor() != monitor.get_scale_factor() {
             let old_scale = self.get_scale_factor();
@@ -8680,7 +9208,9 @@ impl GdkWindow {
         merge_native: bool,
     ) -> Result<(), GdkWindowError> {
         self.0.event_mask.set(events);
-        let (mut native, masters) = self.native_selection(events);
+        self.0.applied_selection.set(None);
+        let selection = self.native_selection(events);
+        let (mut native, masters) = selection;
         if merge_native {
             let mut merged = native.bits() | self.get_native_events().await?.bits();
             if self.0.window_type.get() != GdkNativeWindowType::Foreign {
@@ -8696,6 +9226,7 @@ impl GdkWindow {
                 .await?;
         }
         self.sent(X11CoreWindowOperation::SetEvents(native)).await?;
+        self.0.applied_selection.set(Some(selection));
         Ok(())
     }
 
@@ -8733,7 +9264,7 @@ impl GdkWindow {
         let mask = if pointer { POINTER_BITS } else { KEYBOARD_BITS };
         let merged = X11EventMask::from_bits((previous.bits() & !mask) | (events.bits() & mask))
             .map_err(GdkWindowError::Native)?;
-        self.sent(X11CoreWindowOperation::SetEvents(merged)).await
+        self.set_native_events(merged).await
     }
 
     pub async fn get_motion_history(
@@ -10181,6 +10712,18 @@ impl GdkWindow {
             )?);
         }
         Ok(())
+    }
+
+    pub(crate) fn has_toplevel_focus_window(&self) -> bool {
+        self.0.toplevel_focus.has_focus_window.get()
+    }
+
+    pub(crate) fn mapped_focus_state(&self) -> (bool, bool) {
+        (
+            self.is_logically_mapped(),
+            self.0.toplevel_focus.has_focus_window.get()
+                || (self.0.state_flags.get() & GDK_WINDOW_STATE_FOCUSED != 0),
+        )
     }
 
     fn is_toplevel_type(&self) -> bool {

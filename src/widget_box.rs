@@ -12,7 +12,6 @@
 
 use crate::box_layout::{BOX_PADDING_EDGES, BoxChild, BoxLayout, BoxLayoutError, BoxOrientation};
 use crate::geometry::{GdkRectangle, GeometryError, PixelRect};
-use crate::grid::GridBaselinePosition;
 use crate::identity::OwnerId;
 use crate::layout::{LayoutError, MAX_PIXEL_COUNT, RequestedSize, distribute_natural_allocation};
 use crate::signal::{HandlerId, Signal};
@@ -32,7 +31,13 @@ use std::fmt;
 use std::rc::{Rc, Weak};
 
 /// Shared Top/Center/Bottom baseline vocabulary, without a duplicated protocol.
-pub type WidgetBoxBaselinePosition = GridBaselinePosition;
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WidgetBoxBaselinePosition {
+    Top,
+    #[default]
+    Center,
+    Bottom,
+}
 const MIN_WIDGET_BOX_CONTENT_EXTENT: u32 = 1;
 const WIDGET_BOX_NOTIFY_DETAILS: [&str; 4] =
     ["spacing", "homogeneous", "baseline-position", "orientation"];
@@ -380,6 +385,10 @@ impl BoxWidgetClass {
 }
 
 impl WidgetClass for BoxWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
+
     fn draw_checked(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, WidgetClassError> {
         crate::container::draw_container_children(draw)
     }
@@ -754,14 +763,6 @@ impl WidgetBox {
         Self::with_widget_policy(widget, orientation, spacing, true)
     }
 
-    // Composite layout retains parent services without GtkBox child-property notices.
-    pub(crate) fn with_internal_widget(
-        widget: WidgetState,
-        orientation: BoxOrientation,
-        spacing: i16,
-    ) -> Self {
-        Self::with_widget_policy(widget, orientation, spacing, false)
-    }
 
     fn with_widget_policy(
         widget: WidgetState,
@@ -1933,15 +1934,6 @@ impl WidgetBoxLayoutCapture {
         measure_box(&snapshot, requests, outer_padding)
     }
 
-    pub(crate) fn preview_allocation(
-        &self,
-        requests: &[WidgetBoxChildRequest],
-        rectangle: PixelRect,
-        outer_padding: u32,
-        baseline: Option<i32>,
-    ) -> Result<WidgetBoxAllocation, WidgetBoxError> {
-        allocate_box(&self.snapshot, requests, rectangle, outer_padding, baseline)
-    }
 
     pub fn measure(
         &self,
