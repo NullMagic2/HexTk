@@ -534,5 +534,24 @@ mod tests {
         let handled = standalone.widget().emit_event(&wheel_down, true);
         assert!(handled);
         assert!(standalone.get_vadjustment().get_value() > 0.0);
+
+        // 4. Window::capture_surface renders a live window subtree into a non-empty RGBA surface.
+        let wenv = WindowEnvironment::new();
+        let win = Window::with_environment(&wenv).unwrap();
+        let btn = Button::new("Capture Me");
+        win.add_child(&OwnedWidget::new(btn)).unwrap();
+        win.widget().show_all().unwrap();
+        win.widget()
+            .size_allocate(crate::GdkRectangle {
+                x: 0,
+                y: 0,
+                width: 240,
+                height: 80,
+            })
+            .unwrap();
+        let surface = win.capture_surface().unwrap();
+        assert_eq!(surface.dimensions().width(), 240);
+        assert_eq!(surface.dimensions().height(), 80);
+        assert!(!surface.pixels().is_empty());
     }
 }

@@ -8840,6 +8840,47 @@ impl Window {
         };
         Ok(WindowTitlebarAction::from_setting(value.as_deref()))
     }
+
+    /// Renders the live window subtree (including child native subwindows) directly into an
+    /// offscreen straight-RGBA `CpuSurface` at the window's current allocation and scale factor.
+    pub fn capture_surface(&self) -> Result<crate::surface::CpuSurface, WidgetError> {
+        let widget = self.widget();
+        widget.ensure_live()?;
+        let alloc = widget.allocation();
+        if alloc.width <= 0 || alloc.height <= 0 {
+            return Err(WidgetError::HierarchyUnavailable);
+        }
+        let scale = widget
+            .get_window()
+            .map(|window| window.get_scale_factor())
+            .unwrap_or_else(|| self.inner.raster_scale.get());
+        let logical = PixelDimensions::new(alloc.width as u32, alloc.height as u32)
+            .map_err(|_| WidgetError::HierarchyUnavailable)?;
+        let phys_rect = scale
+            .snap_rect(logical.bounds())
+            .map_err(|_| WidgetError::HierarchyUnavailable)?;
+        let physical = PixelDimensions::new(phys_rect.width(), phys_rect.height())
+            .map_err(|_| WidgetError::HierarchyUnavailable)?;
+        let background = widget
+            .get_style_context()
+            .ok()
+            .and_then(|ctx| ctx.capture().ok())
+            .map(|snap| {
+                let c = snap.computed().background.to_pixel();
+                crate::surface::RgbaPixel::new(c.red, c.green, c.blue, 255)
+            })
+            .unwrap_or(crate::surface::RgbaPixel::WHITE);
+        let staged = Rc::new(RefCell::new(
+            crate::surface::CpuSurface::new(physical, background)
+                .map_err(|_| WidgetError::HierarchyUnavailable)?,
+        ));
+        let context = crate::widget::WidgetDrawContext::new(staged.clone(), logical.bounds())
+            .with_scale(scale)?
+            .with_direct_surface(true);
+        widget.draw(&context)?;
+        let surface = staged.borrow().clone();
+        Ok(surface)
+    }
 }
 
 impl WindowNative {
