@@ -1153,6 +1153,7 @@ pub(super) struct VulkanWindow {
     swapchain: VkSwapchainKHR,
     swapchain_images: Vec<VkImage>,
     swapchain_format: u32,
+    swapchain_alpha: bool,
     extent: VkExtent2D,
     command_pool: VkCommandPool,
     command_buffer: VkCommandBuffer,
@@ -1194,6 +1195,7 @@ impl VulkanWindow {
             swapchain: 0,
             swapchain_images: Vec::new(),
             swapchain_format: VK_FORMAT_B8G8R8A8_UNORM,
+            swapchain_alpha: false,
             extent: VkExtent2D { width: 0, height: 0 },
             command_pool: 0,
             command_buffer: ptr::null_mut(),
@@ -1252,8 +1254,9 @@ impl VulkanWindow {
         &mut self,
         list: &super::scene::GpuDrawList,
         present: bool,
+        cuts: &[crate::geometry::PixelRect],
     ) -> Result<(), GpuError> {
-        super::vulkan_2d::Vulkan2dState::render(self, list, present)
+        super::vulkan_2d::Vulkan2dState::render(self, list, present, cuts)
     }
 
     // An intermediate pass writes only to the persistent image. Reuse the
@@ -1295,7 +1298,7 @@ impl VulkanWindow {
         height: u32,
         alpha: bool,
     ) -> Result<(u32, VkImage), GpuError> {
-        if self.extent.width != width || self.extent.height != height {
+        if self.swapchain_alpha != alpha || self.extent.width != width || self.extent.height != height {
             self.recreate_swapchain(width, height, alpha)?;
         }
         let mut image_index = 0u32;
@@ -1780,6 +1783,7 @@ impl VulkanWindow {
         self.swapchain = next_sc;
         self.swapchain_images = images;
         self.swapchain_format = chosen.format;
+        self.swapchain_alpha = alpha;
         self.extent = extent;
         Ok(())
     }

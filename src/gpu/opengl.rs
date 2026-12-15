@@ -1017,7 +1017,7 @@ impl OpenGlWindow {
 
     /// Executes a `GpuDrawList` directly on the GPU into the persistent window FBO,
     /// blits the FBO to the window surface, and presents via `eglSwapBuffers`.
-    pub(super) fn render_draw_list(&mut self, list: &GpuDrawList, present: bool) -> Result<(), GpuError> {
+    pub(super) fn render_draw_list(&mut self, list: &GpuDrawList, present: bool, cuts: &[PixelRect]) -> Result<(), GpuError> {
         let w = list.width.max(1);
         let h = list.height.max(1);
         let wf = w as f32;
@@ -1176,6 +1176,16 @@ impl OpenGlWindow {
                 (self.gl.active_texture)(GL_TEXTURE0);
                 (self.gl.bind_texture)(GL_TEXTURE_2D, self.fbo_tex);
                 self.draw_textured_strip(&FULLSCREEN_FBO_VERTS);
+                if !cuts.is_empty() {
+                    (self.gl.enable)(GL_SCISSOR_TEST);
+                    (self.gl.clear_color)(0.0, 0.0, 0.0, 0.0);
+                    for r in cuts {
+                        (self.gl.scissor)(r.x() as i32, h as i32 - r.bottom() as i32,
+                                          r.width() as i32, r.height() as i32);
+                        (self.gl.clear)(GL_COLOR_BUFFER_BIT);
+                    }
+                    (self.gl.disable)(GL_SCISSOR_TEST);
+                }
                 let ok = (self.egl.swap_buffers)(self.egl_display, self.surface);
                 if ok == EGL_FALSE {
                     return Err(GpuError("eglSwapBuffers failed".into()));

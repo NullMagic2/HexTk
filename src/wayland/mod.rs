@@ -3853,7 +3853,9 @@ impl WaylandConnection {
                         win_h,
                         role.scale,
                         alpha,
-                        s.surfaces.in_frame(),
+                        // Keep early paints in backing until the initial configure
+                        // is acknowledged. The event pump then submits the frame.
+                        !role.configured || s.surfaces.in_frame(),
                         window.id() != anc_id && !entry.override_redirect,
                         upload_pixels,
                         upload_w,

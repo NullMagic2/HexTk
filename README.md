@@ -98,7 +98,7 @@ The Cargo package is named `hex-toolkit`; its library crate is imported as `hex_
 On Ubuntu 26.04, install the development package and its system dependencies.
 
 ```sh
-sudo apt install ./libhextk-dev_0.6.0-5_amd64.deb
+sudo apt install ./libhextk-dev_0.6.0-8_amd64.deb
 ```
 
 ### Use the prebuilt library
@@ -165,5 +165,5 @@ The base toolkit includes native Wayland and X11 window backends. The independen
 [HexTk-Wayland component](https://github.com/NullMagic2/Hexface/tree/main/hextk-wayland) provides lower-level client and desktop
 protocol APIs for applications that use them directly. It has its own manifest,
 tests and [Ubuntu amd64 release](https://github.com/NullMagic2/Hexface/releases/tag/hextk-wayland-v0.6.0).
-Install the matching [base SDK](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0-5)
+Install the matching [base SDK](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0-8)
 alongside it and rebuild dependent applications.

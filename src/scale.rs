@@ -1552,6 +1552,10 @@ impl ScaleWidgetClass {
 }
 
 impl crate::widget::WidgetClass for ScaleWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
+
     fn get_preferred_width(&self, _widget: &WidgetState) -> WidgetAxisSize {
         self.measure(BoxOrientation::Horizontal)
     }
@@ -2379,20 +2383,20 @@ impl ScaleRenderer {
                 }
             }
         }
-        painter.gadget(&self.root, frame.allocation)?;
-        painter.gadget(&self.contents, frame.contents)?;
-        painter.gadget(&self.trough, frame.trough)?;
+        painter.control_box(&draw.context, &self.root, frame.allocation)?;
+        painter.control_box(&draw.context, &self.contents, frame.contents)?;
+        painter.control_box(&draw.context, &self.trough, frame.trough)?;
         if let (Some(fill), Some(bounds)) = (&self.fill, frame.geometry.fill_level) {
-            painter.gadget(fill, bounds)?;
+            painter.control_box(&draw.context, fill, bounds)?;
         }
         if let (Some(highlight), Some(bounds)) = (&self.highlight, frame.geometry.highlight) {
-            painter.gadget(highlight, bounds)?;
+            painter.control_box(&draw.context, highlight, bounds)?;
         }
         if self.widget.has_visible_focus()? {
             painter.outline(&self.trough, frame.trough)?;
         }
         if frame.geometry.slider.is_some() {
-            painter.gadget(&self.slider, frame.slider)?;
+            painter.control_box(&draw.context, &self.slider, frame.slider)?;
         }
         if let (Some(gadget), Some(value)) = (&self.value, frame.value) {
             painter.gadget(gadget, value.margin)?;
@@ -2593,6 +2597,37 @@ impl ScalePainter {
             (x + width, y + height, PathCorner::Line),
             (x, y + height, PathCorner::Line),
         ]
+    }
+
+    /// Record the moving parts directly as GPU primitives, or use the same
+    /// analytical paint on software surfaces. Keep mark and focus ink in order.
+    fn control_box(
+        &mut self,
+        context: &crate::widget::WidgetDrawContext,
+        gadget: &ScaleGadget,
+        margin_box: PixelRect,
+    ) -> Result<(), ScaleError> {
+        let style = &gadget.style;
+        let bounds = style.margin.inner_box(margin_box)?;
+        let widths = gadget.border_widths();
+        if bounds.is_empty() {
+            return Ok(());
+        }
+        if widths == [style.border_width; BOX_SIDE_COUNT]
+            && style.check_uniform_border_paint().is_ok()
+        {
+            if !self.fills.is_empty() {
+                context.paint_vector_paints(&self.fills)
+                    .map_err(|error| render_failure("scale details", error))?;
+                self.fills.clear();
+            }
+            if context.paint_rounded_css_box(bounds, style)
+                .map_err(|error| render_failure("scale box", error))?
+            {
+                return Ok(());
+            }
+        }
+        self.paint_box(style, bounds, widths)
     }
 
     /// CSS gadget box: background color/gradient in the rounded border box, then the border;

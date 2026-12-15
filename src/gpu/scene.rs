@@ -95,6 +95,53 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     #[test]
+    fn slider_drag_records_track_highlight_and_thumb_without_image_uploads() {
+        let provider = CssProvider::new();
+        provider.load_from_data(
+            "scale trough { background-color: #d4e0ec; border-radius: 999px; min-height: 6px; }
+             scale highlight { background-color: #007565; border-radius: 999px; }
+             scale slider { background-color: #ffffff; border: 2px solid #007565;
+                            border-radius: 999px; min-width: 16px; min-height: 16px; }",
+            600,
+        ).unwrap();
+        for density in [1, 2] {
+            let win = OffscreenWindow::with_environment(&WindowEnvironment::new()).unwrap();
+            let slider = crate::Scale::horizontal_with_range(0., 100., 1.).unwrap();
+            slider.set_draw_value(false).unwrap();
+            slider.widget().get_style_context().unwrap().add_provider(provider.stylesheet());
+            let child = OwnedWidget::new(slider.clone());
+            child.show_all().unwrap();
+            win.add_child(&child).unwrap();
+            let dims = PixelDimensions::new(263, 32).unwrap();
+            let scale = ScaleFactor::new(density, 1).unwrap();
+            win.render_at_scale(scale).unwrap();
+            win.render_at_size(dims).unwrap();
+            let phys = PixelDimensions::new(263 * density, 32 * density).unwrap();
+            let target = Rc::new(RefCell::new(CpuSurface::new(phys, RgbaPixel::TRANSPARENT).unwrap()));
+            let list = Rc::new(RefCell::new(GpuDrawList::new(phys.width(), phys.height(), phys.bounds())));
+            let ctx = WidgetDrawContext::new(target, dims.bounds())
+                .with_scale(scale).unwrap().with_direct_surface(true).with_gpu_list(list.clone());
+            let mut previous = None;
+            for value in [20., 50., 80.] {
+                slider.set_value(value).unwrap();
+                list.borrow_mut().ops.clear();
+                win.widget().draw_checked(&ctx).unwrap();
+                let ops = &list.borrow().ops;
+                assert!(!ops.iter().any(|op| matches!(op, GpuDrawOp::ImageQuad { .. })));
+                let boxes: Vec<_> = ops.iter().filter_map(|op| match op {
+                    GpuDrawOp::RoundedBox { rect, border_width, .. } => Some((rect, border_width)),
+                    _ => None,
+                }).collect();
+                assert_eq!(boxes.len(), 3);
+                let (thumb, border) = boxes[2];
+                assert_eq!(*border, 2. * density as f32);
+                assert!(previous.is_none_or(|x| thumb.x() > x));
+                previous = Some(thumb.x());
+            }
+        }
+    }
+
+    #[test]
     fn gpu_draw_list_accelerates_standard_widgets() {
         let env = WindowEnvironment::new();
         let provider = CssProvider::new();

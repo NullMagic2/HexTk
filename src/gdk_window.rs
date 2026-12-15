@@ -4877,6 +4877,7 @@ impl GdkWindow {
             .transpose()?;
         if kind == X11ShapeKind::Bounding && self.0.display.0.worker.is_wayland() {
             self.0.raster.rounded.set([0.0; 4]);
+            self.0.raster.corner_cuts.take();
             *self.0.raster.bounding.borrow_mut() = rectangles.as_ref().map(|rects| {
                 GdkWindowInputShape { rectangles: Some(rects.clone()), x, y }
             });
@@ -4936,6 +4937,21 @@ impl GdkWindow {
         } else {
             None
         };
+        if self.0.display.0.worker.is_wayland() && self.0.window_type.get() == GdkNativeWindowType::Toplevel {
+            // Cache the complement of the native shape. Clear only these strips
+            // once, after the final child has drawn into the shared GPU target.
+            let width = i64::from(native_size(scale, f64::from(logical_width))?);
+            let mut cuts = Vec::new();
+            for row in rectangles.iter().flatten() {
+                if row.x() > 0 {
+                    cuts.push(PixelRect::new(0, row.y(), row.x() as u32, row.height()).unwrap());
+                }
+                if row.right() < width {
+                    cuts.push(PixelRect::new(row.right(), row.y(), (width - row.right()) as u32, row.height()).unwrap());
+                }
+            }
+            self.0.raster.corner_cuts.replace(Some(cuts));
+        }
         let operation = X11DesktopOperation::Native(X11NativeDesktopOperation::ShapeSet {
             window: self.native_window(),
             kind: X11ShapeKind::Bounding,
@@ -6019,6 +6035,7 @@ enum GpuWindowSlot {
 #[derive(Default)]
 struct GdkWindowRaster {
     rounded: Cell<[f64; 4]>,
+    corner_cuts: RefCell<Option<Vec<PixelRect>>>,
     bounding: RefCell<Option<GdkWindowInputShape>>,
     backing_epoch: Cell<u64>,
     backing_dimensions: Cell<Option<PixelDimensions>>,
@@ -6752,7 +6769,7 @@ impl GdkWindow {
 
     fn ensure_gpu_presenter(&self, width: u32, height: u32, alpha: bool) -> bool {
         if self.0.input_only
-            || alpha
+            || (alpha && self.0.raster.corner_cuts.borrow().is_none())
             || width < 64
             || height < 64
             || self.0.window_type.get() != GdkNativeWindowType::Toplevel
@@ -6863,7 +6880,8 @@ impl GdkWindow {
         let mut slot = self.0.raster.gpu.borrow_mut();
         let rendered = match slot.as_mut() {
             Some(GpuWindowSlot::Active(presenter)) if presenter.supports_draw_list() => {
-                presenter.render_pass(list, present).is_ok()
+                let cuts = self.0.raster.corner_cuts.borrow();
+                presenter.render_pass(list, present, cuts.as_deref().unwrap_or_default()).is_ok()
             }
             _ => return false,
         };
@@ -6880,6 +6898,10 @@ impl GdkWindow {
         alpha: bool,
         dirty: Option<PixelRect>,
     ) -> bool {
+        if alpha && self.0.raster.corner_cuts.borrow().is_some() {
+            // CPU fallback uses the normal alpha-clipped shared-memory upload.
+            return false;
+        }
         let dims = source.dimensions();
         if !self.ensure_gpu_presenter(dims.width(), dims.height(), alpha) {
             return false;
@@ -7490,6 +7512,13 @@ impl GdkWindow {
         Ok(())
     }
 
+    fn is_mapped_drawing_child_of(&self, parent: &Self) -> bool {
+        self.0.native_parent.get() == Some(parent.native_window().id())
+            && !self.0.input_only
+            && self.0.mapped.get()
+            && !self.is_destroyed()
+    }
+
     // Uploads the retained pixels of `region` again; false when the window has no finished
     // picture to send. A frame being drawn owns the surface, one being uploaded no longer
     // changes it. Pending damage stays pending and paints over this later.
@@ -7503,6 +7532,14 @@ impl GdkWindow {
             || self.current_paint().is_some()
             || self.0.display.0.debug_updates.get()
             || !self.accepts_invalidation(region)?
+        {
+            return Ok(false);
+        }
+        // A late Wayland configure can expose an already painted popup. The
+        // parent's raster lacks the menu rows composited by virtual children.
+        // Let process_updates repaint the shared surface as one frame instead.
+        if self.0.display.0.worker.is_wayland()
+            && self.0.display.registered().iter().any(|child| child.is_mapped_drawing_child_of(self))
         {
             return Ok(false);
         }
@@ -7732,9 +7769,7 @@ impl GdkWindow {
                     region
                 };
                 for child in &registered {
-                    if child.0.native_parent.get() != Some(window.native_window().id())
-                        || child.0.input_only || !child.0.mapped.get() || child.is_destroyed()
-                    {
+                    if !child.is_mapped_drawing_child_of(&window) {
                         continue;
                     }
                     if let Some((x, y, _, _)) = child.cached_physical_bounds() {

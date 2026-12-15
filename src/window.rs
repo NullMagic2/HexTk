@@ -347,6 +347,7 @@ struct Inner {
     fullscreen: Cell<bool>,
     csd_rgba: Cell<bool>,
     csd_requested: Cell<bool>,
+    rounded_corners: Cell<bool>,
     startup_id: RefCell<Option<Arc<str>>>,
     geometry_hints: Cell<crate::gdk_window::GdkGeometryHints>,
     hide_titlebar_when_maximized: Cell<bool>,
@@ -525,7 +526,7 @@ impl crate::widget::WidgetClass for WindowWidgetClass {
                 // gtk_window_state_event: window buttons and the titlebar follow both states.
                 if *changed_mask & (maximized | fullscreen) != 0 {
                     let _ = owner.update_titlebar();
-                    owner.sync_dialog_shape();
+                    owner.sync_window_shape();
                 }
             }
         }
@@ -722,7 +723,7 @@ impl crate::widget::WidgetClass for WindowWidgetClass {
         let allocated = owner.allocate_children(allocation);
         if allocated.is_ok() {
             owner.allocate_popovers();
-            owner.sync_dialog_shape();
+            owner.sync_window_shape();
         }
         owner.inner.allocating.set(reentered);
         allocated
@@ -1336,6 +1337,7 @@ impl Window {
                 fullscreen: Cell::new(false),
                 csd_rgba: Cell::new(false),
                 csd_requested: Cell::new(false),
+                rounded_corners: Cell::new(false),
                 startup_id: RefCell::new(None),
                 geometry_hints: Cell::new(crate::gdk_window::GdkGeometryHints::default()),
                 hide_titlebar_when_maximized: Cell::new(false),
@@ -10894,9 +10896,16 @@ impl Window {
             || (self.get_modal() && self.transient_for().is_some())
     }
 
+    /// Opt a decorated toplevel into the dialog corner shape before realization.
+    /// The window manager still owns server-side decorations.
+    pub fn set_rounded_corners(&self, enabled: bool) {
+        self.inner.rounded_corners.set(enabled);
+        self.sync_window_shape();
+    }
+
     // The bounding shape clips native child surfaces as well as the title bar.
-    fn sync_dialog_shape(&self) {
-        if !self.is_dialog_window() || self.inner.offscreen.get() {
+    fn sync_window_shape(&self) {
+        if self.inner.offscreen.get() {
             return;
         }
         let Some(native) = self.widget().get_window() else {
@@ -10904,6 +10913,9 @@ impl Window {
         };
         let bounds = self.widget().allocation();
         if bounds.width <= 0 || bounds.height <= 0 {
+            return;
+        }
+        if !self.inner.rounded_corners.get() && !self.is_dialog_window() {
             return;
         }
         let radius = if self.get_decorated() && !self.is_maximized() && !self.is_fullscreen() {
@@ -11140,7 +11152,8 @@ impl Window {
         let events = self.toplevel_realize_events();
         // gtk_window_enable_csd selects the RGBA visual for client-side shadows.
         let visual = match screen.get_rgba_visual().filter(|_| {
-            self.inner.csd_rgba.get() || (self.is_dialog_window() && display.worker().is_wayland())
+            self.inner.csd_rgba.get()
+                || ((self.is_dialog_window() || self.inner.rounded_corners.get()) && display.worker().is_wayland())
         }) {
             Some(visual) => visual.native_description(),
             None => screen.get_system_visual().native_description(),
@@ -11208,7 +11221,7 @@ impl Window {
         widget.set_has_window(true)?;
         widget.set_window(Some(native.clone()))?;
         widget.register_window(native.clone())?;
-        self.sync_dialog_shape();
+        self.sync_window_shape();
         WindowNative::initialize_wm_class(self, native, display).await?;
         let hints = self.inner.initial_hints.get();
         if let Some(hint) = hints.type_hint {

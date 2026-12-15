@@ -542,6 +542,21 @@ type PfnUpdateDescriptorSets =
     unsafe extern "C" fn(VkDevice, u32, *const VkWriteDescriptorSet, u32, *const c_void);
 type PfnCmdBeginRenderPass =
     unsafe extern "C" fn(VkCommandBuffer, *const VkRenderPassBeginInfo, u32);
+#[repr(C)]
+struct VkClearAttachment {
+    aspect_mask: VkFlags,
+    color_attachment: u32,
+    clear_value: [f32; 4],
+}
+
+#[repr(C)]
+struct VkClearRect {
+    rect: VkRect2D,
+    base_array_layer: u32,
+    layer_count: u32,
+}
+
+type PfnCmdClearAttachments = unsafe extern "C" fn(VkCommandBuffer, u32, *const VkClearAttachment, u32, *const VkClearRect);
 type PfnCmdEndRenderPass = unsafe extern "C" fn(VkCommandBuffer);
 type PfnCmdBindPipeline = unsafe extern "C" fn(VkCommandBuffer, u32, VkPipeline);
 type PfnCmdBindDescriptorSets = unsafe extern "C" fn(
@@ -583,6 +598,7 @@ pub(super) struct Vk2dFns {
     allocate_desc_sets: PfnAllocateDescriptorSets,
     update_desc_sets: PfnUpdateDescriptorSets,
     cmd_begin_render_pass: PfnCmdBeginRenderPass,
+    cmd_clear_attachments: PfnCmdClearAttachments,
     cmd_end_render_pass: PfnCmdEndRenderPass,
     cmd_bind_pipeline: PfnCmdBindPipeline,
     cmd_bind_desc_sets: PfnCmdBindDescriptorSets,
@@ -632,6 +648,7 @@ impl Vk2dFns {
                 allocate_desc_sets: load(get_proc, instance, b"vkAllocateDescriptorSets\0")?,
                 update_desc_sets: load(get_proc, instance, b"vkUpdateDescriptorSets\0")?,
                 cmd_begin_render_pass: load(get_proc, instance, b"vkCmdBeginRenderPass\0")?,
+                cmd_clear_attachments: load(get_proc, instance, b"vkCmdClearAttachments\0")?,
                 cmd_end_render_pass: load(get_proc, instance, b"vkCmdEndRenderPass\0")?,
                 cmd_bind_pipeline: load(get_proc, instance, b"vkCmdBindPipeline\0")?,
                 cmd_bind_desc_sets: load(get_proc, instance, b"vkCmdBindDescriptorSets\0")?,
@@ -1247,7 +1264,7 @@ impl Vulkan2dState {
         Ok(())
     }
 
-    pub(super) fn render(win: &mut VulkanWindow, list: &GpuDrawList, present: bool) -> Result<(), GpuError> {
+    pub(super) fn render(win: &mut VulkanWindow, list: &GpuDrawList, present: bool, cuts: &[PixelRect]) -> Result<(), GpuError> {
         let w = list.width.max(1);
         let h = list.height.max(1);
         let wf = w as f32;
@@ -1400,7 +1417,7 @@ impl Vulkan2dState {
                 }
             }
 
-            let swap = present.then(|| win.acquire_swap_image(w, h, false)).transpose()?;
+            let swap = present.then(|| win.acquire_swap_image(w, h, !cuts.is_empty())).transpose()?;
             let cmd = win.begin_one_time_command();
             let subres = VkImageSubresourceRange {
                 aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
@@ -1735,6 +1752,21 @@ impl Vulkan2dState {
                     (state.fns.cmd_draw)(cmd, 4, 1, 0, 0);
                 }
 
+                if present && !cuts.is_empty() {
+                    let clear = VkClearAttachment {
+                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                        color_attachment: 0,
+                        clear_value: [0.0; 4],
+                    };
+                    let list_bounds = PixelRect::new(0, 0, w, h).unwrap();
+                    let rects: Vec<_> = cuts.iter()
+                        .filter_map(|r| r.intersection(list_bounds))
+                        .map(|r| VkClearRect { rect: to_scissor(r), base_array_layer: 0, layer_count: 1 })
+                        .collect();
+                    if !rects.is_empty() {
+                        (state.fns.cmd_clear_attachments)(cmd, 1, &clear, rects.len() as u32, rects.as_ptr());
+                    }
+                }
                 (state.fns.cmd_end_render_pass)(cmd);
             }
 
@@ -1747,7 +1779,7 @@ impl Vulkan2dState {
             }
 
             if let Some((image_index, swap_image)) = swap {
-                win.blit_rgba_and_present(swap_image, image_index, w, h, false)
+                win.blit_rgba_and_present(swap_image, image_index, w, h, !cuts.is_empty())
             } else {
                 win.submit_offscreen()
             }

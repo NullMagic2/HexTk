@@ -414,18 +414,18 @@ impl GpuPresenter {
 
     /// Executes a recorded 2D widget `GpuDrawList` directly on the GPU and presents the frame.
     pub fn render_draw_list(&mut self, list: &GpuDrawList) -> Result<(), GpuError> {
-        self.render_pass(list, true)
+        self.render_pass(list, true, &[])
     }
 
-    pub(crate) fn render_pass(&mut self, list: &GpuDrawList, present: bool) -> Result<(), GpuError> {
+    pub(crate) fn render_pass(&mut self, list: &GpuDrawList, present: bool, cuts: &[crate::geometry::PixelRect]) -> Result<(), GpuError> {
         #[cfg(target_os = "linux")]
         match &mut self.backend {
-            PresenterBackend::Vulkan(win) => win.render_draw_list(list, present),
-            PresenterBackend::OpenGl(win) => win.render_draw_list(list, present),
+            PresenterBackend::Vulkan(win) => win.render_draw_list(list, present, cuts),
+            PresenterBackend::OpenGl(win) => win.render_draw_list(list, present, cuts),
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (list, present);
+            let _ = (list, present, cuts);
             Err(GpuError("GPU 2D rendering is only supported on Linux".into()))
         }
     }
