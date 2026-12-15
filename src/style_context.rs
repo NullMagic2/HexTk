@@ -2920,6 +2920,10 @@ const CONTROL_DEFAULTS: &str = "
     menubar { background-color: #f6f6f7; color: #202329; border-bottom: 1px solid #dcdee2; padding: 0 6px; }
     menubar > menuitem { border-radius: 6px; padding: 5px 10px; margin: 0 1px; }
     menubar > menuitem:hover, menubar > menuitem:selected { background-color: #d8e5f8; color: #202329; }
+    notebook > header { background-color: #e6e8eb; padding: 3px 3px 0 3px; }
+    notebook tab { background-color: #cdd1d6; border-radius: 7px 7px 0 0; margin: 0 1px; padding: 3px 6px; border-bottom: 2px solid transparent; }
+    notebook tab:hover { background-color: #d5e5fa; }
+    notebook tab:checked { background-color: #ffffff; border-bottom-color: #346bcf; }
     button, entry, combobox { border-radius: 8px; }
     button, entry { background-color: #ffffff; color: #202329; border: 1px solid #abb2be; padding: 5px 9px; }
     button:hover { background-color: #d8e5f8; border-color: #3869bb; }

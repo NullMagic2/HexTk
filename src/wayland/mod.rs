@@ -696,46 +696,45 @@ impl WaylandState {
             .map(|r| r.scale.max(1))
             .unwrap_or_else(|| self.primary_scale());
 
-        // Custom RGBA cursor buffer?
-        if let Some(cid) = cursor_id {
-            if let Some(CursorKind::Custom {
-                width,
-                height,
-                hot_x,
-                hot_y,
-                pixels,
-                slot,
-            }) = self.cursors.get_mut(&cid)
-            {
-                if slot.is_none() {
-                    if let Ok(mut s) = ShmSlot::create(&self.wl, self.shm, *width, *height, true) {
-                        s.write_rgba(pixels, true);
-                        *slot = Some(s);
-                    }
-                }
-                if let Some(s) = slot.as_ref() {
-                    unsafe {
-                        let mut a = [WlArgument::obj(s.buffer.cast()), WlArgument::int(0), WlArgument::int(0)];
-                        self.wl.call(self.cursor_surface, 1, &mut a);
-                        let mut d = [
-                            WlArgument::int(0),
-                            WlArgument::int(0),
-                            WlArgument::int(*width as i32),
-                            WlArgument::int(*height as i32),
-                        ];
-                        self.wl.call(self.cursor_surface, 2, &mut d);
-                        self.wl.call(self.cursor_surface, 6, &mut []);
-                        let mut sc = [
-                            WlArgument::uint(self.pointer_enter_serial),
-                            WlArgument::obj(self.cursor_surface.cast()),
-                            WlArgument::int(*hot_x),
-                            WlArgument::int(*hot_y),
-                        ];
-                        self.wl.call(self.pointer, 0, &mut sc);
-                    }
-                    return;
+        let scale = if unsafe { (self.wl.proxy_get_version)(self.cursor_surface) } >= 3 {
+            scale
+        } else {
+            1
+        };
+
+        // The toolkit already rasterized RGBA cursors at output resolution.
+        // Wayland requires a multiple of the buffer scale on both axes.
+        if let Some(CursorKind::Custom { width, height, hot_x, hot_y, pixels, slot }) =
+            cursor_id.and_then(|id| self.cursors.get_mut(&id))
+        {
+            let w = width.next_multiple_of(scale as u32);
+            let h = height.next_multiple_of(scale as u32);
+            if slot.as_ref().is_some_and(|s| (s.width, s.height) != (w, h)) {
+                if let Some(mut old) = slot.take() {
+                    old.destroy(&self.wl);
                 }
             }
+            if slot.is_none() {
+                let Ok(mut image) = ShmSlot::create(&self.wl, self.shm, w, h, true) else {
+                    return;
+                };
+                if (w, h) == (*width, *height) {
+                    image.write_rgba(pixels, true);
+                } else {
+                    let mut padded = vec![RgbaPixel::TRANSPARENT; (w * h) as usize];
+                    for (row, dest) in pixels.chunks(*width as usize).zip(padded.chunks_mut(w as usize)) {
+                        dest[..row.len()].copy_from_slice(row);
+                    }
+                    image.write_rgba(&padded, true);
+                }
+                *slot = Some(image);
+            }
+            if let Some(image) = slot {
+                let buffer = image.buffer;
+                let hotspot = [*hot_x, *hot_y];
+                self.present_cursor(buffer, scale, hotspot);
+            }
+            return;
         }
 
         // Named cursor via libwayland-cursor.
@@ -754,7 +753,9 @@ impl WaylandState {
             if !self.cursor_theme.is_null() {
                 unsafe { (clib.theme_destroy)(self.cursor_theme) };
             }
-            let size = 24 * scale;
+            let size = std::env::var("XCURSOR_SIZE").ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|n| (1..=256).contains(n)).unwrap_or(24) * scale;
             self.cursor_theme = unsafe { (clib.theme_load)(ptr::null(), size, self.shm) };
             self.cursor_theme_scale = scale;
         }
@@ -793,28 +794,32 @@ impl WaylandState {
                 if buf.is_null() {
                     continue;
                 }
-                let w = (*img).width as i32;
-                let h = (*img).height as i32;
-                let hx = ((*img).hotspot_x as i32) / scale.max(1);
-                let hy = ((*img).hotspot_y as i32) / scale.max(1);
-                if scale > 1 && (self.wl.proxy_get_version)(self.cursor_surface) >= 3 {
-                    let mut sa = [WlArgument::int(scale)];
-                    self.wl.call(self.cursor_surface, 8, &mut sa);
-                }
-                let mut a = [WlArgument::obj(buf.cast()), WlArgument::int(0), WlArgument::int(0)];
-                self.wl.call(self.cursor_surface, 1, &mut a);
-                let mut d = [WlArgument::int(0), WlArgument::int(0), WlArgument::int(w), WlArgument::int(h)];
-                self.wl.call(self.cursor_surface, 2, &mut d);
-                self.wl.call(self.cursor_surface, 6, &mut []);
-                let mut sc = [
-                    WlArgument::uint(self.pointer_enter_serial),
-                    WlArgument::obj(self.cursor_surface.cast()),
-                    WlArgument::int(hx),
-                    WlArgument::int(hy),
-                ];
-                self.wl.call(self.pointer, 0, &mut sc);
+                let hotspot = [(*img).hotspot_x as i32, (*img).hotspot_y as i32];
+                // Some themes return only a nearest-size image.
+                let divisible = (*img).width % scale as u32 == 0 && (*img).height % scale as u32 == 0;
+                self.present_cursor(buf.cast(), if divisible { scale } else { 1 }, hotspot);
                 return;
             }
+        }
+    }
+
+    // Buffer coordinates are physical. The hotspot and damage use surface units.
+    fn present_cursor(&self, buffer: *mut WlProxy, scale: i32, [x, y]: [i32; 2]) {
+        unsafe {
+            if (self.wl.proxy_get_version)(self.cursor_surface) >= 3 {
+                self.wl.call(self.cursor_surface, 8, &mut [WlArgument::int(scale)]);
+            }
+            self.wl.call(self.cursor_surface, 1, &mut [
+                WlArgument::obj(buffer.cast()), WlArgument::int(0), WlArgument::int(0),
+            ]);
+            self.wl.call(self.cursor_surface, 2, &mut [
+                WlArgument::int(0), WlArgument::int(0), WlArgument::int(i32::MAX), WlArgument::int(i32::MAX),
+            ]);
+            self.wl.call(self.cursor_surface, 6, &mut []);
+            self.wl.call(self.pointer, 0, &mut [
+                WlArgument::uint(self.pointer_enter_serial), WlArgument::obj(self.cursor_surface.cast()),
+                WlArgument::int(x / scale), WlArgument::int(y / scale),
+            ]);
         }
     }
 
@@ -1849,6 +1854,10 @@ unsafe extern "C" fn wl_surface_dispatcher(
         }
         if changed {
             state.apply_surface_scale_and_geometry(win_id, configured);
+            if state.pointer_surface_win == Some(win_id) {
+                let cursor = state.active_cursor_id.take();
+                state.apply_wayland_cursor(cursor);
+            }
         }
     }
     0
@@ -4439,6 +4448,11 @@ fn x11_glyph_to_cursor_name(glyph: u16) -> &'static str {
 fn fallback_evdev_keysym(x11_kc: u8) -> (u32, u32) {
     match x11_kc {
         9 => (0xff1b, 0xff1b),  // Escape
+        19 => (0x30, 0x29),     // 0 / )
+        20 => (0x2d, 0x5f),     // - / _
+        21 => (0x3d, 0x2b),     // = / +
+        82 => (0xffad, 0xffad), // KP_Subtract
+        86 => (0xffab, 0xffab), // KP_Add
         22 => (0xff08, 0xff08), // BackSpace
         23 => (0xff09, 0xfe20), // Tab / ISO_Left_Tab
         36 => (0xff0d, 0xff0d), // Return

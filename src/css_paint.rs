@@ -668,7 +668,10 @@ impl CssBoxPainter {
         let inner = outer.inset(widths);
         if !style.border_radii.is_right_angled() {
             inner.append(&mut contour);
-            return self.push(&contour, VectorPaint::Solid(style.border), PathFillRule::EvenOdd);
+            // Rounded outlines use a single ink. A bottom-only indicator
+            // must use the visible edge's color, not the absent top edge.
+            let side = widths.iter().position(|width| *width > 0).unwrap_or(0);
+            return self.push(&contour, VectorPaint::Solid(style.border_colors()[side]), PathFillRule::EvenOdd);
         }
         let outer_corners = [
             (outer.x, outer.y),

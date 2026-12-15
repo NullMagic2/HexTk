@@ -290,7 +290,6 @@ pub mod widget_layout;
 pub mod widget_object;
 pub mod widget_tree;
 #[cfg(target_os = "linux")]
-#[path = "../hextk-wayland/backend/mod.rs"]
 pub(crate) mod wayland;
 #[cfg(target_os = "linux")]
 pub use wayland::probe_wayland_display;

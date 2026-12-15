@@ -90,7 +90,7 @@ The Cargo package is named `hex-toolkit`; its library crate is imported as `hex_
 On Ubuntu 26.04, install the development package and its system dependencies.
 
 ```sh
-sudo apt install ./libhextk-dev_0.6.0-1_all.deb
+sudo apt install ./libhextk-dev_0.6.0-2_all.deb
 ```
 
 Copy `/usr/share/doc/libhextk-dev/examples/cargo-config.toml` into your project's
@@ -115,11 +115,23 @@ read `get_selected_printer()`, `get_settings()` and `get_page_setup()` for
 the application's print backend. Handle `ResponseId::APPLY` as preview and
 discard edits on cancel. The widget itself never submits a job.
 
+## Notebook tabs and text zoom
+
+Notebook tabs have rounded top corners and separate inactive, hover and selected
+colors. Override `notebook tab`, `notebook tab:hover` and `notebook tab:checked`
+in application CSS to customize them.
+
+Focused TextView widgets use Ctrl++ or Ctrl+= to zoom in, Ctrl+- to zoom
+out and Ctrl+0 to reset. The keypad equivalents also work. Zoom is local
+to each view, including read-only views, and leaves the buffer unchanged.
+Use `get_zoom()`, `set_zoom(percent)` and the `zoom` property notification
+to synchronize related views such as a line number gutter.
+
 ## HexTk-Wayland
 
 The base toolkit includes native Wayland and X11 window backends. The independent
-[HexTk-Wayland component](hextk-wayland/) provides lower-level client and desktop
+[HexTk-Wayland component](https://github.com/NullMagic2/Hexface/tree/main/hextk-wayland) provides lower-level client and desktop
 protocol APIs for applications that use them directly. It has its own manifest,
-tests and [Ubuntu amd64 release](https://github.com/NullMagic2/HexTk/releases/tag/hextk-wayland-v0.6.0).
-Install the matching [base SDK](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0)
+tests and [Ubuntu amd64 release](https://github.com/NullMagic2/Hexface/releases/tag/hextk-wayland-v0.6.0).
+Install the matching [base SDK](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0-2)
 alongside it and rebuild dependent applications.
