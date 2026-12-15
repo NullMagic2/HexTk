@@ -877,6 +877,7 @@ impl Overlay {
             crate::gdk_event::GdkEventMask::EXPOSURE,
             false,
         )?;
+        window.mark_overlay();
         let configured =
             crate::container::wait_window(&window, window.set_pass_through(pass_through))
                 .and_then(|()| child.set_parent_window(Some(window.clone())));

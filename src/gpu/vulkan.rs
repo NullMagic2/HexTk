@@ -5,6 +5,7 @@
 #![allow(unsafe_code)]
 
 use super::{GpuBackendKind, GpuDeviceInfo, GpuError};
+use crate::geometry::PixelRect;
 use crate::surface::RgbaPixel;
 use libloading::Library;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
@@ -423,6 +424,25 @@ struct VkPresentInfoKHR {
 }
 const _: () = assert!(size_of::<VkPresentInfoKHR>() == 64);
 
+#[repr(C)]
+struct VkRectLayerKHR {
+    offset: [i32; 2],
+    extent: VkExtent2D,
+    layer: u32,
+}
+#[repr(C)]
+struct VkPresentRegionKHR {
+    rectangle_count: u32,
+    rectangles: *const VkRectLayerKHR,
+}
+#[repr(C)]
+struct VkPresentRegionsKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    swapchain_count: u32,
+    regions: *const VkPresentRegionKHR,
+}
+
 pub(super) type PfnVkGetInstanceProcAddr =
     unsafe extern "C" fn(VkInstance, *const c_char) -> *const c_void;
 type PfnGetInstanceProcAddr = PfnVkGetInstanceProcAddr;
@@ -762,7 +782,33 @@ pub(super) fn probe() -> Option<GpuDeviceInfo> {
     best.map(|(_, info)| info)
 }
 
+fn supports_incremental_present(
+    get_proc: PfnGetInstanceProcAddr, instance: VkInstance, physical: VkPhysicalDevice,
+) -> bool {
+    #[repr(C)]
+    #[derive(Clone)]
+    struct Extension { name: [u8; 256], version: u32 }
+    type Enumerate = unsafe extern "C" fn(
+        VkPhysicalDevice, *const c_char, *mut u32, *mut Extension,
+    ) -> VkResult;
+    // Query the selected device. Ordinary presentation remains available
+    // when the window system does not support incremental presentation.
+    unsafe {
+        let Ok(enumerate) = load_proc::<Enumerate>(
+            get_proc, instance, b"vkEnumerateDeviceExtensionProperties\0",
+        ) else { return false };
+        let mut count = 0;
+        if enumerate(physical, ptr::null(), &mut count, ptr::null_mut()) != VK_SUCCESS {
+            return false;
+        }
+        let mut extensions = vec![Extension { name: [0; 256], version: 0 }; count as usize];
+        enumerate(physical, ptr::null(), &mut count, extensions.as_mut_ptr()) == VK_SUCCESS
+            && extensions.iter().any(|ext| ext.name.starts_with(b"VK_KHR_incremental_present\0"))
+    }
+}
+
 struct VulkanSharedDevice {
+    incremental_present: bool,
     _vk_lib: Library,
     _x11_lib: Option<Library>,
     x_close_display: Option<PfnXCloseDisplay>,
@@ -916,6 +962,8 @@ impl VulkanSharedDevice {
             p_queue_priorities: &priority,
         };
         let swapchain_ext = b"VK_KHR_swapchain\0".as_ptr().cast::<c_char>();
+        let incremental_present = supports_incremental_present(get_proc, instance, physical);
+        let extensions = [swapchain_ext, c"VK_KHR_incremental_present".as_ptr()];
         let dci = VkDeviceCreateInfo {
             s_type: VK_STYPE_DEVICE_CREATE_INFO,
             p_next: ptr::null(),
@@ -924,8 +972,8 @@ impl VulkanSharedDevice {
             p_queue_create_infos: &qci,
             enabled_layer_count: 0,
             pp_enabled_layer_names: ptr::null(),
-            enabled_extension_count: 1,
-            pp_enabled_extension_names: &swapchain_ext,
+            enabled_extension_count: if incremental_present { 2 } else { 1 },
+            pp_enabled_extension_names: extensions.as_ptr(),
             p_enabled_features: ptr::null(),
         };
         let mut device = ptr::null_mut();
@@ -939,6 +987,7 @@ impl VulkanSharedDevice {
 
         let vk2d_fns = unsafe { super::vulkan_2d::Vk2dFns::load_all(get_proc, instance).ok() };
         let shared = std::rc::Rc::new(Self {
+            incremental_present,
             _vk_lib: vk_lib,
             _x11_lib: x11_lib,
             x_close_display,
@@ -1141,6 +1190,27 @@ impl VulkanSharedDevice {
     }
 }
 
+// Each acquired image can be several frames behind the retained render target.
+// Keep all intervening damage, including passes which did not present.
+#[derive(Default, Clone)]
+struct SwapDamage {
+    initialized: bool,
+    pending: Option<PixelRect>,
+}
+
+impl SwapDamage {
+    fn add(&mut self, clip: PixelRect) {
+        self.pending = Some(self.pending.map_or(clip, |old| super::scene::damage_bounds(old, clip)));
+    }
+
+    fn partial(&self, width: u32, height: u32) -> Option<PixelRect> {
+        if !self.initialized {
+            return None;
+        }
+        self.pending?.intersection(PixelRect::new(0, 0, width, height).ok()?)
+    }
+}
+
 pub(super) struct VulkanWindow {
     _shared: std::rc::Rc<VulkanSharedDevice>,
     pub(super) fns: VkFns,
@@ -1152,6 +1222,8 @@ pub(super) struct VulkanWindow {
     queue: VkQueue,
     swapchain: VkSwapchainKHR,
     swapchain_images: Vec<VkImage>,
+    damage: Vec<SwapDamage>,
+    previous_cuts: Vec<PixelRect>,
     swapchain_format: u32,
     swapchain_alpha: bool,
     extent: VkExtent2D,
@@ -1194,6 +1266,8 @@ impl VulkanWindow {
             _shared: shared,
             swapchain: 0,
             swapchain_images: Vec::new(),
+            damage: Vec::new(),
+            previous_cuts: Vec::new(),
             swapchain_format: VK_FORMAT_B8G8R8A8_UNORM,
             swapchain_alpha: false,
             extent: VkExtent2D { width: 0, height: 0 },
@@ -1352,6 +1426,16 @@ impl VulkanWindow {
         self.command_buffer
     }
 
+    pub(super) fn record_damage(&mut self, clip: PixelRect, cuts: &[PixelRect]) {
+        if self.previous_cuts != cuts {
+            self.damage.fill(SwapDamage::default());
+            self.previous_cuts = cuts.to_vec();
+        }
+        for image in &mut self.damage {
+            image.add(clip);
+        }
+    }
+
     pub(super) fn blit_rgba_and_present(
         &mut self,
         swap_image: VkImage,
@@ -1373,36 +1457,35 @@ impl VulkanWindow {
             base_array_layer: 0,
             layer_count: 1,
         };
+        let damage = &self.damage[image_index as usize];
+        let partial = if width == self.extent.width && height == self.extent.height {
+            damage.partial(width, height)
+        } else {
+            None
+        };
+        let offsets = |w: u32, h: u32| {
+            let rect = partial.unwrap_or_else(|| PixelRect::new(0, 0, w, h).unwrap());
+            [
+                VkOffset3D { x: rect.x() as i32, y: rect.y() as i32, z: 0 },
+                VkOffset3D { x: rect.right() as i32, y: rect.bottom() as i32, z: 1 },
+            ]
+        };
         unsafe {
             self.barrier(
                 swap_image,
                 subres,
-                VK_IMAGE_LAYOUT_UNDEFINED,
+                if partial.is_some() { VK_IMAGE_LAYOUT_PRESENT_SRC_KHR } else { VK_IMAGE_LAYOUT_UNDEFINED },
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 0,
                 VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT,
             );
             let blit = VkImageBlit {
                 src_subresource: layers,
-                src_offsets: [
-                    VkOffset3D { x: 0, y: 0, z: 0 },
-                    VkOffset3D {
-                        x: width as i32,
-                        y: height as i32,
-                        z: 1,
-                    },
-                ],
+                src_offsets: offsets(width, height),
                 dst_subresource: layers,
-                dst_offsets: [
-                    VkOffset3D { x: 0, y: 0, z: 0 },
-                    VkOffset3D {
-                        x: self.extent.width as i32,
-                        y: self.extent.height as i32,
-                        z: 1,
-                    },
-                ],
+                dst_offsets: offsets(self.extent.width, self.extent.height),
             };
             (self.fns.cmd_blit_image)(
                 self.command_buffer,
@@ -1442,9 +1525,29 @@ impl VulkanWindow {
             if res != VK_SUCCESS {
                 return Err(GpuError(format!("vkQueueSubmit failed ({res})")));
             }
+            // A sub-blit alone still causes full surface damage on Wayland.
+            let rect = VkRectLayerKHR {
+                offset: [blit.dst_offsets[0].x, blit.dst_offsets[0].y],
+                extent: VkExtent2D {
+                    width: (blit.dst_offsets[1].x - blit.dst_offsets[0].x) as u32,
+                    height: (blit.dst_offsets[1].y - blit.dst_offsets[0].y) as u32,
+                },
+                layer: 0,
+            };
+            let region = VkPresentRegionKHR { rectangle_count: 1, rectangles: &rect };
+            let regions = VkPresentRegionsKHR {
+                s_type: 1_000_084_000, // VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR
+                p_next: ptr::null(),
+                swapchain_count: 1,
+                regions: &region,
+            };
             let present = VkPresentInfoKHR {
                 s_type: VK_STYPE_PRESENT_INFO_KHR,
-                p_next: ptr::null(),
+                p_next: if self._shared.incremental_present && partial.is_some() {
+                    ptr::from_ref(&regions).cast()
+                } else {
+                    ptr::null()
+                },
                 wait_semaphore_count: 1,
                 p_wait_semaphores: &self.render_finished,
                 swapchain_count: 1,
@@ -1452,6 +1555,7 @@ impl VulkanWindow {
                 p_image_indices: &image_index,
                 p_results: ptr::null_mut(),
             };
+            self.damage[image_index as usize] = SwapDamage { initialized: true, pending: None };
             let pres = (self.fns.queue_present)(self.queue, &present);
             if pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR {
                 let _ = self.recreate_swapchain(width, height, alpha);
@@ -1604,6 +1708,11 @@ impl VulkanWindow {
         }
         unsafe {
             let _ = (self.fns.device_wait_idle)(self.device);
+            // Retire attachments before the image. A driver can recycle the
+            // same VkImage handle immediately for a different size or allocation.
+            if let Some(state) = self.vk2d.as_mut() {
+                state.release_framebuffer(self.device);
+            }
             if self.rgba_image != 0 {
                 (self.fns.destroy_image)(self.device, self.rgba_image, ptr::null());
                 self.rgba_image = 0;
@@ -1663,6 +1772,7 @@ impl VulkanWindow {
         self.rgba_image = img;
         self.rgba_mem = mem;
         self.rgba_extent = VkExtent2D { width, height };
+        self.damage.fill(SwapDamage::default());
         self.rgba_image_initialized = false;
         Ok(())
     }
@@ -1781,6 +1891,7 @@ impl VulkanWindow {
         unsafe { (self.fns.get_swapchain_images)(self.device, next_sc, &mut count, images.as_mut_ptr()) };
 
         self.swapchain = next_sc;
+        self.damage = vec![SwapDamage::default(); images.len()];
         self.swapchain_images = images;
         self.swapchain_format = chosen.format;
         self.swapchain_alpha = alpha;
@@ -1801,6 +1912,8 @@ impl VulkanWindow {
         }
         self.ensure_rgba_image(width, height)?;
 
+        // The staging path replaces a swap image independently of the scene passes.
+        self.damage.fill(SwapDamage::default());
         // Clamp optional dirty region to frame bounds; use partial upload only when the
         // persistent device-local rgba_image already holds the previous frame.
         let region = dirty.filter(|_| self.rgba_image_initialized).and_then(|r| {
@@ -2216,4 +2329,18 @@ fn select_physical_device(
     }
     best.map(|(_, d, q, i)| (d, q, i))
         .ok_or_else(|| GpuError("no Vulkan device supports X11 presentation".into()))
+}
+
+#[test]
+fn swap_images_keep_damage_until_individually_updated() {
+    let mut images = [SwapDamage::default(), SwapDamage::default()];
+    let first = PixelRect::new(20, 15, 8, 100).unwrap();
+    let second = PixelRect::new(27, 20, 10, 95).unwrap();
+    images[0].initialized = true;
+    for image in &mut images { image.add(first); }
+    assert_eq!(images[1].partial(400, 300), None);
+    images[1] = SwapDamage { initialized: true, pending: None };
+    for image in &mut images { image.add(second); }
+    assert_eq!(images[0].partial(400, 300), PixelRect::new(20, 15, 17, 100).ok());
+    assert_eq!(images[1].partial(400, 300), Some(second));
 }

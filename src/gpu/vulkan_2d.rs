@@ -1171,15 +1171,8 @@ impl Vulkan2dState {
 
     pub(super) fn destroy(&mut self, win: &VulkanWindow) {
         let device = win.device;
+        self.release_framebuffer(device);
         unsafe {
-            if self.rgba_fb != 0 {
-                (self.fns.destroy_framebuffer)(device, self.rgba_fb, ptr::null());
-                self.rgba_fb = 0;
-            }
-            if self.rgba_view != 0 {
-                (self.fns.destroy_image_view)(device, self.rgba_view, ptr::null());
-                self.rgba_view = 0;
-            }
             if self.desc_pool != 0 {
                 (self.fns.destroy_desc_pool)(device, self.desc_pool, ptr::null());
                 self.desc_pool = 0;
@@ -1220,16 +1213,7 @@ impl Vulkan2dState {
         }
     }
 
-    fn ensure_framebuffer(
-        &mut self,
-        device: VkDevice,
-        rgba_image: VkImage,
-        width: u32,
-        height: u32,
-    ) -> Result<(), GpuError> {
-        if self.rgba_fb != 0 && self.rgba_fb_image == rgba_image {
-            return Ok(());
-        }
+    pub(super) fn release_framebuffer(&mut self, device: VkDevice) {
         unsafe {
             if self.rgba_fb != 0 {
                 (self.fns.destroy_framebuffer)(device, self.rgba_fb, ptr::null());
@@ -1240,6 +1224,20 @@ impl Vulkan2dState {
                 self.rgba_view = 0;
             }
         }
+        self.rgba_fb_image = 0;
+    }
+
+    fn ensure_framebuffer(
+        &mut self,
+        device: VkDevice,
+        rgba_image: VkImage,
+        width: u32,
+        height: u32,
+    ) -> Result<(), GpuError> {
+        if self.rgba_fb != 0 && self.rgba_fb_image == rgba_image {
+            return Ok(());
+        }
+        self.release_framebuffer(device);
         let view = create_2d_view(device, &self.fns, rgba_image, VK_FORMAT_R8G8B8A8_UNORM)?;
         let fb_ci = VkFramebufferCreateInfo {
             s_type: VK_STYPE_FRAMEBUFFER_CREATE_INFO,
@@ -1778,6 +1776,7 @@ impl Vulkan2dState {
                 win.rgba_image_initialized = true;
             }
 
+            win.record_damage(list.clip, cuts);
             if let Some((image_index, swap_image)) = swap {
                 win.blit_rgba_and_present(swap_image, image_index, w, h, !cuts.is_empty())
             } else {

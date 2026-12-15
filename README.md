@@ -7,6 +7,12 @@ audio playback, capture, routing and mixing—with no native GTK dependency and 
 
 ## Highlights in 0.6.0
 
+- **Revision 10** fixes black Vulkan windows after snapping or maximizing.
+  Wayland overlays stay visible while the underlying content repaints.
+  Notebook tabs draw separately on wide panes, and resizing unwrapped text
+  can reuse the existing layout. Vulkan tracks damage for each display
+  buffer and uses incremental presentation where supported.
+
 - **File dialogs** have an editable location bar. Click it or use Ctrl+L to
   select the path, Ctrl+C to copy, Enter to open, and Escape to cancel.
   Alt+Left and Alt+Right navigate history. Alt+Up opens the parent directory.
@@ -41,7 +47,7 @@ audio playback, capture, routing and mixing—with no native GTK dependency and 
 
 - **Hardware 2D GPU widget acceleration (Vulkan default → OpenGL/EGL → CPU):**
   - Precompiled Vulkan 1.0 SPIR-V 2D pipeline (SDF rounded boxes, solid rectangles,
-    persistent `1024×1024` glyph atlas, and `2048×2048` RGBA image atlas) with partial-damage
+    persistent `2048×2048` glyph atlas, and `2048×2048` RGBA image atlas) with partial-damage
     dynamic scissor updates.
   - Matching OpenGL/EGL 2D FBO renderer and fast analytical CPU fallback.
 - **Programmatic hardware acceleration API:** Switch backends live at runtime (globally or
@@ -98,7 +104,7 @@ The Cargo package is named `hex-toolkit`; its library crate is imported as `hex_
 On Ubuntu 26.04, install the development package and its system dependencies.
 
 ```sh
-sudo apt install ./libhextk-dev_0.6.0-8_amd64.deb
+sudo apt install ./libhextk-dev_0.6.0-10_amd64.deb
 ```
 
 ### Use the prebuilt library
@@ -165,5 +171,5 @@ The base toolkit includes native Wayland and X11 window backends. The independen
 [HexTk-Wayland component](https://github.com/NullMagic2/Hexface/tree/main/hextk-wayland) provides lower-level client and desktop
 protocol APIs for applications that use them directly. It has its own manifest,
 tests and [Ubuntu amd64 release](https://github.com/NullMagic2/Hexface/releases/tag/hextk-wayland-v0.6.0).
-Install the matching [base SDK](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0-8)
+Install the matching [base SDK](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0-10)
 alongside it and rebuild dependent applications.

@@ -55,6 +55,17 @@ pub struct GpuDrawList {
     pub ops: Vec<GpuDrawOp>,
 }
 
+// Both damage rectangles are clipped to the same u32-sized framebuffer.
+pub(crate) fn damage_bounds(a: PixelRect, b: PixelRect) -> PixelRect {
+    let x = a.x().min(b.x());
+    let y = a.y().min(b.y());
+    PixelRect::new(
+        x, y,
+        (a.right().max(b.right()) - x) as u32,
+        (a.bottom().max(b.bottom()) - y) as u32,
+    ).expect("framebuffer bounds")
+}
+
 impl GpuDrawList {
     pub fn new(width: u32, height: u32, clip: PixelRect) -> Self {
         Self {
@@ -64,6 +75,41 @@ impl GpuDrawList {
             clear_clip: true,
             ops: Vec::with_capacity(128),
         }
+    }
+
+    /// Move a virtual window's commands into its shared framebuffer. Crop
+    /// solid fills directly, but preserve the sampling origin of textured quads.
+    pub(crate) fn place_child(
+        &mut self, x: i64, y: i64, viewport: PixelRect, width: u32, height: u32,
+    ) -> bool {
+        let Some(visible) = self.clip.translated(x, y).ok()
+            .and_then(|clip| clip.intersection(viewport)) else { return false };
+        self.ops.retain_mut(|op| {
+            let (rect, scissor) = match op {
+                GpuDrawOp::FillRect { rect, .. } => (rect, None),
+                GpuDrawOp::RoundedBox { rect, clip, .. }
+                | GpuDrawOp::GlyphQuad { rect, clip, .. }
+                | GpuDrawOp::ImageQuad { rect, clip, .. } => (rect, Some(clip)),
+            };
+            let Ok(position) = rect.translated(x, y) else { return false };
+            if let Some(clip) = scissor {
+                let Some(crop) = clip.translated(x, y).ok()
+                    .and_then(|c| c.intersection(visible)) else { return false };
+                if position.intersection(crop).is_none() { return false; }
+                *rect = position;
+                *clip = crop;
+            } else if let Some(crop) = position.intersection(visible) {
+                *rect = crop;
+            } else {
+                return false;
+            }
+            true
+        });
+        self.width = width;
+        self.height = height;
+        self.clip = visible;
+        self.clear_clip = false;
+        !self.ops.is_empty()
     }
 
     pub fn push(&mut self, op: GpuDrawOp) {
@@ -93,6 +139,24 @@ mod tests {
         RadioButton, WidgetBox, Window,
     };
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn virtual_pane_scissors_preserve_glyph_origin_and_crop_fills() {
+        let bounds = PixelRect::new(0, 0, 100, 80).unwrap();
+        let mut list = GpuDrawList::new(100, 80, bounds);
+        let color = RgbaPixel::new(20, 30, 40, 255);
+        list.push(GpuDrawOp::FillRect { rect: bounds, color });
+        list.push(GpuDrawOp::GlyphQuad {
+            key: 1, rect: PixelRect::new(8, 0, 6, 10).unwrap(), clip: bounds,
+            color, mask_w: 6, mask_h: 10, coverage: vec![255; 60].into(),
+        });
+        let viewport = PixelRect::new(0, 25, 90, 50).unwrap();
+        assert!(list.place_child(-10, 24, viewport, 800, 600));
+        assert!(!list.clear_clip);
+        assert!(matches!(list.ops[0], GpuDrawOp::FillRect { rect, .. } if rect == viewport));
+        assert!(matches!(list.ops[1], GpuDrawOp::GlyphQuad { rect, clip, .. }
+            if rect.x() == -2 && rect.y() == 24 && clip == viewport));
+    }
 
     #[test]
     fn slider_drag_records_track_highlight_and_thumb_without_image_uploads() {
@@ -138,6 +202,30 @@ mod tests {
                 assert!(previous.is_none_or(|x| thumb.x() > x));
                 previous = Some(thumb.x());
             }
+        }
+    }
+
+    #[test]
+    fn wide_notebook_keeps_tab_text_in_the_glyph_atlas() {
+        let win = OffscreenWindow::with_environment(&WindowEnvironment::new()).unwrap();
+        let notebook = crate::notebook::Notebook::new();
+        let page = OwnedWidget::new(WidgetBox::new(BoxOrientation::Vertical, 0));
+        let tab = OwnedWidget::new(Label::new("visible.rs"));
+        notebook.append_page(&page, &tab).unwrap();
+        let child = OwnedWidget::new(notebook);
+        child.show_all().unwrap();
+        win.add_child(&child).unwrap();
+        for width in [1900, 2400, 1900] {
+            let dims = PixelDimensions::new(width, 120).unwrap();
+            win.render_at_size(dims).unwrap();
+            let target = Rc::new(RefCell::new(CpuSurface::new(dims, RgbaPixel::TRANSPARENT).unwrap()));
+            let list = Rc::new(RefCell::new(GpuDrawList::new(width, 120, dims.bounds())));
+            let ctx = WidgetDrawContext::new(target, dims.bounds())
+                .with_direct_surface(true).with_gpu_list(list.clone());
+            win.widget().draw(&ctx).unwrap();
+            let ops = &list.borrow().ops;
+            assert!(ops.iter().any(|op| matches!(op, GpuDrawOp::GlyphQuad { .. })));
+            assert!(!ops.iter().any(|op| matches!(op, GpuDrawOp::ImageQuad { src_w, .. } if *src_w == width)));
         }
     }
 

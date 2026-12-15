@@ -2976,6 +2976,7 @@ struct TextViewObjectSpan {
 pub struct TextViewStyledLayout {
     caret_em: f64,
     viewport: (f64, f64, f64),
+    width_independent: bool,
     paragraphs: Rc<Vec<StyledParagraphRange>>,
     buffer: TextBuffer,
     text_generation: u64,
@@ -4551,7 +4552,11 @@ impl TextView {
         let previous = self.layout_snapshot().ok();
         if let Some(layout) = previous.as_ref() {
             let (old_width, old_top, old_bottom) = layout.viewport;
-            if old_width == width && (!fixed_rows || (old_top <= top && bottom <= old_bottom)) {
+            // Moving a splitter only changes the clip of plain unwrapped code.
+            // Keep the existing glyph positions and hit tests for this revision.
+            if (old_width == width || layout.width_independent)
+                && (!fixed_rows || (old_top <= top && bottom <= old_bottom))
+            {
                 return Ok(layout.clone());
             }
         }
@@ -5244,6 +5249,13 @@ impl TextView {
         let layout = Rc::new(TextViewStyledLayout {
             caret_em: services.options.font_size * base.font_scale,
             viewport: (width, top, bottom),
+            width_independent: fixed_rows && objects.is_empty() && row_tokens.iter().all(|(_, rows)| {
+                let values = &rows.key.values;
+                !rows.key.right_to_left
+                    && values.wrap_mode == TextAttributeWrap::None
+                    && values.justification == TextJustification::Left
+                    && values.paragraph_background.is_none()
+            }),
             paragraphs,
             text_generation: image.text_generation(),
             epoch: self.0.layout_epoch.get(),
@@ -6581,6 +6593,49 @@ impl TextView {
         self.render_rows_with(width, height, first, services)
     }
 
+    // Keep viewport backgrounds, selection, glyphs and caret in draw order
+    // on the native GPU target. Embedded images use the general renderer.
+    fn draw_gpu_viewport(
+        &self,
+        context: &crate::widget::WidgetDrawContext,
+        bounds: crate::geometry::PixelRect,
+    ) -> Result<bool, TextViewError> {
+        if !context.records_gpu_commands() || !self.0.viewport_only.get()
+            || !self.0.children.borrow().is_empty()
+        {
+            return Ok(false);
+        }
+        let services = self.render_services()?;
+        self.refresh_cursor_blink()?;
+        let layout = self.layout_rows(f64::from(bounds.width()), 0, bounds.height(), Some(services.clone()))?;
+        if layout.embedded.iter().any(|p| p.measure.pixels.is_some()) {
+            return Ok(false);
+        }
+        self.0.last_frame.take();
+        let background = self.widget().get_style_context().map_err(source)?
+            .capture().map_err(source)?.computed().background.to_pixel();
+        context.fill(bounds, background).map_err(source)?;
+        let local = context.translated(bounds.x(), bounds.y()).map_err(source)?;
+        let (x, y) = self.scroll_origin();
+        let buffer = local.translated(-i64::from(x), -i64::from(y)).map_err(source)?;
+        let margin = layout.lines.first().map_or(0.0, |line| line.height);
+        let visible = (f64::from(y) - margin, f64::from(y) + f64::from(bounds.height()) + margin);
+        let mut below = Vec::new();
+        self.0.class.draw_layer(self, TextViewLayer::Below, &layout, &mut below)?;
+        let mut text = layout.paint_fills(self, &services, Some(visible))?;
+        self.0.class.draw_layer(self, TextViewLayer::AboveText, &layout, &mut text)?;
+        let mut above = Vec::new();
+        self.0.class.draw_layer(self, TextViewLayer::Above, &layout, &mut above)?;
+        for (ctx, fills) in [(&local, below), (&buffer, text), (&local, above)] {
+            let items: Vec<_> = fills.into_iter()
+                .map(crate::vector_render::VectorFill::unclipped).collect();
+            for batch in items.chunks(crate::vector_render::MAX_VECTOR_FILL_JOBS) {
+                ctx.paint_vector_fills(batch).map_err(source)?;
+            }
+        }
+        Ok(true)
+    }
+
     fn render_rows_with(
         &self,
         width: u32,
@@ -6936,6 +6991,9 @@ impl crate::widget::WidgetClass for TextViewDisplayClass {
                 height,
             )
             .map_err(source)?;
+            if view.draw_gpu_viewport(&draw.context, bounds)? {
+                return Ok(());
+            }
             let frame = if let Some((scale, phys)) = draw
                 .context
                 .direct_physical_target(bounds)
@@ -9060,4 +9118,21 @@ mod zoom_tests {
         assert!(view.set_zoom(0).is_err());
         assert_eq!(buffer.text(), "hello");
     }
+}
+
+#[test]
+fn editor_width_change_only_reuses_width_independent_layout() {
+    let view = TextView::new().unwrap();
+    view.set_monospace(true).unwrap();
+    view.set_viewport_only(true);
+    view.get_buffer().set_text("some long source code here").unwrap();
+    let wide = view.styled_layout(640.0).unwrap();
+    assert!(Rc::ptr_eq(&wide, &view.styled_layout(80.0).unwrap()));
+    view.set_wrap_mode(TextAttributeWrap::WordCharacter).unwrap();
+    let wrapped = view.styled_layout(640.0).unwrap();
+    assert!(!Rc::ptr_eq(&wrapped, &view.styled_layout(80.0).unwrap()));
+    view.set_wrap_mode(TextAttributeWrap::None).unwrap();
+    view.set_justification(TextJustification::Center).unwrap();
+    let centered = view.styled_layout(640.0).unwrap();
+    assert!(!Rc::ptr_eq(&centered, &view.styled_layout(80.0).unwrap()));
 }

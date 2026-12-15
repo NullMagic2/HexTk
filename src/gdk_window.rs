@@ -6034,6 +6034,7 @@ enum GpuWindowSlot {
 
 #[derive(Default)]
 struct GdkWindowRaster {
+    overlay: Cell<bool>,
     rounded: Cell<[f64; 4]>,
     corner_cuts: RefCell<Option<Vec<PixelRect>>>,
     bounding: RefCell<Option<GdkWindowInputShape>>,
@@ -6105,6 +6106,21 @@ struct GpuFrameBatch(BTreeMap<u32, (GdkWindow, crate::gpu::GpuDrawList)>);
 impl GpuFrameBatch {
     fn record(&mut self, window: &GdkWindow, list: crate::gpu::GpuDrawList) {
         let key = window.native_window().id();
+        // Commands from children have their own scissors. Group consecutive
+        // passes without images to avoid a GPU submission per virtual window.
+        if !list.clear_clip && let Some((_, pass)) = self.0.get_mut(&key) {
+            let images = |ops: &[crate::gpu::GpuDrawOp]| ops.iter()
+                .any(|op| matches!(op, crate::gpu::GpuDrawOp::ImageQuad { .. }));
+            if (!pass.clear_clip || pass.clip.intersection(list.clip) == Some(list.clip))
+                && !(images(&pass.ops) && images(&list.ops))
+            {
+                if !pass.clear_clip {
+                    pass.clip = crate::gpu::scene::damage_bounds(pass.clip, list.clip);
+                }
+                pass.ops.extend(list.ops);
+                return;
+            }
+        }
         if let Some((previous, pass)) = self.0.insert(key, (window.clone(), list)) {
             previous.render_gpu_pass(&pass, false);
         }
@@ -6584,7 +6600,7 @@ impl GdkWindow {
             Some(surface) => surface,
             None => {
                 let surface =
-                    CpuSurface::new(dimensions, clear).map_err(GdkWindowError::Surface)?;
+                    CpuSurface::deferred(dimensions, clear).map_err(GdkWindowError::Surface)?;
                 let surface = Rc::new(RefCell::new(surface));
                 *self.0.raster.surface.borrow_mut() = Some(surface.clone());
                 self.0.raster.whole.set(None);
@@ -6864,6 +6880,19 @@ impl GdkWindow {
         height: u32,
         alpha: bool,
     ) -> Option<bool> {
+        if let Some((root, chain)) = self.wayland_frame_tree() {
+            // Shaped popups still need their pixel mask. Rectangular panes
+            // record directly into the hardware renderer of the native root.
+            if chain.iter().any(|w| w.0.raster.rounded.get().iter().any(|r| *r > 0.)
+                || w.0.raster.bounding.borrow().is_some()) {
+                return None;
+            }
+            let slot = root.0.raster.gpu.borrow();
+            return match slot.as_ref() {
+                Some(GpuWindowSlot::Active(p)) if p.supports_draw_list() => Some(false),
+                _ => None,
+            };
+        }
         if !self.ensure_gpu_presenter(width, height, alpha) {
             return None;
         }
@@ -6960,26 +6989,20 @@ impl GdkWindow {
         Some((x, y, w.max(0), h.max(0)))
     }
 
-    /// On Wayland, child `GdkWindow`s share their ancestor toplevel's `wl_surface`. When that
-    /// toplevel is GPU-accelerated (Vulkan/EGL), attaching a `wl_shm` CPU buffer to the same
-    /// `wl_surface` violates explicit sync (`wp_linux_drm_syncobj_surface_v1`). Instead, composite
-    /// the child's clipped damage rects directly into the toplevel's persistent GPU framebuffer.
-    fn try_wayland_child_gpu_present(
-        &self,
-        context: &GdkDrawingContext,
-        batch: Option<&mut GpuFrameBatch>,
-    ) -> bool {
+    // The same native ancestry determines eligibility at record time and
+    // physical offset and scissoring at submission time.
+    fn wayland_frame_tree(&self) -> Option<(GdkWindow, Vec<GdkWindow>)> {
         if !self.0.display.0.worker.is_wayland()
             || self.0.window_type.get() == GdkNativeWindowType::Toplevel
         {
-            return false;
+            return None;
         }
         let mut chain = Vec::new();
         let mut cur = self.clone();
         let mut toplevel = None;
         for _ in 0..64 {
             let Some(parent_id) = cur.0.native_parent.get() else {
-                return false;
+                return None;
             };
             let parent = self
                 .0
@@ -6991,7 +7014,7 @@ impl GdkWindow {
                 .and_then(Weak::upgrade)
                 .map(GdkWindow);
             let Some(parent) = parent else {
-                return false;
+                return None;
             };
             chain.push(cur);
             if parent.0.window_type.get() == GdkNativeWindowType::Toplevel {
@@ -7000,7 +7023,20 @@ impl GdkWindow {
             }
             cur = parent;
         }
-        let Some(toplevel) = toplevel else {
+        Some((toplevel?, chain))
+    }
+
+    /// On Wayland, child `GdkWindow`s share their ancestor toplevel's `wl_surface`. When that
+    /// toplevel is GPU-accelerated (Vulkan/EGL), attaching a `wl_shm` CPU buffer to the same
+    /// `wl_surface` violates explicit sync (`wp_linux_drm_syncobj_surface_v1`). Instead, composite
+    /// the child's clipped damage rects directly into the toplevel's persistent GPU framebuffer.
+    fn try_wayland_child_gpu_present(
+        &self,
+        context: &GdkDrawingContext,
+        mut batch: Option<&mut GpuFrameBatch>,
+        commands: Option<crate::gpu::GpuDrawList>,
+    ) -> bool {
+        let Some((toplevel, chain)) = self.wayland_frame_tree() else {
             return false;
         };
         let Some((_, _, top_w_i, top_h_i)) = toplevel.cached_physical_bounds() else {
@@ -7062,6 +7098,30 @@ impl GdkWindow {
         ) else {
             return true;
         };
+        if let Some(mut list) = commands {
+            drop(slot);
+            // Never clear clean pixels between disjoint invalidations.
+            let damage = context.0.clip.rectangles();
+            let mut submit = |mut pass: crate::gpu::GpuDrawList| {
+                if !pass.place_child(ox.into(), oy.into(), visible_clip, top_w, top_h) {
+                    return;
+                }
+                if let Some(batch) = batch.as_deref_mut() {
+                    batch.record(&toplevel, pass);
+                } else {
+                    toplevel.render_gpu_pass(&pass, true);
+                }
+            };
+            if let Some((last, earlier)) = damage.split_last() {
+                for &rect in earlier {
+                    list.clip = rect;
+                    submit(list.clone());
+                }
+                list.clip = *last;
+                submit(list);
+            }
+            return true;
+        }
         let source = context.0.surface.borrow();
         let src_w = source.dimensions().width() as usize;
         let src_h = source.dimensions().height() as usize;
@@ -7142,6 +7202,12 @@ impl GdkWindow {
     ) -> Result<(), GdkWindowError> {
         self.check_upload_backing(context)?;
         if let Some(mut list) = context.take_gpu_draw_list() {
+            if self.0.display.0.worker.is_wayland()
+                && self.0.window_type.get() != GdkNativeWindowType::Toplevel
+            {
+                self.try_wayland_child_gpu_present(context, batch, Some(list));
+                return Ok(());
+            }
             // Recording uses the bounding box of disjoint damage. Clearing
             // that entire box would erase clean child windows between e.g.
             // the tab bar and status line. Use one scissor per dirty rect,
@@ -7206,7 +7272,7 @@ impl GdkWindow {
         if self.try_gpu_present(&context.0.surface.borrow(), context.0.alpha, dirty) {
             return Ok(());
         }
-        if self.try_wayland_child_gpu_present(context, batch) {
+        if self.try_wayland_child_gpu_present(context, batch, None) {
             return Ok(());
         }
         let graphics = self.graphics_context().await?;
@@ -7512,6 +7578,21 @@ impl GdkWindow {
         Ok(())
     }
 
+    pub(crate) fn mark_overlay(&self) {
+        self.0.raster.overlay.set(true);
+    }
+
+    fn wayland_frame_origin(&self) -> Option<(i64, i64)> {
+        if self.0.window_type.get() == GdkNativeWindowType::Toplevel {
+            return Some((0, 0));
+        }
+        let (_, chain) = self.wayland_frame_tree()?;
+        chain.iter().try_fold((0, 0), |(x, y), child| {
+            let (dx, dy, _, _) = child.cached_physical_bounds()?;
+            Some((x + i64::from(dx), y + i64::from(dy)))
+        })
+    }
+
     fn is_mapped_drawing_child_of(&self, parent: &Self) -> bool {
         self.0.native_parent.get() == Some(parent.native_window().id())
             && !self.0.input_only
@@ -7704,6 +7785,11 @@ impl GdkWindow {
         let mut affected = Vec::new();
         let mut pending = vec![self.clone()];
         while let Some(window) = pending.pop() {
+            // Hidden overlay children must never upload their cleared backing
+            // over the newly exposed content of the shared Wayland surface.
+            if shared_surface && window.0.raster.overlay.get() && !window.is_logically_mapped() {
+                continue;
+            }
             let id = window.native_window().id();
             pending.extend(
                 registered
@@ -7716,8 +7802,14 @@ impl GdkWindow {
             );
             affected.push(window);
         }
+        // A child can repaint underneath a raised overlay without invalidating
+        // their common parent. Replay just the intersecting pixels in stack order.
+        let overlays: Vec<_> = affected.iter().enumerate()
+            .filter(|(_, window)| shared_surface && window.0.raster.overlay.get())
+            .filter_map(|(index, window)| Some((index, window.clone(), window.wayland_frame_origin()?)))
+            .collect();
         let mut uploads = Vec::with_capacity(affected.len());
-        for window in affected {
+        for (index, window) in affected.into_iter().enumerate() {
             if !window.0.raster.full_damage.get() && window.0.raster.dirty.borrow().is_empty() {
                 continue;
             }
@@ -7768,6 +7860,13 @@ impl GdkWindow {
                 } else {
                     region
                 };
+                if !overlays.is_empty() && let Some((x, y)) = window.wayland_frame_origin() {
+                    for &(z, ref overlay, (ox, oy)) in &overlays {
+                        if z > index {
+                            overlay.commit_invalidation(damage.translated(x - ox, y - oy)?);
+                        }
+                    }
+                }
                 for child in &registered {
                     if !child.is_mapped_drawing_child_of(&window) {
                         continue;

@@ -372,7 +372,8 @@ fn alpha_blur_rows(bytes: &mut [u8], scratch: &mut [u8], span: usize, kernel: Al
 #[derive(Clone, Debug)]
 pub struct CpuSurface {
     dimensions: PixelDimensions,
-    pixels: Vec<RgbaPixel>,
+    pixels: std::sync::OnceLock<Vec<RgbaPixel>>,
+    initial: RgbaPixel,
 }
 
 impl CpuSurface {
@@ -385,14 +386,15 @@ impl CpuSurface {
         if pixels.len() != count {
             return Err(SurfaceError::InvalidPixelCount);
         }
-        Ok(Self { dimensions, pixels })
+        Ok(Self { dimensions, pixels: pixels.into(), initial: RgbaPixel::TRANSPARENT })
     }
 
     pub fn new(dimensions: PixelDimensions, initial: RgbaPixel) -> Result<Self, SurfaceError> {
         let count = surface_pixel_count(dimensions)?;
         Ok(Self {
             dimensions,
-            pixels: vec![initial; count],
+            pixels: vec![initial; count].into(),
+            initial,
         })
     }
 
@@ -400,44 +402,64 @@ impl CpuSurface {
         self.dimensions
     }
 
+    // A hardware paint normally uses only the surface dimensions. Allocate
+    // the backing on first pixel access if an operation falls back to software.
+    pub(crate) fn deferred(dimensions: PixelDimensions, initial: RgbaPixel) -> Result<Self, SurfaceError> {
+        surface_pixel_count(dimensions)?;
+        Ok(Self { dimensions, initial, pixels: std::sync::OnceLock::new() })
+    }
+
     pub fn pixels(&self) -> &[RgbaPixel] {
-        &self.pixels
+        self.pixels.get_or_init(|| {
+            vec![self.initial; self.dimensions.width() as usize * self.dimensions.height() as usize]
+        })
+    }
+
+    fn pixels_mut(&mut self) -> &mut [RgbaPixel] {
+        if self.pixels.get_mut().is_none() {
+            self.pixels();
+        }
+        self.pixels.get_mut().unwrap()
     }
 
     // Move the picture by whole rows; the rows left behind keep stale pixels.
     pub(crate) fn shift_rows(&mut self, rows: u32, up: bool) {
-        let count = (rows as usize * self.dimensions.width() as usize).min(self.pixels.len());
-        let kept = self.pixels.len() - count;
+        let count = (rows as usize * self.dimensions.width() as usize).min(self.pixels().len());
+        let kept = self.pixels().len() - count;
         if up {
-            self.pixels.copy_within(count.., 0);
+            self.pixels_mut().copy_within(count.., 0);
         } else {
-            self.pixels.copy_within(..kept, count);
+            self.pixels_mut().copy_within(..kept, count);
         }
     }
 
     // Replace whole rows starting at first with a strip of the same width.
     pub(crate) fn replace_rows(&mut self, strip: &Self, first: u32) {
         debug_assert_eq!(self.dimensions.width(), strip.dimensions.width());
-        let start = (first as usize * self.dimensions.width() as usize).min(self.pixels.len());
-        let count = strip.pixels.len().min(self.pixels.len() - start);
-        self.pixels[start..start + count].copy_from_slice(&strip.pixels[..count]);
+        let start = (first as usize * self.dimensions.width() as usize).min(self.pixels().len());
+        let count = strip.pixels().len().min(self.pixels().len() - start);
+        self.pixels_mut()[start..start + count].copy_from_slice(&strip.pixels()[..count]);
     }
 
     /// Read an in-bounds pixel; coordinates outside either dimension return None.
     pub fn pixel(&self, x: u32, y: u32) -> Option<RgbaPixel> {
-        self.index(x, y).map(|index| self.pixels[index])
+        self.index(x, y).map(|index| self.pixels()[index])
     }
 
     /// Replace one pixel. Invalid coordinates leave every stored pixel intact.
     pub fn set_pixel(&mut self, x: u32, y: u32, pixel: RgbaPixel) -> Result<(), SurfaceError> {
         let index = self.index(x, y).ok_or(SurfaceError::OutOfBounds)?;
-        self.pixels[index] = pixel;
+        self.pixels_mut()[index] = pixel;
         Ok(())
     }
 
     /// Replace pixels inside the intersection with the surface bounds. Return
     /// the number of affected pixels. Transparent fill colors also replace.
     pub fn fill_rect(&mut self, rectangle: PixelRect, pixel: RgbaPixel) -> usize {
+        if self.initial == pixel && self.pixels.get().is_none() {
+            return rectangle.intersection(self.dimensions.bounds())
+                .map_or(0, |r| r.width() as usize * r.height() as usize);
+        }
         self.paint_rect(rectangle, |_: RgbaPixel| pixel)
     }
 
@@ -448,7 +470,7 @@ impl CpuSurface {
             return None;
         }
         let start = self.row_index(x, y);
-        self.pixels.get_mut(start..start + width)
+        self.pixels_mut().get_mut(start..start + width)
     }
 
     /// Source-over composite inside the clipped rectangle and return its area.
@@ -512,8 +534,8 @@ impl CpuSurface {
         for row in 0..target_clip.height() {
             let input = source.row_index(source_x as u32, source_y as u32 + row);
             let output = self.row_index(target_clip.x() as u32, target_clip.y() as u32 + row);
-            let source = &source.pixels[input..input + width];
-            let target = &mut self.pixels[output..output + width];
+            let source = &source.pixels()[input..input + width];
+            let target = &mut self.pixels_mut()[output..output + width];
             if opacity == 1.0 {
                 if RgbaPixel::all_opaque(source) {
                     target.copy_from_slice(source);
@@ -555,8 +577,8 @@ impl CpuSurface {
         for (row, y) in (rectangle.y()..rectangle.bottom()).enumerate() {
             let input = source.row_index(origin.0, origin.1 + row as u32);
             let output = self.row_index(rectangle.x() as u32, y as u32);
-            self.pixels[output..output + width]
-                .copy_from_slice(&source.pixels[input..input + width]);
+            self.pixels_mut()[output..output + width]
+                .copy_from_slice(&source.pixels()[input..input + width]);
         }
     }
 
@@ -582,7 +604,7 @@ impl CpuSurface {
         for row in clipped.y()..clipped.bottom() {
             let start = self.row_index(clipped.x() as u32, row as u32);
             let end = start + clipped.width() as usize;
-            for pixel in &mut self.pixels[start..end] {
+            for pixel in &mut self.pixels_mut()[start..end] {
                 *pixel = operation(*pixel);
             }
         }
@@ -596,4 +618,21 @@ fn surface_pixel_count(dimensions: PixelDimensions) -> Result<usize, SurfaceErro
         return Err(SurfaceError::PixelLimitExceeded);
     }
     usize::try_from(count).map_err(|_| SurfaceError::AllocationSizeOverflow)
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use super::*;
+
+    #[test]
+    fn gpu_clear_keeps_backing_lazy_until_software_access() {
+        let size = PixelDimensions::new(2000, 1400).unwrap();
+        let bg = RgbaPixel::new(34, 45, 56, 255);
+        let mut s = CpuSurface::deferred(size, bg).unwrap();
+        assert_eq!(s.fill_rect(size.bounds(), bg), 2_800_000);
+        assert!(s.pixels.get().is_none());
+        s.set_pixel(3, 2, RgbaPixel::TRANSPARENT).unwrap();
+        assert_eq!(s.pixel(3, 2), Some(RgbaPixel::TRANSPARENT));
+        assert_eq!(s.pixel(2, 2), Some(bg));
+    }
 }

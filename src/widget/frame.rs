@@ -1493,6 +1493,10 @@ impl WidgetDrawContext {
         self
     }
 
+    pub(crate) fn records_gpu_commands(&self) -> bool {
+        self.gpu_list.is_some()
+    }
+
     pub fn with_gpu_list(mut self, list: Rc<RefCell<crate::gpu::GpuDrawList>>) -> Self {
         self.gpu_list = Some(list);
         self
@@ -3385,7 +3389,7 @@ impl WidgetState {
                 pixels
             }
             None => {
-                crate::surface::CpuSurface::new(dimensions, cpu_clear)
+                crate::surface::CpuSurface::deferred(dimensions, cpu_clear)
                     .map_err(GdkWindowError::Surface)?
             }
         };

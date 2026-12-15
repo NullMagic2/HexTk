@@ -4974,6 +4974,14 @@ impl Notebook {
             let paint = request
                 .paint_default(primitive, Some(context))
                 .map_err(debug_rejected)?;
+            if draw.context.records_gpu_commands() {
+                if let Some(area) = visible.intersection(rect) {
+                    let mut local = draw.context.clone();
+                    local.clip = area;
+                    local.paint_vector_paints(&paint.clipped_fills).map_err(debug_rejected)?;
+                }
+                return Ok(Vec::new());
+            }
             Ok(paint.clipped_fills)
         };
         let mut fills: Vec<VectorClippedPaintFill> = Vec::new();
@@ -4991,6 +4999,17 @@ impl Notebook {
             .notebook
             .border_box(NotebookGadgetBox::shrink(geometry.bounds, container)?)?;
         let node = |context: &StyleContext, rect: PixelRect| {
+            // The notebook spans the editor. Rasterizing it as one image can
+            // exceed the GPU atlas even when each tab is only a few pixels wide.
+            if draw.context.records_gpu_commands() {
+                if let Some(area) = visible.intersection(rect) {
+                    let mut local = draw.context.clone();
+                    local.clip = area;
+                    let style = context.capture().map_err(debug_rejected)?.computed();
+                    crate::css_paint::paint_css_box(&style, &local, rect).map_err(debug_rejected)?;
+                }
+                return Ok(Vec::new());
+            }
             let mut paint = css(context, StylePrimitive::Background, rect, 0.0)?;
             paint.extend(css(context, StylePrimitive::Frame, rect, 0.0)?);
             Ok::<_, NotebookError>(paint)
@@ -5156,6 +5175,11 @@ impl NotebookWidgetClass {
 }
 
 impl WidgetClass for NotebookWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
+
+
     // gtk_notebook_focus is the class handler, so focus signal handlers run before it.
     fn focus(&self, request: &crate::widget::WidgetFocusRequest) -> Result<bool, WidgetError> {
         Ok(self
