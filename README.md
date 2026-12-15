@@ -7,6 +7,14 @@ audio playback, capture, routing and mixing—with no native GTK dependency and 
 
 ## Highlights in 0.6.0
 
+- **File dialogs** have an editable location bar. Click it or use Ctrl+L to
+  select the path, Ctrl+C to copy, Enter to open, and Escape to cancel.
+  Alt+Left and Alt+Right navigate history. Alt+Up opens the parent directory.
+- **Tree views** show disclosure arrows and connected branches by default.
+  Use `set_show_expanders(false)` or `set_enable_tree_lines(false)` to hide them.
+- **Dialog windows** have rounded corners and a shaded default title bar
+  with an icon. Maximized and fullscreen windows keep square edges.
+
 - **Window painting** preserves rounded popup corners on Wayland and X11.
   Wayland child updates share a frame, and notebook page switches map the
   replacement before hiding the old page.
@@ -90,8 +98,32 @@ The Cargo package is named `hex-toolkit`; its library crate is imported as `hex_
 On Ubuntu 26.04, install the development package and its system dependencies.
 
 ```sh
-sudo apt install ./libhextk-dev_0.6.0-2_all.deb
+sudo apt install ./libhextk-dev_0.6.0-4_amd64.deb
 ```
+
+### Use the prebuilt library
+
+On Ubuntu 26.04 amd64 with the matching system rustc 1.93.1, add this dependency
+to your application's Cargo.toml under `[dependencies]`:
+
+```toml
+hex-toolkit = { path = "/usr/lib/x86_64-linux-gnu/hextk" }
+```
+
+If your project already depends on the registry version `hex-toolkit = "=0.6.0"`,
+use the supplied Cargo configuration instead. This also covers transitive
+registry dependencies. It does not override an explicit source checkout path.
+
+```sh
+cargo --config /usr/lib/x86_64-linux-gnu/hextk/prebuilt.toml build
+```
+
+Cargo compiles a small re-export module. The toolkit and dependencies link
+from the installed `.rlib` files even with an empty target directory.
+The exact compiler build is recorded in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`.
+Use the source SDK for a different compiler, target or feature selection.
+
+### Build from source
 
 Copy `/usr/share/doc/libhextk-dev/examples/cargo-config.toml` into your project's
 `.cargo/config.toml` and add `hex-toolkit = "=0.6.0"` to `Cargo.toml` to build completely
@@ -133,5 +165,5 @@ The base toolkit includes native Wayland and X11 window backends. The independen
 [HexTk-Wayland component](https://github.com/NullMagic2/Hexface/tree/main/hextk-wayland) provides lower-level client and desktop
 protocol APIs for applications that use them directly. It has its own manifest,
 tests and [Ubuntu amd64 release](https://github.com/NullMagic2/Hexface/releases/tag/hextk-wayland-v0.6.0).
-Install the matching [base SDK](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0-2)
+Install the matching [base SDK](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0-4)
 alongside it and rebuild dependent applications.

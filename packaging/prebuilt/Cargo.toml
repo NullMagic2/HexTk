@@ -1,0 +1,9 @@
+[package]
+name = "hex-toolkit"
+version = "0.6.0"
+edition = "2024"
+license = "LGPL-2.0-or-later"
+publish = false
+
+[lib]
+path = "lib.rs"

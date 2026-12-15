@@ -2912,6 +2912,8 @@ struct ScreenProvider {
 const CONTROL_DEFAULTS: &str = "
     window { background-color: #edeef0; color: #202329; font-size: 14px; }
     window.popup { background-color: transparent; }
+    frame > border { border: 1px solid rgba(128,128,128,0.55); padding: 5px; }
+    frame > border.flat { border: 0; padding: 0; }
     menu { background-color: #ffffff; color: #202329; border: 1px solid #d5d7dc; border-radius: 12px; padding: 6px; }
     menuitem { background-color: transparent; color: #202329; border-radius: 6px; padding: 6px 12px; margin: 1px 0; }
     menuitem:hover, menuitem:selected { background-color: #d8e5f8; color: #202329; }
@@ -2920,8 +2922,8 @@ const CONTROL_DEFAULTS: &str = "
     menubar { background-color: #f6f6f7; color: #202329; border-bottom: 1px solid #dcdee2; padding: 0 6px; }
     menubar > menuitem { border-radius: 6px; padding: 5px 10px; margin: 0 1px; }
     menubar > menuitem:hover, menubar > menuitem:selected { background-color: #d8e5f8; color: #202329; }
-    notebook > header { background-color: #e6e8eb; padding: 3px 3px 0 3px; }
-    notebook tab { background-color: #cdd1d6; border-radius: 7px 7px 0 0; margin: 0 1px; padding: 3px 6px; border-bottom: 2px solid transparent; }
+    notebook > header { background-color: #e6e8eb; padding: 4px 2px 0 2px; }
+    notebook tab { background-color: #cdd1d6; border-radius: 7px 7px 0 0; margin: 0 2px; padding: 3px 6px; border-bottom: 2px solid transparent; }
     notebook tab:hover { background-color: #d5e5fa; }
     notebook tab:checked { background-color: #ffffff; border-bottom-color: #346bcf; }
     button, entry, combobox { border-radius: 8px; }

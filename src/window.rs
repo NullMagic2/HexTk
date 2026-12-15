@@ -525,6 +525,7 @@ impl crate::widget::WidgetClass for WindowWidgetClass {
                 // gtk_window_state_event: window buttons and the titlebar follow both states.
                 if *changed_mask & (maximized | fullscreen) != 0 {
                     let _ = owner.update_titlebar();
+                    owner.sync_dialog_shape();
                 }
             }
         }
@@ -721,6 +722,7 @@ impl crate::widget::WidgetClass for WindowWidgetClass {
         let allocated = owner.allocate_children(allocation);
         if allocated.is_ok() {
             owner.allocate_popovers();
+            owner.sync_dialog_shape();
         }
         owner.inner.allocating.set(reentered);
         allocated
@@ -10886,12 +10888,87 @@ impl Window {
         }))
     }
 
-    /// Creates, binds and registers an unmapped root child with the screen's system visual,
-    /// blocking on the display worker like Xlib; failure rolls the window back.
+    fn is_dialog_window(&self) -> bool {
+        self.inner.dialog_action_area.borrow().is_some()
+            || self.requested_type_hint() == crate::gdk_window::GdkWindowTypeHint::Dialog
+            || (self.get_modal() && self.transient_for().is_some())
+    }
+
+    // The bounding shape clips native child surfaces as well as the title bar.
+    fn sync_dialog_shape(&self) {
+        if !self.is_dialog_window() || self.inner.offscreen.get() {
+            return;
+        }
+        let Some(native) = self.widget().get_window() else {
+            return;
+        };
+        let bounds = self.widget().allocation();
+        if bounds.width <= 0 || bounds.height <= 0 {
+            return;
+        }
+        let radius = if self.get_decorated() && !self.is_maximized() && !self.is_fullscreen() {
+            12.0
+        } else {
+            0.0
+        };
+        let _ = native.queue_rounded_bounding_shape(
+            bounds.width as u32,
+            bounds.height as u32,
+            [radius; 4],
+        );
+    }
+
+    fn title_icon(&self) -> Option<Arc<crate::image::ImagePixels>> {
+        let theme = self.environment().icon_theme();
+        let name = match self.widget().style_path_type().name() {
+            "GtkFileChooserDialog" => "folder",
+            "GtkMessageDialog" => "dialog-information",
+            "GtkColorChooserDialog" => "applications-graphics",
+            "GtkFontChooserDialog" => "preferences-desktop-font",
+            "GtkPrintUnixDialog" => "printer",
+            _ => "application-x-executable",
+        };
+        let pixels = self
+            .get_icon()
+            .or_else(|| {
+                self.get_icon_name()
+                    .and_then(|name| theme.load_icon(&name, 20, Default::default()).ok())
+            })
+            .or_else(|| theme.load_icon(name, 20, Default::default()).ok())
+            .or_else(|| self.transient_for()?.get_icon())?;
+        crate::image::scale_icon_pixels(pixels, 20, 20).ok()
+    }
+
     fn install_default_csd_titlebar(&self) -> Result<(), WindowError> {
-        let bar = crate::widget_box::WidgetBox::new(crate::box_layout::BoxOrientation::Horizontal, 6);
+        let bar =
+            crate::widget_box::WidgetBox::new(crate::box_layout::BoxOrientation::Horizontal, 6);
         let bar_widget = bar.widget();
         let _ = bar_widget.set_size_request(-1, 34);
+        // A translucent bevel follows the application's light or dark background.
+        bar_widget.connect_draw(|draw| {
+            use crate::surface::RgbaPixel;
+            let a = draw.widget.allocation();
+            let (x, y) = (i64::from(a.x), i64::from(a.y));
+            for (offset, color) in [
+                (0, RgbaPixel::new(255, 255, 255, 160)),
+                (1, RgbaPixel::new(255, 255, 255, 55)),
+                (a.height - 3, RgbaPixel::new(0, 0, 0, 8)),
+                (a.height - 2, RgbaPixel::new(0, 0, 0, 16)),
+                (a.height - 1, RgbaPixel::new(0, 0, 0, 56)),
+            ] {
+                if let Ok(line) = PixelRect::new(x, y + i64::from(offset), a.width.max(0) as u32, 1)
+                {
+                    let _ = draw.context.fill(line, color);
+                }
+            }
+            false
+        })?;
+        if let Some(pixels) = self.title_icon() {
+            let icon = crate::image::Image::new_from_pixels(pixels);
+            let _ = icon.widget().set_margin_start(9);
+            icon.widget().set_visible(true)?;
+            let _ = bar.pack_start(OwnedWidget::new(icon), false, false, 0);
+        }
         if let Ok(style) = bar_widget.get_style_context() {
             let _ = style.add_class("default-decoration");
         }
@@ -10948,6 +11025,7 @@ impl Window {
             crate::box_layout::BoxOrientation::Horizontal,
             6,
         );
+        let _ = controls.widget().set_margin_end(6);
         let _ = controls.widget().set_visible(true);
 
         // Minimize button
@@ -11046,7 +11124,7 @@ impl Window {
         // On Wayland compositors without server-side decorations (e.g. GNOME Mutter),
         // automatically install a built-in CSD titlebar for normal decorated toplevels so the
         // window has title text, drag-to-move, edge resize, and minimize/maximize/close controls.
-        if !display.worker().supports_server_decorations()
+        if (self.is_dialog_window() || !display.worker().supports_server_decorations())
             && self.get_window_type() == WindowType::Toplevel
             && self.get_decorated()
             && self.inner.plug_role.borrow().is_none()
@@ -11061,10 +11139,9 @@ impl Window {
             .map_err(|_| E::StaleOperation)?;
         let events = self.toplevel_realize_events();
         // gtk_window_enable_csd selects the RGBA visual for client-side shadows.
-        let visual = match screen
-            .get_rgba_visual()
-            .filter(|_| self.inner.csd_rgba.get())
-        {
+        let visual = match screen.get_rgba_visual().filter(|_| {
+            self.inner.csd_rgba.get() || (self.is_dialog_window() && display.worker().is_wayland())
+        }) {
             Some(visual) => visual.native_description(),
             None => screen.get_system_visual().native_description(),
         };
@@ -11131,6 +11208,7 @@ impl Window {
         widget.set_has_window(true)?;
         widget.set_window(Some(native.clone()))?;
         widget.register_window(native.clone())?;
+        self.sync_dialog_shape();
         WindowNative::initialize_wm_class(self, native, display).await?;
         let hints = self.inner.initial_hints.get();
         if let Some(hint) = hints.type_hint {
