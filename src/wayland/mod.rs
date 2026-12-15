@@ -753,9 +753,10 @@ impl WaylandState {
             if !self.cursor_theme.is_null() {
                 unsafe { (clib.theme_destroy)(self.cursor_theme) };
             }
-            let size = std::env::var("XCURSOR_SIZE").ok()
-                .and_then(|s| s.parse::<i32>().ok())
-                .filter(|n| (1..=256).contains(n)).unwrap_or(24) * scale;
+            let (logical, _) = crate::gdk_desktop::wayland_cursor_size(
+                std::env::var_os("XCURSOR_SIZE").as_deref(),
+            );
+            let size = logical * scale;
             self.cursor_theme = unsafe { (clib.theme_load)(ptr::null(), size, self.shm) };
             self.cursor_theme_scale = scale;
         }
