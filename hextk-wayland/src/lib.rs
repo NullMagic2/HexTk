@@ -4,6 +4,9 @@
 //! Architecture: An explicit registry admission barrier precedes layer surfaces. Configure/scale
 //! receipts fence commits; bounded SHM files remain owned until buffer release. Seat grants and
 //! data/desktop/color receipts fence optional services; compositor policy owns final outcomes.
+/// Test the compositor connection using the same client loader as HexTk windows.
+#[cfg(target_os = "linux")]
+pub use hextk::probe_wayland_display;
 pub mod color;
 pub mod data_device;
 pub mod desktop_protocols;

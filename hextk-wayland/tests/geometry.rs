@@ -31,3 +31,8 @@ fn wayland_geometry_scales_rounds_and_transforms_without_x11_coordinates() {
         assert!(Geometry::new(args.0, args.1, args.2, args.3).is_err());
     }
 }
+
+#[test]
+fn invalid_display_names_cannot_fall_back_to_the_default_display() {
+    assert!(!hextk_wayland::probe_wayland_display(Some("invalid\0display")));
+}

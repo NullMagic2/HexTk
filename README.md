@@ -1,15 +1,36 @@
 # HexTk
 
 **HexTk (Hex Toolkit)** is a lightweight pure-Rust GUI toolkit implementing GTK 3-style
-widgets and desktop behavior on X11/XWayland, with direct system Vulkan and OpenGL/EGL 2D
-hardware acceleration, smooth CPU fallback, exact fractional HiDPI scaling, and lightweight
-PCM audio playback—with no native GTK dependency and no runtime shader-compiler crates.
+widgets and desktop behavior on X11, XWayland and Wayland, with direct system Vulkan and OpenGL/EGL 2D
+hardware acceleration, smooth CPU fallback, exact fractional HiDPI scaling, and built-in
+audio playback, capture, routing and mixing—with no native GTK dependency and no runtime shader-compiler crates.
 
-## Highlights in 0.5.1
+## Highlights in 0.6.0
 
-- **Streamlined architecture:** Removed bundled window-manager, desktop-environment, full
-  ALSA/PulseAudio mixer, printing, and XML builder stacks (~55k+ lines of non-toolkit code)
-  and dropped heavy `ash`, `naga`, and `serde_json` dependencies.
+- **Window painting** preserves rounded popup corners on Wayland and X11.
+  Wayland child updates share a frame, and notebook page switches map the
+  replacement before hiding the old page.
+
+- **Text rendering** uses native Rust grayscale masks shared by widget drawing,
+  the GPU glyph atlas and offscreen text. Glyph placement follows the
+  [GTK 4.22 renderer](https://gitlab.gnome.org/GNOME/gtk/-/blob/4.22.4/gsk/gpu/gskgpunodeprocessor.c#L3388).
+  It rounds horizontal positions to quarter device pixels, and vertical positions
+  to full pixels for hinted text or quarter pixels for unhinted text. HexTk
+  fits detached marks and integrates outline coverage itself. Bitmap glyphs
+  retain their image data. No GTK, Cairo or FreeType linkage is required.
+
+- **Widgets** include frames, grids, notebook pages, toolbars and chooser dialogs.
+- **Built-in sound** includes the PCM and tone helpers, a virtual mixer, Linux device
+  access and PulseAudio integration. Applications explicitly open the selected backend.
+  No audio service or hardware is required to construct widgets or use the virtual mixer.
+  The PCM convenience helpers still invoke system playback tools. The PulseAudio
+  command adapter uses `pactl`.
+- **Ubuntu build prerequisite** — install `librust-serde-json-dev` 1.0.145. Cargo reads
+  `/usr/share/cargo/registry/serde_json-1.0.145` directly. If the distribution changes
+  that version, update the path in `HexTk/Cargo.toml` and refresh the lockfiles.
+  The compiled program needs no Rust source packages at runtime.
+- The existing playback API uses `AudioError`. Mixer operations return `MixerError`.
+
 - **Hardware 2D GPU widget acceleration (Vulkan default → OpenGL/EGL → CPU):**
   - Precompiled Vulkan 1.0 SPIR-V 2D pipeline (SDF rounded boxes, solid rectangles,
     persistent `1024×1024` glyph atlas, and `2048×2048` RGBA image atlas) with partial-damage
@@ -53,7 +74,7 @@ let active: GpuBackendKind = window.active_gpu_backend();
 
 ## Getting Started
 
-Install Rust 1.85+ (Rust 2024 edition), then clone and build:
+Install Rust 1.88+ (Rust 2024 edition), then clone and build:
 
 ```sh
 git clone https://github.com/NullMagic2/HexTk.git
@@ -66,25 +87,39 @@ The Cargo package is named `hex-toolkit`; its library crate is imported as `hex_
 
 ## Debian / Ubuntu Packaging (`libhextk-dev`)
 
-On Ubuntu 24.04 / 26.04, Linux Mint 22+, or Debian 13+, install `libhextk-dev_0.5.1-1_all.deb`
-from the [GitHub Releases](https://github.com/NullMagic2/HexTk/releases):
+On Ubuntu 26.04, install the development package and its system dependencies.
 
 ```sh
-sudo apt install ./libhextk-dev_0.5.1-1_all.deb
+sudo apt install ./libhextk-dev_0.6.0-1_all.deb
 ```
 
 Copy `/usr/share/doc/libhextk-dev/examples/cargo-config.toml` into your project's
-`.cargo/config.toml` and add `hex-toolkit = "=0.5.1"` to `Cargo.toml` to build completely
+`.cargo/config.toml` and add `hex-toolkit = "=0.6.0"` to `Cargo.toml` to build completely
 offline against `/usr/share/hextk/rust-vendor`.
-
-## Optional native Wayland support
-
-For native Wayland clients on Linux x86-64, install
-[`libhextk-wayland-dev`](https://github.com/NullMagic2/HexTk/releases/tag/hextk-wayland-v0.5.1)
-alongside `libhextk-dev` 0.5.1. The [Wayland crate](hextk-wayland/)
-provides surfaces, input, clipboard and per-output scaling. The base toolkit
-can still be installed and used independently.
 
 ## License
 
 Licensed under the LGPL-2.0-or-later. See [LICENSE](LICENSE) and [COPYING](COPYING).
+
+## Unix print dialog
+
+`PrintUnixDialog::new(None, Some(&parent))` lists accepting queues using
+`lpstat` from Ubuntu's `cups-client`. For asynchronous discovery or a custom
+backend, pass a list of `UnixPrinter` values to `PrintUnixDialog::with_printers`.
+With no destination, Print is disabled. Set manual capabilities for operations
+the application supplies, such as preview. The controls use one-based page
+numbers and return zero-based inclusive ranges in `PrintSettings`.
+
+Keep the dialog owner alive while showing `dialog()`. On `ResponseId::OK`,
+read `get_selected_printer()`, `get_settings()` and `get_page_setup()` for
+the application's print backend. Handle `ResponseId::APPLY` as preview and
+discard edits on cancel. The widget itself never submits a job.
+
+## HexTk-Wayland
+
+The base toolkit includes native Wayland and X11 window backends. The independent
+[HexTk-Wayland component](hextk-wayland/) provides lower-level client and desktop
+protocol APIs for applications that use them directly. It has its own manifest,
+tests and [Ubuntu amd64 release](https://github.com/NullMagic2/HexTk/releases/tag/hextk-wayland-v0.6.0).
+Install the matching [base SDK](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0)
+alongside it and rebuild dependent applications.

@@ -1298,6 +1298,13 @@ impl StyleContext {
         let Some(parent) = widget.checked_container_parent()? else {
             return Ok(None);
         };
+        if let Some(owner) = parent.css_order_owner() {
+            let observation = owner.observe(Some(&widget))?;
+            return Ok(observation.position.map(|position| match mode {
+                CssSiblingsMode::Full => CssSiblingData::Full(observation.nodes, position),
+                _ => CssSiblingData::PositionOnly(position),
+            }));
+        }
         if mode == CssSiblingsMode::PositionOnly
             && let Some(owner) = parent.box_style_owner()
         {
@@ -2461,6 +2468,86 @@ impl Drop for StyleWatch {
                 context.disconnect_changed(*handler);
             }
         }
+    }
+}
+
+/// Private named CSS child node under one context; it follows the parent widget's state flags
+/// and notifies when any context on the parent path changes.
+pub(crate) struct StyleChild(Rc<StyleChildInner>);
+
+struct StyleChildInner {
+    parent: StyleContext,
+    name: String,
+    classes: Vec<String>,
+    flags: Cell<WidgetPathState>,
+    watch: RefCell<Option<StyleWatch>>,
+    changed: Signal<()>,
+}
+
+impl StyleContext {
+    pub(crate) fn named_child(
+        &self,
+        name: &str,
+        classes: &[&str],
+        flags: WidgetPathState,
+    ) -> Result<StyleChild, StyleContextError> {
+        CssNode::new(name, None, classes, flags.css_state())?;
+        let child = StyleChild(Rc::new(StyleChildInner {
+            parent: self.clone(),
+            name: name.to_owned(),
+            classes: classes.iter().map(|class| (*class).to_owned()).collect(),
+            flags: Cell::new(flags),
+            watch: RefCell::new(None),
+            changed: Signal::new(),
+        }));
+        let weak = Rc::downgrade(&child.0);
+        let watch = self.watch_path(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                StyleChild(inner).parent_changed();
+            }
+        });
+        *child.0.watch.borrow_mut() = Some(watch);
+        Ok(child)
+    }
+}
+
+impl StyleChild {
+    // Follows the parent widget's current state flags.
+    fn synchronize_flags(&self) {
+        let flags =
+            self.0.parent.widget().and_then(|widget| {
+                WidgetPathState::from_bits(widget.get_state_flags().bits()).ok()
+            });
+        if let Some(flags) = flags {
+            self.0.flags.set(flags);
+        }
+    }
+
+    fn parent_changed(&self) {
+        self.synchronize_flags();
+        self.0.changed.emit(&());
+    }
+
+    pub(crate) fn connect_changed(&self, callback: impl Fn(&()) + 'static) -> HandlerId {
+        self.0.changed.connect(callback)
+    }
+
+    pub(crate) fn disconnect_changed(&self, handler: HandlerId) {
+        self.0.changed.disconnect(handler);
+    }
+
+    /// Stops following the parent path.
+    pub(crate) fn detach(&self) {
+        drop(self.0.watch.borrow_mut().take());
+    }
+
+    pub(crate) fn capture(&self) -> Result<StyleCapture, StyleContextError> {
+        self.synchronize_flags();
+        let classes: Vec<&str> = self.0.classes.iter().map(String::as_str).collect();
+        self.0
+            .parent
+            .capture()?
+            .child(&self.0.name, &classes, self.0.flags.get())
     }
 }
 

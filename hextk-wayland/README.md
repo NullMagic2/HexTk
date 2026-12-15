@@ -1,30 +1,34 @@
 # HexTk Wayland
 
-Applications that use a Wayland compositor can opt into the
-`hextk-wayland` crate. It provides native surfaces, input, clipboard,
-fractional scaling, output transforms, color and desktop protocols.
-It uses the installed HexTk key symbol API. The Linux x86-64 file descriptor
-transport belongs to this package. Applications can keep using the base
-HexTk package independently.
+HexTk-Wayland 0.6.0 contains two parts.
+
+- [backend](backend/) implements native HexTk windows, popups, keyboard and
+  pointer events, clipboard, scaling and frame presentation. The base toolkit
+  compiles this directory directly so both packages share one implementation.
+  The base SDK contains these sources. It works without installing the add-on.
+- [src](src/) is the independent desktop protocol crate for applications
+  that manage layer surfaces, fractional scaling, output transforms, input,
+  clipboard and color directly. It also exposes the shared display probe
+  through `hextk_wayland::probe_wayland_display(None)`.
 
 ## Install on Ubuntu
 
-Install the [base SDK](https://github.com/NullMagic2/HexTk/releases/tag/v0.5.1)
-first. Any 0.5.1 Debian revision is supported. Download the
-[Wayland package and checksum](https://github.com/NullMagic2/HexTk/releases/tag/hextk-wayland-v0.5.1)
+Install the [base SDK](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0)
+and the matching add-on together. Download the
+[Wayland package and checksum](https://github.com/NullMagic2/HexTk/releases/tag/hextk-wayland-v0.6.0)
 for amd64 and run these commands in the download directory.
 
 ```sh
-sha256sum -c libhextk-wayland-dev_0.5.1-1_amd64.deb.sha256
-sudo apt install ./libhextk-wayland-dev_0.5.1-1_amd64.deb
+sha256sum -c libhextk-wayland-dev_0.6.0-1_amd64.deb.sha256
+sudo apt install ./libhextk-dev_0.6.0-1_all.deb ./libhextk-wayland-dev_0.6.0-1_amd64.deb
 ```
 
 Rebuild applications using the add-on after upgrading the SDK. For Hexface,
-run `./build.sh --wayland` from a checkout targeting HexTk 0.5.1.
+run `./build.sh --wayland` from a checkout targeting HexTk 0.6.0.
 
 ## Build
 
-Use Rust 1.85 or newer, Python 3.11 or newer and dpkg-deb. Run these
+Use Rust 1.88 or newer, Python 3.11 or newer and dpkg-deb. Run these
 commands inside this directory with the system SDK installed.
 
 ```sh
@@ -44,12 +48,11 @@ source configuration as the base SDK and add this dependency.
 
 ```toml
 [dependencies]
-hextk-wayland = "=0.5.1"
+hextk-wayland = "=0.6.0"
 ```
 
 Import `hextk_wayland::Client` directly or re-export the crate as
-`wayland` in a desktop application's platform module. Application
-dependencies such as JSON serialization stay outside the SDK.
+`wayland` in a desktop application's platform module.
 
 The native transport currently supports Linux x86-64. The package
 provides a client library. A compositor is required to run a session.

@@ -11059,8 +11059,20 @@ impl GdkNativeDisplay {
         };
         if let Ok(Some(motion)) = window.translate_motion_event(&filtered) {
             let identity = self.identity();
-            for crossing in window.track_pointer_event(&motion).0 {
+            let (before, after) = window.track_pointer_event(&motion);
+            for crossing in before {
                 drop(queues.push_native(&identity, crossing));
+            }
+            // Wayland delivers full pointer motion, without an X11 request
+            // serial or a motion-hint rearm handshake.
+            if self.is_wayland() {
+                if window.get_events().selects_motion(motion.get_state().unwrap_or(0)) {
+                    drop(queues.push_native(&identity, motion));
+                }
+                for crossing in after {
+                    drop(queues.push_native(&identity, crossing));
+                }
+                return;
             }
         }
         let admission = self

@@ -173,6 +173,7 @@ hex-toolkit/
 │   ├── vector_path.rs   Bounded curves, rectangular clipping, filled-path intersection, flattening and exact line predicates
 │   ├── font.rs          Owned TTC/OTC faces, static OpenType maps/metrics, numbered composite attachments and bounded quadratic/CFF1 cubic paths
 │   ├── font_kerning.rs  Owned legacy horizontal pair/class tables and ordered adjustments
+│   ├── text_renderer.rs Device-space positioning, vertical fitting, signed-area glyph masks and bounded cache
 │   ├── text_run.rs      Scalar/exact-font shaping, shared line spacing/justification, empty tabs and glyph fills
 │   ├── window.rs        Owning chrome, weak initial focus, clear/install focus phases, device deliveries, direct/action activation, Label/mnemonic visibility timers and native window controls
 │   ├── inspector.rs     GTK's interactive debugger window, its warning dialog and debug settings
@@ -375,7 +376,7 @@ whose declared source dependencies still match their recorded fingerprints.
 ## Hexface installed development SDK boundary
 
 The desktop application package is `apps/hexface`, separate from the toolkit package. Its Cargo
-directory source is `/usr/share/hextk/rust-vendor` supplied by `libhextk-dev 0.5.0-1`;
+directory source is `/usr/share/hextk/rust-vendor` supplied by `libhextk-dev 0.6.0-1`;
 `tools/build_hexface.py` checks dependency provenance before an offline build. Shared desktop
 application modules import the application facade, which reexports the installed SDK and owns
 new Xfconf/settings/panel services, installation locking, scale-bridge publication and branding.

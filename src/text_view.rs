@@ -6078,6 +6078,14 @@ impl TextViewStyledLayout {
                 if height <= 0.0 {
                     continue;
                 }
+                // The layout rectangle includes the line leading. Keep the
+                // insertion stem inside the font em, even with extra spacing.
+                let (y, height) = if insertion {
+                    let em = services.options.font_size.ceil().clamp(1.0, height.max(1.0));
+                    ((y + (height - em) * 0.5).round(), em)
+                } else {
+                    (y, height)
+                };
                 let stem = (height * TEXT_VIEW_CURSOR_ASPECT_RATIO + 1.0).floor();
                 let offset = if right_to_left {
                     stem - (stem / 2.0).floor()
@@ -6613,28 +6621,20 @@ impl TextView {
                 compositing: crate::vector_render::VectorCompositing::QuantizedLayers,
             },
         };
-        // Use the same antialiased glyph path as Label for editor text.
-        // Rasterizing narrow glyph masks avoids re-scanning the entire viewport
-        // for each batch when the caret moves or the document scrolls.
-        let gray = viewport && !embedded;
-        let scrolled_only = below.is_empty() && above.is_empty();
-        if gray && scrolled_only {
-            // Buffer coordinates reach the window through the context, so no
-            // outline is copied just to scroll it.
+        // Scroll through the context. Split mixed paint into glyph runs and
+        // graphics without copying outlines or changing selection order.
+        if viewport && !embedded && below.is_empty() && above.is_empty() {
             let (left, top) = (f64::from(xoffset), yoffset);
             text.append(&mut above_text);
             text.retain(|fill| {
                 fill.path.bounds().is_some_and(|b| {
-                    b.maximum().y() >= top
-                        && b.minimum().y() < top + f64::from(height)
-                        && b.maximum().x() >= left
-                        && b.minimum().x() < left + f64::from(width)
+                    b.maximum().y() >= top - 1.0
+                        && b.minimum().y() < top + f64::from(height) + 1.0
+                        && b.maximum().x() >= left - 1.0
+                        && b.minimum().x() < left + f64::from(width) + 1.0
                 })
             });
             let pixels = crate::surface::CpuSurface::new(dimensions, background).map_err(source)?;
-            if text.is_empty() {
-                return Ok(gray_frame(pixels));
-            }
             let target = Rc::new(RefCell::new(pixels));
             let context =
                 crate::widget::WidgetDrawContext::new(target.clone(), logical_dimensions.bounds())
@@ -6646,14 +6646,14 @@ impl TextView {
                 .into_iter()
                 .map(crate::vector_render::VectorFill::unclipped)
                 .collect();
-            if context.paint_gray_text(&[], &items).map_err(source)? {
-                drop(context);
-                let surface = Rc::try_unwrap(target)
-                    .map_err(|_| TextViewError::InvalidValue)?
-                    .into_inner();
-                return Ok(gray_frame(surface));
+            for batch in items.chunks(MAX_VECTOR_FILL_JOBS) {
+                context.paint_vector_fills(batch).map_err(source)?;
             }
-            text = items.into_iter().map(|item| item.fill).collect();
+            drop(context);
+            let surface = Rc::try_unwrap(target)
+                .map_err(|_| TextViewError::InvalidValue)?
+                .into_inner();
+            return Ok(gray_frame(surface));
         }
         let mut fills = below;
         for fill in text {
@@ -6674,26 +6674,6 @@ impl TextView {
                         && b.minimum().x() < f64::from(width)
                 })
             });
-        }
-        if gray && !scrolled_only {
-            let pixels = crate::surface::CpuSurface::new(dimensions, background).map_err(source)?;
-            let target = Rc::new(RefCell::new(pixels));
-            let context =
-                crate::widget::WidgetDrawContext::new(target.clone(), logical_dimensions.bounds())
-                    .with_scale(scale)
-                    .map_err(source)?;
-            let items: Vec<_> = fills
-                .into_iter()
-                .map(crate::vector_render::VectorFill::unclipped)
-                .collect();
-            if context.paint_gray_text(&[], &items).map_err(source)? {
-                drop(context);
-                let surface = Rc::try_unwrap(target)
-                    .map_err(|_| TextViewError::InvalidValue)?
-                    .into_inner();
-                return Ok(gray_frame(surface));
-            }
-            fills = items.into_iter().map(|item| item.fill).collect();
         }
         if scale != crate::scaling::ScaleFactor::default() {
             let sx = f64::from(phys_width) / f64::from(width.max(1));

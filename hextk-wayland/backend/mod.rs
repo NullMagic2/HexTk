@@ -82,6 +82,7 @@ struct WaylandSurfaceRegistryInner {
     handles: HashMap<u32, WaylandSurfaceHandles>,
     gpu_bound: HashSet<u32>,
     server_decorations: bool,
+    frame_depth: usize,
 }
 
 /// Thread-safe registry mapping synthetic HexTk window IDs to live `(wl_display, wl_surface)`
@@ -91,7 +92,28 @@ pub(crate) struct WaylandSurfaceRegistry {
     inner: Arc<Mutex<WaylandSurfaceRegistryInner>>,
 }
 
+// Virtual children share a wl_surface. Never attach the partially painted
+// parent while a tree of child uploads is in flight, even on buffer release.
+pub(crate) struct WaylandFrameBatch(WaylandSurfaceRegistry);
+
+impl Drop for WaylandFrameBatch {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.inner.lock() {
+            state.frame_depth -= 1;
+        }
+    }
+}
+
 impl WaylandSurfaceRegistry {
+    pub(crate) fn begin_frame(&self) -> Option<WaylandFrameBatch> {
+        self.inner.lock().ok()?.frame_depth += 1;
+        Some(WaylandFrameBatch(self.clone()))
+    }
+
+    fn in_frame(&self) -> bool {
+        self.inner.lock().is_ok_and(|s| s.frame_depth != 0)
+    }
+
     fn insert(&self, id: u32, display: *mut WlDisplay, surface: *mut WlProxy) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.handles.insert(
@@ -245,12 +267,11 @@ impl WaylandClipboardBridge {
 
 /// Tests whether a Wayland compositor socket can be reached for the given optional display name
 /// (or `$WAYLAND_DISPLAY` when `None`).
-#[cfg(test)]
-pub(crate) fn probe_wayland_display(name: Option<&str>) -> bool {
+pub fn probe_wayland_display(name: Option<&str>) -> bool {
     let Ok(wl) = WaylandClientLib::load() else {
         return false;
     };
-    let cname = name.and_then(|s| (!s.is_empty()).then(|| CString::new(s).ok()).flatten());
+    let cname = match name.map(CString::new).transpose() { Ok(value) => value, Err(_) => return false };
     let ptr = unsafe { (wl.display_connect)(cname.as_ref().map_or(ptr::null(), |s| s.as_ptr())) };
     if ptr.is_null() {
         return false;
@@ -301,6 +322,7 @@ struct WlSurfaceRole {
 }
 
 struct WindowEntry {
+    transient_for: Option<u32>,
     _id: u32,
     parent: u32,
     geometry: X11WindowGeometry,
@@ -383,8 +405,12 @@ struct WaylandState {
     pointer_x: f64,
     pointer_y: f64,
     pointer_enter_serial: u32,
+    // Button -> (surface window, press time, compositor serial). Keyboard
+    // events may change last_input_serial before the UI submits a drag.
+    pointer_presses: HashMap<u8, (u32, u32, u32)>,
     last_input_serial: u32,
     last_time_ms: u32,
+    pointer_drag_target: Option<u32>,
     pointer_buttons_mask: u16,
     keyboard_mods_mask: u16,
     keyboard_focus_win: Option<u32>,
@@ -411,6 +437,15 @@ impl WaylandState {
             sequence: self.next_seq,
             opcode,
         }
+    }
+
+    fn pointer_pixels(&self) -> (i32, i32) {
+        let scale = self.pointer_surface_win
+            .and_then(|id| self.windows.get(&id))
+            .and_then(|entry| entry.role.as_ref())
+            .map_or(1, |role| role.scale.max(1));
+        ((self.pointer_x * f64::from(scale)).round() as i32,
+         (self.pointer_y * f64::from(scale)).round() as i32)
     }
 
     fn current_modifiers(&self) -> u16 {
@@ -528,6 +563,12 @@ impl WaylandState {
         let mut anc_id = None;
         for _ in 0..64 {
             let entry = self.windows.get(&cur)?;
+            // Child windows share a single wl_surface. A queued frame can
+            // finish after its overlay (or an ancestor) has been hidden.
+            // Treat that subtree as fully clipped until it is mapped again.
+            if !entry.mapped {
+                return Some((cur, 0, 0, 0, 0, 0, 0));
+            }
             chain.push((cur, entry.geometry));
             if entry.role.is_some() {
                 anc_id = Some(cur);
@@ -555,6 +596,19 @@ impl WaylandState {
             cy1 = cy1.min(oy + i32::from(geom.height));
         }
         Some((anc_id, ox, oy, cx0, cy0, cx1, cy1))
+    }
+
+    // Wayland grabs the surface, but HexTk also has virtual child windows.
+    // Keep the pressed child as the recipient even outside its allocation.
+    fn pointer_target(&self, surface: u32, x: i32, y: i32) -> (u32, i32, i32) {
+        if let Some(id) = self.pointer_drag_target {
+            if let Some((ancestor, dx, dy)) = self.surface_ancestor_and_offset(id) {
+                if ancestor == surface {
+                    return (id, x - dx, y - dy);
+                }
+            }
+        }
+        self.hit_test(surface, x, y)
     }
 
     /// Hit-tests the mapped window tree rooted at `surface_win` at surface-local physical coords
@@ -871,8 +925,8 @@ impl WaylandState {
 
         if is_popup {
             // Find an active parent xdg_surface (focused window, pointer window, or any toplevel).
-            let parent_xdg = self
-                .keyboard_focus_win
+            let parent_xdg = self.windows.get(&win_id).and_then(|entry| entry.transient_for)
+                .or(self.keyboard_focus_win)
                 .or(self.pointer_surface_win)
                 .and_then(|pid| self.windows.get(&pid))
                 .and_then(|w| w.role.as_ref())
@@ -1029,6 +1083,25 @@ impl WaylandState {
         Ok(())
     }
 
+    // xdg activation and wl_keyboard enter/leave can describe the same
+    // transition. Deliver each change once and ignore late leaves.
+    fn update_keyboard_focus(&mut self, window: u32, focused: bool) {
+        if (self.keyboard_focus_win == Some(window)) == focused {
+            return;
+        }
+        if let Some(previous) = self.keyboard_focus_win.take() {
+            self.push_event(X11EventKind::Focus {
+                window: previous, focused: false, detail: 3, mode: 0,
+            });
+        }
+        if focused {
+            self.keyboard_focus_win = Some(window);
+            self.push_event(X11EventKind::Focus {
+                window, focused: true, detail: 3, mode: 0,
+            });
+        }
+    }
+
     fn apply_surface_scale_and_geometry(&self, win_id: u32, set_window_geometry: bool) {
         let Some(entry) = self.windows.get(&win_id) else {
             return;
@@ -1064,6 +1137,21 @@ impl WaylandState {
         let owner = self.owner;
         let atom_type = X11Atom::from_parts(owner, 4); // ATOM
         match prop_name {
+            b"WM_TRANSIENT_FOR" | b"_NET_ACTIVE_WINDOW" => {
+                let id = if prop_name == b"WM_TRANSIENT_FOR" {
+                    self.windows.get(&win_id)?.transient_for?
+                } else {
+                    self.keyboard_focus_win?
+                };
+                Some(X11PropertyReply {
+                    property_type: Some(X11Atom::from_parts(owner, 33)),
+                    format: 32,
+                    data: Some(X11PropertyData::from_words(vec![id]).ok()?),
+                    bytes_after: 0,
+                    deleted: false,
+                    request: self.next_request(20),
+                })
+            }
             b"_NET_WM_STATE" => {
                 let (maximized, fullscreen, activated) = self
                     .windows
@@ -1093,6 +1181,7 @@ impl WaylandState {
             }
             b"_NET_SUPPORTED" if win_id == ROOT_WINDOW_ID => {
                 let words = vec![
+                    self.intern_atom_bytes(b"_NET_ACTIVE_WINDOW"),
                     self.intern_atom_bytes(b"_NET_WM_STATE"),
                     self.intern_atom_bytes(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
                     self.intern_atom_bytes(b"_NET_WM_STATE_MAXIMIZED_VERT"),
@@ -1796,6 +1885,7 @@ unsafe extern "C" fn xdg_surface_dispatcher(
         let pending = (role.pending_w, role.pending_h);
         role.pending_w = 0;
         role.pending_h = 0;
+        let previous = (entry.geometry.width, entry.geometry.height);
         let (nw, nh) = resolve_configured_physical_size(
             (entry.geometry.width, entry.geometry.height),
             pending,
@@ -1808,9 +1898,14 @@ unsafe extern "C" fn xdg_surface_dispatcher(
         (
             entry.geometry,
             entry.override_redirect,
-            first.then_some((entry.geometry.width, entry.geometry.height)),
+            (first || previous != (nw, nh)).then_some((nw, nh)),
         )
     };
+    // A focus-only xdg configure has already been acknowledged. Sending
+    // a synthetic resize here invalidates the live backing surface on Alt-Tab.
+    if expose_dims.is_none() && !override_redirect {
+        return 0;
+    }
     state.apply_surface_scale_and_geometry(win_id, true);
     state.push_event(X11EventKind::Configure {
         event_window: win_id,
@@ -1900,17 +1995,7 @@ unsafe extern "C" fn xdg_toplevel_dispatcher(
                 });
             }
             if let Some(focused) = focus_changed {
-                if focused {
-                    state.keyboard_focus_win = Some(win_id);
-                } else if state.keyboard_focus_win == Some(win_id) {
-                    state.keyboard_focus_win = None;
-                }
-                state.push_event(X11EventKind::Focus {
-                    window: win_id,
-                    focused,
-                    detail: 3, // NotifyNonlinear
-                    mode: 0,   // NotifyNormal
-                });
+                state.update_keyboard_focus(win_id, focused);
             }
         }
         1 => {
@@ -2063,8 +2148,8 @@ unsafe extern "C" fn wl_pointer_dispatcher(
             // leave(serial, surface)
             let serial = unsafe { (*args.add(0)).u };
             state.last_input_serial = serial;
-            let px = state.pointer_x.round() as i16;
-            let py = state.pointer_y.round() as i16;
+            let (px, py) = state.pointer_pixels();
+            let (px, py) = (px as i16, py as i16);
             let mods = state.current_modifiers();
             let time_ms = state.last_time_ms;
             if let Some(prev) = state.pointer_hover_win.take() {
@@ -2086,6 +2171,9 @@ unsafe extern "C" fn wl_pointer_dispatcher(
                 }));
             }
             state.pointer_surface_win = None;
+            state.pointer_presses.clear();
+            state.pointer_drag_target = None;
+            state.pointer_buttons_mask = 0;
         }
         2 => {
             // motion(time, sx, sy)
@@ -2096,7 +2184,9 @@ unsafe extern "C" fn wl_pointer_dispatcher(
             state.pointer_x = sx;
             state.pointer_y = sy;
             if let Some(surface_win) = state.pointer_surface_win {
-                state.update_pointer_hover(surface_win, sx, sy);
+                if state.pointer_drag_target.is_none() {
+                    state.update_pointer_hover(surface_win, sx, sy);
+                }
                 let scale = state
                     .windows
                     .get(&surface_win)
@@ -2105,7 +2195,7 @@ unsafe extern "C" fn wl_pointer_dispatcher(
                     .unwrap_or(1);
                 let px = (sx * f64::from(scale)).round() as i32;
                 let py = (sy * f64::from(scale)).round() as i32;
-                let (target_win, lx, ly) = state.hit_test(surface_win, px, py);
+                let (target_win, lx, ly) = state.pointer_target(surface_win, px, py);
                 let mods = state.current_modifiers();
                 state.push_event(X11EventKind::Input(X11InputEvent {
                     kind: X11InputKind::Motion,
@@ -2148,8 +2238,12 @@ unsafe extern "C" fn wl_pointer_dispatcher(
             };
             if pressed {
                 state.pointer_buttons_mask |= bit;
+                if let Some(id) = state.pointer_surface_win {
+                    state.pointer_presses.insert(x_btn, (id, time_ms, serial));
+                }
             } else {
                 state.pointer_buttons_mask &= !bit;
+                state.pointer_presses.remove(&x_btn);
             }
             if let Some(surface_win) = state.pointer_surface_win {
                 let scale = state
@@ -2160,7 +2254,8 @@ unsafe extern "C" fn wl_pointer_dispatcher(
                     .unwrap_or(1);
                 let px = (state.pointer_x * f64::from(scale)).round() as i32;
                 let py = (state.pointer_y * f64::from(scale)).round() as i32;
-                let (target_win, lx, ly) = state.hit_test(surface_win, px, py);
+                let (target_win, lx, ly) = state.pointer_target(surface_win, px, py);
+                state.pointer_drag_target = (state.pointer_buttons_mask != 0).then_some(target_win);
                 state.push_event(X11EventKind::Input(X11InputEvent {
                     kind: if pressed {
                         X11InputKind::ButtonPress
@@ -2179,6 +2274,9 @@ unsafe extern "C" fn wl_pointer_dispatcher(
                     state: mods_before,
                     same_screen: true,
                 }));
+                if !pressed && state.pointer_buttons_mask == 0 {
+                    state.update_pointer_hover(surface_win, state.pointer_x, state.pointer_y);
+                }
             }
         }
         4 => {
@@ -2317,13 +2415,7 @@ unsafe extern "C" fn wl_keyboard_dispatcher(
             let surface = unsafe { (*args.add(1)).o };
             state.last_input_serial = serial;
             if let Some(&win_id) = state.surface_to_win.get(&(surface as usize)) {
-                state.keyboard_focus_win = Some(win_id);
-                state.push_event(X11EventKind::Focus {
-                    window: win_id,
-                    focused: true,
-                    detail: 3,
-                    mode: 0,
-                });
+                state.update_keyboard_focus(win_id, true);
             }
         }
         2 => {
@@ -2332,15 +2424,7 @@ unsafe extern "C" fn wl_keyboard_dispatcher(
             let surface = unsafe { (*args.add(1)).o };
             state.last_input_serial = serial;
             if let Some(&win_id) = state.surface_to_win.get(&(surface as usize)) {
-                if state.keyboard_focus_win == Some(win_id) {
-                    state.keyboard_focus_win = None;
-                }
-                state.push_event(X11EventKind::Focus {
-                    window: win_id,
-                    focused: false,
-                    detail: 3,
-                    mode: 0,
-                });
+                state.update_keyboard_focus(win_id, false);
             }
         }
         3 => {
@@ -2719,8 +2803,10 @@ impl WaylandConnection {
             pointer_x: 0.0,
             pointer_y: 0.0,
             pointer_enter_serial: 0,
+            pointer_presses: HashMap::new(),
             last_input_serial: 0,
             last_time_ms: 1,
+            pointer_drag_target: None,
             pointer_buttons_mask: 0,
             keyboard_mods_mask: 0,
             keyboard_focus_win: None,
@@ -2741,6 +2827,7 @@ impl WaylandConnection {
         state.windows.insert(
             ROOT_WINDOW_ID,
             WindowEntry {
+                transient_for: None,
                 _id: ROOT_WINDOW_ID,
                 parent: 0,
                 geometry: X11WindowGeometry {
@@ -2871,6 +2958,18 @@ impl WaylandConnection {
                 self.state.closed = true;
             }
         }
+        if self.state.surfaces.in_frame() {
+            return;
+        }
+        // A release may arrive after the last application repaint.
+        let state = &mut *self.state;
+        for (&id, entry) in &mut state.windows {
+            if let Some(role) = &mut entry.role {
+                if entry.mapped && role.configured && !state.surfaces.is_gpu_bound(id) {
+                    let _ = role.shm.retry_pending(&state.wl, state.shm, role.wl_surface, role.scale);
+                }
+            }
+        }
     }
 
     pub fn has_pending_input(&mut self) -> bool {
@@ -2908,6 +3007,7 @@ impl WaylandConnection {
         let id = self.state.next_window_id;
         self.state.next_window_id = self.state.next_window_id.saturating_add(1);
         let entry = WindowEntry {
+            transient_for: None,
             _id: id,
             parent,
             geometry,
@@ -2924,7 +3024,7 @@ impl WaylandConnection {
         if let Some(p) = self.state.windows.get_mut(&parent) {
             p.children.push(id);
         }
-        if parent == ROOT_WINDOW_ID && !input_only {
+        if parent == ROOT_WINDOW_ID && !input_only && !override_redirect {
             let state_ptr: *mut WaylandState = &mut *self.state;
             self.state
                 .create_surface_role(id, override_redirect, geometry, state_ptr)?;
@@ -3042,7 +3142,7 @@ impl WaylandConnection {
                         .get(&window.id())
                         .and_then(|w| w.role.as_ref())
                     {
-                        if !role.xdg_popup.is_null() && self.state.last_input_serial != 0 {
+                        if !role.configured && !role.xdg_popup.is_null() && self.state.last_input_serial != 0 {
                             unsafe {
                                 let mut g = [
                                     WlArgument::obj(self.state.seat.cast()),
@@ -3061,7 +3161,21 @@ impl WaylandConnection {
                     request: req,
                 }))
             }
-            X11Operation::WindowHint { .. } => Ok(R::WindowHintSet),
+            X11Operation::WindowHint { window, operation } => {
+                use crate::x11::X11WindowHintOperation::{Replace, Delete};
+                if let Some(entry) = self.state.windows.get_mut(&window.id()) {
+                    match operation {
+                        Replace { name, data, .. } if name.as_bytes() == b"WM_TRANSIENT_FOR" => {
+                            entry.transient_for = data.encoded().try_into().ok().map(u32::from_le_bytes);
+                        }
+                        Delete { name } if name.as_bytes() == b"WM_TRANSIENT_FOR" => {
+                            entry.transient_for = None;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(R::WindowHintSet)
+            }
             X11Operation::Desktop(d_op) => self.run_desktop_op(d_op).map(R::Desktop),
             X11Operation::WindowCore { window, operation } => {
                 self.run_window_core(window, operation).map(R::WindowCore)
@@ -3155,6 +3269,16 @@ impl WaylandConnection {
             }
             X11Operation::Map(window) => {
                 let id = window.id();
+                // xdg_positioner captures the geometry at get_popup. Menus
+                // acquire their final size and anchor only just before Map.
+                if let Some(geometry) = self.state.windows.get(&id)
+                    .filter(|e| e.parent == ROOT_WINDOW_ID && e.override_redirect
+                        && !e.input_only && e.role.is_none())
+                    .map(|e| e.geometry)
+                {
+                    let state_ptr: *mut WaylandState = &mut *self.state;
+                    self.state.create_surface_role(id, true, geometry, state_ptr)?;
+                }
                 let mut needs_commit = ptr::null_mut();
                 let mut override_redirect = false;
                 let mut was_configured = false;
@@ -3602,24 +3726,24 @@ impl WaylandConnection {
                                 X11WindowControl::Minimize => {
                                     self.state.wl.call(role.xdg_toplevel, 13, &mut []);
                                 }
-                                X11WindowControl::Move { .. } => {
-                                    if !self.state.seat.is_null() {
-                                        let mut a = [
-                                            WlArgument::obj(self.state.seat.cast()),
-                                            WlArgument::uint(self.state.last_input_serial),
-                                        ];
-                                        self.state.wl.call(role.xdg_toplevel, 5, &mut a);
-                                    }
-                                }
-                                X11WindowControl::Resize { direction, .. } => {
-                                    if !self.state.seat.is_null() {
-                                        let edge = resize_edge_to_xdg(direction);
-                                        let mut a = [
-                                            WlArgument::obj(self.state.seat.cast()),
-                                            WlArgument::uint(self.state.last_input_serial),
-                                            WlArgument::uint(edge),
-                                        ];
-                                        self.state.wl.call(role.xdg_toplevel, 6, &mut a);
+                                X11WindowControl::Move { button, time, .. }
+                                | X11WindowControl::Resize { button, time, .. } => {
+                                    if let Some(&(id, press_time, serial)) = self.state.pointer_presses.get(&button) {
+                                        if id == window.id() && !self.state.seat.is_null()
+                                            && (time.value() == 0 || time.value() == press_time)
+                                        {
+                                            let mut args = [
+                                                WlArgument::obj(self.state.seat.cast()),
+                                                WlArgument::uint(serial),
+                                                WlArgument::uint(0),
+                                            ];
+                                            if let X11WindowControl::Resize { direction, .. } = action {
+                                                args[2] = WlArgument::uint(resize_edge_to_xdg(direction));
+                                                self.state.wl.call(role.xdg_toplevel, 6, &mut args);
+                                            } else {
+                                                self.state.wl.call(role.xdg_toplevel, 5, &mut args[..2]);
+                                            }
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -3705,7 +3829,7 @@ impl WaylandConnection {
                     .ok_or(X11Error::Invalid("unknown Wayland ancestor"))?;
                 let win_w = u32::from(entry.geometry.width).max(1);
                 let win_h = u32::from(entry.geometry.height).max(1);
-                let alpha = entry.alpha;
+                let alpha = entry.alpha || entry.override_redirect;
                 let role = entry
                     .role
                     .as_mut()
@@ -3719,6 +3843,8 @@ impl WaylandConnection {
                         win_h,
                         role.scale,
                         alpha,
+                        s.surfaces.in_frame(),
+                        window.id() != anc_id && !entry.override_redirect,
                         upload_pixels,
                         upload_w,
                         upload_h,
@@ -3875,8 +4001,8 @@ impl WaylandConnection {
             }
             X11DesktopOperation::RootPointer { .. } | X11DesktopOperation::PeerPointer { .. } => {
                 let root = X11PeerWindow::from_parts(owner, ROOT_WINDOW_ID);
-                let px = self.state.pointer_x.round() as i16;
-                let py = self.state.pointer_y.round() as i16;
+                let (px, py) = self.state.pointer_pixels();
+                let (px, py) = (px as i16, py as i16);
                 Ok(D::Pointer(X11PointerObservation {
                     window: root,
                     request: self.state.next_request(38),
@@ -3895,8 +4021,8 @@ impl WaylandConnection {
             }
             X11DesktopOperation::PointerWindowSnapshot { .. } => {
                 let root = X11PeerWindow::from_parts(owner, ROOT_WINDOW_ID);
-                let px = self.state.pointer_x.round() as i16;
-                let py = self.state.pointer_y.round() as i16;
+                let (px, py) = self.state.pointer_pixels();
+                let (px, py) = (px as i16, py as i16);
                 Ok(D::PointerWindowSnapshot(vec![X11PointerObservation {
                     window: root,
                     request: self.state.next_request(38),
@@ -4064,6 +4190,12 @@ impl WaylandConnection {
                 Ok(C::Done)
             }
             X11CoreWindowOperation::Unmap => {
+                // A dismissed xdg_popup cannot be mapped again.
+                if self.state.windows.get(&id).and_then(|e| e.role.as_ref())
+                    .is_some_and(|role| !role.xdg_popup.is_null())
+                {
+                    self.state.destroy_surface_role(id);
+                }
                 if let Some(entry) = self.state.windows.get_mut(&id) {
                     entry.mapped = false;
                     if let Some(role) = entry.role.as_ref() {
@@ -4220,8 +4352,7 @@ impl WaylandConnection {
                     .state
                     .surface_ancestor_and_offset(id)
                     .unwrap_or((id, 0, 0));
-                let rx = self.state.pointer_x.round() as i32;
-                let ry = self.state.pointer_y.round() as i32;
+                let (rx, ry) = self.state.pointer_pixels();
                 Ok(C::Pointer(X11PointerObservation {
                     window: X11PeerWindow::from_parts(owner, id),
                     request: self.state.next_request(38),
@@ -4423,5 +4554,21 @@ mod tests {
         assert!(reg.supports_server_decorations());
         reg.set_server_decorations(false);
         assert!(!reg.supports_server_decorations());
+    }
+}
+
+#[cfg(test)]
+mod frame_batch_tests {
+    use super::*;
+
+    #[test]
+    fn nested_frames_defer_release_until_outer_drop() {
+        let surfaces = WaylandSurfaceRegistry::default();
+        let outer = surfaces.begin_frame().unwrap();
+        let inner = surfaces.begin_frame().unwrap();
+        drop(inner);
+        assert!(surfaces.in_frame());
+        drop(outer);
+        assert!(!surfaces.in_frame());
     }
 }
