@@ -3060,7 +3060,7 @@ impl FontChooserDialog {
         Ok(dialog)
     }
 
-    /// Mirrors the GTK template: header choice from settings, Cancel then default Select,
+    /// Uses the header preference from settings, default Select followed by Cancel,
     /// and font-activated answering OK. Responses never hide the dialog by themselves.
     pub fn with_chooser(
         title: Option<&str>,

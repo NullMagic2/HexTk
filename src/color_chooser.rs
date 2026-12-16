@@ -5246,7 +5246,7 @@ pub struct ColorSelectionDialog {
 }
 
 impl ColorSelectionDialog {
-    /// GTK init then new: palette and opacity off, Cancel before default Select, hidden Help,
+    /// Palette and opacity off, default Select followed by Cancel, hidden Help,
     /// "Color Selection" unless a title is given, and a non-resizable window.
     pub fn new(title: Option<&str>) -> Result<Self, ColorChooserError> {
         use crate::dialog::ResponseId;

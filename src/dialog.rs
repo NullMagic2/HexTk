@@ -953,16 +953,7 @@ impl DialogWindow {
         if let (Some(header), Some(group)) = (&self.0.header, &self.0.header_size_group) {
             let child = header.pack_end(&object).map_err(window_error)?;
             group.add_widget(&widget).map_err(window_error)?;
-            let pack = if response == ResponseId::CANCEL || response == ResponseId::HELP {
-                crate::header_bar::HeaderBarPack::Start
-            } else {
-                crate::header_bar::HeaderBarPack::End
-            };
-            header.set_child_pack(child, pack).map_err(window_error)?;
-            if response == ResponseId::CANCEL || response == ResponseId::CLOSE {
-                header.set_show_close_button(false);
-            }
-            self.update_suggested_actions()?;
+            self.position_header_action(header, child, response)?;
         } else {
             // GTK packs action children unexpanded and filled; Help is a secondary child.
             let child = self
@@ -976,8 +967,44 @@ impl DialogWindow {
                     .set_child_secondary(child, true)
                     .map_err(window_error)?;
             }
+            self.order_action_area()?;
         }
         Ok(())
+    }
+
+    fn position_header_action(
+        &self,
+        header: &crate::header_bar::HeaderBar,
+        child: crate::header_bar::HeaderBarChildId,
+        response: ResponseId,
+    ) -> Result<(), DialogWindowError> {
+        use crate::header_bar::HeaderBarPack;
+        if response == ResponseId::HELP {
+            header
+                .set_child_pack(child, HeaderBarPack::Start)
+                .map_err(window_error)?;
+        } else if response == ResponseId::CANCEL {
+            // The first end-packed header child is the outermost.
+            header
+                .set_child_pack(child, HeaderBarPack::End)
+                .map_err(window_error)?;
+            header.reorder_child(child, 0).map_err(window_error)?;
+        }
+        if matches!(response, ResponseId::CANCEL | ResponseId::CLOSE) {
+            header.set_show_close_button(false);
+        }
+        self.update_suggested_actions()
+    }
+
+    fn order_action_area(&self) -> Result<(), DialogWindowError> {
+        let items = self.admitted_items();
+        crate::dialog_actions::place_cancel_last(&self.0.actions, |widget| {
+            items.iter().any(|item| {
+                item.response == ResponseId::CANCEL
+                    && item.object.widget_state().shares_state_with(widget)
+            })
+        })
+        .map_err(window_error)
     }
 
     /// The action-widgets element for a widget the definition already placed: it gets the
@@ -991,6 +1018,16 @@ impl DialogWindow {
         *self.0.items.borrow_mut() = admitted;
         self.route_action_widget(&object, response)?;
         let widget = object.widget_state();
+        if let Some(header) = &self.0.header {
+            if let Some(child) = header
+                .snapshot()
+                .children
+                .iter()
+                .find(|child| child.body.widget.shares_state_with(&widget))
+            {
+                return self.position_header_action(header, child.body.id, response);
+            }
+        }
         let child = self
             .0
             .actions
@@ -1005,7 +1042,7 @@ impl DialogWindow {
                 .set_child_secondary(child, true)
                 .map_err(window_error)?;
         }
-        Ok(())
+        self.order_action_area()
     }
 
     // Routes the widget's activation to its response and records it as an action item.
@@ -2178,16 +2215,22 @@ impl MessageDialog {
                 .map_err(window_error)?;
         }
         window.set_transient_for(parent).map_err(window_error)?;
-        // gtkmessagedialog.ui spaces the dialog vbox by 20 and init expands the action area;
-        // the Rust content area is a vbox child, so it carries the same spacing.
+        // The content area is a vbox child, so it carries the same spacing.
         for vbox in [dialog.get_vbox(), dialog.get_content_area()] {
             vbox.set_spacing(MESSAGE_CONTENT_SPACING)
                 .map_err(window_error)?;
         }
-        dialog
-            .get_action_button_box()
-            .set_layout(crate::button_box::ButtonBoxStyle::Expand)
-            .map_err(window_error)?;
+        // Custom prompts add their actions later. Keep the standard end-aligned
+        // row there and for Cancel prompts, including overwrite confirmations.
+        if matches!(
+            buttons,
+            MessageButtons::Ok | MessageButtons::Close | MessageButtons::YesNo
+        ) {
+            dialog
+                .get_action_button_box()
+                .set_layout(crate::button_box::ButtonBoxStyle::Expand)
+                .map_err(window_error)?;
+        }
         let row = crate::widget_box::WidgetBox::new(
             crate::box_layout::BoxOrientation::Horizontal,
             MESSAGE_ROW_SPACING,
@@ -2585,5 +2628,103 @@ impl MessageDialog {
 
     pub fn disconnect(&self, handler: HandlerId) -> bool {
         self.0.notify.disconnect(handler)
+    }
+}
+
+#[cfg(test)]
+mod action_order_tests {
+    use super::*;
+
+    fn responses(dialog: &DialogWindow) -> Vec<ResponseId> {
+        dialog
+            .get_action_area()
+            .snapshot()
+            .children
+            .iter()
+            .map(|child| dialog.get_response_for_widget(&child.widget).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn translated_cancel_stays_last_without_changing_actions() {
+        let dialog = DialogWindow::new(None, false).unwrap();
+        let buttons = dialog
+            .add_buttons(&[
+                ("Cancelar", ResponseId::CANCEL),
+                ("Preview", ResponseId::APPLY),
+                ("Print", ResponseId::OK),
+            ])
+            .unwrap();
+        dialog.set_default_response(ResponseId::OK).unwrap();
+        assert_eq!(
+            responses(&dialog),
+            [ResponseId::APPLY, ResponseId::OK, ResponseId::CANCEL]
+        );
+        assert!(
+            dialog
+                .window()
+                .get_default_button()
+                .unwrap()
+                .widget()
+                .shares_state_with(&buttons[2].widget())
+        );
+        let received = Rc::new(Cell::new(ResponseId::NONE));
+        let result = received.clone();
+        dialog.connect_response(move |(_, response)| result.set(*response));
+        buttons[0].clicked().unwrap();
+        assert_eq!(received.get(), ResponseId::CANCEL);
+        buttons[2].clicked().unwrap();
+        assert_eq!(received.get(), ResponseId::OK);
+    }
+
+    #[test]
+    fn header_places_cancel_at_outer_edge_even_when_added_last() {
+        use crate::header_bar::HeaderBarPack;
+        let dialog = DialogWindow::new_with_buttons(
+            None,
+            true,
+            &[("Open", ResponseId::ACCEPT), ("Cancel", ResponseId::CANCEL)],
+        )
+        .unwrap();
+        let snapshot = dialog.get_header_bar().unwrap().snapshot();
+        let end: Vec<_> = snapshot
+            .children
+            .iter()
+            .filter(|child| child.pack == HeaderBarPack::End)
+            .filter_map(|child| dialog.get_response_for_widget(&child.body.widget))
+            .collect();
+        assert_eq!(end, [ResponseId::CANCEL, ResponseId::ACCEPT]);
+    }
+
+    #[test]
+    fn message_and_info_bar_group_actions_at_end() {
+        let message = MessageDialog::new(
+            None,
+            MessageType::Question,
+            MessageButtons::OkCancel,
+            "Continue?",
+        )
+        .unwrap();
+        let dialog = message.dialog();
+        assert_eq!(responses(&dialog), [ResponseId::OK, ResponseId::CANCEL]);
+        assert_eq!(
+            dialog.get_action_button_box().get_layout(),
+            crate::button_box::ButtonBoxStyle::End
+        );
+        let bar = crate::info_bar::InfoBar::new().unwrap();
+        let (_, cancel) = bar.add_button("Cancel", ResponseId::CANCEL).unwrap();
+        bar.add_button("Retry", ResponseId::OK).unwrap();
+        let row = bar.get_action_area().snapshot();
+        assert_eq!(
+            row.orientation,
+            crate::box_layout::BoxOrientation::Horizontal
+        );
+        assert!(
+            row.children
+                .last()
+                .unwrap()
+                .widget
+                .shares_state_with(&cancel.widget())
+        );
     }
 }

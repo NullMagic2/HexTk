@@ -458,6 +458,12 @@ pub trait WidgetClass {
         Ok(self.draw(draw))
     }
 
+    /// Handle focus-only damage when the class can narrow the redraw.
+    /// CSS changes still invalidate styled widgets independently.
+    fn queue_focus_draw(&self, widget: &WidgetState) -> Result<(), WidgetError> {
+        widget.queue_draw()
+    }
+
     fn state_flags_changed(&self, _change: &WidgetStateFlagsChange) {}
 
     fn state_changed(&self, _widget: &WidgetState, _previous: WidgetLegacyState) {}
@@ -573,13 +579,12 @@ pub trait WidgetClass {
         event.widget.button_event_default(event)
     }
 
-    fn focus_in_event(&self, event: &WidgetEvent) -> bool {
-        let _ = event.widget.queue_draw();
+    // Publishing the FOCUSED flag already queued the widget’s focus damage.
+    fn focus_in_event(&self, _event: &WidgetEvent) -> bool {
         false
     }
 
-    fn focus_out_event(&self, event: &WidgetEvent) -> bool {
-        let _ = event.widget.queue_draw();
+    fn focus_out_event(&self, _event: &WidgetEvent) -> bool {
         false
     }
 
@@ -2494,4 +2499,29 @@ fn builtin_widget_css_name(name: &str) -> &'static str {
         "GtkSeparatorToolItem" => "separator",
         _ => builtin_widget_css_name(builtin_widget_parent(name).expect("builtin CSS ancestor")),
     }
+}
+
+#[test]
+fn focus_events_preserve_the_widgets_partial_redraw() {
+    struct Caret;
+    impl WidgetClass for Caret {
+        fn queue_focus_draw(&self, widget: &WidgetState) -> Result<(), WidgetError> {
+            widget.queue_draw_area(0, 0, 1, 1)
+        }
+    }
+
+    let widget = WidgetState::with_class(Rc::new(Caret));
+    let context = widget.get_style_context().unwrap();
+    for in_ in [true, false] {
+        widget.inner.frame.request.borrow_mut().whole_damage = false;
+        let mut event = GdkEvent::new(GdkEventType::FocusChange);
+        event.set_payload(GdkEventPayload::Focus { in_ }).unwrap();
+        widget.send_focus_change(&event, true);
+        let flags = widget.get_state_flags();
+        assert_eq!(flags.contains(WidgetStateFlags::FOCUSED), in_);
+        assert_eq!(context.get_state().bits(), flags.bits());
+        assert!(!widget.inner.frame.request.borrow().whole_damage);
+    }
+    widget.set_state_flags(WidgetStateFlags::ACTIVE, false).unwrap();
+    assert!(widget.inner.frame.request.borrow().whole_damage);
 }

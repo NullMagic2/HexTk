@@ -1397,7 +1397,7 @@ impl Viewport {
         {
             return Ok(());
         }
-        let Some((_, _, bin)) = self.native_windows() else {
+        let Some((_, view, bin)) = self.native_windows() else {
             return Ok(());
         };
         let coordinate = |value: f64| -> Result<f64, WidgetNativeError> {
@@ -1413,6 +1413,13 @@ impl Viewport {
             .wait_native(async {
                 if bin.get_position().await? != (x, y) {
                     bin.move_window(x, y).await?;
+                    // X11 moves the bin pixels with the window. Wayland children
+                    // share a surface, so the old pixels remain until the visible
+                    // clip and its descendants are composited at the new offset.
+                    if bin.native_display().worker().is_wayland() {
+                        view.invalidate_rect(None, true).await?;
+                        self.widget().queue_draw()?;
+                    }
                 }
                 Ok::<_, WidgetNativeError>(())
             })

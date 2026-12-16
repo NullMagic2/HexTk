@@ -518,6 +518,16 @@ impl InfoBar {
             object,
             _activation: activation,
         }));
+        if response == ResponseId::CANCEL {
+            self.0.actions.set_orientation(BoxOrientation::Horizontal)?;
+        }
+        let actions = self.attached_actions();
+        crate::dialog_actions::place_cancel_last(&self.0.actions, |widget| {
+            actions.iter().any(|(action, _)| {
+                action.response == ResponseId::CANCEL
+                    && action.object.widget_state().shares_state_with(widget)
+            })
+        })?;
         Ok(id)
     }
 

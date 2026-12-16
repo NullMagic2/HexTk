@@ -759,6 +759,10 @@ mod tests {
         let cancel = dialog.get_widget_for_response(ResponseId::CANCEL).unwrap();
         assert!(accept.widget_state().is_visible());
         assert!(cancel.widget_state().is_visible());
+        let open_rect = accept.widget_state().allocation();
+        let cancel_rect = cancel.widget_state().allocation();
+        assert!(open_rect.x + open_rect.width <= cancel_rect.x);
+        assert_eq!(cancel_rect.x + cancel_rect.width, actions_a.x + actions_a.width);
         assert!(actions_a.height >= 27);
         assert!(
             actions_a.y + actions_a.height <= alloc_h,

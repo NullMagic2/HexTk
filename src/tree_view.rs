@@ -8827,7 +8827,7 @@ fn event_point(event: &GdkEvent) -> Result<Option<(i64, i64)>, TreeViewError> {
 
 // GDK reports pointer coordinates relative to the event window; rows receive theirs on the bin
 // window, so those are moved into the widget space the row handlers take.
-fn view_event_point(
+pub(crate) fn view_event_point(
     view: &TreeView,
     event: &GdkEvent,
 ) -> Result<Option<(i64, i64)>, TreeViewError> {

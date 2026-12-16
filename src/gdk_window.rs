@@ -4441,27 +4441,14 @@ impl GdkWindow {
             return Err((GdkWindowError::WrongReply, event));
         }
         let mut pending = self.0.queued_events.borrow_mut();
-        if self.get_event_compression() {
-            if let Some(previous) = pending.back_mut() {
-                if let (X11EventKind::Input(old), X11EventKind::Input(new)) =
-                    (&previous.kind, &event.kind)
-                {
-                    let motion = crate::x11::X11InputKind::Motion;
-                    if old.kind == motion
-                        && new.kind == motion
-                        && old.window == new.window
-                        && old.root == new.root
-                        && old.state == new.state
-                        && old.same_screen == new.same_screen
-                        && previous.synthetic == event.synthetic
-                    {
-                        *previous = event;
-                        return Ok(());
-                    }
-                }
-            }
+        if self.get_event_compression()
+            && let Some(previous) = pending.back_mut()
+            && same_pointer_motion(previous, &event)
+        {
+            *previous = event;
+        } else {
+            pending.push_back(event);
         }
-        pending.push_back(event);
         Ok(())
     }
 
@@ -6101,34 +6088,38 @@ struct GdkFrameUpload {
 // have drawn. Earlier passes update only the persistent GPU image. Keeping
 // passes separate preserves their scissors, clears and per-pass atlas limits.
 #[derive(Default)]
-struct GpuFrameBatch(BTreeMap<u32, (GdkWindow, crate::gpu::GpuDrawList)>);
+struct GpuFrameBatch(BTreeMap<u32, (GdkWindow, crate::gpu::GpuDrawList, Vec<PixelRect>)>);
 
 impl GpuFrameBatch {
     fn record(&mut self, window: &GdkWindow, list: crate::gpu::GpuDrawList) {
         let key = window.native_window().id();
         // Commands from children have their own scissors. Group consecutive
         // passes without images to avoid a GPU submission per virtual window.
-        if !list.clear_clip && let Some((_, pass)) = self.0.get_mut(&key) {
+        if !list.clear_clip && let Some((_, pass, damage)) = self.0.get_mut(&key) {
             let images = |ops: &[crate::gpu::GpuDrawOp]| ops.iter()
                 .any(|op| matches!(op, crate::gpu::GpuDrawOp::ImageQuad { .. }));
             if (!pass.clear_clip || pass.clip.intersection(list.clip) == Some(list.clip))
                 && !(images(&pass.ops) && images(&list.ops))
             {
                 if !pass.clear_clip {
+                    // The render pass needs one scissor bound. The swapchain only
+                    // needs the actual child regions, e.g. selection and status.
+                    damage.push(list.clip);
                     pass.clip = crate::gpu::scene::damage_bounds(pass.clip, list.clip);
                 }
                 pass.ops.extend(list.ops);
                 return;
             }
         }
-        if let Some((previous, pass)) = self.0.insert(key, (window.clone(), list)) {
-            previous.render_gpu_pass(&pass, false);
+        let clips = vec![list.clip];
+        if let Some((previous, pass, damage)) = self.0.insert(key, (window.clone(), list, clips)) {
+            previous.render_gpu_regions(&pass, false, &damage);
         }
     }
 
     fn present(self) {
-        for (_, (window, pass)) in self.0 {
-            window.render_gpu_pass(&pass, true);
+        for (_, (window, pass, damage)) in self.0 {
+            window.render_gpu_regions(&pass, true, &damage);
         }
     }
 }
@@ -6906,11 +6897,17 @@ impl GdkWindow {
     }
 
     fn render_gpu_pass(&self, list: &crate::gpu::GpuDrawList, present: bool) -> bool {
+        self.render_gpu_regions(list, present, &[list.clip])
+    }
+
+    fn render_gpu_regions(
+        &self, list: &crate::gpu::GpuDrawList, present: bool, damage: &[PixelRect],
+    ) -> bool {
         let mut slot = self.0.raster.gpu.borrow_mut();
         let rendered = match slot.as_mut() {
             Some(GpuWindowSlot::Active(presenter)) if presenter.supports_draw_list() => {
                 let cuts = self.0.raster.corner_cuts.borrow();
-                presenter.render_pass(list, present, cuts.as_deref().unwrap_or_default()).is_ok()
+                presenter.render_pass(list, present, cuts.as_deref().unwrap_or_default(), damage).is_ok()
             }
             _ => return false,
         };
@@ -12728,4 +12725,41 @@ mod popup_clip_tests {
             assert_eq!(&child[row * 8..row * 8 + 8], &expected[12..]);
         }
     }
+}
+
+/// Only adjacent samples from the same pointer stream can replace each other.
+pub(crate) fn same_pointer_motion(previous: &X11Event, next: &X11Event) -> bool {
+    use crate::x11::X11InputKind::Motion;
+    let (X11EventKind::Input(a), X11EventKind::Input(b)) = (&previous.kind, &next.kind) else {
+        return false;
+    };
+    a.kind == Motion && b.kind == Motion
+        && a.window == b.window
+        && a.root == b.root
+        && a.child == b.child
+        && a.state == b.state
+        && a.detail == b.detail
+        && a.same_screen == b.same_screen
+        && previous.synthetic == next.synthetic
+}
+
+#[test]
+fn motion_compression_preserves_drag_boundaries() {
+    use crate::x11::{X11InputEvent, X11InputKind};
+    let sample = X11InputEvent {
+        kind: X11InputKind::Motion, detail: 0, time_ms: 1,
+        root: 1, window: 2, child: 0, root_x: 0, root_y: 0,
+        x: 0, y: 0, state: 256, same_screen: true,
+    };
+    let event = |input| X11Event {
+        sequence: None,
+        synthetic: false,
+        kind: X11EventKind::Input(input),
+    };
+    let first = event(sample);
+    let matches = |next| same_pointer_motion(&first, &event(next));
+    assert!(matches(X11InputEvent { x: 20, time_ms: 2, ..sample }));
+    assert!(!matches(X11InputEvent { kind: X11InputKind::ButtonRelease, ..sample }));
+    assert!(!matches(X11InputEvent { window: 3, ..sample }));
+    assert!(!matches(X11InputEvent { state: 257, ..sample }));
 }

@@ -1083,10 +1083,46 @@ impl WaylandState {
                 max_size: (0, 0),
             });
         }
+        // A dialog may receive its transient hint before either surface is mapped.
+        if self.windows.get(&win_id).is_some_and(|w| w.transient_for.is_some()) {
+            self.sync_toplevel_parent(win_id);
+        }
+        if !xdg_toplevel.is_null() {
+            for (&child, entry) in &self.windows {
+                if entry.transient_for == Some(win_id) {
+                    self.sync_toplevel_parent(child);
+                }
+            }
+        }
         // Apply buffer scale upfront so both GPU (Vulkan/EGL) and wl_shm buffers present at 1:1
         // logical size on HiDPI outputs instead of rendering 2x/3x oversized.
         self.apply_surface_scale_and_geometry(win_id, false);
         Ok(())
+    }
+
+    // Tell the compositor about transient toplevels as well as popups.
+    // A toolkit modal grab alone can leave a blocking dialog behind its owner.
+    fn sync_toplevel_parent(&self, id: u32) {
+        let Some(window) = self.windows.get(&id) else { return };
+        let Some(role) = &window.role else { return };
+        if role.xdg_toplevel.is_null() {
+            return;
+        }
+        let parent = match window.transient_for {
+            Some(parent) if parent != id => {
+                let Some(parent) = self.windows.get(&parent).and_then(|w| w.role.as_ref()) else {
+                    return;
+                };
+                if parent.xdg_toplevel.is_null() {
+                    return;
+                }
+                parent.xdg_toplevel
+            }
+            Some(_) => return,
+            None => ptr::null_mut(),
+        };
+        let mut args = [WlArgument::obj(parent.cast())];
+        unsafe { self.wl.call(role.xdg_toplevel, 1, &mut args) }; // xdg_toplevel.set_parent
     }
 
     // xdg activation and wl_keyboard enter/leave can describe the same
@@ -3173,16 +3209,19 @@ impl WaylandConnection {
             }
             X11Operation::WindowHint { window, operation } => {
                 use crate::x11::X11WindowHintOperation::{Replace, Delete};
-                if let Some(entry) = self.state.windows.get_mut(&window.id()) {
-                    match operation {
-                        Replace { name, data, .. } if name.as_bytes() == b"WM_TRANSIENT_FOR" => {
-                            entry.transient_for = data.encoded().try_into().ok().map(u32::from_le_bytes);
-                        }
-                        Delete { name } if name.as_bytes() == b"WM_TRANSIENT_FOR" => {
-                            entry.transient_for = None;
-                        }
-                        _ => {}
+                let parent = match operation {
+                    Replace { name, data, .. } if name.as_bytes() == b"WM_TRANSIENT_FOR" => {
+                        Some(data.encoded().try_into().ok().map(u32::from_le_bytes))
                     }
+                    Delete { name } if name.as_bytes() == b"WM_TRANSIENT_FOR" => Some(None),
+                    _ => None,
+                };
+                if let Some(parent) = parent
+                    && let Some(entry) = self.state.windows.get_mut(&window.id())
+                    && entry.transient_for != parent
+                {
+                    entry.transient_for = parent;
+                    self.state.sync_toplevel_parent(window.id());
                 }
                 Ok(R::WindowHintSet)
             }

@@ -4691,12 +4691,12 @@ impl GdkNativeDisplay {
             if !self.0.events.borrow().is_empty() {
                 return Ok(true);
             }
-            let maximum = self
-                .0
-                .pending_event_poll
-                .borrow()
-                .as_ref()
-                .map_or(1, |pending| pending.maximum);
+            // Wayland has already read these events. Fetch a bounded batch so
+            // consecutive drag samples are visible together before dispatch.
+            let maximum = self.0.pending_event_poll.borrow().as_ref().map_or_else(
+                || if self.is_wayland() { crate::x11_worker::MAX_X11_WORKER_POLL_MESSAGES } else { 1 },
+                |pending| pending.maximum,
+            );
             let poll = self.poll_events(maximum).await?;
             self.0
                 .protocol_messages
@@ -11047,8 +11047,20 @@ impl GdkNativeDisplay {
         let Some(window) = native_event_window(&event).and_then(lookup) else {
             return Ok(true);
         };
-        if matches!(&event.kind, K::Input(input) if input.kind == crate::x11::X11InputKind::Motion)
+        if let K::Input(input) = &event.kind
+            && input.kind == crate::x11::X11InputKind::Motion
         {
+            // Skip only a superseded drag sample. Never wait for more input,
+            // drop the final position, or compress windows requesting raw motion.
+            if self.is_wayland()
+                && u32::from(input.state) & crate::gdk_event::GDK_BUTTON1_MASK != 0
+                && window.get_event_compression()
+                && let Some(next) = self.peek_queued_observed_event()
+                && let crate::x11::X11ServerMessage::Event(next) = next.message()
+                && crate::gdk_window::same_pointer_motion(&event, next)
+            {
+                return Ok(true);
+            }
             self.admit_motion(queues, &message, &window, event);
             return Ok(true);
         }

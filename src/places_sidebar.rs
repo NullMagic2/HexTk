@@ -343,6 +343,7 @@ struct DropTargets {
 }
 
 struct PlacesInner {
+    icons: Rc<crate::icon_theme::IconTheme>,
     root: WidgetBox,
     scroller: crate::scrolled_window::ScrolledWindow,
     state: RefCell<PlacesState>,
@@ -371,6 +372,10 @@ impl WidgetObject for PlacesSidebar {
 }
 
 impl PlacesSidebar {
+    pub(crate) fn icons(&self) -> Rc<crate::icon_theme::IconTheme> {
+        self.0.icons.clone()
+    }
+
     pub fn new(catalog: PlacesCatalog) -> Result<Self, PlacesError> {
         use crate::scrolled_window::{
             ScrolledWindow, ScrolledWindowPolicies, ScrolledWindowPolicy,
@@ -392,7 +397,14 @@ impl PlacesSidebar {
             .map_err(|_| PlacesError::Widget(WidgetError::HierarchyUnavailable))?;
         scroller.widget().set_visible(true)?;
         root.pack_start(OwnedWidget::new(scroller.clone()), true, true, 0)?;
+        // Prefer the installed Yaru artwork. IconTheme follows its normal
+        // inheritance chain (including Adwaita and hicolor) for missing icons.
+        let icons = crate::icon_theme::IconTheme::new();
+        icons
+            .set_custom_theme(Some("Yaru"))
+            .map_err(|_| PlacesError::InvalidText)?;
         let sidebar = Self(Rc::new(PlacesInner {
+            icons: Rc::new(icons),
             root,
             scroller,
             state: RefCell::new(PlacesState {
@@ -745,19 +757,46 @@ impl PlacesSidebar {
             (places, state.location.clone())
         };
         self.0.state.borrow_mut().new_bookmark_pending = false;
-        let body = WidgetBox::new(BoxOrientation::Vertical, 0);
+        let body = WidgetBox::new(BoxOrientation::Vertical, 2);
         body.widget().show()?;
         let mut rows = Vec::new();
+        let mut devices = false;
         for place in places {
+            let first_device =
+                !devices && matches!(place.kind, PlaceKind::Volume | PlaceKind::Root);
+            devices |= first_device;
+            if first_device && !rows.is_empty() {
+                let divider = crate::separator::Separator::new(BoxOrientation::Horizontal);
+                divider.widget().set_name(Some("fileRule"))?;
+                divider.widget().show()?;
+                body.pack_start(OwnedWidget::new(divider), false, true, 4)?;
+            }
+            if rows.is_empty() || first_device {
+                let title = crate::widget::Label::new(if devices { "Devices" } else { "Places" });
+                title.widget().set_name(Some("placesHeading"))?;
+                title.set_xalign(0.).map_err(|_| PlacesError::InvalidText)?;
+                title.widget().show()?;
+                body.pack_start(OwnedWidget::new(title), false, true, 6)?;
+            }
             let button = Button::new(place.title.clone());
+            button.widget().set_name(Some("placeRow"))?;
+            button
+                .set_image_spacing(10)
+                .map_err(|_| PlacesError::InvalidText)?;
             // Rows read as a list: icon and name start at the row's leading edge.
             button
                 .set_xalign(0.)
                 .map_err(|_| PlacesError::InvalidText)?;
             if let Some(icon_name) = &place.icon_name {
-                let image = crate::image::Image::new();
-                image
-                    .set_from_icon_name(Some(icon_name), crate::icon_set::IconSize::MENU)
+                let icon = icon_name
+                    .strip_suffix("-symbolic")
+                    .filter(|name| self.0.icons.has_icon(name))
+                    .unwrap_or(icon_name);
+                let image = crate::image::Image::new_from_icon_name(
+                    Some(icon),
+                    crate::icon_set::IconSize::BUTTON,
+                    self.icons(),
+                )
                     .map_err(|_| PlacesError::InvalidText)?;
                 button.set_image(Some(&image))?;
                 button.set_always_show_image(true)?;

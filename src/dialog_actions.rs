@@ -8,7 +8,7 @@ use crate::dialog::ResponseId;
 use crate::geometry::PixelRect;
 use crate::settings::{ALTERNATIVE_BUTTON_ORDER_SETTING, SettingValue, Settings};
 
-/// GtkSettings default of gtk-alternative-button-order: GTK order, such as [Cancel][OK].
+/// GtkSettings default for explicit alternative button orders.
 pub const DEFAULT_ALTERNATIVE_BUTTON_ORDER: bool = false;
 
 /// gtk_alternative_dialog_button_order: the screen's gtk-alternative-button-order setting;
@@ -39,8 +39,24 @@ pub const DEFAULT_DIALOG_ACTION_PADDING: u32 = 12;
 /// Default logical separation between neighboring action buttons.
 pub const DEFAULT_DIALOG_ACTION_GAP: u32 = 6;
 
-/// Semantic Windows action order, independent of response ids: Positive and Close first, then
-/// Negative, Cancel, Apply, Help, Custom; input order is kept within each group.
+/// Keep the visual order of other actions and move Cancel to the trailing edge.
+/// Routing and default-action identity stay attached to the original widgets.
+pub(crate) fn place_cancel_last(
+    area: &crate::widget_box::WidgetBox,
+    is_cancel: impl Fn(&crate::widget::WidgetState) -> bool,
+) -> Result<(), crate::widget_box::WidgetBoxError> {
+    let children = area.snapshot().children;
+    let mut end = children.len();
+    for child in children.iter().rev() {
+        if is_cancel(&child.widget) {
+            end -= 1;
+            area.reorder_child(child.id, end as i32)?;
+        }
+    }
+    Ok(())
+}
+
+/// Semantic action order, independent of response ids. Cancel follows all other roles.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DialogActionRole {
     Positive,
@@ -51,7 +67,7 @@ pub enum DialogActionRole {
     Apply,
     Help,
     Close,
-    /// An unclassified action, retained after the standard role groups.
+    /// An unclassified action, retained before Cancel.
     Custom,
 }
 
@@ -60,10 +76,10 @@ impl DialogActionRole {
         match self {
             Self::Positive | Self::Close => 0,
             Self::Negative => 1,
-            Self::Cancel => 2,
-            Self::Apply => 3,
-            Self::Help => 4,
-            Self::Custom => 5,
+            Self::Apply => 2,
+            Self::Help => 3,
+            Self::Custom => 4,
+            Self::Cancel => 5,
         }
     }
 }
@@ -171,7 +187,7 @@ pub struct DialogActionPlacement {
     pub bounds: PixelRect,
 }
 
-/// Validated owned actions in stable Windows order with an explicit default; duplicate roles are
+/// Validated owned actions in stable role order with an explicit default; duplicate roles are
 /// valid, duplicate responses rejected. No automatic default, key binding or response emission.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DialogActions {

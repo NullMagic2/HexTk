@@ -2932,6 +2932,26 @@ const CONTROL_DEFAULTS: &str = "
     button:active { background-color: #bfd6f6; border-color: #2b5499; }
     button:focus, entry:focus { border-color: #3869bb; }
     button:disabled, entry:disabled { color: #8c93a0; background-color: #f3f4f6; }
+    treeview#fileList { background-color: #ffffff; color: #202329; }
+    treeview#fileList:selected { background-color: #bfd6fb; color: #10274a; }
+    separator#fileRule { min-height: 1px; background-color: rgba(128,128,128,0.35); }
+    paned#filePanes > separator { min-width: 1px; background-color: rgba(128,128,128,0.35); }
+    paned#filePanes > separator:hover { background-color: #3869bb; }
+    button#fileFilter { padding: 3px 8px; }
+    checkbutton#fileToggle { padding: 6px 9px; }
+    checkbutton#fileToggle check { background-color: #ffffff; border: 1px solid #8495ae; margin-right: 9px; }
+    checkbutton#fileToggle check:checked { color: #ffffff; background-color: #346bcf; border-color: #346bcf; }
+    label#placesHeading { font-weight: bold; padding: 0 9px; }
+    button#placeRow, button#fileMenuItem { background-color: transparent; border: 0; padding: 7px 10px; border-radius: 6px; }
+    button#placeRow { padding: 6px 10px; }
+    button#placeRow:hover, button#fileMenuItem:hover, button#fileMenuItem:focus, button#fileColumn:hover { background-color: #d8e5f8; }
+    button#placeRow:focus { background-color: rgba(56,105,187,0.10); }
+    button#placeRow:selected, button#placeRow:active { background-color: #bfd6fb; color: #10274a; }
+    button#fileColumn { background-color: #f3f4f6; border: 0; border-radius: 0; border-bottom: 1px solid #d5d7dc; border-right: 1px solid #e4e6ea; padding: 6px 10px; font-weight: bold; }
+    button#fileAccept { background-color: #346bcf; color: #ffffff; border-color: #2b5499; }
+    button#fileAccept:hover { background-color: #3869bb; }
+    button#fileAccept:active { background-color: #2b5499; }
+    button#fileAccept:disabled { background-color: #e4e6eb; color: #8c93a0; border-color: #d5d7dc; }
     textview, text { background-color: #ffffff; color: #202329; }
     textview selection, text selection, entry selection { background-color: #bfd6fb; color: #10274a; }
     scrollbar { background-color: #f3f4f5; }
@@ -4207,8 +4227,18 @@ impl StyleContext {
 }
 
 pub trait StyleContextClass {
-    fn changed(&self, context: &StyleContext, _change: &StyleContextChange) {
+    fn changed(&self, context: &StyleContext, change: &StyleContextChange) {
         if let Some(widget) = context.widget().filter(|widget| !widget.is_destroyed()) {
+            // Publishing widget flags already queued damage. Style validation
+            // still repaints when the computed CSS changes.
+            if change.cause == StyleChangeCause::State
+                && context.get_state().bits() == widget.get_state_flags().bits()
+                && widget
+                    .retained_style_context()
+                    .is_some_and(|own| own.id() == context.id())
+            {
+                return;
+            }
             let _ = widget.queue_draw();
         }
     }

@@ -1262,7 +1262,10 @@ impl Vulkan2dState {
         Ok(())
     }
 
-    pub(super) fn render(win: &mut VulkanWindow, list: &GpuDrawList, present: bool, cuts: &[PixelRect]) -> Result<(), GpuError> {
+    pub(super) fn render(
+        win: &mut VulkanWindow, list: &GpuDrawList, present: bool,
+        cuts: &[PixelRect], damage: &[PixelRect],
+    ) -> Result<(), GpuError> {
         let w = list.width.max(1);
         let h = list.height.max(1);
         let wf = w as f32;
@@ -1776,7 +1779,7 @@ impl Vulkan2dState {
                 win.rgba_image_initialized = true;
             }
 
-            win.record_damage(list.clip, cuts);
+            win.record_damage(damage, cuts);
             if let Some((image_index, swap_image)) = swap {
                 win.blit_rgba_and_present(swap_image, image_index, w, h, !cuts.is_empty())
             } else {

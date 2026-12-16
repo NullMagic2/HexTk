@@ -821,7 +821,12 @@ impl WidgetState {
         // pixel: where the theme styles :backdrop, the style update queues the draw.
         let backdrop_only = previous.0 ^ current.0 == WidgetStateFlags::BACKDROP.0;
         if !self.is_destroyed() && !backdrop_only {
-            match self.queue_draw() {
+            let redraw = if previous.0 ^ current.0 == WidgetStateFlags::FOCUSED.0 {
+                self.inner.class.queue_focus_draw(self)
+            } else {
+                self.queue_draw()
+            };
+            match redraw {
                 // Retained focus/default cleanup still delivers state signals
                 // when the old root can no longer accept a frame participant.
                 Err(WidgetError::Destroyed) if retained => (),

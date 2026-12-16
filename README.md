@@ -153,6 +153,36 @@ read `get_selected_printer()`, `get_settings()` and `get_page_setup()` for
 the application's print backend. Handle `ResponseId::APPLY` as preview and
 discard edits on cancel. The widget itself never submits a job.
 
+## Dialog buttons
+
+HexTk groups dialog actions at the trailing edge, with Cancel last (for example,
+Open then Cancel in a left-to-right interface). Use `ResponseId::CANCEL` for this
+behavior regardless of the button label or translation. Adding buttons still
+returns them in caller order. Set the default response independently.
+
+## File and folder pickers
+
+Use `FileChooserAction::Open` to pick files or `FileChooserAction::SelectFolder`
+to list only folders. With no initial path, the dialog opens in Home. The
+address bar supports Ctrl+L, and Ctrl+H toggles hidden items. Right-click a row
+for file actions or empty space for view options. Use Ctrl+Shift+N to create
+a folder when folder creation is enabled.
+
+Single selection is the default. To accept several files, configure the chooser
+before showing the dialog and read `get_filenames()` on acceptance.
+
+```rust
+let picker = dialog.chooser();
+picker.set_select_multiple(true)?;
+picker.add_pattern_filter("Rust project", "*.rs;*.toml")?;
+picker.add_pattern_filter("Images", "*.png;*.jpg;*.jpeg")?;
+picker.add_pattern_filter("All files", "*")?;
+```
+
+Each group appears in the filter list. The first group is initially active.
+Directories remain available for navigation. Use `add_filter` with a
+`FileFilter` for MIME rules. Save and Create Folder accept a single target.
+
 ## Notebook tabs and text zoom
 
 Notebook tabs have rounded top corners and separate inactive, hover and selected

@@ -249,6 +249,11 @@ impl<T> ActionSignal<T> {
 }
 
 pub trait TextViewClass {
+    /// Custom layers may draw focus decorations anywhere in the viewport.
+    fn focus_affects_layers(&self) -> bool {
+        true
+    }
+
     /// Custom layers can be relative to the window instead of the buffer.
     fn scrolls_with_text(&self) -> bool {
         false
@@ -340,6 +345,10 @@ pub trait TextViewClass {
 struct DefaultTextViewClass;
 
 impl TextViewClass for DefaultTextViewClass {
+    fn focus_affects_layers(&self) -> bool {
+        false
+    }
+
     fn scrolls_with_text(&self) -> bool {
         true
     }
@@ -695,6 +704,16 @@ impl TextViewWidgetClass {
 }
 
 impl crate::widget::WidgetClass for TextViewWidgetClass {
+    fn queue_focus_draw(&self, widget: &WidgetState) -> Result<(), crate::widget::WidgetError> {
+        if let Some(view) = self.0.borrow().upgrade()
+            && !view.0.class.focus_affects_layers()
+            && view.queue_gpu_caret_draw()
+        {
+            return Ok(());
+        }
+        widget.queue_draw()
+    }
+
     fn can_draw_directly(&self) -> bool {
         true
     }
@@ -1878,25 +1897,40 @@ impl TextView {
         if !self.0.viewport_only.get() || !self.0.children.borrow().is_empty() {
             return self.synchronize();
         }
-        let drawn = |mark: &crate::text_buffer::TextMarkSnapshot| {
-            mark.visible
-                || mark.handle == change.after.insert_mark()
+        let selection_mark = |mark: &crate::text_buffer::TextMarkSnapshot| {
+            mark.handle == change.after.insert_mark()
                 || mark.handle == change.after.selection_bound_mark()
         };
-        match &change.kind {
+        let selection_changed = match &change.kind {
             Kind::ModifiedChanged => return Ok(()),
-            Kind::MarkCreated(mark) | Kind::MarkDeleted(mark) if !drawn(mark) => return Ok(()),
-            Kind::MarkMoved { before, after } if !drawn(before) && !drawn(after) => {
+            Kind::MarkCreated(mark) | Kind::MarkDeleted(mark)
+                if !mark.visible && !selection_mark(mark) =>
+            {
+                return Ok(());
+            }
+            // Losing PRIMARY collapses the selection by moving just the bound mark.
+            Kind::SelectionChanged => true,
+            Kind::MarkMoved { after, .. } if selection_mark(after) => true,
+            Kind::MarkMoved { before, after } if !before.visible && !after.visible => {
                 return Ok(());
             }
             Kind::MarkCreated(_)
             | Kind::MarkDeleted(_)
             | Kind::MarkMoved { .. }
-            | Kind::MarkVisibilityChanged(_)
-            | Kind::SelectionChanged => {}
-            _ => self.0.layout_epoch.set(self.0.layout_epoch.get() + 1),
+            | Kind::MarkVisibilityChanged(_) => false,
+            _ => {
+                self.0.layout_epoch.set(self.0.layout_epoch.get() + 1);
+                false
+            }
+        };
+        if selection_changed && self.0.last_frame.borrow().is_none() {
+            self.queue_selection_draw(
+                change.before.selection_bounds(),
+                change.after.selection_bounds(),
+            )?;
+        } else {
+            self.queue_rows_draw()?;
         }
-        self.queue_rows_draw()?;
         self.refresh_cursor_blink()?;
         self.0
             .cursor
@@ -3040,12 +3074,30 @@ impl TextViewStyledLayout {
             return false;
         }
         let image = self.buffer.snapshot();
-        // An empty selection cuts no run wherever it is.
-        let selection = image.selection_bounds();
-        if image.text_generation() != self.text_generation
-            || (selection != self.selection && !(selection.is_empty() && self.selection.is_empty()))
-        {
+        if image.text_generation() != self.text_generation {
             return false;
+        }
+        // Plain glyphs can be recolored in place. A decorated span still
+        // needs separate boxes if the selection cuts through its interior.
+        let selection = image.selection_bounds();
+        if selection != self.selection && !(selection.is_empty() && self.selection.is_empty()) {
+            if !view.0.viewport_only.get() {
+                return false;
+            }
+            if !selection.is_empty()
+                && [selection.start, selection.end].into_iter().any(|cut| {
+                    let Ok(index) = self.display_line_index(cut) else {
+                        return true;
+                    };
+                    self.spans_on(index..index + 1).iter().any(|span| {
+                        span.source.start < cut
+                            && cut < span.source.end
+                            && selection_needs_boxes(&span.values)
+                    })
+                })
+            {
+                return false;
+            }
         }
         // The caret line is always shaped in full and, when it has no strong
         // direction, follows the keyboard. Moving the caret keeps the frame
@@ -3102,22 +3154,38 @@ impl TextViewStyledLayout {
         ])
     }
 
+    // Rows are appended in display order, even when a row contains RTL runs.
+    fn line_clusters(&self, index: usize) -> &[TextViewClusterBox] {
+        let start = self.clusters.partition_point(|c| c.line < index);
+        let end = self.clusters.partition_point(|c| c.line <= index);
+        &self.clusters[start..end]
+    }
+
+    fn spans_on(&self, rows: std::ops::Range<usize>) -> &[TextViewLayoutSpan] {
+        let boundary = |index: usize| match self.lines.get(index) {
+            Some(line) => self
+                .spans
+                .partition_point(|s| s.source.start < line.source.start),
+            None => self.spans.len(),
+        };
+        &self.spans[boundary(rows.start)..boundary(rows.end)]
+    }
+
     fn cluster_on(&self, line: usize, offset: usize) -> Option<&TextViewClusterBox> {
-        self.clusters.iter().find(|cluster| {
-            cluster.line == line && cluster.source.start <= offset && offset < cluster.source.end
-        })
+        self.line_clusters(line)
+            .iter()
+            .find(|cluster| cluster.source.start <= offset && offset < cluster.source.end)
     }
 
     // Direction and x of the trailing edge before offset and of the leading edge after it, with
     // the line's logical start or end edge where no visible scalar lies on that side.
     fn cursor_edges(&self, index: usize, offset: usize) -> ((bool, f64), (bool, f64)) {
         let line = &self.lines[index];
-        let on_line = |cluster: &&TextViewClusterBox| cluster.line == index;
+        let clusters = self.line_clusters(index);
         let before = (offset > line.source.start)
             .then(|| {
-                self.clusters
+                clusters
                     .iter()
-                    .filter(on_line)
                     .filter(|cluster| cluster.source.start < offset)
                     .max_by_key(|cluster| cluster.source.start)
             })
@@ -3128,9 +3196,8 @@ impl TextViewStyledLayout {
             });
         let after = (offset < line.source.end)
             .then(|| {
-                self.clusters
+                clusters
                     .iter()
-                    .filter(on_line)
                     .filter(|cluster| cluster.source.end > offset)
                     .min_by_key(|cluster| cluster.source.start)
             })
@@ -3292,9 +3359,11 @@ impl TextViewStyledLayout {
     }
 
     fn line_at_y(&self, y: f64) -> Result<(usize, &TextViewDisplayLine), TextViewError> {
-        self.lines
-            .iter()
-            .enumerate()
+        let next = self.lines.partition_point(|line| line.y + line.height < y);
+        // Only the two rows bordering a gap can be nearest. Prefer the
+        // earlier row for a tie, as at a shared line boundary.
+        (next.saturating_sub(1)..=next)
+            .filter_map(|i| self.lines.get(i).map(|line| (i, line)))
             .min_by(|(_, a), (_, b)| {
                 nearest(y, a.y, a.height).total_cmp(&nearest(y, b.y, b.height))
             })
@@ -3318,9 +3387,8 @@ impl TextViewStyledLayout {
             return Ok((self.offset_iter(end)?, 0, false));
         }
         let cluster = self
-            .clusters
+            .line_clusters(index)
             .iter()
-            .filter(|cluster| cluster.line == index)
             .min_by(|a, b| nearest(x, a.x, a.width).total_cmp(&nearest(x, b.x, b.width)));
         let (offset, trailing, inside) = if let Some(cluster) = cluster {
             let after = (x >= cluster.x + cluster.width / 2.0) != cluster.right_to_left;
@@ -4974,9 +5042,13 @@ impl TextView {
                         continue;
                     }
                     let mut cuts = vec![part_start, part_end];
-                    for boundary in [selection.start, selection.end] {
-                        if part_start < boundary && boundary < part_end {
-                            cuts.push(boundary);
+                    if !selection.is_empty()
+                        && (!self.0.viewport_only.get() || selection_needs_boxes(&run.values))
+                    {
+                        for boundary in [selection.start, selection.end] {
+                            if part_start < boundary && boundary < part_end {
+                                cuts.push(boundary);
+                            }
                         }
                     }
                     let first_object = objects.partition_point(|slot| slot.offset < part_start);
@@ -5794,6 +5866,10 @@ fn has_underline(values: &TextAttributesValues) -> bool {
     !values.invisible && values.underline != crate::text_attributes::TextUnderline::None
 }
 
+fn selection_needs_boxes(values: &TextAttributesValues) -> bool {
+    values.draw_background || values.strikethrough || has_underline(values)
+}
+
 fn selection_covers(
     selection: crate::editable::TextSelection,
     part: crate::editable::TextSelection,
@@ -5815,22 +5891,23 @@ impl TextViewStyledLayout {
     }
 
     // Display parts in line order, then visual order within a line.
-    fn ordered_paint_parts(
-        &self,
-        visible: Option<(f64, f64)>,
-    ) -> Result<Vec<TextViewPaintContent<'_>>, TextViewError> {
+    fn ordered_paint_parts<'a>(
+        &'a self,
+        spans: &'a [TextViewLayoutSpan],
+        rows: std::ops::Range<usize>,
+    ) -> Result<Vec<TextViewPaintContent<'a>>, TextViewError> {
         let mut parts = Vec::new();
-        for span in &self.spans {
+        for span in spans {
             let index = self.line_of(span.source)?;
-            let line = &self.lines[index];
-            if visible.is_some_and(|(top, bottom)| line.y + line.height < top || line.y > bottom) {
-                continue;
-            }
             parts.push((index, span.visual_order, TextViewPaintContent::Glyphs(span)));
         }
         for span in &self.tab_spans {
+            let index = self.line_of(span.source)?;
+            if !rows.contains(&index) {
+                continue;
+            }
             parts.push((
-                self.line_of(span.source)?,
+                index,
                 span.visual_order,
                 TextViewPaintContent::Object {
                     span,
@@ -5840,8 +5917,12 @@ impl TextViewStyledLayout {
         }
         for placement in &self.embedded {
             let span = &placement.decoration;
+            let index = self.line_of(span.source)?;
+            if !rows.contains(&index) {
+                continue;
+            }
             parts.push((
-                self.line_of(span.source)?,
+                index,
                 span.visual_order,
                 TextViewPaintContent::Object {
                     span,
@@ -5861,11 +5942,13 @@ impl TextViewStyledLayout {
 
     fn append_underlines(
         &self,
+        spans: &[TextViewLayoutSpan],
+        rows: std::ops::Range<usize>,
         selection: crate::editable::TextSelection,
         services: &TextViewRenderServices,
         fills: &mut Vec<crate::vector_render::VectorFill>,
     ) -> Result<(), TextViewError> {
-        if !self.spans.iter().any(|span| has_underline(&span.values))
+        if !spans.iter().any(|span| has_underline(&span.values))
             && !self
                 .decoration_objects()
                 .any(|tab| has_underline(&tab.values))
@@ -5873,7 +5956,7 @@ impl TextViewStyledLayout {
             return Ok(());
         }
         let mut parts = Vec::new();
-        for span in &self.spans {
+        for span in spans {
             let [line] = span.layout.lines() else {
                 return Err(TextViewError::Source(
                     "a styled display part must own exactly one shaped line".to_owned(),
@@ -5906,8 +5989,12 @@ impl TextViewStyledLayout {
             });
         }
         for tab in self.decoration_objects() {
+            let index = self.line_of(tab.source)?;
+            if !rows.contains(&index) {
+                continue;
+            }
             parts.push(TextViewUnderlinePart {
-                line: self.line_of(tab.source)?,
+                line: index,
                 order: tab.visual_order,
                 source: tab.source,
                 values: &tab.values,
@@ -5955,6 +6042,65 @@ impl TextViewStyledLayout {
         self.paint_fills(view, services, None)
     }
 
+    fn append_selection(
+        &self,
+        view: &TextView,
+        services: &TextViewRenderServices,
+        selection: crate::editable::TextSelection,
+        rows: std::ops::Range<usize>,
+        fills: &mut Vec<crate::vector_render::VectorFill>,
+    ) -> Result<(), TextViewError> {
+        let first = self.display_line_index(selection.start)?;
+        let last = self.display_line_index(selection.end)?;
+        let viewport = view.0.viewport_only.get();
+        let right = self
+            .width
+            .max(f64::from(view.scroll_origin().0) + f64::from(view.0.display.allocation().width));
+        for index in rows.start.max(first)..rows.end.min(last + 1) {
+            let line = &self.lines[index];
+            let clusters = self.line_clusters(index);
+            let selected = clusters.iter().filter(|c| {
+                c.source.start < selection.end
+                    && c.source.end > selection.start
+                    && c.width > 0.0
+                    && c.height > 0.0
+            });
+            // One continuous band per LTR row, including selected line
+            // breaks. Mixed-direction rows can have disjoint visual ranges.
+            if viewport && !line.right_to_left && !clusters.iter().any(|c| c.right_to_left) {
+                let mut left = if index == first {
+                    line.x + line.width
+                } else {
+                    line.margin_left
+                };
+                let mut end = if index == last { line.x } else { right };
+                for c in selected {
+                    left = left.min(c.x);
+                    end = end.max(c.x + c.width);
+                }
+                // Adjacent translucent edge pixels would leave seams.
+                let top = line.y.round();
+                let bottom = (line.y + line.height).round();
+                if end > left && bottom > top {
+                    fills.push(text_view_rectangle(
+                        [left, top, end - left, bottom - top],
+                        services.selection_background,
+                        services.flatten,
+                    )?);
+                }
+            } else {
+                for c in selected {
+                    fills.push(text_view_rectangle(
+                        [c.x, c.y, c.width, c.height],
+                        services.selection_background,
+                        services.flatten,
+                    )?);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn paint_fills(
         &self,
         view: &TextView,
@@ -5968,12 +6114,23 @@ impl TextViewStyledLayout {
             .legacy_cursor_colors()
             .map_err(source)?;
         let image = self.buffer.snapshot();
+        if image.text_generation() != self.text_generation {
+            return Err(TextViewError::InvalidValue);
+        }
         let selection = image.selection_bounds();
         let mut fills = Vec::new();
         view.0
             .class
             .draw_layer(view, TextViewLayer::BelowText, self, &mut fills)?;
-        for line in &self.lines {
+        let rows = match visible {
+            Some((top, bottom)) => {
+                self.lines.partition_point(|l| l.y + l.height < top)
+                    ..self.lines.partition_point(|l| l.y <= bottom)
+            }
+            None => 0..self.lines.len(),
+        };
+        let spans = self.spans_on(rows.clone());
+        for line in &self.lines[rows.clone()] {
             if let Some(color) = line.background {
                 fills.push(text_view_rectangle(
                     [line.margin_left, line.y, line.background_width, line.height],
@@ -5982,20 +6139,10 @@ impl TextViewStyledLayout {
                 )?);
             }
         }
-        for cluster in &self.clusters {
-            if cluster.source.start < selection.end
-                && cluster.source.end > selection.start
-                && cluster.width > 0.0
-                && cluster.height > 0.0
-            {
-                fills.push(text_view_rectangle(
-                    [cluster.x, cluster.y, cluster.width, cluster.height],
-                    services.selection_background,
-                    services.flatten,
-                )?);
-            }
+        if !selection.is_empty() {
+            self.append_selection(view, services, selection, rows.clone(), &mut fills)?;
         }
-        for content in self.ordered_paint_parts(visible)? {
+        for content in self.ordered_paint_parts(spans, rows.clone())? {
             match content {
                 TextViewPaintContent::Object { span, placement } => {
                     let mut values = span.values.clone();
@@ -6056,6 +6203,34 @@ impl TextViewStyledLayout {
                         .first()
                         .ok_or(TextViewError::InvalidValue)?
                         .run();
+                    if !selection.is_empty()
+                        && selection.start < span.source.end
+                        && selection.end > span.source.start
+                        && !selection_covers(selection, span.source)
+                    {
+                        // Glyph clusters use byte offsets relative to this run.
+                        let bytes = image.byte_offsets();
+                        let origin = bytes[span.source.start];
+                        let start = bytes[selection.start.max(span.source.start)] - origin;
+                        let end = bytes[selection.end.min(span.source.end)] - origin;
+                        let normal = values.foreground.unwrap_or(services.foreground);
+                        let colors: Vec<_> = run
+                            .glyphs()
+                            .iter()
+                            .map(|glyph| {
+                                if glyph.source.byte_cluster < end && glyph.byte_end > start {
+                                    services.selection_foreground
+                                } else {
+                                    normal
+                                }
+                            })
+                            .collect();
+                        fills.extend(
+                            run.vector_fills_with_colors(services.flatten, &colors)
+                                .map_err(source)?,
+                        );
+                        continue;
+                    }
                     let decorations = services.decorations_for_font(
                         run.font(),
                         run.options().font_size,
@@ -6074,7 +6249,7 @@ impl TextViewStyledLayout {
                 }
             }
         }
-        self.append_underlines(selection, services, &mut fills)?;
+        self.append_underlines(spans, rows, selection, services, &mut fills)?;
         let [primary, secondary] = cursor_colors.map(|color| {
             color
                 .map(|color| {
@@ -6500,6 +6675,44 @@ impl TextView {
         Ok(())
     }
 
+    // GPU views have no CPU frame to diff. A drag normally moves just one
+    // endpoint, so the unchanged portion of the selection stays on screen.
+    fn queue_selection_draw(
+        &self,
+        old: crate::editable::TextSelection,
+        new: crate::editable::TextSelection,
+    ) -> Result<(), TextViewError> {
+        let (Ok(layout), Some(bin)) = (
+            self.layout_snapshot(),
+            self.get_window(TextViewWindowType::Text),
+        ) else {
+            return self.queue_text_draw();
+        };
+        self.update_im_cursor_location(&layout)?;
+        let (a, b) = if old.start == new.start {
+            (old.end, new.end)
+        } else if old.end == new.end {
+            (old.start, new.start)
+        } else {
+            (old.start.min(new.start), old.end.max(new.end))
+        };
+        let first = &layout.lines[layout.display_line_index(a.min(b))?];
+        let last = &layout.lines[layout.display_line_index(a.max(b))?];
+        let y = f64::from(self.scroll_origin().1);
+        let height = f64::from(self.0.display.allocation().height.max(0));
+        let band = |start: &TextViewDisplayLine, end: &TextViewDisplayLine| {
+            let top = (start.y - y).floor().clamp(0.0, height) as u32;
+            let bottom = (end.y + end.height - y).ceil().clamp(0.0, height) as u32;
+            (top, bottom.saturating_sub(top))
+        };
+        // Moving a collapsed caret changes only its old and new rows.
+        if old.is_empty() && new.is_empty() && first.y + first.height < last.y {
+            self.damage_rows(&bin, &[band(first, first), band(last, last)])
+        } else {
+            self.damage_rows(&bin, &[band(first, last)])
+        }
+    }
+
     fn damage_changed_rows(&self) -> Result<(), TextViewError> {
         let size = self.0.display.allocation();
         let bin = self
@@ -6550,6 +6763,9 @@ impl TextView {
         }
         let factor = scale.numerator();
         for &(first, count) in bands {
+            if count == 0 {
+                continue;
+            }
             if !bin
                 .invalidate_backing_rows(first.saturating_mul(factor), count.saturating_mul(factor))
                 .map_err(source)?
@@ -6619,7 +6835,11 @@ impl TextView {
         let (x, y) = self.scroll_origin();
         let buffer = local.translated(-i64::from(x), -i64::from(y)).map_err(source)?;
         let margin = layout.lines.first().map_or(0.0, |line| line.height);
-        let visible = (f64::from(y) - margin, f64::from(y) + f64::from(bounds.height()) + margin);
+        let Some(clip) = context.clip.intersection(bounds) else {
+            return Ok(true);
+        };
+        let top = f64::from(y) + (clip.y() - bounds.y()) as f64;
+        let visible = (top - margin, top + f64::from(clip.height()) + margin);
         let mut below = Vec::new();
         self.0.class.draw_layer(self, TextViewLayer::Below, &layout, &mut below)?;
         let mut text = layout.paint_fills(self, &services, Some(visible))?;
@@ -8898,6 +9118,20 @@ impl TextView {
 }
 
 impl TextView {
+    // GPU viewport text has no retained CPU frame for queue_rows_draw to diff.
+    // Its caret occupies a single row, even at the end of a long selection.
+    fn queue_gpu_caret_draw(&self) -> bool {
+        if !self.0.viewport_only.get() || self.0.last_frame.borrow().is_some()
+            || !self.0.children.borrow().is_empty()
+        {
+            return false;
+        }
+        let Some(buffer) = self.bound_buffer() else { return false };
+        let offset = buffer.cursor_position();
+        let caret = crate::editable::TextSelection { start: offset, end: offset };
+        self.queue_selection_draw(caret, caret).is_ok()
+    }
+
     fn cursor_outside(&self, top: i32, height: u32) -> bool {
         if !self.0.viewport_only.get() {
             return false;
@@ -8921,7 +9155,7 @@ impl TextView {
             };
             view.record((|| {
                 view.0.cursor.widget().set_visible(snapshot.visible)?;
-                if view.cursor_outside(
+                if view.queue_gpu_caret_draw() || view.cursor_outside(
                     view.scroll_origin().1,
                     view.0.text_window_size.get().1.max(0) as u32,
                 ) {
@@ -9135,4 +9369,49 @@ fn editor_width_change_only_reuses_width_independent_layout() {
     view.set_justification(TextJustification::Center).unwrap();
     let centered = view.styled_layout(640.0).unwrap();
     assert!(!Rc::ptr_eq(&centered, &view.styled_layout(80.0).unwrap()));
+}
+
+#[test]
+fn viewport_drag_reuses_wrapped_rows_and_recolors_utf8_glyphs() {
+    let view = TextView::new().unwrap();
+    view.set_viewport_only(true);
+    view.set_wrap_mode(TextAttributeWrap::WordCharacter)
+        .unwrap();
+    let buffer = view.get_buffer();
+    buffer
+        .set_text("aébc\n\nwrapped text in the transcript with several words")
+        .unwrap();
+    let layout = view.styled_layout(96.0).unwrap();
+    assert!(layout.lines.len() > 3);
+    // The default headless theme can use the same foreground for both states.
+    let mut services = view.derived_render_services().unwrap();
+    services.selection_foreground = crate::color::GdkRgba::new(0.87, 0.13, 0.23, 1.0)
+        .to_profiled(crate::color::RgbProfile::Srgb)
+        .unwrap();
+    for (end, anchor) in [(2, 1), (1, 2), (8, 1), (1, 8), (1, 1)] {
+        buffer
+            .select_range(
+                buffer.iter_at_offset(end).unwrap(),
+                buffer.iter_at_offset(anchor).unwrap(),
+            )
+            .unwrap();
+        assert!(Rc::ptr_eq(&layout, &view.styled_layout(96.0).unwrap()));
+        let fills = layout.vector_fills(&view, &services).unwrap();
+        let selected = fills
+            .iter()
+            .filter(|f| f.color == services.selection_background)
+            .count();
+        let range = buffer.selection_bounds();
+        let rows = layout.display_line_index(range.end).unwrap()
+            - layout.display_line_index(range.start).unwrap();
+        assert_eq!(selected, if end == anchor { 0 } else { rows + 1 });
+        assert_eq!(
+            fills
+                .iter()
+                .any(|f| f.color == services.selection_foreground),
+            end != anchor
+        );
+    }
+    buffer.set_text("changed").unwrap();
+    assert!(!Rc::ptr_eq(&layout, &view.styled_layout(96.0).unwrap()));
 }

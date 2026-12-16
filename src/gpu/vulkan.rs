@@ -1195,19 +1195,38 @@ impl VulkanSharedDevice {
 #[derive(Default, Clone)]
 struct SwapDamage {
     initialized: bool,
-    pending: Option<PixelRect>,
+    pending: Vec<PixelRect>,
 }
 
 impl SwapDamage {
-    fn add(&mut self, clip: PixelRect) {
-        self.pending = Some(self.pending.map_or(clip, |old| super::scene::damage_bounds(old, clip)));
+    // Bound the work even if an image stays unavailable for many frames.
+    // Merge overlapping regions before blitting so destinations never overlap.
+    fn add(&mut self, mut clip: PixelRect) {
+        if !self.initialized {
+            return;
+        }
+        let mut i = 0;
+        while i < self.pending.len() {
+            let old = self.pending[i];
+            let bounds = super::scene::damage_bounds(old, clip);
+            let area = |r: PixelRect| u64::from(r.width()) * u64::from(r.height());
+            if old.intersection(clip).is_some() || area(bounds) <= area(old).saturating_add(area(clip)) {
+                self.pending.swap_remove(i);
+                clip = bounds;
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        if self.pending.len() >= 8 {
+            clip = self.pending.drain(..).fold(clip, super::scene::damage_bounds);
+        }
+        self.pending.push(clip);
     }
 
-    fn partial(&self, width: u32, height: u32) -> Option<PixelRect> {
-        if !self.initialized {
-            return None;
-        }
-        self.pending?.intersection(PixelRect::new(0, 0, width, height).ok()?)
+    fn presented(&mut self) {
+        self.initialized = true;
+        self.pending.clear();
     }
 }
 
@@ -1329,8 +1348,9 @@ impl VulkanWindow {
         list: &super::scene::GpuDrawList,
         present: bool,
         cuts: &[crate::geometry::PixelRect],
+        damage: &[PixelRect],
     ) -> Result<(), GpuError> {
-        super::vulkan_2d::Vulkan2dState::render(self, list, present, cuts)
+        super::vulkan_2d::Vulkan2dState::render(self, list, present, cuts, damage)
     }
 
     // An intermediate pass writes only to the persistent image. Reuse the
@@ -1426,13 +1446,15 @@ impl VulkanWindow {
         self.command_buffer
     }
 
-    pub(super) fn record_damage(&mut self, clip: PixelRect, cuts: &[PixelRect]) {
+    pub(super) fn record_damage(&mut self, clips: &[PixelRect], cuts: &[PixelRect]) {
         if self.previous_cuts != cuts {
             self.damage.fill(SwapDamage::default());
             self.previous_cuts = cuts.to_vec();
         }
         for image in &mut self.damage {
-            image.add(clip);
+            for &clip in clips {
+                image.add(clip);
+            }
         }
     }
 
@@ -1458,43 +1480,47 @@ impl VulkanWindow {
             layer_count: 1,
         };
         let damage = &self.damage[image_index as usize];
-        let partial = if width == self.extent.width && height == self.extent.height {
-            damage.partial(width, height)
-        } else {
-            None
+        let src = PixelRect::new(0, 0, width, height).unwrap();
+        let dst = PixelRect::new(0, 0, self.extent.width, self.extent.height).unwrap();
+        let offsets = |rect: PixelRect| [
+            VkOffset3D { x: rect.x() as i32, y: rect.y() as i32, z: 0 },
+            VkOffset3D { x: rect.right() as i32, y: rect.bottom() as i32, z: 1 },
+        ];
+        let blit = |from, to| VkImageBlit {
+            src_subresource: layers, src_offsets: offsets(from),
+            dst_subresource: layers, dst_offsets: offsets(to),
         };
-        let offsets = |w: u32, h: u32| {
-            let rect = partial.unwrap_or_else(|| PixelRect::new(0, 0, w, h).unwrap());
-            [
-                VkOffset3D { x: rect.x() as i32, y: rect.y() as i32, z: 0 },
-                VkOffset3D { x: rect.right() as i32, y: rect.bottom() as i32, z: 1 },
-            ]
-        };
+        let mut blits = Vec::with_capacity(damage.pending.len().max(1));
+        if damage.initialized && src == dst {
+            for &clip in &damage.pending {
+                if let Some(rect) = clip.intersection(src) {
+                    blits.push(blit(rect, rect));
+                }
+            }
+        }
+        let partial = !blits.is_empty();
+        if !partial {
+            blits.push(blit(src, dst));
+        }
         unsafe {
             self.barrier(
                 swap_image,
                 subres,
-                if partial.is_some() { VK_IMAGE_LAYOUT_PRESENT_SRC_KHR } else { VK_IMAGE_LAYOUT_UNDEFINED },
+                if partial { VK_IMAGE_LAYOUT_PRESENT_SRC_KHR } else { VK_IMAGE_LAYOUT_UNDEFINED },
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 0,
                 VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT,
             );
-            let blit = VkImageBlit {
-                src_subresource: layers,
-                src_offsets: offsets(width, height),
-                dst_subresource: layers,
-                dst_offsets: offsets(self.extent.width, self.extent.height),
-            };
             (self.fns.cmd_blit_image)(
                 self.command_buffer,
                 self.rgba_image,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 swap_image,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                1,
-                &blit,
+                blits.len() as u32,
+                blits.as_ptr(),
                 0,
             );
             self.barrier(
@@ -1526,15 +1552,15 @@ impl VulkanWindow {
                 return Err(GpuError(format!("vkQueueSubmit failed ({res})")));
             }
             // A sub-blit alone still causes full surface damage on Wayland.
-            let rect = VkRectLayerKHR {
+            let rects: Vec<_> = blits.iter().map(|blit| VkRectLayerKHR {
                 offset: [blit.dst_offsets[0].x, blit.dst_offsets[0].y],
                 extent: VkExtent2D {
                     width: (blit.dst_offsets[1].x - blit.dst_offsets[0].x) as u32,
                     height: (blit.dst_offsets[1].y - blit.dst_offsets[0].y) as u32,
                 },
                 layer: 0,
-            };
-            let region = VkPresentRegionKHR { rectangle_count: 1, rectangles: &rect };
+            }).collect();
+            let region = VkPresentRegionKHR { rectangle_count: rects.len() as u32, rectangles: rects.as_ptr() };
             let regions = VkPresentRegionsKHR {
                 s_type: 1_000_084_000, // VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR
                 p_next: ptr::null(),
@@ -1543,7 +1569,7 @@ impl VulkanWindow {
             };
             let present = VkPresentInfoKHR {
                 s_type: VK_STYPE_PRESENT_INFO_KHR,
-                p_next: if self._shared.incremental_present && partial.is_some() {
+                p_next: if self._shared.incremental_present && partial {
                     ptr::from_ref(&regions).cast()
                 } else {
                     ptr::null()
@@ -1555,7 +1581,7 @@ impl VulkanWindow {
                 p_image_indices: &image_index,
                 p_results: ptr::null_mut(),
             };
-            self.damage[image_index as usize] = SwapDamage { initialized: true, pending: None };
+            self.damage[image_index as usize].presented();
             let pres = (self.fns.queue_present)(self.queue, &present);
             if pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR {
                 let _ = self.recreate_swapchain(width, height, alpha);
@@ -2338,9 +2364,26 @@ fn swap_images_keep_damage_until_individually_updated() {
     let second = PixelRect::new(27, 20, 10, 95).unwrap();
     images[0].initialized = true;
     for image in &mut images { image.add(first); }
-    assert_eq!(images[1].partial(400, 300), None);
-    images[1] = SwapDamage { initialized: true, pending: None };
+    assert!(images[1].pending.is_empty());
+    images[1].presented();
     for image in &mut images { image.add(second); }
-    assert_eq!(images[0].partial(400, 300), PixelRect::new(20, 15, 17, 100).ok());
-    assert_eq!(images[1].partial(400, 300), Some(second));
+    assert_eq!(images[0].pending, [PixelRect::new(20, 15, 17, 100).unwrap()]);
+    assert_eq!(images[1].pending, [second]);
+    let status = PixelRect::new(200, 280, 200, 20).unwrap();
+    for image in &mut images { image.add(status); }
+    images[0].presented();
+    assert!(images[0].pending.is_empty());
+    assert_eq!(images[1].pending, [second, status]);
+}
+
+#[test]
+fn many_missed_passes_remain_bounded_and_covered() {
+    let mut image = SwapDamage::default();
+    image.presented();
+    let clips: Vec<_> = (0..50).map(|i| PixelRect::new(i*40, i*10, 4, 4).unwrap()).collect();
+    for &clip in &clips { image.add(clip); }
+    assert!(image.pending.len() <= 8);
+    for clip in clips {
+        assert!(image.pending.iter().any(|r| r.intersection(clip) == Some(clip)));
+    }
 }

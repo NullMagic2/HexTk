@@ -1241,7 +1241,7 @@ impl WidgetState {
             &screen.get_display(),
             screen.get_root_window().id(),
             screen.get_system_visual().native_description(),
-        )
+        ).await
     }
 
     async fn visual_screen_for_widget(
@@ -1269,17 +1269,17 @@ impl WidgetState {
                 &screen.get_display(),
                 screen.get_root_window().id(),
                 screen.get_system_visual().native_description(),
-            );
+            ).await;
         }
         let window = self
             .native_or_parent_window()?
             .ok_or(WidgetNativeError::MissingWindow)?;
         let screen = window.get_screen().await?;
-        self.select_widget_visual(&window.get_display(), screen.root, screen.visual)
+        self.select_widget_visual(&window.get_display(), screen.root, screen.visual).await
     }
 
-    // The nearest ancestor preference for this screen wins over the system visual.
-    fn select_widget_visual(
+    // Explicit visual preferences take precedence over inherited native formats.
+    async fn select_widget_visual(
         &self,
         display: &GdkDisplay,
         root: u32,
@@ -1299,6 +1299,13 @@ impl WidgetState {
                 }
             }
             current = widget.checked_container_parent()?;
+        }
+        // A composited X11 dialog can use an RGBA visual even when the screen
+        // default is RGB. Child windows sharing its surface must agree with it.
+        if let Some(window) = self.native_or_parent_window()?
+            && window.get_display() == *display
+        {
+            return Ok(window.get_visual().await?);
         }
         Ok(system)
     }

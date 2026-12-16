@@ -46,8 +46,8 @@ const NAVIGATION_STYLE: &str = "
     button#fileNavigation:hover, button#fileSearch:hover { background-color: rgba(128,128,128,0.22); }
     entry#fileSearch:focus { border-color: #0078d4; caret-color: #0078d4; }
     button#fileSearch { border: 0; background-color: transparent; }
-    button#fileLocation, entry#fileLocation { border: 1px solid rgba(128,128,128,0.28); background-color: rgba(128,128,128,0.12); padding: 6px 10px; border-radius: 9px; }
-    entry#fileLocation:focus { border: 2px solid #db7042; padding: 5px 9px; }
+    button#fileLocation, entry#fileLocation { border: 1px solid rgba(128,128,128,0.28); padding: 6px 10px; border-radius: 8px; }
+    entry#fileLocation:focus { border: 2px solid #3869bb; padding: 5px 9px; }
 ";
 const NAME_COLUMN: usize = 0;
 const ICON_COLUMN: usize = 1;
@@ -57,7 +57,6 @@ const TYPE_COLUMN: usize = 4;
 const MODIFIED_COLUMN: usize = 5;
 const SENSITIVE_COLUMN: usize = 6;
 const APPEND_ROW: i32 = -1;
-const CONTEXT_MENU_BUTTON: u32 = 3;
 const ELLIPSIZE_END: i32 = 3;
 const RIGHT_ALIGNED: f32 = 1.0;
 const FOLDER_ICON: &str = "folder";
@@ -828,6 +827,7 @@ impl FolderControls {
         // The template marks the Create button can-default, as the popover default requires.
         create.widget().set_can_default(true)?;
         let popover = crate::popover::Popover::new(Some(&open.widget())).map_err(component)?;
+        popover.set_transitions_enabled(false).map_err(component)?;
         popover
             .set_child(Some(&OwnedWidget::new(editor.clone())))
             .map_err(component)?;
@@ -901,6 +901,8 @@ struct ChooserInner {
     preview_body: WidgetBox,
     preview_label: Label,
     extra_box: WidgetBox,
+    extra_and_filters: WidgetBox,
+    show_hidden: crate::check_button::CheckButton,
     filter_box: WidgetBox,
     filter_combo: crate::combo_box::ComboBoxText,
     syncing_filter: Cell<bool>,
@@ -1060,6 +1062,7 @@ impl FileListView {
         use crate::cell_renderer::{CellRendererPixbuf, CellRendererText, CellValue};
         use crate::tree_view_column::TreeViewColumn;
         let tree = crate::tree_view::TreeView::new().map_err(component)?;
+        tree.widget().set_name(Some("fileList"))?;
         let icons = CellRendererPixbuf::new();
         let mut columns = Vec::new();
         let specs = [
@@ -1072,10 +1075,30 @@ impl FileListView {
         for (kind, title, model_column) in specs {
             let column = TreeViewColumn::new().map_err(component)?;
             column.set_title(title).map_err(component)?;
+            let header = column.get_button();
+            header.widget().set_name(Some("fileColumn"))?;
+            if let Some(content) = header.get_child() {
+                content
+                    .widget_state()
+                    .set_margin_start(10)
+                    .map_err(component)?;
+                content
+                    .widget_state()
+                    .set_margin_end(8)
+                    .map_err(component)?;
+            }
+            let width = match kind {
+                FileChooserSortColumn::Name => 156,
+                FileChooserSortColumn::Size => 80,
+                FileChooserSortColumn::Type => 102,
+                FileChooserSortColumn::Location | FileChooserSortColumn::Modified => 128,
+            };
+            column.set_min_width(width).map_err(component)?;
             column.set_clickable(true);
             column.set_resizable(true);
             if kind == FileChooserSortColumn::Name {
                 let icon = icons.renderer();
+                icon.set_padding(8, 4).map_err(component)?;
                 column.pack_start(&icon, false).map_err(component)?;
                 column
                     .add_attribute(&icon, "icon-name", ICON_COLUMN)
@@ -1086,6 +1109,15 @@ impl FileListView {
                 column.set_expand(true);
             }
             let text = CellRendererText::new().renderer();
+            text.set_padding(
+                if kind == FileChooserSortColumn::Name {
+                    2
+                } else {
+                    10
+                },
+                6,
+            )
+            .map_err(component)?;
             if matches!(
                 kind,
                 FileChooserSortColumn::Name | FileChooserSortColumn::Location
@@ -1185,8 +1217,24 @@ impl FileChooser {
         let view = FileListView::new()?;
         let menu = FileContextMenu::new(&view.tree.widget())?;
         let filter_combo = crate::combo_box::ComboBoxText::new().map_err(component)?;
+        // Keep the arrow at the trailing edge without stretching short filters
+        // across half the file list. Longer filter names still size the combo.
+        filter_box
+            .widget()
+            .set_expand(crate::WidgetLayoutAxis::Horizontal, false)
+            .map_err(component)?;
+        filter_combo
+            .widget()
+            .set_size_request(190, -1)
+            .map_err(component)?;
+        filter_combo
+            .combo_box()
+            .button()
+            .widget()
+            .set_name(Some("fileFilter"))?;
         let sidebar =
             crate::places_sidebar::PlacesSidebar::new(Default::default()).map_err(component)?;
+        view.icons.set_icon_provider(Some(sidebar.icons()));
         let nav = |label: &str, tooltip: &str| -> Result<Button, FileChooserError> {
             let button = Button::new(label);
             button.widget().set_name(Some("fileNavigation"))?;
@@ -1203,6 +1251,24 @@ impl FileChooser {
         let cancel_location = nav("×", "Cancel editing (Esc)")?;
         let search = nav("Search", "Search (Ctrl+F)")?;
         search.widget().set_name(Some("fileSearch"))?;
+        for (button, name) in [
+            (&back, "go-previous-symbolic"),
+            (&forward, "go-next-symbolic"),
+            (&up, "go-up-symbolic"),
+            (&search, "system-search-symbolic"),
+        ] {
+            if sidebar.icons().has_icon(name) {
+                let image = crate::image::Image::new_from_icon_name(
+                    Some(name),
+                    crate::icon_set::IconSize::MENU,
+                    sidebar.icons(),
+                )
+                .map_err(component)?;
+                button.set_label_option(None)?;
+                button.set_image(Some(&image))?;
+                button.set_always_show_image(true)?;
+            }
+        }
         location_entry.widget().set_name(Some("fileLocation"))?;
         let paned = crate::paned::Paned::new(crate::widget_layout::WidgetLayoutAxis::Horizontal);
         pack_visible(
@@ -1254,25 +1320,55 @@ impl FileChooser {
         pack_visible(
             &browse,
             &[
-                (OwnedWidget::new(save_box.clone()), false),
-                (OwnedWidget::new(header), false),
                 (OwnedWidget::new(subtitle_label.clone()), false),
                 (OwnedWidget::new(files_box), true),
                 (OwnedWidget::new(choices_box.clone()), false),
-                (OwnedWidget::new(extra_and_filters), false),
+                (OwnedWidget::new(extra_and_filters.clone()), false),
             ],
         )?;
+        let show_hidden = picker_toggle("Show hidden")?;
+        show_hidden
+            .widget()
+            .set_tooltip_text(Some("Show hidden files and folders (Ctrl+H)"))?;
+        let places = vertical();
+        let footer_rule = crate::separator::Separator::new(BoxOrientation::Horizontal);
+        footer_rule.widget().set_name(Some("fileRule"))?;
+        pack_visible(
+            &places,
+            &[
+                (OwnedWidget::new(sidebar.clone()), true),
+                (OwnedWidget::new(footer_rule), false),
+                (OwnedWidget::new(show_hidden.clone()), false),
+            ],
+        )?;
+        places.widget().show()?;
+        places.widget().set_margin_right(8).map_err(component)?;
         paned
-            .add_first(OwnedWidget::new(sidebar.clone()))
+            .add_first(OwnedWidget::new(places))
             .map_err(component)?;
         browse.widget().set_visible(true)?;
         paned
             .add_second(OwnedWidget::new(browse))
             .map_err(component)?;
-        sidebar.widget().set_visible(true)?;
-        pack_visible(&root, &[(OwnedWidget::new(paned.clone()), true)])?;
+        paned.widget().set_name(Some("filePanes"))?;
+        paned.set_position(190).map_err(component)?;
+        let divider = crate::separator::Separator::new(BoxOrientation::Horizontal);
+        divider.widget().set_name(Some("fileRule"))?;
+        pack_visible(
+            &root,
+            &[
+                (OwnedWidget::new(save_box.clone()), false),
+                (OwnedWidget::new(header), false),
+                (OwnedWidget::new(divider), false),
+                (OwnedWidget::new(paned.clone()), true),
+            ],
+        )?;
         new_folder.body.widget().set_visible(false)?;
-        filter_box.widget().set_visible(false)?;
+        // Empty footer rows would each reserve a gap below the file list.
+        for row in [&choices_box, &extra_and_filters, &filter_box] {
+            row.widget().set_no_show_all(true)?;
+            row.widget().set_visible(false)?;
+        }
         preview_box.pack_start(OwnedWidget::new(preview_label.clone()), false, true, 0)?;
         preview_box.pack_start(OwnedWidget::new(preview_body.clone()), false, true, 0)?;
         preview_box.widget().set_visible(false)?;
@@ -1332,6 +1428,8 @@ impl FileChooser {
             preview_body,
             preview_label,
             extra_box,
+            extra_and_filters,
+            show_hidden,
             filter_box,
             filter_combo,
             syncing_filter: Cell::new(false),
@@ -1735,6 +1833,12 @@ impl FileChooser {
         // GObject thaws the queued notifies newest first: action, then the select-multiple reset.
         self.notify(FileChooserProperty::Action);
         if multiple_changed {
+            self.0
+                .view
+                .tree
+                .get_selection()
+                .set_mode(selection_mode(false))
+                .map_err(component)?;
             self.notify(FileChooserProperty::SelectMultiple);
         }
         self.refresh_widget_chrome()?;
@@ -1778,6 +1882,8 @@ impl FileChooser {
             return Ok(());
         }
         self.0.state.borrow_mut().hidden = value;
+        self.0.show_hidden.synchronize_active(value)?;
+        self.0.menu.hidden.synchronize_active(value)?;
         self.notify(FileChooserProperty::ShowHidden);
         if self.get_search_mode() {
             self.start_search()?;
@@ -1809,7 +1915,11 @@ impl FileChooser {
 
     fn refresh_folder_controls(&self) -> Result<(), FileChooserError> {
         let allowed = self.folder_controls_allowed();
-        self.0.new_folder.body.widget().set_visible(allowed)?;
+        self.0
+            .new_folder
+            .body
+            .widget()
+            .set_visible(allowed && is_saving(self.get_action()))?;
         if !allowed {
             self.0.new_folder.popover.popdown().map_err(component)?;
         }
@@ -1834,6 +1944,16 @@ impl FileChooser {
         if !self.folder_controls_allowed() {
             return Err(FileChooserError::FolderCreationDisabled);
         }
+        let anchor = if is_saving(self.get_action()) {
+            self.0.new_folder.open.widget()
+        } else {
+            self.0.path.widget()
+        };
+        self.0
+            .new_folder
+            .popover
+            .set_relative_to(Some(anchor))
+            .map_err(component)?;
         self.0.new_folder.name.set_text("")?;
         self.check_folder_name()?;
         self.0.new_folder.popover.popup().map_err(component)?;
@@ -2086,8 +2206,34 @@ impl FileChooser {
     pub fn set_extra_widget(&self, widget: Option<&OwnedWidget>) -> Result<(), FileChooserError> {
         self.live()?;
         self.0.extra_box.set_center_widget(widget)?;
+        self.sync_extra_row()?;
         self.notify(FileChooserProperty::ExtraWidget);
         Ok(())
+    }
+
+    /// Add a named group of file patterns to the picker, e.g. "Source" and
+    /// "*.rs;*.toml". Like Windows' All Files filter, "*.*" also matches
+    /// extensionless names. Use add_filter for literal semicolons or MIME rules.
+    pub fn add_pattern_filter(
+        &self,
+        name: &str,
+        patterns: &str,
+    ) -> Result<FileFilter, FileChooserError> {
+        let mut globs = patterns
+            .split(';')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .peekable();
+        if name.trim().is_empty() || globs.peek().is_none() {
+            return Err(FileChooserError::InvalidValue);
+        }
+        let filter = FileFilter::new();
+        filter.set_name(Some(name));
+        for glob in globs {
+            filter.add_pattern(if glob == "*.*" { "*" } else { glob });
+        }
+        self.add_filter(&filter)?;
+        Ok(filter)
     }
 
     pub fn add_filter(&self, filter: &FileFilter) -> Result<(), FileChooserError> {
@@ -2101,7 +2247,7 @@ impl FileChooser {
         }
         self.0.state.borrow_mut().filters.push(filter.clone());
         if self.get_filter().is_none() {
-            self.set_filter(Some(filter))?;
+            return self.set_filter(Some(filter));
         }
         self.rebuild_filter_selector()
     }
@@ -2169,6 +2315,13 @@ impl FileChooser {
             .filter_box
             .widget()
             .set_visible(!filters.is_empty())?;
+        self.sync_extra_row()
+    }
+
+    fn sync_extra_row(&self) -> Result<(), FileChooserError> {
+        self.0.extra_and_filters.widget().set_visible(
+            self.get_extra_widget().is_some() || self.0.filter_box.widget().is_visible(),
+        )?;
         Ok(())
     }
 
@@ -2205,8 +2358,9 @@ impl FileChooser {
             Vec::new()
         };
         let mut accepted = Vec::new();
+        let folders_only = self.get_action() == FileChooserAction::SelectFolder;
         for file in files {
-            if !hidden && file.hidden {
+            if (folders_only && !file.directory) || (!hidden && file.hidden) {
                 continue;
             }
             if search && !search_matches(&words, &file.display_name) {
@@ -2387,6 +2541,24 @@ impl FileChooser {
         let result = self.rebuild_rows();
         self.0.refreshing.set(false);
         result?;
+        // A filter or Ctrl+H can remove a selected row. The result must
+        // reflect the visible selection, including after a multi-select.
+        {
+            let mut state = self.0.state.borrow_mut();
+            if !state.selection.is_empty() {
+                let rows = self.0.view.rows.borrow();
+                let visible: std::collections::HashSet<_> =
+                    rows.iter().map(|row| &row.path).collect();
+                state.selection.retain(|item| visible.contains(&item.path));
+                if state
+                    .cursor
+                    .as_ref()
+                    .is_some_and(|item| !visible.contains(&item.path))
+                {
+                    state.cursor = state.selection.first().cloned();
+                }
+            }
+        }
         self.publish_selection()
     }
 
@@ -2733,6 +2905,7 @@ impl FileChooser {
                 None => Ok(()),
             }
         })?;
+        self.0.choices_box.widget().set_visible(true)?;
         self.0.choices.borrow_mut().push(Choice {
             id: id.to_owned(),
             label: label.to_owned(),
@@ -2783,7 +2956,10 @@ impl FileChooser {
                 .ok_or(FileChooserError::UnknownChoice)?;
             choices.remove(index)
         };
-        remove_buttons(&self.0.choices_box, [removed.entry])
+        remove_buttons(&self.0.choices_box, [removed.entry])?;
+        let visible = !self.0.choices.borrow().is_empty();
+        self.0.choices_box.widget().set_visible(visible)?;
+        Ok(())
     }
 
     pub fn property(&self, property: FileChooserProperty) -> FileChooserPropertyValue {
@@ -3211,9 +3387,18 @@ impl FileChooser {
             button.widget().set_visible(browse)?;
         }
         self.0.search_entry.widget().set_visible(search)?;
-        self.0
-            .search
-            .set_label(if search { "Close search" } else { "Search" })?;
+        let search_button = &self.0.search;
+        if let Some(icon) = search_button.image() {
+            let name = if search {
+                "window-close-symbolic"
+            } else {
+                "system-search-symbolic"
+            };
+            icon.set_from_icon_name(Some(name), crate::icon_set::IconSize::MENU)
+                .map_err(component)?;
+        } else {
+            search_button.set_label(if search { "Close search" } else { "Search" })?;
+        }
         self.0
             .path
             .widget()
@@ -3883,7 +4068,10 @@ impl FileChooser {
                     mode,
                     FileChooserOperationMode::Search | FileChooserOperationMode::Recent
                 ),
-                FileChooserSortColumn::Size => view_settings.show_size_column,
+                FileChooserSortColumn::Size => {
+                    view_settings.show_size_column
+                        && self.get_action() != FileChooserAction::SelectFolder
+                }
                 FileChooserSortColumn::Type => view_settings.show_type_column,
                 _ => true,
             });
@@ -4450,6 +4638,9 @@ fn parse_tzif(bytes: &[u8]) -> Option<LocalZone> {
 // the new name entry, its Rename button and a message label.
 struct FileContextMenu {
     popover: crate::popover::Popover,
+    open: Button,
+    create: Button,
+    refresh: Button,
     visit: Button,
     copy: Button,
     bookmark: Button,
@@ -4467,31 +4658,56 @@ struct FileContextMenu {
     targets: RefCell<Vec<FileChooserFile>>,
 }
 
+fn picker_toggle(text: &str) -> Result<crate::check_button::CheckButton, FileChooserError> {
+    let check = crate::check_button::CheckButton::new(text);
+    check.widget().set_name(Some("fileToggle"))?;
+    check.button().set_xalign(0.).map_err(component)?;
+    Ok(check)
+}
+
 impl FileContextMenu {
     fn new(relative: &WidgetState) -> Result<Self, FileChooserError> {
-        use crate::check_button::CheckButton;
         let body = WidgetBox::new(BoxOrientation::Vertical, 0);
-        let visit = Button::new("Visit File");
+        let open = Button::new("Open");
+        let create = Button::new("New Folder…");
+        let refresh = Button::new("Refresh");
+        let visit = Button::new("Open Containing Folder");
         let copy = Button::new("Copy Location");
         let bookmark = Button::new("Add to Bookmarks");
         let rename = Button::new("Rename…");
-        let delete = Button::new("Delete");
-        let hidden = CheckButton::new("Show Hidden Files");
-        let size = CheckButton::new("Show Size Column");
-        let time = CheckButton::new("Show Time");
-        let folders_first = CheckButton::new("Sort Folders before Files");
+        let delete = Button::new("Delete…");
+        for button in [
+            &open, &visit, &copy, &bookmark, &rename, &delete, &create, &refresh,
+        ] {
+            button.widget().set_name(Some("fileMenuItem"))?;
+            button.set_xalign(0.).map_err(component)?;
+        }
+        body.widget()
+            .set_margins(crate::widget_layout::WidgetMargins {
+                left: 6,
+                right: 6,
+                top: 6,
+                bottom: 6,
+            })
+            .map_err(component)?;
+        let hidden = picker_toggle("Show Hidden Files and Folders")?;
+        let size = picker_toggle("Show Size Column")?;
+        let time = picker_toggle("Show Time")?;
+        let folders_first = picker_toggle("Sort Folders before Files")?;
+        let divider = crate::separator::Separator::new(BoxOrientation::Horizontal);
+        divider.widget().set_name(Some("fileRule"))?;
         pack_visible(
             &body,
             &[
+                (OwnedWidget::new(open.clone()), false),
                 (OwnedWidget::new(visit.clone()), false),
                 (OwnedWidget::new(copy.clone()), false),
                 (OwnedWidget::new(bookmark.clone()), false),
                 (OwnedWidget::new(rename.clone()), false),
                 (OwnedWidget::new(delete.clone()), false),
-                (
-                    OwnedWidget::new(crate::separator::Separator::new(BoxOrientation::Horizontal)),
-                    false,
-                ),
+                (OwnedWidget::new(create.clone()), false),
+                (OwnedWidget::new(refresh.clone()), false),
+                (OwnedWidget::new(divider), false),
                 (OwnedWidget::new(hidden.clone()), false),
                 (OwnedWidget::new(size.clone()), false),
                 (OwnedWidget::new(time.clone()), false),
@@ -4500,6 +4716,7 @@ impl FileContextMenu {
         )?;
         body.widget().set_visible(true)?;
         let popover = crate::popover::Popover::new(Some(relative)).map_err(component)?;
+        popover.set_transitions_enabled(false).map_err(component)?;
         popover
             .set_child(Some(&OwnedWidget::new(body)))
             .map_err(component)?;
@@ -4525,11 +4742,15 @@ impl FileContextMenu {
         )?;
         editor.widget().set_visible(true)?;
         let rename_popover = crate::popover::Popover::new(Some(relative)).map_err(component)?;
+        rename_popover.set_transitions_enabled(false).map_err(component)?;
         rename_popover
             .set_child(Some(&OwnedWidget::new(editor)))
             .map_err(component)?;
         Ok(Self {
             popover,
+            open,
+            create,
+            refresh,
             visit,
             copy,
             bookmark,
@@ -4588,7 +4809,34 @@ impl FileChooser {
     fn install_context_menu(&self) -> Result<(), FileChooserError> {
         let menu = &self.0.menu;
         type Action = fn(&FileChooser) -> Result<(), FileChooserError>;
-        let actions: [(&Button, Action); 6] = [
+        let tree = self.0.view.tree.widget();
+        let weak = self.downgrade();
+        tree.connect_specific_event(crate::widget::WidgetEventKind::ButtonPress, move |event| {
+            let Some(chooser) = weak.upgrade() else {
+                return false;
+            };
+            if !event.event.triggers_context_menu() {
+                return false;
+            }
+            let result = chooser.context_press(&event.event);
+            let handled = result.is_ok();
+            chooser.store_result(result);
+            handled
+        })?;
+        let weak = self.downgrade();
+        tree.connect_popup_menu(move |_| {
+            let Some(chooser) = weak.upgrade() else {
+                return false;
+            };
+            chooser.store_result(chooser.popup_file_context());
+            true
+        })?;
+        let actions: [(&Button, Action); 9] = [
+            (&menu.open, |c| {
+                c.activate_file(&c.single_target()?.location).map(drop)
+            }),
+            (&menu.create, FileChooser::show_folder_creator),
+            (&menu.refresh, |c| c.reload_browse_folder().map(drop)),
             (&menu.visit, FileChooser::visit_context_file),
             (&menu.copy, FileChooser::copy_context_location),
             (&menu.bookmark, FileChooser::bookmark_context_folders),
@@ -4607,7 +4855,8 @@ impl FileChooser {
             })?;
         }
         type Toggle = fn(&FileChooser, bool) -> Result<(), FileChooserError>;
-        let toggles: [(&crate::check_button::CheckButton, Toggle); 4] = [
+        let toggles: [(&crate::check_button::CheckButton, Toggle); 5] = [
+            (&self.0.show_hidden, FileChooser::set_show_hidden),
             (&menu.hidden, FileChooser::set_show_hidden),
             (&menu.size, |chooser, value| {
                 let mut view = chooser.view_settings();
@@ -4648,12 +4897,47 @@ impl FileChooser {
         Ok(())
     }
 
+    // A click inside a multi-selection preserves it. A click in empty space
+    // must never offer operations on a previously selected file.
+    fn context_press(&self, event: &crate::gdk_event::GdkEvent) -> Result<(), FileChooserError> {
+        let tree = &self.0.view.tree;
+        let Some((x, y)) = crate::tree_view::view_event_point(tree, event).map_err(component)?
+        else {
+            return Ok(());
+        };
+        let (bx, by) = tree
+            .convert_widget_to_bin_window_coords(x, y)
+            .map_err(component)?;
+        let hit = tree.get_path_at_pos(bx, by).map_err(component)?;
+        tree.widget().grab_focus()?;
+        if let Some(location) = hit.and_then(|(path, ..)| self.row_location(&path)) {
+            if !self.0.state.borrow().selection.contains(&location) {
+                self.select_observed(&location, true)?;
+            }
+        } else {
+            self.unselect_all()?;
+        }
+        self.popup_file_context_at(Some(crate::geometry::GdkRectangle {
+            x: x as i32,
+            y: y as i32,
+            width: 1,
+            height: 1,
+        }))
+    }
+
     /// GTK popup_file_list_menu: acts on the selection (else the cursor row); Visit appears
     /// in search and recent modes, Rename and Delete for one browsed item.
     pub fn popup_file_context(&self) -> Result<(), FileChooserError> {
+        self.popup_file_context_at(None)
+    }
+
+    fn popup_file_context_at(
+        &self,
+        point: Option<crate::geometry::GdkRectangle>,
+    ) -> Result<(), FileChooserError> {
         self.widget().ensure_interactive()?;
         let visible = self.visible_files()?;
-        let (mut chosen, cursor, mode, view, hidden, clipboard) = {
+        let (mut chosen, cursor, mode, view, hidden) = {
             let state = self.0.state.borrow();
             (
                 state.selection.clone(),
@@ -4661,10 +4945,9 @@ impl FileChooser {
                 state.operation_mode,
                 state.view,
                 state.hidden,
-                state.desktop.clipboard.is_some(),
             )
         };
-        if chosen.is_empty() {
+        if point.is_none() && chosen.is_empty() {
             chosen.extend(cursor);
         }
         let targets: Vec<FileChooserFile> = chosen
@@ -4674,19 +4957,26 @@ impl FileChooser {
             .collect();
         let menu = &self.0.menu;
         let browse = mode == FileChooserOperationMode::Browse;
-        menu.visit.widget().set_visible(!browse)?;
-        menu.visit.widget().set_sensitive(targets.len() == 1)?;
+        let single = targets.len() == 1;
+        menu.open.widget().set_visible(single)?;
+        menu.visit.widget().set_visible(!browse && single)?;
+        menu.copy.widget().set_visible(!targets.is_empty())?;
         menu.copy
             .widget()
-            .set_sensitive(clipboard && !targets.is_empty())?;
+            .set_sensitive(self.location_clipboard().is_some())?;
         menu.bookmark
             .widget()
-            .set_sensitive(targets.iter().any(|file| file.directory))?;
-        for button in [&menu.rename, &menu.delete] {
-            button
-                .widget()
-                .set_sensitive(browse && targets.len() == 1)?;
-        }
+            .set_visible(targets.iter().any(|file| file.directory))?;
+        menu.rename.widget().set_visible(browse && single)?;
+        menu.delete.widget().set_visible(browse && single)?;
+        menu.create
+            .widget()
+            .set_visible(self.folder_controls_allowed())?;
+        menu.refresh.widget().set_visible(browse)?;
+        menu.popover.set_pointing_to(point).map_err(component)?;
+        menu.size
+            .widget()
+            .set_visible(self.get_action() != FileChooserAction::SelectFolder)?;
         menu.syncing.set(true);
         let synced = menu
             .hidden
@@ -4714,10 +5004,18 @@ impl FileChooser {
         self.select_file(&file.location).map(drop)
     }
 
+    fn location_clipboard(&self) -> Option<crate::clipboard::Clipboard> {
+        self.0.state.borrow().desktop.clipboard.clone().or_else(|| {
+            let target = crate::selection_data::SelectionTarget::new("CLIPBOARD").ok()?;
+            self.widget().get_clipboard(target).ok()
+        })
+    }
+
     // GTK copy_file_location_cb: the chosen URIs, space separated, go to the clipboard.
     fn copy_context_location(&self) -> Result<(), FileChooserError> {
-        let clipboard = self.0.state.borrow().desktop.clipboard.clone();
-        let clipboard = clipboard.ok_or(FileChooserError::InvalidValue)?;
+        let clipboard = self
+            .location_clipboard()
+            .ok_or(FileChooserError::InvalidValue)?;
         let uris: Vec<String> = self
             .0
             .menu
@@ -4914,16 +5212,6 @@ impl crate::event_controller::EventControllerClass for FileChooserWidgetInput {
         let Some(chooser) = self.0.upgrade() else {
             return Ok(false);
         };
-        // GTK list_button_press_event_cb and the popup-menu keybindings open the context menu.
-        if event.get_event_type() == crate::gdk_event::GdkEventType::ButtonPress
-            && !chooser.0.location_entry.widget().has_focus()
-            && event.get_button() == Some(CONTEXT_MENU_BUTTON)
-        {
-            let result = chooser.popup_file_context();
-            let handled = result.is_ok();
-            chooser.store_result(result);
-            return Ok(handled);
-        }
         if event.get_event_type() != crate::gdk_event::GdkEventType::KeyPress {
             return Ok(false);
         }
@@ -4941,7 +5229,21 @@ impl crate::event_controller::EventControllerClass for FileChooserWidgetInput {
         let alt = modifiers == ACCEL_ALT;
         let editing = chooser.0.state.borrow().location_visible
             && chooser.operation_mode() == FileChooserOperationMode::Browse;
+        let in_list = chooser.0.view.tree.widget().has_focus();
         let navigation = match (modifiers, name.as_str()) {
+            (0, "F5") if chooser.operation_mode() == FileChooserOperationMode::Browse => {
+                Some(chooser.reload_browse_folder().map(drop))
+            }
+            (0, "BackSpace") if in_list => Some(
+                chooser
+                    .emit_widget_action(FileChooserWidgetAction::UpFolder)
+                    .map(drop),
+            ),
+            (m, "n" | "N")
+                if m == (ACCEL_CONTROL | ACCEL_SHIFT) && chooser.folder_controls_allowed() =>
+            {
+                Some(chooser.show_folder_creator())
+            }
             (ACCEL_ALT, "Left" | "KP_Left") => Some(chooser.navigate_history(-1)),
             (ACCEL_ALT, "Right" | "KP_Right") => Some(chooser.navigate_history(1)),
             (0, "Escape") if editing => Some(chooser.cancel_location()),
@@ -5117,9 +5419,11 @@ impl FileChooserDialog {
                 .flatten(),
         };
         let environment = parent.map(crate::window::Window::environment);
+        // Keep actions in the footer and let Window install its decorated title bar.
+        // A desktop header preference would otherwise replace both with a custom header.
         let dialog = crate::dialog::DialogWindow::with_preferences(
             title,
-            None,
+            Some(false),
             environment.as_ref(),
             settings.as_ref(),
         )?;
@@ -5133,6 +5437,20 @@ impl FileChooserDialog {
             .map_err(|error| FileChooserError::Window(format!("{error:?}")))?;
         dialog.add_buttons(buttons)?;
         dialog
+            .get_vbox()
+            .widget()
+            .set_margins(crate::widget_layout::WidgetMargins {
+                left: 12,
+                right: 12,
+                top: 10,
+                bottom: 12,
+            })
+            .map_err(component)?;
+        dialog.get_vbox().set_spacing(10)?;
+        if let Some(button) = dialog.get_widget_for_response(ResponseId::ACCEPT) {
+            button.widget_state().set_name(Some("fileAccept"))?;
+        }
+        dialog
             .window()
             .set_transient_for(parent)
             .map_err(|error| FileChooserError::Window(format!("{error:?}")))?;
@@ -5140,6 +5458,15 @@ impl FileChooserDialog {
             .get_content_area()
             .pack_start(OwnedWidget::new(chooser.clone()), true, true, 0)?;
         chooser.widget().set_visible(true)?;
+        let initial_focus = if is_saving(chooser.get_action()) {
+            OwnedWidget::new(chooser.name_entry())
+        } else {
+            OwnedWidget::new(chooser.tree_view())
+        };
+        dialog
+            .window()
+            .set_focus(Some(&initial_focus))
+            .map_err(component)?;
         let owner = Self(Rc::new(FileChooserDialogInner {
             dialog,
             chooser,
@@ -5197,7 +5524,7 @@ impl FileChooserDialog {
             .widget()
             .connect_mapping_changed(move |change| {
                 if let (true, Some(inner)) = (change.current, weak.upgrade()) {
-                    let result = FileChooserDialog(inner.clone()).ensure_default_response();
+                    let result = FileChooserDialog(inner.clone()).prepare_on_map();
                     inner.chooser.store_result(result);
                 }
             })?;
@@ -5267,11 +5594,24 @@ impl FileChooserDialog {
             .map(|(response, _)| response))
     }
 
-    /// GTK ensure_default_response, run at map: the accept button becomes the default.
-    fn ensure_default_response(&self) -> Result<(), FileChooserError> {
+    fn prepare_on_map(&self) -> Result<(), FileChooserError> {
         if let Some(response) = self.accept_response(true)? {
             self.0.dialog.set_default_response(response)?;
         }
+        // Wait until map so an application's initial selection or pending
+        // navigation always wins, including on a retained dialog's next show.
+        let chooser = self.chooser();
+        let home = {
+            let state = chooser.0.state.borrow();
+            if state.operation_mode != FileChooserOperationMode::Browse
+                || state.folder.is_some()
+                || state.pending.is_some()
+            {
+                return Ok(());
+            }
+            state.desktop.home()
+        };
+        chooser.show_folder(home)?;
         Ok(())
     }
 
@@ -7350,6 +7690,103 @@ fn path_from_bytes(bytes: Vec<u8>) -> Result<PathBuf, FileChooserError> {
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+
+    #[test]
+    fn file_patterns_visibility_and_selection_stay_in_sync() {
+        let chooser = FileChooserWidget::new(
+            FileChooserAction::Open,
+            MainContext::new(),
+            FilterMimeDatabase::new(),
+        )
+        .unwrap()
+        .chooser();
+        assert!(!chooser.get_select_multiple());
+        chooser.set_select_multiple(true).unwrap();
+        let items = [
+            "lib.rs",
+            "Cargo.toml",
+            "LICENSE",
+            ".secret.rs",
+            ".config",
+            "src",
+        ];
+        chooser.0.state.borrow_mut().files = items
+            .iter()
+            .map(|name| {
+                FileChooserFile::from_observation(
+                    FileLocation::from_path(&std::env::temp_dir().join(name)).unwrap(),
+                    name,
+                    matches!(*name, ".config" | "src"),
+                    name.starts_with('.'),
+                    None,
+                )
+            })
+            .collect();
+        let all = chooser.add_pattern_filter("All files", "*.*").unwrap();
+        let source = chooser
+            .add_pattern_filter("Source", "*.rs; *.toml")
+            .unwrap();
+        assert!(chooser.add_pattern_filter("Empty", "; ").is_err());
+        chooser.select_all().unwrap();
+        assert_eq!(chooser.get_filenames().unwrap().len(), 3);
+        chooser.set_filter(Some(&source)).unwrap();
+        assert_eq!(chooser.get_filenames().unwrap().len(), 2);
+        chooser.0.show_hidden.set_active(true).unwrap();
+        assert!(chooser.0.menu.hidden.is_active());
+        assert_eq!(chooser.visible_files().unwrap().len(), 5);
+        chooser.select_all().unwrap();
+        assert_eq!(chooser.get_filenames().unwrap().len(), 3);
+        chooser.set_show_hidden(false).unwrap();
+        assert_eq!(chooser.get_filenames().unwrap().len(), 2);
+        chooser.set_filter(Some(&all)).unwrap();
+        chooser.set_action(FileChooserAction::SelectFolder).unwrap();
+        assert_eq!(chooser.visible_files().unwrap().len(), 1);
+        chooser.set_show_hidden(true).unwrap();
+        assert_eq!(chooser.visible_files().unwrap().len(), 2);
+        chooser.set_action(FileChooserAction::Save).unwrap();
+        assert_eq!(
+            chooser.tree_view().get_selection().get_mode(),
+            selection_mode(false)
+        );
+        assert!(chooser.set_select_multiple(true).is_err());
+    }
+
+    #[test]
+    fn mapping_loads_home_once_unless_navigation_is_already_pending() {
+        for action in [FileChooserAction::Open, FileChooserAction::SelectFolder] {
+            let desktop = DesktopPlaces {
+                home: Some(std::env::temp_dir()),
+                ..Default::default()
+            };
+            let dialog = FileChooserDialog::with_desktop(
+                Some("Choose"),
+                None,
+                action,
+                MainContext::new(),
+                FilterMimeDatabase::new(),
+                &[
+                    ("_Cancel", ResponseId::CANCEL),
+                    ("_Open", ResponseId::ACCEPT),
+                ],
+                FileChooserDesktopSettings::with_places(desktop),
+            )
+            .unwrap();
+            let chooser = dialog.chooser();
+            assert!(chooser.0.state.borrow().pending.is_none());
+            dialog.prepare_on_map().unwrap();
+            let first = chooser.0.state.borrow().pending.unwrap();
+            dialog.prepare_on_map().unwrap();
+            assert_eq!(chooser.0.state.borrow().pending, Some(first));
+            chooser
+                .set_current_folder(&std::env::current_dir().unwrap())
+                .unwrap();
+            let explicit = chooser.0.state.borrow().pending.unwrap();
+            assert_ne!(first, explicit);
+            dialog.prepare_on_map().unwrap();
+            assert_eq!(chooser.0.state.borrow().pending, Some(explicit));
+            dialog.window().widget().destroy();
+        }
+    }
 
     #[test]
     fn back_then_reload_preserves_forward_and_a_new_visit_branches() {
