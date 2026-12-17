@@ -146,6 +146,10 @@ const SCREEN_CHANGE_ROOT: usize = 12;
 const CRTC_CHANGE_WINDOW: usize = 8;
 const OUTPUT_CHANGE_WINDOW: usize = 12;
 const OUTPUT_PROPERTY_WINDOW: usize = 4;
+const OUTPUT_PROPERTY_ATOM: usize = 12;
+// Xorg rewrites these output properties whenever a client asks it to probe the
+// outputs, which output refreshes do. Real changes also send an output change.
+const PROBED_PROPERTIES: [&[u8]; 2] = [b"EDID", b"non-desktop"];
 const NOTIFY_CRTC_CHANGE: u8 = 0;
 const NOTIFY_OUTPUT_CHANGE: u8 = 1;
 const NOTIFY_OUTPUT_PROPERTY: u8 = 2;
@@ -597,6 +601,7 @@ pub struct X11OutputWatch {
     first_event: u8,
     desktop_manager: Option<X11PeerWindow>,
     desktop_property: Option<u32>,
+    probed: [u32; PROBED_PROPERTIES.len()],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -618,6 +623,7 @@ impl X11OutputWatch {
             first_event,
             desktop_manager: None,
             desktop_property: None,
+            probed: [0; PROBED_PROPERTIES.len()],
         }
     }
     pub fn desktop_manager(self) -> Option<X11PeerWindow> {
@@ -648,6 +654,12 @@ impl X11OutputWatch {
                     let offset = match bytes[1] {
                         NOTIFY_CRTC_CHANGE => CRTC_CHANGE_WINDOW,
                         NOTIFY_OUTPUT_CHANGE => OUTPUT_CHANGE_WINDOW,
+                        NOTIFY_OUTPUT_PROPERTY
+                            if word(bytes, OUTPUT_PROPERTY_ATOM)
+                                .is_ok_and(|atom| self.probed.contains(&atom)) =>
+                        {
+                            return false;
+                        }
                         NOTIFY_OUTPUT_PROPERTY => OUTPUT_PROPERTY_WINDOW,
                         _ => return false,
                     };
@@ -1411,6 +1423,10 @@ impl X11Connection {
             return Err(X11Error::Closed);
         }
         let desktop_manager = desktop.final_manager.or(desktop.manager);
+        let mut probed = [0; PROBED_PROPERTIES.len()];
+        for (atom, name) in probed.iter_mut().zip(PROBED_PROPERTIES) {
+            *atom = self.output_atom(name, &mut Vec::new())?.unwrap_or(0);
+        }
         let desktop_masks = match desktop_manager {
             Some(manager) => {
                 let previous = self.get_peer_event_mask(manager)?.events;
@@ -1424,6 +1440,7 @@ impl X11Connection {
             first_event,
             desktop_manager,
             desktop_property: desktop.property,
+            probed,
         };
         self.output_watch = Some(OutputWatchState {
             opcode,
