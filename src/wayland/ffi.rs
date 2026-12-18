@@ -881,3 +881,71 @@ impl XkbLib {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// wlr-layer-shell-unstable-v1: desktop panels docked to an output edge
+// ---------------------------------------------------------------------------
+
+pub(super) const ZWLR_LAYER_SHELL_LAYER_TOP: u32 = 2;
+pub(super) const ZWLR_LAYER_SURFACE_ANCHOR_TOP: u32 = 1;
+pub(super) const ZWLR_LAYER_SURFACE_ANCHOR_BOTTOM: u32 = 2;
+pub(super) const ZWLR_LAYER_SURFACE_ANCHOR_LEFT: u32 = 4;
+pub(super) const ZWLR_LAYER_SURFACE_ANCHOR_RIGHT: u32 = 8;
+
+static ZWLR_LAYER_SHELL_GET_TYPES: TypeList<5> = TypeList([
+    &ZWLR_LAYER_SURFACE_V1_INTERFACE,
+    ptr::null(),
+    ptr::null(),
+    ptr::null(),
+    ptr::null(),
+]);
+
+static ZWLR_LAYER_SHELL_REQUESTS: [WlMessage; 2] = [
+    WlMessage {
+        name: c"get_layer_surface".as_ptr(),
+        signature: c"no?ous".as_ptr(),
+        types: ZWLR_LAYER_SHELL_GET_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: c"destroy".as_ptr(),
+        signature: c"3".as_ptr(),
+        types: NULL_TYPES.0.as_ptr(),
+    },
+];
+
+pub(super) static ZWLR_LAYER_SHELL_V1_INTERFACE: WlInterface = WlInterface {
+    name: c"zwlr_layer_shell_v1".as_ptr(),
+    version: 3,
+    method_count: 2,
+    methods: ZWLR_LAYER_SHELL_REQUESTS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+
+static ZWLR_LAYER_SURFACE_POPUP_TYPES: TypeList<1> = TypeList([&XDG_POPUP_INTERFACE]);
+
+static ZWLR_LAYER_SURFACE_REQUESTS: [WlMessage; 9] = [
+    WlMessage { name: c"set_size".as_ptr(), signature: c"uu".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+    WlMessage { name: c"set_anchor".as_ptr(), signature: c"u".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+    WlMessage { name: c"set_exclusive_zone".as_ptr(), signature: c"i".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+    WlMessage { name: c"set_margin".as_ptr(), signature: c"iiii".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+    WlMessage { name: c"set_keyboard_interactivity".as_ptr(), signature: c"u".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+    WlMessage { name: c"get_popup".as_ptr(), signature: c"o".as_ptr(), types: ZWLR_LAYER_SURFACE_POPUP_TYPES.0.as_ptr() },
+    WlMessage { name: c"ack_configure".as_ptr(), signature: c"u".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+    WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+    WlMessage { name: c"set_layer".as_ptr(), signature: c"2u".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+];
+
+static ZWLR_LAYER_SURFACE_EVENTS: [WlMessage; 2] = [
+    WlMessage { name: c"configure".as_ptr(), signature: c"uuu".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+    WlMessage { name: c"closed".as_ptr(), signature: c"".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+];
+
+pub(super) static ZWLR_LAYER_SURFACE_V1_INTERFACE: WlInterface = WlInterface {
+    name: c"zwlr_layer_surface_v1".as_ptr(),
+    version: 3,
+    method_count: 9,
+    methods: ZWLR_LAYER_SURFACE_REQUESTS.as_ptr(),
+    event_count: 2,
+    events: ZWLR_LAYER_SURFACE_EVENTS.as_ptr(),
+};
