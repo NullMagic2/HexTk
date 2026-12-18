@@ -2449,7 +2449,25 @@ pub(crate) fn scale_icon_pixels(
         f64::from(width) / f64::from(source.width()),
         f64::from(height) / f64::from(source.height()),
     ];
-    scale_icon_pixels_pass(pixels, dimensions, scale)
+    // Keep the icon's shape: fit it inside the request and center it. Sizes within a
+    // pixel of the request are only rounding, so those still fill it.
+    let fit = scale[0].min(scale[1]);
+    let fitted = [source.width(), source.height()]
+        .map(|side| ((f64::from(side) * fit).round() as u32).max(1));
+    if width.abs_diff(fitted[0]) <= 1 && height.abs_diff(fitted[1]) <= 1 {
+        return scale_icon_pixels_pass(pixels, dimensions, scale);
+    }
+    let inner = PixelDimensions::new(fitted[0], fitted[1])?;
+    let scaled = scale_icon_pixels_pass(pixels, inner, [fit, fit])?;
+    let mut surface = CpuSurface::new(dimensions, crate::surface::RgbaPixel::TRANSPARENT)?;
+    let at = PixelRect::new(
+        i64::from((width - fitted[0]) / 2),
+        i64::from((height - fitted[1]) / 2),
+        fitted[0],
+        fitted[1],
+    )?;
+    surface.copy_rect_from(scaled.surface(), (0, 0), at);
+    Ok(Arc::new(ImagePixels::new(surface, scaled.profile())))
 }
 
 struct IconScaleAxis {
