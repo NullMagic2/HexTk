@@ -1431,7 +1431,7 @@ impl TextView {
             if let Some(next) = next {
                 return Some(self.set_zoom(next.clamp(25, 400)).and_then(|()| {
                     if self.get_editable() && self.widget().has_focus() {
-                        self.scroll_mark_onscreen(self.get_buffer().insert_mark())?;
+                        self.reveal_cursor()?;
                     }
                     Ok(())
                 }));
@@ -7479,7 +7479,11 @@ impl TextView {
                 scrolled = true;
             }
         }
-        self.queue_rows_draw()?;
+        // Selection changes already damaged the affected rows. A no-op reveal
+        // must not turn a one-line GPU caret move into a full viewport repaint.
+        if scrolled || !self.0.viewport_only.get() {
+            self.queue_rows_draw()?;
+        }
         Ok(scrolled)
     }
 
@@ -7604,7 +7608,16 @@ impl TextView {
     // GTK cursor-follow: scrolls the insertion mark into view once the text body can lay out
     // text, at once when allocated and otherwise after the next allocation.
     fn reveal_cursor(&self) -> Result<(), TextViewError> {
-        self.scroll_mark_onscreen(self.get_buffer().insert_mark())
+        // The allocated view can reveal the insertion point directly. A
+        // temporary tracking mark is needed only for a deferred scroll.
+        let buffer = self.get_buffer();
+        if self.0.viewport_only.get() && self.0.display.allocation().width > 0
+            && self.0.pending_scroll.borrow().is_none() && self.render_services().is_ok()
+        {
+            let iter = buffer.iter_at_mark(buffer.insert_mark()).map_err(source)?;
+            return self.scroll_to_iter(iter, 0.0, false, 0.0, 0.0).map(drop);
+        }
+        self.scroll_mark_onscreen(buffer.insert_mark())
     }
 }
 

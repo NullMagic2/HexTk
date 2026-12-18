@@ -353,6 +353,51 @@ struct ActiveOffer {
     mimes: Vec<String>,
 }
 
+// wl_keyboard sends physical transitions only. Drive cursor repeat from the
+// existing event watch, after processing releases, without a timer thread.
+#[derive(Default)]
+struct ArrowRepeat {
+    rate: u32,
+    delay_ms: u32,
+    held: Option<(X11InputEvent, std::time::Instant, std::time::Instant)>,
+}
+
+impl ArrowRepeat {
+    fn configure(&mut self, rate: i32, delay: i32) {
+        self.held = None;
+        self.rate = rate.max(0) as u32;
+        self.delay_ms = delay.max(0) as u32;
+    }
+
+    fn key(&mut self, event: X11InputEvent, now: std::time::Instant) {
+        if event.kind == X11InputKind::KeyPress {
+            // Linux KEY_UP/LEFT/RIGHT/DOWN plus the XKB keycode offset of 8.
+            self.held = (self.rate != 0 && matches!(event.detail, 111 | 113 | 114 | 116))
+                .then(|| (event, now, now + std::time::Duration::from_millis(self.delay_ms.into())));
+        } else if self.held.is_some_and(|(key, ..)| key.detail == event.detail) {
+            self.held = None;
+        }
+    }
+
+    fn due(&mut self, now: std::time::Instant, focus: Option<u32>, mods: u16) -> Option<X11InputEvent> {
+        let (mut key, start, next) = self.held?;
+        if focus != Some(key.window) {
+            self.held = None;
+            return None;
+        }
+        if now < next {
+            return None;
+        }
+        // Never replay a backlog after a slow frame.
+        let period = std::time::Duration::from_secs_f64(1.0 / f64::from(self.rate));
+        let deadline = next + period;
+        self.held = Some((key, start, if deadline > now { deadline } else { now + period }));
+        key.time_ms = key.time_ms.wrapping_add(now.duration_since(start).as_millis() as u32);
+        key.state = mods;
+        Some(key)
+    }
+}
+
 struct WaylandState {
     wl: WaylandClientLib,
     cursor_lib: Option<WaylandCursorLib>,
@@ -413,6 +458,7 @@ struct WaylandState {
     pointer_drag_target: Option<u32>,
     pointer_buttons_mask: u16,
     keyboard_mods_mask: u16,
+    arrow_repeat: ArrowRepeat,
     keyboard_focus_win: Option<u32>,
     pointer_grab_win: Option<u32>,
     active_cursor_id: Option<u32>,
@@ -1131,6 +1177,7 @@ impl WaylandState {
         if (self.keyboard_focus_win == Some(window)) == focused {
             return;
         }
+        self.arrow_repeat.held = None;
         if let Some(previous) = self.keyboard_focus_win.take() {
             self.push_event(X11EventKind::Focus {
                 window: previous, focused: false, detail: 3, mode: 0,
@@ -2120,6 +2167,9 @@ unsafe extern "C" fn wl_seat_dispatcher(
     }
     let state = unsafe { &mut *(implementation as *mut WaylandState) };
     let caps = unsafe { (*args.add(0)).u };
+    if caps & WL_SEAT_CAPABILITY_KEYBOARD == 0 {
+        state.arrow_repeat.held = None;
+    }
     if (caps & WL_SEAT_CAPABILITY_POINTER) != 0 && state.pointer.is_null() {
         let mut p_args = [WlArgument::new_id()];
         state.pointer = unsafe {
@@ -2484,7 +2534,7 @@ unsafe extern "C" fn wl_keyboard_dispatcher(
             let x11_keycode = (evdev_key.saturating_add(8)).min(255) as u8;
             if let Some(focus_win) = state.keyboard_focus_win.or(state.pointer_surface_win) {
                 let mods = state.current_modifiers();
-                state.push_event(X11EventKind::Input(X11InputEvent {
+                let event = X11InputEvent {
                     kind: if pressed {
                         X11InputKind::KeyPress
                     } else {
@@ -2501,7 +2551,9 @@ unsafe extern "C" fn wl_keyboard_dispatcher(
                     y: state.pointer_y.round() as i16,
                     state: mods,
                     same_screen: true,
-                }));
+                };
+                state.arrow_repeat.key(event, std::time::Instant::now());
+                state.push_event(X11EventKind::Input(event));
             }
         }
         4 => {
@@ -2543,6 +2595,10 @@ unsafe extern "C" fn wl_keyboard_dispatcher(
             } else {
                 state.keyboard_mods_mask = ((depressed | latched | locked) & 0xff) as u16;
             }
+        }
+        5 => {
+            // wl_keyboard.repeat_info(rate, delay). A zero rate disables repeat.
+            state.arrow_repeat.configure(unsafe { (*args).i }, unsafe { (*args.add(1)).i });
         }
         _ => {}
     }
@@ -2855,6 +2911,7 @@ impl WaylandConnection {
             pointer_drag_target: None,
             pointer_buttons_mask: 0,
             keyboard_mods_mask: 0,
+            arrow_repeat: ArrowRepeat::default(),
             keyboard_focus_win: None,
             pointer_grab_win: None,
             active_cursor_id: None,
@@ -3003,6 +3060,11 @@ impl WaylandConnection {
             if (wl.display_dispatch_pending)(disp) < 0 {
                 self.state.closed = true;
             }
+        }
+        let focus = self.state.keyboard_focus_win;
+        let mods = self.state.current_modifiers();
+        if let Some(event) = self.state.arrow_repeat.due(std::time::Instant::now(), focus, mods) {
+            self.state.push_event(X11EventKind::Input(event));
         }
         if self.state.surfaces.in_frame() {
             return;
@@ -4627,4 +4689,37 @@ mod frame_batch_tests {
         drop(outer);
         assert!(!surfaces.in_frame());
     }
+}
+
+#[test]
+fn arrow_repeat_obeys_delay_release_focus_and_rate() {
+    use std::time::{Duration, Instant};
+    let mut repeat = ArrowRepeat::default();
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    let mut key = X11InputEvent {
+        kind: X11InputKind::KeyPress, detail: 116, window: 8, root: 1, child: 0,
+        time_ms: 10, root_x: 0, root_y: 0, x: 0, y: 0, state: 0, same_screen: true,
+    };
+    repeat.configure(25, 400);
+    repeat.key(key, now);
+    assert!(repeat.due(at(399), Some(8), 0).is_none());
+    let event = repeat.due(at(400), Some(8), 1).unwrap();
+    assert_eq!((event.time_ms, event.state), (410, 1));
+    assert!(repeat.due(at(439), Some(8), 0).is_none());
+    assert!(repeat.due(at(440), Some(8), 0).is_some());
+    assert!(repeat.due(at(900), Some(8), 0).is_some());
+    assert!(repeat.due(at(901), Some(8), 0).is_none());
+    repeat.key(X11InputEvent { kind: X11InputKind::KeyRelease, ..key }, at(902));
+    assert!(repeat.due(at(960), Some(8), 0).is_none());
+    for detail in [111, 113, 114, 116] {
+        key.detail = detail;
+        repeat.key(key, now);
+        assert!(repeat.due(at(400), Some(8), 0).is_some());
+        assert!(repeat.due(at(450), None, 0).is_none());
+        assert!(repeat.due(at(500), Some(8), 0).is_none());
+    }
+    repeat.configure(0, 400);
+    repeat.key(key, now);
+    assert!(repeat.due(at(500), Some(8), 0).is_none());
 }
