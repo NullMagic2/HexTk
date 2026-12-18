@@ -4749,6 +4749,7 @@ impl X11Connection {
                     self.last_event_serial =
                         event.sequence.and_then(|low| self.input_event_serial(low));
                 }
+                self.observe_screen_change(event);
                 self.classify_window_protocol(event)?;
                 self.classify_composite_damage(event)?;
                 self.classify_xkb_event(event)?;
