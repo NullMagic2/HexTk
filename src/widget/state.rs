@@ -10,6 +10,10 @@
 use super::*;
 
 impl WidgetState {
+    pub(crate) fn queue_focus_draw(&self) -> Result<(), WidgetError> {
+        self.inner.class.queue_focus_draw(self)
+    }
+
     /// Read the local visibility property; this does not imply a native window.
     pub fn is_visible(&self) -> bool {
         self.inner.visible.get()
@@ -822,7 +826,7 @@ impl WidgetState {
         let backdrop_only = previous.0 ^ current.0 == WidgetStateFlags::BACKDROP.0;
         if !self.is_destroyed() && !backdrop_only {
             let redraw = if previous.0 ^ current.0 == WidgetStateFlags::FOCUSED.0 {
-                self.inner.class.queue_focus_draw(self)
+                self.queue_focus_draw()
             } else {
                 self.queue_draw()
             };

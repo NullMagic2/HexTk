@@ -6035,6 +6035,7 @@ struct GdkWindowRaster {
     active_clip: RefCell<Option<GdkWindowRegion>>,
     freeze: Cell<u32>,
     dirty: RefCell<GdkWindowRegion>,
+    scroll_only: Cell<bool>,
     full_damage: Cell<bool>,
     surface: RefCell<Option<Rc<RefCell<CpuSurface>>>>,
     // Set, with the surface's alpha, once a frame covering the whole surface was uploaded:
@@ -6064,6 +6065,7 @@ struct GdkDrawingContextInner {
     requested_clip: GdkWindowRegion,
     valid: Cell<bool>,
     cairo: RefCell<Option<crate::gdk_cairo::GdkRasterContext>>,
+    scroll: Cell<bool>,
     gpu_draw_list: RefCell<Option<crate::gpu::GpuDrawList>>,
 }
 
@@ -6107,6 +6109,7 @@ impl GpuFrameBatch {
                     damage.push(list.clip);
                     pass.clip = crate::gpu::scene::damage_bounds(pass.clip, list.clip);
                 }
+                pass.scrolls.extend(list.scrolls);
                 pass.ops.extend(list.ops);
                 return;
             }
@@ -6174,6 +6177,25 @@ impl WeakGdkDrawingContext {
 }
 
 impl GdkDrawingContext {
+    // A virtual child can borrow its last pixels only while the entire
+    // viewport fits inside every ancestor and the root backing is valid.
+    pub(crate) fn can_scroll(&self) -> bool {
+        if !self.0.scroll.get() { return false; }
+        let Some((root, chain)) = self.get_window().wayland_frame_tree() else { return false };
+        let Some((_, _, mut w, mut h)) = root.cached_physical_bounds() else { return false };
+        let slot = root.0.raster.gpu.borrow();
+        let Some(GpuWindowSlot::Active(p)) = slot.as_ref() else { return false };
+        if p.backend() != crate::gpu::GpuBackendKind::Vulkan || p.needs_full_redraw(w as u32, h as u32) {
+            return false;
+        }
+        for child in chain.iter().rev() {
+            let Some((x, y, cw, ch)) = child.cached_physical_bounds() else { return false };
+            if x < 0 || y < 0 || cw > w - x || ch > h - y { return false; }
+            (w, h) = (cw, ch);
+        }
+        true
+    }
+
     pub(crate) fn set_gpu_draw_list(&self, list: crate::gpu::GpuDrawList) {
         self.0.gpu_draw_list.replace(Some(list));
     }
@@ -6480,6 +6502,7 @@ impl GdkWindow {
         raster
             .backing_epoch
             .set(raster.backing_epoch.get().wrapping_add(1));
+        raster.scroll_only.set(false);
         raster.backing_dimensions.set(None);
         let paint = raster.current.borrow_mut().take();
         if let Some(paint) = paint.and_then(|paint| paint.upgrade()) {
@@ -6618,6 +6641,7 @@ impl GdkWindow {
             requested_clip: region.clone(),
             valid: Cell::new(true),
             cairo: RefCell::new(None),
+            scroll: Cell::new(false),
             gpu_draw_list: RefCell::new(None),
         }));
         *self.0.raster.current.borrow_mut() = Some(context.downgrade());
@@ -7109,7 +7133,11 @@ impl GdkWindow {
                     toplevel.render_gpu_pass(&pass, true);
                 }
             };
-            if let Some((last, earlier)) = damage.split_last() {
+            if !list.scrolls.is_empty() {
+                // The text renderer excluded untouched background columns.
+                debug_assert_eq!(damage.len(), 1);
+                submit(list);
+            } else if let Some((last, earlier)) = damage.split_last() {
                 for &rect in earlier {
                     list.clip = rect;
                     submit(list.clone());
@@ -7511,9 +7539,11 @@ impl GdkWindow {
         for rectangle in region.rectangles {
             if let Some(bounds) = bounds {
                 if let Some(clip) = rectangle.intersection(bounds) {
+                    self.0.raster.scroll_only.set(false);
                     dirty.union_rectangle(clip);
                 }
             } else {
+                self.0.raster.scroll_only.set(false);
                 dirty.union_rectangle(rectangle);
             }
         }
@@ -7528,11 +7558,14 @@ impl GdkWindow {
         })
     }
 
-    pub(crate) fn invalidate_backing(&self) -> Result<bool, GdkWindowError> {
+    pub(crate) fn invalidate_backing(&self, scroll: bool) -> Result<bool, GdkWindowError> {
         let Some(bounds) = self.backing_bounds() else {
             return Ok(false);
         };
+        let raster = &self.0.raster;
+        let only_scroll = scroll && (raster.scroll_only.get() || raster.dirty.borrow().is_empty());
         self.invalidate_local_region(&GdkWindowRegion::new([bounds]))?;
+        raster.scroll_only.set(only_scroll);
         Ok(true)
     }
 
@@ -7823,7 +7856,10 @@ impl GdkWindow {
                 std::thread::sleep(DEBUG_UPDATES_PAUSE);
             }
             let backing = window.raster_backing().await?;
-            let region = window.take_damage(backing.dimensions.bounds());
+            let raster = &window.0.raster;
+            let scroll = raster.scroll_only.replace(false) && !raster.full_damage.get();
+            let bounds = backing.dimensions.bounds();
+            let region = window.take_damage(bounds);
             if region.is_empty() {
                 continue;
             }
@@ -7834,6 +7870,11 @@ impl GdkWindow {
                     return Err(error);
                 }
             };
+            if scroll && shared_surface && region.rectangles() == [bounds]
+                && !overlays.iter().any(|(z, _, _)| *z > index)
+            {
+                context.0.scroll.set(true);
+            }
             let draw = GdkWindowDraw {
                 window: window.clone(),
                 context: context.clone(),

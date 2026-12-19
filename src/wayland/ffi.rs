@@ -833,6 +833,7 @@ pub(super) struct XkbLib {
     pub keymap_unref: unsafe extern "C" fn(*mut c_void),
     pub keymap_min_keycode: unsafe extern "C" fn(*mut c_void) -> u32,
     pub keymap_max_keycode: unsafe extern "C" fn(*mut c_void) -> u32,
+    pub keymap_key_repeats: unsafe extern "C" fn(*mut c_void, u32) -> c_int,
     pub keymap_key_get_syms_by_level:
         unsafe extern "C" fn(*mut c_void, u32, u32, u32, *mut *const u32) -> c_int,
     pub keymap_mod_get_index: unsafe extern "C" fn(*mut c_void, *const c_char) -> u32,
@@ -856,6 +857,7 @@ impl XkbLib {
             let keymap_unref = *lib.get(b"xkb_keymap_unref\0").ok()?;
             let keymap_min_keycode = *lib.get(b"xkb_keymap_min_keycode\0").ok()?;
             let keymap_max_keycode = *lib.get(b"xkb_keymap_max_keycode\0").ok()?;
+            let keymap_key_repeats = *lib.get(b"xkb_keymap_key_repeats\0").ok()?;
             let keymap_key_get_syms_by_level =
                 *lib.get(b"xkb_keymap_key_get_syms_by_level\0").ok()?;
             let keymap_mod_get_index = *lib.get(b"xkb_keymap_mod_get_index\0").ok()?;
@@ -871,6 +873,7 @@ impl XkbLib {
                 keymap_unref,
                 keymap_min_keycode,
                 keymap_max_keycode,
+                keymap_key_repeats,
                 keymap_key_get_syms_by_level,
                 keymap_mod_get_index,
                 state_new,

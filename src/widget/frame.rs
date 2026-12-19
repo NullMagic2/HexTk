@@ -1497,6 +1497,52 @@ impl WidgetDrawContext {
         self.gpu_list.is_some()
     }
 
+    // Include ink from retained rows as well as newly drawn rows. This
+    // conservatively grows until the next complete frame, so scrolling
+    // past a long line never leaves the end of that line behind.
+    pub(crate) fn text_ink_width(&self, previous: Option<u32>, background: crate::surface::RgbaPixel) -> u32 {
+        use crate::gpu::GpuDrawOp;
+        let mut list = self.gpu_list.as_ref().unwrap().borrow_mut();
+        let scrolling = !list.scrolls.is_empty();
+        let full = PixelRect::new(0, 0, list.width, list.height).unwrap();
+        let mut right = if scrolling || list.clip != full { previous.unwrap_or(list.width) } else { 1 };
+        for (index, op) in list.ops.iter().enumerate() {
+            let rect = match *op {
+                GpuDrawOp::FillRect { rect, color } => {
+                    if color == background || (index == 0 && !scrolling && rect == full) { continue; }
+                    rect
+                }
+                GpuDrawOp::GlyphQuad { rect, .. }
+                | GpuDrawOp::RoundedBox { rect, .. }
+                | GpuDrawOp::ImageQuad { rect, .. } => rect,
+            };
+            right = right.max(rect.right().clamp(0, i64::from(list.width)) as u32);
+        }
+        if scrolling {
+            list.clip = PixelRect::new(0, 0, right, list.height).unwrap();
+        }
+        right
+    }
+
+    pub(crate) fn scroll_viewport(&self, bounds: PixelRect, dy: i32) -> bool {
+        let Some(frame) = self.native_frame.as_ref().and_then(|w| w.upgrade()) else { return false };
+        let Some(list) = &self.gpu_list else { return false };
+        let mut list = list.borrow_mut();
+        let Ok(full) = PixelRect::new(0, 0, list.width, list.height) else { return false };
+        if !frame.can_scroll() || list.clip != full || self.device_rectangle(bounds) != Ok(full)
+            || self.clip.intersection(bounds) != Some(bounds)
+            || dy == 0 || dy.unsigned_abs() >= full.height()
+            || !list.ops.iter().all(|op| matches!(op,
+                crate::gpu::GpuDrawOp::FillRect { rect, .. } if *rect == full))
+        {
+            return false;
+        }
+        // Discard the native background clear. The caller fills the strips.
+        list.ops.clear();
+        list.scrolls.push((full, dy));
+        true
+    }
+
     pub fn with_gpu_list(mut self, list: Rc<RefCell<crate::gpu::GpuDrawList>>) -> Self {
         self.gpu_list = Some(list);
         self

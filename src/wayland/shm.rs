@@ -7,6 +7,8 @@ use super::ffi::{
     WL_SHM_FORMAT_XRGB8888, WaylandClientLib, WlArgument, WlMessage, WlProxy, close, ftruncate,
     memfd_create, mmap, munmap,
 };
+use crate::geometry::PixelRect;
+use crate::gpu::scene::add_damage;
 use crate::surface::RgbaPixel;
 use std::ffi::{c_int, c_void};
 use std::ptr;
@@ -20,6 +22,8 @@ pub(super) struct ShmSlot {
     size: usize,
     pub width: u32,
     pub height: u32,
+    // All backing changes since this particular slot was last submitted.
+    missing: Vec<PixelRect>,
     busy: Arc<AtomicBool>,
     // Raw clone of `busy` handed to wl_buffer.release dispatcher; freed on destroy.
     busy_raw: *const AtomicBool,
@@ -133,6 +137,7 @@ impl ShmSlot {
             size,
             width: w,
             height: h,
+            missing: Vec::new(),
             busy,
             busy_raw,
         })
@@ -151,9 +156,25 @@ impl ShmSlot {
             .saturating_mul(self.height as usize)
             .min(pixels.len());
         let dst = unsafe { std::slice::from_raw_parts_mut(self.data.cast::<u32>(), count) };
+        if self.missing.is_empty() {
+            // Newly allocated buffers and cursor images need every pixel.
+            Self::convert(dst, pixels, alpha);
+        } else {
+            let stride = self.width as usize;
+            for rect in self.missing.drain(..) {
+                for y in rect.y()..rect.bottom() {
+                    let start = y as usize * stride + rect.x() as usize;
+                    let end = start + rect.width() as usize;
+                    Self::convert(&mut dst[start..end], &pixels[start..end], alpha);
+                }
+            }
+        }
+    }
+
+    fn convert(dst: &mut [u32], pixels: &[RgbaPixel], alpha: bool) {
         if alpha {
             // Wayland ARGB8888 is premultiplied BGRA in little-endian memory.
-            for (word, px) in dst.iter_mut().zip(pixels[..count].iter()) {
+            for (word, px) in dst.iter_mut().zip(pixels) {
                 let a = u32::from(px.alpha);
                 let (r, g, b) = if a == 255 {
                     (u32::from(px.red), u32::from(px.green), u32::from(px.blue))
@@ -169,7 +190,7 @@ impl ShmSlot {
                 *word = (a << 24) | (r << 16) | (g << 8) | b;
             }
         } else {
-            for (word, px) in dst.iter_mut().zip(pixels[..count].iter()) {
+            for (word, px) in dst.iter_mut().zip(pixels) {
                 *word = 0xff00_0000
                     | (u32::from(px.red) << 16)
                     | (u32::from(px.green) << 8)
@@ -204,7 +225,7 @@ pub(super) struct ShmSurface {
     slots: [Option<ShmSlot>; 2],
     alpha: bool,
     backing: Vec<RgbaPixel>,
-    pending: bool,
+    pending: Vec<PixelRect>,
     width: u32,
     height: u32,
 }
@@ -229,6 +250,7 @@ impl ShmSurface {
     ) -> Result<(), String> {
         let w = win_w.max(1);
         let h = win_h.max(1);
+        let bounds = PixelRect::new(0, 0, w, h).expect("window bounds");
         if self.width != w || self.height != h || self.alpha != alpha {
             // A child or caret may be the first upload after a resize.
             // Keep the overlapping part of the last frame until Expose repaints it.
@@ -243,7 +265,8 @@ impl ShmSurface {
                 }
             }
             self.backing = next;
-            self.pending = true;
+            self.pending.clear();
+            self.pending.push(bounds);
             self.width = w;
             self.height = h;
             self.alpha = alpha;
@@ -274,27 +297,28 @@ impl ShmSurface {
             }
         }
 
-        if defer {
-            self.pending = true;
-            return Ok(());
+        let upload = PixelRect::new(i64::from(dst_x), i64::from(dst_y), src_w, src_h)
+            .expect("i32 offset and u32 extent");
+        if let Some(clip) = upload.intersection(bounds) {
+            add_damage(&mut self.pending, clip);
+            for slot in self.slots.iter_mut().flatten() {
+                add_damage(&mut slot.missing, clip);
+            }
         }
-        self.submit(wl, shm, surface, scale, [dst_x, dst_y, src_w as i32, src_h as i32])
-    }
-
-    pub fn retry_pending(&mut self, wl: &WaylandClientLib, shm: *mut WlProxy,
-                         surface: *mut WlProxy, scale: i32) -> Result<(), String> {
-        if self.pending {
-            self.submit(wl, shm, surface, scale, [0; 4])?;
+        if !defer {
+            self.retry_pending(wl, shm, surface, scale)?;
         }
         Ok(())
     }
 
-    fn submit(&mut self, wl: &WaylandClientLib, shm: *mut WlProxy,
-              surface: *mut WlProxy, scale: i32, damage: [i32; 4]) -> Result<(), String> {
+    pub fn retry_pending(&mut self, wl: &WaylandClientLib, shm: *mut WlProxy,
+                         surface: *mut WlProxy, scale: i32) -> Result<(), String> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
         let (w, h, alpha) = (self.width, self.height, self.alpha);
         // Coalesce in backing until wl_buffer.release. Never write a busy slot.
         let Some(idx) = self.slots.iter().position(|s| s.as_ref().is_none_or(|s| !s.is_busy())) else {
-            self.pending = true;
             return Ok(());
         };
         if self.slots[idx].is_none() {
@@ -318,15 +342,17 @@ impl ShmSurface {
             ];
             wl.call(surface, 1, &mut attach_args);
             // wl_surface.damage_buffer (opcode 9 since v4) or damage (opcode 2)
-            let buffer_coords = (wl.proxy_get_version)(surface) >= 4;
-            let rect = if self.pending || !buffer_coords {
-                [0, 0, w as i32, h as i32]
+            if (wl.proxy_get_version)(surface) >= 4 {
+                for rect in &self.pending {
+                    let mut args = [rect.x() as i32, rect.y() as i32, rect.width() as i32,
+                        rect.height() as i32].map(WlArgument::int);
+                    wl.call(surface, 9, &mut args);
+                }
             } else {
-                damage
-            };
-            let mut dmg_args = rect.map(WlArgument::int);
-            wl.call(surface, if buffer_coords { 9 } else { 2 }, &mut dmg_args);
-            self.pending = false;
+                let mut args = [0, 0, w as i32, h as i32].map(WlArgument::int);
+                wl.call(surface, 2, &mut args);
+            }
+            self.pending.clear();
             // wl_surface.commit (opcode 6)
             wl.call(surface, 6, &mut []);
         }
@@ -343,5 +369,30 @@ impl ShmSurface {
                 s.destroy(wl);
             }
         }
+    }
+}
+
+#[test]
+fn reused_shm_slot_updates_only_missed_rectangles() {
+    let mut words = [0u32; 12];
+    let mut slot = ShmSlot {
+        buffer: ptr::null_mut(),
+        pool: ptr::null_mut(),
+        data: words.as_mut_ptr().cast(),
+        size: std::mem::size_of_val(&words),
+        width: 4,
+        height: 3,
+        missing: Vec::new(),
+        busy: Arc::new(AtomicBool::new(false)),
+        busy_raw: ptr::null(),
+    };
+    slot.write_rgba(&[RgbaPixel::BLACK; 12], false);
+    assert_eq!(words, [0xff00_0000; 12]);
+    add_damage(&mut slot.missing, PixelRect::new(1, 0, 2, 2).unwrap());
+    add_damage(&mut slot.missing, PixelRect::new(3, 2, 1, 1).unwrap());
+    slot.write_rgba(&[RgbaPixel::WHITE; 12], false);
+    assert!(slot.missing.is_empty());
+    for (i, word) in words.into_iter().enumerate() {
+        assert_eq!(word, if [1, 2, 5, 6, 11].contains(&i) { u32::MAX } else { 0xff00_0000 });
     }
 }

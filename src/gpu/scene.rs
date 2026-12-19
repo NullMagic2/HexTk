@@ -52,6 +52,8 @@ pub struct GpuDrawList {
     pub height: u32,
     pub clip: PixelRect,
     pub clear_clip: bool,
+    // Opaque retained regions moved before drawing newly exposed rows.
+    pub(crate) scrolls: Vec<(PixelRect, i32)>,
     pub ops: Vec<GpuDrawOp>,
 }
 
@@ -66,6 +68,28 @@ pub(crate) fn damage_bounds(a: PixelRect, b: PixelRect) -> PixelRect {
     ).expect("framebuffer bounds")
 }
 
+// Bound the work when a display buffer stays busy for several frames.
+// Vulkan blit destinations must be disjoint.
+pub(crate) fn add_damage(pending: &mut Vec<PixelRect>, mut clip: PixelRect) {
+    let mut i = 0;
+    while i < pending.len() {
+        let old = pending[i];
+        let bounds = damage_bounds(old, clip);
+        let area = |r: PixelRect| u64::from(r.width()) * u64::from(r.height());
+        if old.intersection(clip).is_some() || area(bounds) <= area(old).saturating_add(area(clip)) {
+            pending.swap_remove(i);
+            clip = bounds;
+            i = 0;
+        } else {
+            i += 1;
+        }
+    }
+    if pending.len() >= 8 {
+        clip = pending.drain(..).fold(clip, damage_bounds);
+    }
+    pending.push(clip);
+}
+
 impl GpuDrawList {
     pub fn new(width: u32, height: u32, clip: PixelRect) -> Self {
         Self {
@@ -73,6 +97,7 @@ impl GpuDrawList {
             height,
             clip,
             clear_clip: true,
+            scrolls: Vec::new(),
             ops: Vec::with_capacity(128),
         }
     }
@@ -84,6 +109,9 @@ impl GpuDrawList {
     ) -> bool {
         let Some(visible) = self.clip.translated(x, y).ok()
             .and_then(|clip| clip.intersection(viewport)) else { return false };
+        for (rect, _) in &mut self.scrolls {
+            *rect = visible;
+        }
         self.ops.retain_mut(|op| {
             let (rect, scissor) = match op {
                 GpuDrawOp::FillRect { rect, .. } => (rect, None),
@@ -109,7 +137,7 @@ impl GpuDrawList {
         self.height = height;
         self.clip = visible;
         self.clear_clip = false;
-        !self.ops.is_empty()
+        !self.is_empty()
     }
 
     pub fn push(&mut self, op: GpuDrawOp) {
@@ -117,7 +145,7 @@ impl GpuDrawList {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ops.is_empty()
+        self.scrolls.is_empty() && self.ops.is_empty()
     }
 }
 

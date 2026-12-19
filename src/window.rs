@@ -2275,8 +2275,11 @@ impl Window {
         self.live()?;
         if self.inner.focus_visible.replace(visible) != visible {
             self.notify_property("focus-visible");
-            if !self.widget().is_destroyed() {
-                self.widget().queue_draw()?;
+            // Only the focused widget can show a keyboard focus indicator.
+            if !self.widget().is_destroyed()
+                && let Some(focus) = self.focused_widget_state()
+            {
+                focus.queue_focus_draw()?;
             }
         }
         Ok(())

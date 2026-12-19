@@ -1199,29 +1199,10 @@ struct SwapDamage {
 }
 
 impl SwapDamage {
-    // Bound the work even if an image stays unavailable for many frames.
-    // Merge overlapping regions before blitting so destinations never overlap.
-    fn add(&mut self, mut clip: PixelRect) {
-        if !self.initialized {
-            return;
+    fn add(&mut self, clip: PixelRect) {
+        if self.initialized {
+            super::scene::add_damage(&mut self.pending, clip);
         }
-        let mut i = 0;
-        while i < self.pending.len() {
-            let old = self.pending[i];
-            let bounds = super::scene::damage_bounds(old, clip);
-            let area = |r: PixelRect| u64::from(r.width()) * u64::from(r.height());
-            if old.intersection(clip).is_some() || area(bounds) <= area(old).saturating_add(area(clip)) {
-                self.pending.swap_remove(i);
-                clip = bounds;
-                i = 0;
-            } else {
-                i += 1;
-            }
-        }
-        if self.pending.len() >= 8 {
-            clip = self.pending.drain(..).fold(clip, super::scene::damage_bounds);
-        }
-        self.pending.push(clip);
     }
 
     fn presented(&mut self) {
@@ -1456,6 +1437,52 @@ impl VulkanWindow {
                 image.add(clip);
             }
         }
+    }
+
+    // Overlapping blits within one image are invalid. Borrow the transient
+    // RGBA atlas before its uploads, in memmove order for large viewports.
+    pub(super) fn scroll_rgba(&self, scratch: VkImage, side: u32, rect: PixelRect, dy: i32) {
+        let subres = VkImageSubresourceRange {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let layers = VkImageSubresourceLayers {
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let offsets = |rect: PixelRect| [
+            VkOffset3D { x: rect.x() as i32, y: rect.y() as i32, z: 0 },
+            VkOffset3D { x: rect.right() as i32, y: rect.bottom() as i32, z: 1 },
+        ];
+        let transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        let copy = |src, dst, from, to| {
+            let blit = VkImageBlit {
+                src_subresource: layers, src_offsets: offsets(from),
+                dst_subresource: layers, dst_offsets: offsets(to),
+            };
+            unsafe {
+                (self.fns.cmd_blit_image)(self.command_buffer, src,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, 0);
+            }
+            // Reverse the roles of the two images for the next copy.
+            self.barrier(src, subres, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT, transfer, transfer);
+            self.barrier(dst, subres, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT, transfer, transfer);
+        };
+        for_scroll_tiles(rect, dy, side, |from, to| {
+            let tile = PixelRect::new(0, 0, from.width(), from.height()).unwrap();
+            copy(self.rgba_image, scratch, from, tile);
+            copy(scratch, self.rgba_image, tile, to);
+        });
     }
 
     pub(super) fn blit_rgba_and_present(
@@ -2385,5 +2412,47 @@ fn many_missed_passes_remain_bounded_and_covered() {
     assert!(image.pending.len() <= 8);
     for clip in clips {
         assert!(image.pending.iter().any(|r| r.intersection(clip) == Some(clip)));
+    }
+}
+
+fn for_scroll_tiles(rect: PixelRect, dy: i32, side: u32, mut copy: impl FnMut(PixelRect, PixelRect)) {
+    let shift = dy.unsigned_abs();
+    let retained = rect.height().saturating_sub(shift);
+    for done in (0..retained).step_by(side as usize) {
+        let h = side.min(retained - done);
+        let y = if dy < 0 { shift + done } else { retained - done - h };
+        for x in (0..rect.width()).step_by(side as usize) {
+            let from = PixelRect::new(rect.x() + i64::from(x), rect.y() + i64::from(y),
+                side.min(rect.width() - x), h).unwrap();
+            copy(from, from.translated(0, i64::from(dy)).unwrap());
+        }
+    }
+}
+
+#[test]
+fn scroll_tiles_preserve_overlapping_rows_in_both_directions() {
+    let rect = PixelRect::new(1, 2, 9, 11).unwrap();
+    let original: Vec<_> = (0..14 * 12).collect();
+    for dy in [-11i32, -9, -4, -1, 1, 4, 9, 11] {
+        let mut pixels = original.clone();
+        let mut expected = original.clone();
+        let index = |x: i64, y: i64| (y * 12 + x) as usize;
+        for y in rect.y()..rect.bottom() {
+            let src = y - i64::from(dy);
+            if (rect.y()..rect.bottom()).contains(&src) {
+                for x in rect.x()..rect.right() {
+                    expected[index(x,y)] = original[index(x,src)];
+                }
+            }
+        }
+        for_scroll_tiles(rect, dy, 4, |from, to| {
+            let scratch = pixels.clone();
+            for y in 0..i64::from(from.height()) {
+                for x in 0..i64::from(from.width()) {
+                    pixels[index(to.x()+x,to.y()+y)] = scratch[index(from.x()+x,from.y()+y)];
+                }
+            }
+        });
+        assert_eq!(pixels, expected);
     }
 }

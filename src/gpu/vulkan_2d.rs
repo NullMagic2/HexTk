@@ -36,6 +36,7 @@ const VK_SUCCESS: VkResult = 0;
 const VK_FORMAT_R8_UNORM: u32 = 9;
 const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
 const VK_IMAGE_ASPECT_COLOR_BIT: VkFlags = 1;
+const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x1;
 const VK_IMAGE_USAGE_TRANSFER_DST_BIT: VkFlags = 0x2;
 const VK_IMAGE_USAGE_SAMPLED_BIT: VkFlags = 0x4;
 const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: VkFlags = 0x1;
@@ -713,7 +714,8 @@ fn create_atlas_image(
         array_layers: 1,
         samples: 1,
         tiling: 0,
-        usage: VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        usage: VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+            | if format == VK_FORMAT_R8G8B8A8_UNORM { VK_IMAGE_USAGE_TRANSFER_SRC_BIT } else { 0 },
         sharing_mode: 0,
         queue_family_index_count: 0,
         p_queue_family_indices: ptr::null(),
@@ -1497,7 +1499,7 @@ impl Vulkan2dState {
             }
 
             // 2) Upload per-frame ImageQuads into image atlas.
-            if !img_copies.is_empty() || !state.img_initialized {
+            if !img_copies.is_empty() || !state.img_initialized || !list.scrolls.is_empty() {
                 let (old, src_acc, src_stg) = if state.img_initialized {
                     (
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1517,6 +1519,9 @@ impl Vulkan2dState {
                     src_stg,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                 );
+                for &(rect, dy) in &list.scrolls {
+                    win.scroll_rgba(state.img_image, IMAGE_ATLAS_DIM, rect, dy);
+                }
                 for (off, slot, _) in &img_copies {
                     let copy = VkBufferImageCopy {
                         buffer_offset: *off as VkDeviceSize,
