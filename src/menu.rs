@@ -4419,8 +4419,16 @@ impl MenuShell {
             );
             state.revision += 1;
         }
+        // A previously opened menu already has native windows. Parent new
+        // rows to its scrolling bin before publish_now realizes them.
+        if let Some(menu) = self.as_menu()
+            && let Some(native) = menu.0.native.borrow().as_ref()
+        {
+            item.widget()
+                .set_parent_window(Some(native.bin.window.clone()))
+                .map_err(menu_native_error)?;
+        }
         item.0.class.parent_changed(item)?;
-        // gtk_widget_set_parent: signals, then realize/map under a realized/mapped shell.
         transition.publish_now()?;
         self.widget().queue_resize()?;
         if let Some(menu) = self.as_menu() {
@@ -13110,6 +13118,52 @@ mod tests {
     use super::*;
     use crate::context::{EventRuntime, MainContext};
     use crate::gdk_event::{GdkEvent, GdkEventPayload, GdkEventType, GDK_BUTTON_PRIMARY};
+
+    #[test]
+    #[ignore = "requires a native display (e.g. xvfb-run)"]
+    fn refreshed_combo_rows_use_the_existing_menu_bin() {
+        use crate::application::ApplicationRuntime;
+        use crate::toolkit_init::GtkInitialization;
+        use std::time::{Duration, Instant};
+
+        let manager = crate::GdkNativeDisplayManager::new();
+        let runtime = ApplicationRuntime::with_display_manager(&manager);
+        let init = GtkInitialization::new(&runtime);
+        let timeout = Duration::from_secs(5);
+        let mut args = vec!["combo-test".into()];
+        let check = init.init_check(&mut args);
+        assert!(runtime.context().wait_future(check, timeout).unwrap());
+        let window = crate::Window::with_environment(&runtime.window_environment()).unwrap();
+        let combo = crate::combo_box::ComboBoxText::new().unwrap();
+        combo.append_text("Old").unwrap();
+        window.add_child(&OwnedWidget::new(combo.clone())).unwrap();
+        window.widget().show_all().unwrap();
+        let wait_for = |ready: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !ready() {
+                assert!(start.elapsed() < timeout);
+                runtime.main_loop().main_iteration_do(false).unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait_for(&|| combo.widget().get_mapped());
+        let menu = combo.combo_box().popup_menu().unwrap();
+        combo.combo_box().popup().unwrap();
+        wait_for(&|| menu.widget().get_realized());
+        combo.combo_box().popdown().unwrap();
+        wait_for(&|| !menu.widget().get_mapped());
+
+        combo.remove_all();
+        combo.append_text("First").unwrap();
+        combo.append_text("Second").unwrap();
+        let native = menu.native_ready().unwrap();
+        let rows = menu.shell().items();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let parent = row.widget().get_parent_window().unwrap().unwrap();
+            assert!(parent.shares_object_with(&native.bin.window));
+        }
+    }
 
     #[test]
     fn combo_popup_grabs_parent_input_until_dismissed() {
