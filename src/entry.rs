@@ -3867,7 +3867,7 @@ impl Entry {
         match main_loop {
             Some(main_loop) => {
                 let blink =
-                    crate::cursor_blink::CursorBlink::for_entry(main_loop, self.blink_callback());
+                    crate::cursor_blink::CursorBlink::new(main_loop, self.blink_callback());
                 self.inner.blink.scheduler.replace(Some(blink));
             }
             None => {
@@ -3897,7 +3897,7 @@ impl Entry {
             .is_some_and(|blink| blink.timing_service().same_service(&service));
         if !same {
             drop(self.inner.blink.scheduler.take());
-            let blink = crate::cursor_blink::CursorBlink::entry_with_service(
+            let blink = crate::cursor_blink::CursorBlink::with_service(
                 service,
                 self.blink_callback(),
             );
@@ -6127,14 +6127,14 @@ impl EntryRenderer {
             let clip = crate::vector_render::VectorClipRect::from_rect(text)
                 .map_err(|error| entry_render_failure("cursor clip", error))?;
             let mut stems = vec![(cursor.strong_x, css.caret_color)];
-            if cursor.weak_x != cursor.strong_x {
+            if cursor.weak_x.round() != cursor.strong_x.round() {
                 stems.push((cursor.weak_x, css.secondary_caret_color));
             }
             for (x, color) in stems {
                 // A scrolled line can end exactly at the right clipping edge.
                 let rightmost = (text.right() - caret_width as i64).max(text.x());
                 let rectangle = PixelRect::new(
-                    (x.floor() as i64).clamp(text.x(), rightmost),
+                    (x.round() as i64).clamp(text.x(), rightmost),
                     cursor.top.floor() as i64,
                     caret_width as u32,
                     cursor.height.ceil() as u32,
@@ -6662,9 +6662,6 @@ impl crate::widget::WidgetClass for EntryWidgetClass {
     }
 
     fn button_press_event(&self, event: &crate::widget::WidgetEvent) -> bool {
-        if let Some(entry) = self.entry() {
-            entry.reset_blink_time();
-        }
         let handled = event.widget.dispatch_event_controllers(
             &event.event,
             crate::event_controller::PropagationPhase::Bubble,
@@ -9342,7 +9339,6 @@ impl Entry {
         gesture
             .set_sequence_state(sequence, crate::gesture::EventSequenceState::Claimed)
             .map_err(|_| EntryError::PointerGesture)?;
-        self.reset_blink_time();
         if !self.widget().has_focus() {
             self.grab_focus_without_selecting()?;
         }
@@ -9366,6 +9362,7 @@ impl Entry {
         } else if button == GDK_BUTTON_PRIMARY {
             let shift = event.get_state().unwrap_or(0) & crate::accelerator::ACCEL_SHIFT != 0;
             self.primary_press(hit, press, shift, touch)?;
+            self.reset_cursor_blink()?;
         }
         if press.count >= ENTRY_LINE_PRESSES {
             gesture

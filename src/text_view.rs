@@ -2798,8 +2798,6 @@ impl TextView {
 const TEXT_VIEW_LAYOUT_WIDTH_LIMIT: f64 = 1.0e9;
 // GTK's tolerance when deciding that an adjustment already rests at its lower or upper limit.
 const SCROLL_LIMIT_EPSILON: f64 = 1e-12;
-// GTK's default cursor-aspect-ratio: round the stem once in logical pixels.
-const TEXT_VIEW_CURSOR_ASPECT_RATIO: f64 = 0.04;
 const TEXT_VIEW_POINTS_PER_INCH: f64 = 72.0;
 
 pub struct TextViewRenderServices {
@@ -6328,7 +6326,7 @@ impl TextViewStyledLayout {
                 services.foreground
             };
             let mut cursors = vec![(strong, line_rtl, color)];
-            if strong[0] != weak[0] {
+            if strong[0].round() != weak[0].round() {
                 if split {
                     cursors.push((weak, !line_rtl, secondary_color.unwrap_or(color)));
                 } else if keyboard_rtl != line_rtl {
@@ -6347,14 +6345,25 @@ impl TextViewStyledLayout {
                 } else {
                     (y, height)
                 };
-                let stem = (height * TEXT_VIEW_CURSOR_ASPECT_RATIO).round().max(1.0);
+                let aspect = f64::from(crate::settings::DEFAULT_CURSOR_ASPECT_RATIO);
+                let stem = (height * aspect).ceil().max(1.0);
                 let offset = if right_to_left {
                     stem - (stem / 2.0).floor()
                 } else {
                     (stem / 2.0).floor()
                 };
+                // A fractional stem can split across two pixels. Keep a caret
+                // on the viewport boundary inside, without pinning offscreen marks.
+                let mut left = x.round() - offset;
+                if insertion {
+                    let start = f64::from(view.scroll_origin().0);
+                    let width = f64::from(view.0.text_window_size.get().0);
+                    if width >= stem && (start..=start + width).contains(&x) {
+                        left = left.clamp(start, start + width - stem);
+                    }
+                }
                 fills.push(text_view_rectangle(
-                    [x - offset, y, stem, height],
+                    [left, y, stem, height],
                     color,
                     services.flatten,
                 )?);
@@ -8586,7 +8595,6 @@ impl TextView {
         gesture
             .set_sequence_state(sequence, crate::gesture::EventSequenceState::Claimed)
             .map_err(source)?;
-        self.reset_cursor_blink()?;
         if press.count == 1 {
             self.reset_im_context()?;
         }
@@ -8599,7 +8607,8 @@ impl TextView {
             .iter_after_position(x + f64::from(buffer_x), y + f64::from(buffer_y))?;
         if primary {
             let extends = event.get_state().unwrap_or(0) & crate::accelerator::ACCEL_SHIFT != 0;
-            return self.select_from_click(location, press.count, extends);
+            self.select_from_click(location, press.count, extends)?;
+            return self.reset_cursor_blink();
         }
         if !widget.setting_boolean(
             crate::settings::ENABLE_PRIMARY_PASTE_SETTING,
@@ -9581,7 +9590,8 @@ fn viewport_drag_reuses_wrapped_rows_and_recolors_utf8_glyphs() {
 }
 
 #[test]
-fn wide_gpu_selection_after_buffer_restore_uses_solid_bands() {
+fn wide_gpu_selection_and_caret_after_buffer_restore_use_solid_rects() {
+    use crate::gdk_event::{GdkEvent, GdkEventPayload, GdkEventType};
     use crate::geometry::PixelDimensions;
     use crate::gpu::{GpuDrawList, GpuDrawOp};
     use crate::scaling::ScaleFactor;
@@ -9618,6 +9628,18 @@ fn wide_gpu_selection_after_buffer_restore_uses_solid_bands() {
         let bands = ops.iter().filter(|op| matches!(op, GpuDrawOp::FillRect { color, .. } if *color == blue)).count();
         assert_eq!(bands, 4);
     }
+
+    let mut focus = GdkEvent::new(GdkEventType::FocusChange);
+    focus.set_payload(GdkEventPayload::Focus { in_: true }).unwrap();
+    view.widget().send_focus_change(&focus, true);
+    buffer.place_cursor(buffer.iter_at_offset(1).unwrap()).unwrap();
+    list.borrow_mut().ops.clear();
+    assert!(view.draw_gpu_viewport(&ctx, bounds).unwrap());
+    let ops = &list.borrow().ops;
+    assert!(!ops.iter().any(|op| matches!(op, GpuDrawOp::ImageQuad { .. })));
+    assert!(ops.iter().any(|op| matches!(op,
+        GpuDrawOp::FillRect { rect, .. } if rect.width() == 2 && rect.height() > 2
+    )));
 }
 
 #[test]
@@ -9677,4 +9699,28 @@ fn reflow_and_deletion_cover_both_old_and_new_rows() {
     assert_eq!(changed_bands(&initial, &wrapped, (0, 0), (0, 0), 500), expected);
     buffer.replace(buffer.iter_at_line(1), buffer.iter_at_line(2), "").unwrap();
     assert_eq!(changed_bands(&wrapped, &rows(), (0, 0), (0, 0), 500), expected);
+}
+
+#[test]
+fn insertion_caret_has_solid_pixel_edges_at_each_position() {
+    use crate::gdk_event::{GdkEvent, GdkEventPayload, GdkEventType};
+
+    let view = TextView::new().unwrap();
+    let buffer = view.get_buffer();
+    buffer.set_text("def is_wiki(link):\n\n").unwrap();
+    let mut focus = GdkEvent::new(GdkEventType::FocusChange);
+    focus.set_payload(GdkEventPayload::Focus { in_: true }).unwrap();
+    view.widget().send_focus_change(&focus, true);
+    let services = view.derived_render_services().unwrap();
+
+    for offset in 0..=buffer.end_iter().offset() {
+        let pos = buffer.iter_at_offset(offset as i64).unwrap();
+        buffer.place_cursor(pos).unwrap();
+        let layout = view.styled_layout(480.0).unwrap();
+        let x = layout.cursor_locations(pos).unwrap()[0][0];
+        let fills = layout.vector_fills(&view, &services).unwrap();
+        let stem = fills.last().unwrap().path.bounds().unwrap();
+        assert_eq!(stem.minimum().x(), x.round());
+        assert!(stem.maximum().x() >= stem.minimum().x() + 1.0);
+    }
 }

@@ -2950,7 +2950,14 @@ impl Window {
                     self.inner.native_failure.replace(Some(error.into()));
                 }
             }
-            if let Some(group) = parent.explicit_group() {
+            // A menu created before it has an anchor can have a different
+            // default group. Its grab must also receive clicks on the parent.
+            let group = parent.get_group();
+            if parent.has_group()
+                || (self.get_window_type() == WindowType::Popup
+                    && !self.has_group()
+                    && !self.get_group().same_group(&group))
+            {
                 group.add_window(self)?;
                 binding.inherited_group = Some(group);
             }

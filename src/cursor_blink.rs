@@ -4,8 +4,8 @@
 //! Architecture: Widgets supply current eligibility/settings and consume phase changes.
 //! RuntimeTimingService owns real loop timeouts; dropping a RuntimeTimer removes its source,
 //! and timers are armed before the phase callback so reentrant stops win. No timer threads
-//! or native display operations are started here. GTK3.24.52 gtktextview.c and
-//! gtkentry.c define their distinct initial phases and shared on/off cadence.
+//! or native display operations are started here. Entries and text views share the
+//! same initial delay and on/off cadence.
 
 use crate::context::{
     ContextError, MainLoop, RuntimeTimer, RuntimeTimingService, WeakRuntimeTimingService,
@@ -16,7 +16,6 @@ use std::rc::Rc;
 const CURSOR_PHASE_DIVISOR: u64 = 3;
 const CURSOR_ON_MULTIPLIER: u64 = 2;
 const CURSOR_OFF_MULTIPLIER: u64 = 1;
-const CURSOR_PEND_MULTIPLIER: u64 = 3;
 const MILLISECONDS_PER_SECOND: u64 = 1000;
 pub const DEFAULT_CURSOR_BLINK_TIME_MS: u64 = 1200;
 pub const DEFAULT_CURSOR_BLINK_TIMEOUT_SECONDS: u64 = 10;
@@ -70,7 +69,6 @@ struct Inner {
     timing: WeakRuntimeTimingService,
     owned_timing: Option<RuntimeTimingService>,
     callback: Rc<dyn Fn(CursorBlinkSnapshot)>,
-    initial_multiplier: u64,
     policy: Cell<CursorBlinkPolicy>,
     gate: Cell<CursorBlinkGate>,
     timer: RefCell<Option<RuntimeTimer>>,
@@ -95,52 +93,25 @@ pub struct CursorBlink(Rc<Inner>);
 impl CursorBlink {
     pub fn new(main_loop: MainLoop, callback: impl Fn(CursorBlinkSnapshot) + 'static) -> Self {
         let service = RuntimeTimingService::new(main_loop);
-        Self::create(
-            service.downgrade(),
-            Some(service),
-            CURSOR_OFF_MULTIPLIER,
-            callback,
-        )
+        Self::create(service.downgrade(), Some(service), callback)
     }
 
     pub fn with_service(
         service: WeakRuntimeTimingService,
         callback: impl Fn(CursorBlinkSnapshot) + 'static,
     ) -> Self {
-        Self::create(service, None, CURSOR_OFF_MULTIPLIER, callback)
-    }
-
-    pub(crate) fn for_entry(
-        main_loop: MainLoop,
-        callback: impl Fn(CursorBlinkSnapshot) + 'static,
-    ) -> Self {
-        let service = RuntimeTimingService::new(main_loop);
-        Self::create(
-            service.downgrade(),
-            Some(service),
-            CURSOR_ON_MULTIPLIER,
-            callback,
-        )
-    }
-
-    pub(crate) fn entry_with_service(
-        service: WeakRuntimeTimingService,
-        callback: impl Fn(CursorBlinkSnapshot) + 'static,
-    ) -> Self {
-        Self::create(service, None, CURSOR_ON_MULTIPLIER, callback)
+        Self::create(service, None, callback)
     }
 
     fn create(
         timing: WeakRuntimeTimingService,
         owned_timing: Option<RuntimeTimingService>,
-        initial_multiplier: u64,
         callback: impl Fn(CursorBlinkSnapshot) + 'static,
     ) -> Self {
         Self(Rc::new(Inner {
             timing,
             owned_timing,
             callback: Rc::new(callback),
-            initial_multiplier,
             policy: Cell::new(CursorBlinkPolicy::default()),
             gate: Cell::new(CursorBlinkGate::default()),
             timer: RefCell::new(None),
@@ -235,9 +206,9 @@ impl CursorBlink {
             return Err(CursorBlinkError::Context(ContextError::Closed));
         }
         if self.0.timer.borrow().is_none() && !self.0.exhausted.get() {
-            self.schedule(
-                policy.cycle_milliseconds * self.0.initial_multiplier / CURSOR_PHASE_DIVISOR,
-            )?;
+            // Give newly focused fields and collapsed selections the same
+            // visible interval as a freshly placed caret.
+            self.schedule(policy.cycle_milliseconds)?;
             self.publish(true);
         }
         Ok(())
@@ -254,9 +225,7 @@ impl CursorBlink {
         let gate = self.0.gate.get();
         if gate.visible && gate.editable && policy.enabled {
             self.retire_timer();
-            self.schedule(
-                policy.cycle_milliseconds * CURSOR_PEND_MULTIPLIER / CURSOR_PHASE_DIVISOR,
-            )?;
+            self.schedule(policy.cycle_milliseconds)?;
             self.publish(true);
         }
         Ok(())

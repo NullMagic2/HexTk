@@ -5003,6 +5003,12 @@ impl MenuShell {
             return parent.deliver_menu_event(event);
         }
         let item = self.chain_event_item(event)?;
+        // A nested popup may receive the release in a different window.
+        // Dismiss on the outside press while the whole chain is still active.
+        if item.is_none() && self.is_active() {
+            self.cancel()?;
+            return Ok(true);
+        }
         let selectable = item.as_ref().filter(|item| item.is_selectable());
         if let Some(item) = selectable {
             if let Some(parent) = item.parent_shell() {
@@ -13096,5 +13102,81 @@ impl MenuItem {
         }
         self.widget().queue_draw()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{EventRuntime, MainContext};
+    use crate::gdk_event::{GdkEvent, GdkEventPayload, GdkEventType, GDK_BUTTON_PRIMARY};
+
+    #[test]
+    fn combo_popup_grabs_parent_input_until_dismissed() {
+        let parent = crate::window::Window::new();
+        let combo = crate::combo_box::ComboBoxText::new().unwrap();
+        combo.append_text("Off").unwrap();
+        combo.append_text("Automatic").unwrap();
+        combo.set_active(Some(1)).unwrap();
+        parent.add_child(&OwnedWidget::new(combo.clone())).unwrap();
+        parent.widget().show_all().unwrap();
+
+        let menu = combo.combo_box().popup_menu().unwrap();
+        let popup = menu.toplevel().unwrap();
+        let original = popup.get_group();
+        popup.set_transient_for(Some(&parent)).unwrap();
+        menu.widget().show_all().unwrap();
+        menu.shell().select_first(false).unwrap();
+        let grab = parent.get_group().get_current_grab().unwrap();
+        assert!(grab.widget_state().shares_state_with(&menu.widget()));
+
+        menu.shell().cancel().unwrap();
+        assert!(parent.get_group().get_current_grab().is_none());
+        assert_eq!(combo.combo_box().get_active().unwrap(), Some(1));
+        popup.set_transient_for(None).unwrap();
+        assert!(popup.get_group().same_group(&original));
+    }
+
+    #[test]
+    fn outside_press_dismisses_nested_menu_without_waiting_for_release() {
+        let env = MenuEnvironment::default();
+        let bar = MenuBar::new(&env);
+        let file = Menu::new(&env).unwrap();
+        let recent = Menu::new(&env).unwrap();
+
+        // Attach after selection so this headless test needs no popup timer.
+        for (shell, label, submenu) in [
+            (bar.shell(), "File", Some(&file)),
+            (file.shell(), "Recent Files", Some(&recent)),
+            (recent.shell(), "example.txt", None),
+        ] {
+            let item = MenuItem::new_with_label(label).unwrap();
+            shell.append(&item).unwrap();
+            shell.widget().show_all().unwrap();
+            shell.select_item(&item).unwrap();
+            if let Some(menu) = submenu {
+                item.set_submenu(Some(menu)).unwrap();
+                menu.shell().set_popup_parent(Some(&shell)).unwrap();
+            }
+        }
+
+        let runtime = EventRuntime::new(MainContext::new());
+        let outside = Button::new("Outside");
+        let mut press = GdkEvent::new(GdkEventType::ButtonPress);
+        press.set_payload(GdkEventPayload::Button {
+            pointer: Default::default(),
+            button: GDK_BUTTON_PRIMARY,
+        }).unwrap();
+        let _scope = bar.widget().scope_event_runtime(&runtime).unwrap();
+        runtime.with_current_event(&outside.widget(), &press, || {
+            assert!(recent.shell().handle_button_press(&press).unwrap());
+        }).unwrap();
+
+        for shell in [bar.shell(), file.shell(), recent.shell()] {
+            assert!(!shell.is_active());
+            assert!(shell.get_selected_item().is_none());
+        }
+        assert!(!file.widget().is_visible());
+        assert!(!recent.widget().is_visible());
     }
 }
