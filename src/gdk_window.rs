@@ -7815,9 +7815,11 @@ impl GdkWindow {
         let mut affected = Vec::new();
         let mut pending = vec![self.clone()];
         while let Some(window) = pending.pop() {
-            // Hidden overlay children must never upload their cleared backing
-            // over the newly exposed content of the shared Wayland surface.
-            if shared_surface && window.0.raster.overlay.get() && !window.is_logically_mapped() {
+            // Hidden tabs and overlays share pixels with the visible child on
+            // Wayland. Keep their damage pending until the subtree is mapped.
+            if shared_surface && window.0.window_type.get() == GdkNativeWindowType::Child
+                && !window.is_logically_viewable()?
+            {
                 continue;
             }
             let id = window.native_window().id();
