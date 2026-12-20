@@ -328,6 +328,24 @@ impl WidgetState {
             .is_some_and(|object| object.widget_state().shares_state_with(self))
     }
 
+    // Only a primary press in another text field transfers the selection.
+    // Menus and other temporary focus changes still need the selected text.
+    pub(crate) fn deselect_previous_text(&self) {
+        if self.has_focus() {
+            return;
+        }
+        let Ok(Some(window)) = self.containing_window() else { return };
+        let Some(previous) = window.get_focus() else { return };
+        if previous.widget_state().shares_state_with(self) {
+            return;
+        }
+        if let Some(view) = previous.downcast_ref::<crate::text_view::TextView>() {
+            view.get_buffer().deselect_at_cursor();
+        } else if let Some(entry) = previous.downcast_ref::<crate::entry::Entry>() {
+            entry.deselect_at_cursor();
+        }
+    }
+
     pub fn has_default(&self) -> bool {
         self.inner.has_default.get()
     }

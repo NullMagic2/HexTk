@@ -1417,7 +1417,11 @@ impl TextView {
         let control = state & crate::accelerator::ACCEL_CONTROL != 0;
         let extend = state & crate::accelerator::ACCEL_SHIFT != 0;
         if state & crate::accelerator::ACCEL_ALT != 0 {
-            return None;
+            let count = crate::accelerator::alt_word_direction(keyval, state)?;
+            // A hidden caret would turn word motion into horizontal scrolling.
+            return Some(self.set_cursor_visible(true).and_then(|()| {
+                self.move_cursor(EntryMovementStep::Words, count, extend)
+            }));
         }
         let plain = state & !TEXT_VIEW_POPUP_IGNORED_MODIFIERS;
         // The main keyboard often needs Shift for +. Accept = and keypad
@@ -8591,6 +8595,9 @@ impl TextView {
         {
             return Ok(());
         }
+        if primary {
+            widget.deselect_previous_text();
+        }
         widget.grab_focus()?;
         gesture
             .set_sequence_state(sequence, crate::gesture::EventSequenceState::Claimed)
@@ -8602,12 +8609,12 @@ impl TextView {
             return self.schedule_popup(TextViewPopupKind::Menu);
         }
         let (buffer_x, buffer_y) = self.scroll_origin();
-        let (location, _) = self
+        let hit = self
             .current_navigation_layout()?
             .iter_after_position(x + f64::from(buffer_x), y + f64::from(buffer_y))?;
         if primary {
             let extends = event.get_state().unwrap_or(0) & crate::accelerator::ACCEL_SHIFT != 0;
-            self.select_from_click(location, press.count, extends)?;
+            self.select_from_click(hit, press.count, extends)?;
             return self.reset_cursor_blink();
         }
         if !widget.setting_boolean(
@@ -8622,7 +8629,7 @@ impl TextView {
             .ok_or_else(|| {
                 TextViewError::Source("PRIMARY transport is not configured".to_owned())
             })?;
-        self.paste_primary_at(&clipboard, location)?;
+        self.paste_primary_at(&clipboard, hit.0)?;
         Ok(())
     }
 
@@ -8630,15 +8637,15 @@ impl TextView {
     // three a display line through extend-selection; shift extends the existing selection.
     fn select_from_click(
         &self,
-        location: TextIter,
+        (location, inside): (TextIter, bool),
         presses: u32,
         extends: bool,
     ) -> Result<(), TextViewError> {
-        let granularity = match presses {
-            1 => None,
-            2 => Some(TextExtendSelection::Word),
-            3 => Some(TextExtendSelection::Line),
-            _ => return Ok(()),
+        // Off the text the nearest iterator is only a caret position.
+        let granularity = match (inside, presses) {
+            (true, 2) => Some(TextExtendSelection::Word),
+            (true, 3) => Some(TextExtendSelection::Line),
+            _ => None,
         };
         let (mut insert, mut bound) = match granularity {
             Some(granularity) => {
@@ -9489,9 +9496,37 @@ impl TextView {
 }
 
 #[cfg(test)]
-mod zoom_tests {
+mod key_binding_tests {
     use super::*;
     use crate::accelerator::{ACCEL_ALT, ACCEL_CONTROL, ACCEL_SHIFT};
+
+    #[test]
+    fn alt_arrows_move_and_extend_by_word() {
+        let view = TextView::new().unwrap();
+        let buffer = view.get_buffer();
+        buffer.set_text("one  café").unwrap();
+        buffer.place_cursor(buffer.start_iter()).unwrap();
+        let key = |symbol, mods| view.key_pressed(symbol, mods).unwrap().unwrap();
+        key(0xff53, ACCEL_ALT);
+        assert_eq!(buffer.cursor_position(), 3);
+        key(0xff53, ACCEL_ALT | ACCEL_SHIFT);
+        let selection = buffer.selection_bounds();
+        assert_eq!((selection.start, selection.end), (3, 9));
+        buffer.place_cursor(buffer.end_iter()).unwrap();
+        key(0xff51, ACCEL_ALT);
+        assert_eq!(buffer.cursor_position(), 5);
+        key(0xff51, ACCEL_CONTROL);
+        assert_eq!(buffer.cursor_position(), 0);
+        view.set_editable(false).unwrap();
+        view.set_cursor_visible(false).unwrap();
+        assert!(view.key_pressed(0xff52, ACCEL_ALT).is_none());
+        assert!(!view.get_cursor_visible());
+        key(0xff53, ACCEL_ALT | ACCEL_SHIFT);
+        assert!(view.get_cursor_visible());
+        assert!(!view.get_editable());
+        assert_eq!(buffer.selection_bounds().end, 3);
+        assert!(view.key_pressed(0xff53, ACCEL_ALT | ACCEL_CONTROL).is_none());
+    }
 
     #[test]
     fn zoom_is_local_even_for_read_only_views_of_a_shared_buffer() {
@@ -9521,6 +9556,55 @@ mod zoom_tests {
         assert!(view.set_zoom(0).is_err());
         assert_eq!(buffer.text(), "hello");
     }
+}
+
+#[test]
+fn blank_clicks_collapse_a_read_only_selection() {
+    let view = TextView::new().unwrap();
+    view.set_editable(false).unwrap();
+    view.set_cursor_visible(false).unwrap();
+    let buffer = view.get_buffer();
+    buffer.set_text("Agent ready.").unwrap();
+    let layout = view.styled_layout(320.0).unwrap();
+    let below = layout.iter_after_position(30., 200.).unwrap();
+    assert_eq!(below, (buffer.end_iter(), false));
+    for count in 1..=3 {
+        buffer.select_range(buffer.end_iter(), buffer.start_iter()).unwrap();
+        view.select_from_click(below, count, false).unwrap();
+        assert!(!buffer.has_selection());
+    }
+    view.select_from_click((buffer.start_iter(), true), 1, true).unwrap();
+    assert!(buffer.has_selection());
+}
+
+#[test]
+fn clicking_another_text_field_preserves_the_insertion_point() {
+    let window = crate::window::Window::new();
+    let fields = crate::widget_box::WidgetBox::new(crate::box_layout::BoxOrientation::Vertical, 0);
+    let view = TextView::new().unwrap();
+    let entry = crate::entry::Entry::new("find").unwrap();
+    let first = OwnedWidget::new(view.clone());
+    let second = OwnedWidget::new(entry.clone());
+    fields.add(first.clone()).unwrap();
+    fields.add(second.clone()).unwrap();
+    window.set_child(Some(&OwnedWidget::new(fields))).unwrap();
+
+    let buffer = view.get_buffer();
+    buffer.set_text("Agent ready.").unwrap();
+    window.set_focus(Some(&first)).unwrap();
+    let insert = buffer.iter_at_offset(6).unwrap();
+    buffer.select_range(insert, buffer.end_iter()).unwrap();
+    view.widget().deselect_previous_text();
+    assert!(buffer.has_selection());
+    entry.widget().deselect_previous_text();
+    assert!(!buffer.has_selection());
+    assert_eq!(buffer.iter_at_mark(buffer.insert_mark()).unwrap(), insert);
+
+    window.set_focus(Some(&second)).unwrap();
+    entry.editable().select_region(4, Some(1));
+    view.widget().deselect_previous_text();
+    assert!(entry.editable().selection_bounds().is_empty());
+    assert_eq!(entry.editable().get_position(), 1);
 }
 
 #[test]

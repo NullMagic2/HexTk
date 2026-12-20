@@ -7155,9 +7155,12 @@ impl Entry {
     }
 
     /// primary_clear_cb: losing PRIMARY collapses the selection onto the cursor.
-    fn deselect_at_cursor(&self) {
-        let cursor = self.editable().get_position();
-        self.editable().select_region(cursor, Some(cursor));
+    pub(crate) fn deselect_at_cursor(&self) {
+        let model = self.editable();
+        if !model.selection_bounds().is_empty() {
+            let cursor = model.get_position();
+            model.select_region(cursor, Some(cursor));
+        }
     }
 
     fn clipboard_services(
@@ -9339,6 +9342,9 @@ impl Entry {
         gesture
             .set_sequence_state(sequence, crate::gesture::EventSequenceState::Claimed)
             .map_err(|_| EntryError::PointerGesture)?;
+        if button == GDK_BUTTON_PRIMARY && !event.triggers_context_menu() {
+            self.widget().deselect_previous_text();
+        }
         if !self.widget().has_focus() {
             self.grab_focus_without_selecting()?;
         }
@@ -9409,18 +9415,15 @@ impl Entry {
                     pointer.drag_start_x.set(press.position.x);
                     pointer.drag_start_y.set(press.position.y);
                 }
-                1 => {
-                    model.set_position(Some(position));
-                }
-                2 => {
+                2 if hit.grapheme.is_some() => {
                     pointer.select_words.set(true);
                     self.select_word()?;
                 }
-                ENTRY_LINE_PRESSES => {
+                ENTRY_LINE_PRESSES if hit.grapheme.is_some() => {
                     pointer.select_lines.set(true);
                     model.select_region(0, None);
                 }
-                _ => {}
+                _ => model.set_position(Some(position)),
             }
             return Ok(());
         }
@@ -10238,10 +10241,11 @@ const ENTRY_DELETE_NICKS: [(EntryDeleteType, &str); 8] = [
 
 const NO_MODIFIER: u32 = 0;
 const CONTROL: u32 = crate::accelerator::ACCEL_CONTROL;
+const ALT: u32 = crate::accelerator::ACCEL_ALT;
 const SHIFT: u32 = crate::accelerator::ACCEL_SHIFT;
 
 /// gtk_entry_class_init move bindings; each also binds its Shift variant extending the selection.
-const ENTRY_MOVE_BINDINGS: [(&str, u32, EntryMovementStep, i64); 16] = [
+const ENTRY_MOVE_BINDINGS: [(&str, u32, EntryMovementStep, i64); 20] = [
     ("Right", NO_MODIFIER, EntryMovementStep::VisualPositions, 1),
     ("Left", NO_MODIFIER, EntryMovementStep::VisualPositions, -1),
     (
@@ -10260,6 +10264,10 @@ const ENTRY_MOVE_BINDINGS: [(&str, u32, EntryMovementStep, i64); 16] = [
     ("Left", CONTROL, EntryMovementStep::Words, -1),
     ("KP_Right", CONTROL, EntryMovementStep::Words, 1),
     ("KP_Left", CONTROL, EntryMovementStep::Words, -1),
+    ("Right", ALT, EntryMovementStep::Words, 1),
+    ("Left", ALT, EntryMovementStep::Words, -1),
+    ("KP_Right", ALT, EntryMovementStep::Words, 1),
+    ("KP_Left", ALT, EntryMovementStep::Words, -1),
     ("Home", NO_MODIFIER, EntryMovementStep::DisplayLineEnds, -1),
     ("End", NO_MODIFIER, EntryMovementStep::DisplayLineEnds, 1),
     (

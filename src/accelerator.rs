@@ -59,6 +59,18 @@ const NO_KEY: AcceleratorKey = AcceleratorKey {
     modifiers: 0,
 };
 
+// Keep the text-view binding and Wayland repeat policy in sync.
+pub(crate) fn alt_word_direction(keyval: u32, state: u32) -> Option<i32> {
+    if state & !(ACCEL_SHIFT | ACCEL_LOCK | ACCEL_MOD2) != ACCEL_ALT {
+        return None;
+    }
+    match keyval {
+        0xff51 | 0xff96 => Some(-1), // Left, KP_Left
+        0xff53 | 0xff98 => Some(1),  // Right, KP_Right
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct AcceleratorKey {
     pub keyval: u32,

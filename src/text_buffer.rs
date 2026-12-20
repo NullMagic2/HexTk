@@ -6183,16 +6183,22 @@ impl TextBuffer {
                 .retain(|(current, _)| !current.shares_identity(clipboard));
             // A claimed clipboard is cleared, which deselects; GTK's synchronous clear does it at
             // once, so a still pending HexTk claim deselects here too.
-            if self.unclaim_selection(clipboard) && !self.selection_bounds().is_empty() {
-                if let Ok(insert) = self.iter_at_mark(self.insert_mark()) {
-                    self.move_mark(self.selection_bound_mark(), insert).ok();
-                }
+            if self.unclaim_selection(clipboard) {
+                self.deselect_at_cursor();
             }
             if self.owns_selection(clipboard) {
                 spawn_clipboard_task(clipboard, clipboard.clear());
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn deselect_at_cursor(&self) {
+        if !self.selection_bounds().is_empty() {
+            if let Ok(insert) = self.iter_at_mark(self.insert_mark()) {
+                self.move_mark(self.selection_bound_mark(), insert).ok();
+            }
+        }
     }
 
     fn selection_owner(&self) -> crate::clipboard::ClipboardOwner {
@@ -6280,11 +6286,7 @@ impl TextBuffer {
             // Losing the selection clipboard deselects, as GTK does.
             if let Some(buffer) = weak.upgrade() {
                 buffer.unclaim_selection(lost);
-                if !buffer.selection_bounds().is_empty() {
-                    if let Ok(insert) = buffer.iter_at_mark(buffer.insert_mark()) {
-                        buffer.move_mark(buffer.selection_bound_mark(), insert).ok();
-                    }
-                }
+                buffer.deselect_at_cursor();
             }
         });
         let owner = self.selection_owner();

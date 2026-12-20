@@ -398,7 +398,8 @@ impl KeyRepeat {
             };
             let editing = matches!(event.detail, 22 | 110..=117 | 119)
                 || (history && mods & (ACCEL_MOD3 | ACCEL_MOD5) == 0);
-            let shortcut = mods & (ACCEL_ALT | ACCEL_MOD4) != 0
+            let shortcut = mods & ACCEL_MOD4 != 0
+                || (mods & ACCEL_ALT != 0 && crate::accelerator::alt_word_direction(sym, mods).is_none())
                 || (mods & ACCEL_CONTROL != 0 && !editing);
             self.held = (self.rate != 0 && repeatable && !shortcut)
                 .then(|| (event, now, now + std::time::Duration::from_millis(self.delay_ms.into())));
@@ -409,10 +410,10 @@ impl KeyRepeat {
 
     fn due(&mut self, now: std::time::Instant, focus: Option<u32>, mods: u16) -> Option<X11InputEvent> {
         let (mut key, start, next) = self.held?;
-        // Releasing Ctrl first must not turn a held undo into typed letters.
+        // Releasing a shortcut modifier must not start typing or moving by character.
         let changed = u32::from(key.state ^ mods);
         if focus != Some(key.window)
-            || changed & ACCEL_CONTROL != 0
+            || changed & (ACCEL_CONTROL | ACCEL_ALT | ACCEL_MOD4) != 0
             || (u32::from(key.state) & ACCEL_CONTROL != 0 && changed & ACCEL_SHIFT != 0)
         {
             self.held = None;
@@ -2873,7 +2874,7 @@ unsafe extern "C" fn wl_keyboard_dispatcher(
                     // Match the US fallback when libxkbcommon is unavailable.
                     _ => matches!(x11_keycode, 10..=36 | 38..=49 | 51..=61 | 65 | 110..=117 | 119),
                 };
-                let sym = if repeatable && u32::from(mods) & ACCEL_CONTROL != 0 {
+                let sym = if repeatable && u32::from(mods) & (ACCEL_CONTROL | ACCEL_ALT) != 0 {
                     state.key_symbol(x11_keycode, 0)
                 } else {
                     0
@@ -5138,6 +5139,16 @@ fn key_repeat_obeys_delay_release_focus_and_rate() {
     assert!(repeat.due(at(400), Some(8), 4).is_none());
     repeat.key(X11InputEvent { state: 4, detail: 22, ..key }, true, 0, now);
     assert!(repeat.due(at(400), Some(8), 4).is_some());
+    for (detail, sym) in [(113, 0xff51), (114, 0xff53)] {
+        key.detail = detail;
+        key.state = ACCEL_ALT as u16;
+        repeat.key(key, true, sym, now);
+        assert!(repeat.due(at(400), Some(8), key.state).is_some());
+        assert!(repeat.due(at(440), Some(8), key.state | ACCEL_SHIFT as u16).is_some());
+        assert!(repeat.due(at(480), Some(8), 0).is_none());
+    }
+    repeat.key(key, true, 0xff52, now);
+    assert!(repeat.due(at(400), Some(8), key.state).is_none());
     repeat.configure(0, 400);
     repeat.key(key, true, 0, now);
     assert!(repeat.due(at(500), Some(8), 0).is_none());

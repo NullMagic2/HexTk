@@ -25,6 +25,11 @@ audio playback, capture, routing and mixing—with no native GTK dependency and 
   Wayland child updates share a frame, and notebook page switches map the
   replacement before hiding the old page.
 
+- **Word navigation** in entries and text views works with Alt+Left and
+  Alt+Right on X11 and Wayland. Hold an arrow to repeat, or add Shift to
+  select by word. Ctrl+Left and Ctrl+Right remain available. In text views
+  with a hidden caret, Alt+Left or Alt+Right also reveals the caret.
+
 - **Text rendering** uses native Rust grayscale masks shared by widget drawing,
   the GPU glyph atlas and offscreen text. Glyph placement follows the
   [GTK 4.22 renderer](https://gitlab.gnome.org/GNOME/gtk/-/blob/4.22.4/gsk/gpu/gskgpunodeprocessor.c#L3388).
