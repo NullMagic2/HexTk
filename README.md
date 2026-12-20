@@ -27,7 +27,8 @@ audio playback, capture, routing and mixing—with no native GTK dependency and 
 
 - **Word navigation** in entries and text views works with Alt+Left and
   Alt+Right on X11 and Wayland. Hold an arrow to repeat, or add Shift to
-  select by word. Ctrl+Left and Ctrl+Right remain available. In text views
+  select by word. Alt+arrows stop at the current line’s edges, including
+  wrapped lines. Ctrl+arrows can cross lines. In text views
   with a hidden caret, Alt+Left or Alt+Right also reveals the caret.
 
 - **Text rendering** uses native Rust grayscale masks shared by widget drawing,

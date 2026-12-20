@@ -1418,10 +1418,7 @@ impl TextView {
         let extend = state & crate::accelerator::ACCEL_SHIFT != 0;
         if state & crate::accelerator::ACCEL_ALT != 0 {
             let count = crate::accelerator::alt_word_direction(keyval, state)?;
-            // A hidden caret would turn word motion into horizontal scrolling.
-            return Some(self.set_cursor_visible(true).and_then(|()| {
-                self.move_cursor(EntryMovementStep::Words, count, extend)
-            }));
+            return Some(self.move_word_on_line(count, extend));
         }
         let plain = state & !TEXT_VIEW_POPUP_IGNORED_MODIFIERS;
         // The main keyboard often needs Shift for +. Accept = and keypad
@@ -8038,6 +8035,44 @@ impl TextView {
         Ok(true)
     }
 
+    // Alt+arrows stop at the current row. Ctrl+arrows retain document-wide word motion.
+    fn move_word_on_line(&self, count: i32, extend: bool) -> Result<(), TextViewError> {
+        self.set_cursor_visible(true)?;
+        self.reset_im_context()?;
+        let buffer = self.get_buffer();
+        let image = buffer.snapshot();
+        let insert = image.iter_at_mark(image.insert_mark()).map_err(source)?;
+        let rtl = self.widget().direction() == crate::widget_layout::WidgetLayoutDirection::RightToLeft;
+        let forward = (count > 0) != rtl;
+        let edge = if self.get_wrap_mode() == TextAttributeWrap::None {
+            let line = insert.get_line(&image).map_err(source)?;
+            image.iter_at_line_offset(line, if forward { usize::MAX } else { 0 })
+        } else {
+            let layout = self.current_navigation_layout()?;
+            layout.offset_iter(layout.display_line_edge(insert.offset(), forward)?)?
+        };
+
+        let mut target = insert;
+        if insert != edge {
+            if forward {
+                target.forward_visible_word_end(&image).map_err(source)?;
+            } else {
+                target.backward_visible_word_start(&image).map_err(source)?;
+            }
+            if target == insert
+                || (forward && target.offset() > edge.offset())
+                || (!forward && target.offset() < edge.offset())
+            {
+                target = edge;
+            }
+        }
+        if target != insert || (!extend && buffer.has_selection()) {
+            self.move_insert(target, extend)?;
+            self.reveal_cursor()?;
+        }
+        Ok(())
+    }
+
     /// GTK's default motion: a hidden cursor scrolls instead; else the IM resets, a selection
     /// collapses toward the motion, and a failed motion leaves focus or rings the error bell.
     pub fn move_cursor_default(
@@ -9526,6 +9561,27 @@ mod key_binding_tests {
         assert!(!view.get_editable());
         assert_eq!(buffer.selection_bounds().end, 3);
         assert!(view.key_pressed(0xff53, ACCEL_ALT | ACCEL_CONTROL).is_none());
+    }
+
+    #[test]
+    fn held_alt_arrows_stop_at_line_edges_even_on_blank_lines() {
+        let view = TextView::new().unwrap();
+        let buffer = view.get_buffer();
+        buffer.set_text("before\n  café  \r\n\n  \nafter").unwrap();
+        for (line, length) in [(1, 8), (2, 0), (3, 2)] {
+            let start = buffer.iter_at_line(line);
+            buffer.place_cursor(start).unwrap();
+            for _ in 0..5 {
+                view.key_pressed(0xff53, ACCEL_ALT | ACCEL_SHIFT).unwrap().unwrap();
+            }
+            assert_eq!(buffer.cursor_position(), start.offset() + length);
+            assert_eq!(buffer.selection_bounds().start, start.offset());
+            for _ in 0..5 {
+                view.key_pressed(0xff51, ACCEL_ALT).unwrap().unwrap();
+            }
+            assert_eq!(buffer.cursor_position(), start.offset());
+            assert!(!buffer.has_selection());
+        }
     }
 
     #[test]
