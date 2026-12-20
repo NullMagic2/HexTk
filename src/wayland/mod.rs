@@ -10,6 +10,9 @@
 mod ffi;
 mod shm;
 
+use crate::accelerator::{
+    ACCEL_ALT, ACCEL_CONTROL, ACCEL_MOD3, ACCEL_MOD4, ACCEL_MOD5, ACCEL_SHIFT,
+};
 use crate::geometry::{PixelDimensions, PixelRect};
 use crate::identity::OwnerId;
 use crate::scaling::ScaleFactor;
@@ -384,11 +387,19 @@ impl KeyRepeat {
         self.delay_ms = delay.max(0) as u32;
     }
 
-    fn key(&mut self, event: X11InputEvent, repeatable: bool, now: std::time::Instant) {
+    fn key(&mut self, event: X11InputEvent, repeatable: bool, sym: u32, now: std::time::Instant) {
         if event.kind == X11InputKind::KeyPress {
-            // Keep application shortcuts single-shot, but allow Ctrl+navigation/deletion.
-            let editing = matches!(event.detail, 22 | 110..=117 | 119);
-            let shortcut = event.state & (8 | 64) != 0 || (event.state & 4 != 0 && !editing);
+            let mods = u32::from(event.state);
+            // Match the shortcut by symbol, including on non-QWERTY layouts.
+            let history = match char::from_u32(sym) {
+                Some('z' | 'Z') => true,
+                Some('y' | 'Y') => mods & ACCEL_SHIFT == 0,
+                _ => false,
+            };
+            let editing = matches!(event.detail, 22 | 110..=117 | 119)
+                || (history && mods & (ACCEL_MOD3 | ACCEL_MOD5) == 0);
+            let shortcut = mods & (ACCEL_ALT | ACCEL_MOD4) != 0
+                || (mods & ACCEL_CONTROL != 0 && !editing);
             self.held = (self.rate != 0 && repeatable && !shortcut)
                 .then(|| (event, now, now + std::time::Duration::from_millis(self.delay_ms.into())));
         } else if self.held.is_some_and(|(key, ..)| key.detail == event.detail) {
@@ -398,7 +409,12 @@ impl KeyRepeat {
 
     fn due(&mut self, now: std::time::Instant, focus: Option<u32>, mods: u16) -> Option<X11InputEvent> {
         let (mut key, start, next) = self.held?;
-        if focus != Some(key.window) {
+        // Releasing Ctrl first must not turn a held undo into typed letters.
+        let changed = u32::from(key.state ^ mods);
+        if focus != Some(key.window)
+            || changed & ACCEL_CONTROL != 0
+            || (u32::from(key.state) & ACCEL_CONTROL != 0 && changed & ACCEL_SHIFT != 0)
+        {
             self.held = None;
             return None;
         }
@@ -1898,37 +1914,31 @@ impl WaylandState {
         }
     }
 
+    fn key_symbol(&self, code: u8, level: u32) -> u32 {
+        if let Some(xkb) = &self.xkb_lib && !self.xkb_keymap.is_null() {
+            let mut syms = ptr::null();
+            let count = unsafe {
+                (xkb.keymap_key_get_syms_by_level)(self.xkb_keymap, code.into(), 0, level, &mut syms)
+            };
+            if count > 0 && !syms.is_null() {
+                return unsafe { *syms };
+            }
+            return 0;
+        }
+        match level {
+            0 => fallback_evdev_keysym(code).0,
+            1 => fallback_evdev_keysym(code).1,
+            _ => 0,
+        }
+    }
+
     fn build_core_keymap(&self, req: X11KeyboardMappingRequest) -> X11CoreKeymap {
         let first = req.first_keycode();
-        let count = req.keycode_count() as usize;
         let columns: u8 = 4;
-        let mut symbols = vec![0u32; count * usize::from(columns)];
-        if let (Some(xkb), true) = (self.xkb_lib.as_ref(), !self.xkb_keymap.is_null()) {
-            for offset in 0..count {
-                let kc = u32::from(first) + offset as u32;
-                for level in 0..usize::from(columns) {
-                    let mut syms: *const u32 = ptr::null();
-                    let n = unsafe {
-                        (xkb.keymap_key_get_syms_by_level)(
-                            self.xkb_keymap,
-                            kc,
-                            0,
-                            level as u32,
-                            &mut syms,
-                        )
-                    };
-                    if n > 0 && !syms.is_null() {
-                        symbols[offset * usize::from(columns) + level] = unsafe { *syms };
-                    }
-                }
-            }
-        } else {
-            // Minimal US-QWERTY evdev+8 fallback if compositor hasn't sent an XKB keymap yet.
-            for offset in 0..count {
-                let kc = first + offset as u8;
-                let (lo, hi) = fallback_evdev_keysym(kc);
-                symbols[offset * usize::from(columns)] = lo;
-                symbols[offset * usize::from(columns) + 1] = hi;
+        let mut symbols = Vec::with_capacity(usize::from(req.keycode_count()) * usize::from(columns));
+        for offset in 0..req.keycode_count() {
+            for level in 0..columns {
+                symbols.push(self.key_symbol(first + offset, level.into()));
             }
         }
         X11CoreKeymap::from_parts(req, columns, symbols)
@@ -2863,7 +2873,12 @@ unsafe extern "C" fn wl_keyboard_dispatcher(
                     // Match the US fallback when libxkbcommon is unavailable.
                     _ => matches!(x11_keycode, 10..=36 | 38..=49 | 51..=61 | 65 | 110..=117 | 119),
                 };
-                state.key_repeat.key(event, repeatable, std::time::Instant::now());
+                let sym = if repeatable && u32::from(mods) & ACCEL_CONTROL != 0 {
+                    state.key_symbol(x11_keycode, 0)
+                } else {
+                    0
+                };
+                state.key_repeat.key(event, repeatable, sym, std::time::Instant::now());
                 state.push_event(X11EventKind::Input(event));
             }
         }
@@ -5099,7 +5114,7 @@ fn key_repeat_obeys_delay_release_focus_and_rate() {
         time_ms: 10, root_x: 0, root_y: 0, x: 0, y: 0, state: 0, same_screen: true,
     };
     repeat.configure(25, 400);
-    repeat.key(key, true, now);
+    repeat.key(key, true, 0, now);
     assert!(repeat.due(at(399), Some(8), 0).is_none());
     let event = repeat.due(at(400), Some(8), 1).unwrap();
     assert_eq!((event.time_ms, event.state), (410, 1));
@@ -5107,23 +5122,57 @@ fn key_repeat_obeys_delay_release_focus_and_rate() {
     assert!(repeat.due(at(440), Some(8), 0).is_some());
     assert!(repeat.due(at(900), Some(8), 0).is_some());
     assert!(repeat.due(at(901), Some(8), 0).is_none());
-    repeat.key(X11InputEvent { kind: X11InputKind::KeyRelease, ..key }, false, at(902));
+    repeat.key(X11InputEvent { kind: X11InputKind::KeyRelease, ..key }, false, 0, at(902));
     assert!(repeat.due(at(960), Some(8), 0).is_none());
     for detail in [22, 38, 65, 111, 113, 114, 116, 119] {
         key.detail = detail;
-        repeat.key(key, true, now);
+        repeat.key(key, true, 0, now);
         assert!(repeat.due(at(400), Some(8), 0).is_some());
         assert!(repeat.due(at(450), None, 0).is_none());
         assert!(repeat.due(at(500), Some(8), 0).is_none());
     }
     key.detail = 38;
-    repeat.key(key, false, now);
+    repeat.key(key, false, 0, now);
     assert!(repeat.due(at(400), Some(8), 0).is_none());
-    repeat.key(X11InputEvent { state: 4, ..key }, true, now);
+    repeat.key(X11InputEvent { state: 4, ..key }, true, 0, now);
     assert!(repeat.due(at(400), Some(8), 4).is_none());
-    repeat.key(X11InputEvent { state: 4, detail: 22, ..key }, true, now);
+    repeat.key(X11InputEvent { state: 4, detail: 22, ..key }, true, 0, now);
     assert!(repeat.due(at(400), Some(8), 4).is_some());
     repeat.configure(0, 400);
-    repeat.key(key, true, now);
+    repeat.key(key, true, 0, now);
     assert!(repeat.due(at(500), Some(8), 0).is_none());
+}
+
+#[test]
+fn history_shortcuts_repeat_until_the_chord_changes() {
+    use crate::accelerator::ACCEL_LOCK;
+    use std::time::{Duration, Instant};
+    let mut repeat = KeyRepeat::default();
+    repeat.configure(25, 400);
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    // A remapped key should follow its symbol, not its physical position.
+    let mut key = X11InputEvent {
+        kind: X11InputKind::KeyPress, detail: 38, window: 8, root: 1, child: 0,
+        time_ms: 10, root_x: 0, root_y: 0, x: 0, y: 0, state: 0, same_screen: true,
+    };
+    for (symbol, extra) in [('z', 0), ('y', 0), ('z', ACCEL_SHIFT), ('Y', ACCEL_LOCK)] {
+        key.state = (ACCEL_CONTROL | extra) as u16;
+        repeat.key(key, true, symbol.into(), now);
+        assert!(repeat.due(at(399), Some(8), key.state).is_none());
+        for ms in [400, 440] {
+            let event = repeat.due(at(ms), Some(8), key.state).unwrap();
+            assert_eq!((event.detail, event.state), (key.detail, key.state));
+        }
+        assert!(repeat.due(at(480), Some(8), 0).is_none());
+        assert!(repeat.due(at(520), Some(8), key.state).is_none());
+    }
+    for (symbol, extra) in [('s', 0), ('v', 0), ('y', ACCEL_SHIFT), ('z', ACCEL_ALT), ('z', ACCEL_MOD4)] {
+        key.state = (ACCEL_CONTROL | extra) as u16;
+        repeat.key(key, true, symbol.into(), now);
+        assert!(repeat.due(at(400), Some(8), key.state).is_none());
+    }
+    key.state = (ACCEL_CONTROL | ACCEL_SHIFT) as u16;
+    repeat.key(key, true, 'z'.into(), now);
+    assert!(repeat.due(at(400), Some(8), ACCEL_CONTROL as u16).is_none());
 }
