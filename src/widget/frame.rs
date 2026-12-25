@@ -3,806 +3,469 @@
 //! Created: 2026-10-05
 //! Architecture: Request caches and allocation feed widget_layout; frame trees drive layout,
 //! tick and paint phases through the renderer and WidgetDrawContext.
-//! GTK3.24.52 gtkwidget, gtklabel, gtkbutton and gtkmnemonichash semantics derive
-//! from GTK contributors, LGPL-2.0-or-later. Notification ordering follows GLib
-//! 2.84 gobject/gsignal, LGPL-2.1-or-later; no legacy implementation is bundled.
 
 use super::*;
-use crate::frame_pacing::{GdkFrameClock, GdkFramePhase};
-use crate::gdk_window::{GdkWindow, GdkWindowError, GdkWindowRegion};
-use crate::geometry::{GdkRectangle, GeometryError, PixelRect};
+use crate::color::{ProfiledColor, RgbProfile};
+use crate::container::{ContainerResizeMode, ContainerResizeQueue};
+use crate::css::{CssBackgroundBox, CssComputedStyle, CssCornerRadius};
+use crate::dmabuf::{ DmabufFrame, clamp_corner_radii, rasterize_dmabuf_cpu, read_dmabuf_rgba_cropped };
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
+use crate::frame_pacing::{GdkFrameClock, GdkFramePhase, GdkFramePhases};
+use crate::gdk_window::{ GdkDirectDrawing, GdkDrawingContext, GdkWindow, GdkWindowRegion, WeakGdkDrawingContext, WeakGdkWindow };
+use crate::geometry::{GdkRectangle, GeometryError, PixelDimensions, PixelRect};
+use crate::gpu::{GpuDrawList, GpuDrawOp, QuadPixels};
+use crate::image::{ImageGeometry, ImageLinearSample, ImagePixels, ImageSnapshot};
+use crate::scaling::ScaleFactor;
+use crate::size_group::{ SizeGroup, SizeGroupId, SizeGroupRegistry, SizeGroupRequest, SizeGroupWidgetId, SizeGroupWidgetOwner };
+use crate::surface::{CpuSurface, RgbaPixel};
+use crate::vector_path::{MAX_PATH_COORDINATE, PathFillRule, PathPoint};
+use crate::vector_render::{
+    VectorClipRect, VectorClippedFill, VectorClippedPaintFill, VectorCompositing, VectorCoverage,
+    VectorFill, VectorPaint, VectorScene,
+};
 use crate::vector_transform::VectorTransform;
 use crate::widget_layout::{
     NO_WIDGET_BASELINE, Requisition, WidgetAxisAllocation, WidgetAxisSize, WidgetBaselines,
-    WidgetRequestMode,
+    WidgetLayoutDirection, WidgetRequestMode,
 };
+use std::collections::VecDeque;
 
 pub(super) const WIDGET_OPACITY_CHANNEL_MAX: f64 = u8::MAX as f64;
-const NO_BASELINES: WidgetBaselines = WidgetBaselines {
-    minimum: NO_WIDGET_BASELINE,
-    natural: NO_WIDGET_BASELINE,
-};
-const OVERFLOW: GeometryError = GeometryError::CoordinateOverflow;
+const NO_BASELINES: WidgetBaselines = WidgetBaselines { minimum: NO_WIDGET_BASELINE, natural: NO_WIDGET_BASELINE };
+const OVERFLOW: GeometryError = ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "geometry: coordinate overflow");
+const WIDGET_CACHED_REQUEST_RANGES: usize = 5;
 
 type AxisRequest = (WidgetAxisSize, WidgetBaselines);
+type WidgetRendererOwner = Rc<WidgetRenderer>;
+type WidgetTickCallback = Rc<dyn Fn(&WidgetTick) -> bool>;
 
-/// Which child windows of a widget's window share its native damage.
-#[derive(Clone, Copy)]
-enum WindowDamageRecursion {
-    None,
-    /// gtk_widget_invalidate_widget_windows: child windows of windows this widget owns.
-    OwnedWindows,
-    /// Queued draws: every viewable child window under the region, as client-side children
-    /// repaint inside their native toplevel's paint in GDK.
-    AllWindows,
+#[inline] fn err_unavail() -> ToolkitError { ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable") }
+#[inline] fn err_invalid_req() -> ToolkitError { ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget class: invalid request") }
+#[inline] fn err_coord_range() -> ToolkitError { ToolkitError::new(ErrorDomain::Window, ErrorKind::InvalidGeometry, "gdk window: coordinate range") }
+#[inline] fn err_missing_win() -> ToolkitError { ToolkitError::new(ErrorDomain::Native, ErrorKind::NotFound, "widget native: missing window") }
+#[inline] fn err_wrong_win() -> ToolkitError { ToolkitError::new(ErrorDomain::Native, ErrorKind::Native, "widget native: wrong window") }
+#[inline] fn err_invalid_expose() -> ToolkitError { ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidGeometry, "widget native: invalid expose") }
+#[inline] fn err_size_group(e: impl std::fmt::Debug) -> ToolkitError { ToolkitError::message(ErrorDomain::Widget, ErrorKind::InvalidGeometry, format!("widget class: size group: {:?}", Box::new(e))) }
+#[inline] fn err_worker(e: impl std::fmt::Debug) -> ToolkitError { ToolkitError::message(ErrorDomain::Window, ErrorKind::InvalidArgument, format!("gdk window: worker: {:?}", e)) }
+#[inline] fn err_native_wrap(e: impl std::fmt::Debug) -> ToolkitError { ToolkitError::message(ErrorDomain::Widget, ErrorKind::Native, format!("widget class: native: {:?}", Box::new(e))) }
+#[inline] fn err_drawing(e: impl std::fmt::Debug) -> ToolkitError { ToolkitError::message(ErrorDomain::Widget, ErrorKind::Render, format!("widget class: drawing: {:?}", Box::new(e))) }
+#[inline] fn err_native_drawing(e: impl std::fmt::Debug) -> ToolkitError { ToolkitError::message(ErrorDomain::Native, ErrorKind::Render, format!("widget native: drawing: {:?}", Box::new(e))) }
+#[inline] fn err_style(e: impl std::fmt::Debug) -> ToolkitError { ToolkitError::message(ErrorDomain::Widget, ErrorKind::Style, format!("widget class: style: {:?}", Box::new(e))) }
+#[inline] fn err_container_resize(e: impl std::fmt::Debug) -> ToolkitError { ToolkitError::message(ErrorDomain::Widget, ErrorKind::InvalidGeometry, format!("widget class: container resize: {:?}", Box::new(e))) }
+
+#[inline]
+fn push_image_quad(list: &RefCell<GpuDrawList>, rect: PixelRect, pixels: QuadPixels) {
+    list.borrow_mut().push(GpuDrawOp::ImageQuad { rect, clip: rect, src_w: rect.width(), src_h: rect.height(), pixels });
 }
 
-fn pixel_rect(rectangle: &GdkRectangle) -> Result<PixelRect, GeometryError> {
-    PixelRect::new(
-        i64::from(rectangle.x),
-        i64::from(rectangle.y),
-        rectangle.width.max(0) as u32,
-        rectangle.height.max(0) as u32,
-    )
+#[derive(Clone, Copy)]
+enum WindowDamageRecursion { None, OwnedWindows, AllWindows }
+
+fn pixel_rect(r: &GdkRectangle) -> Result<PixelRect, GeometryError> {
+    PixelRect::new(i64::from(r.x), i64::from(r.y), r.width.max(0) as u32, r.height.max(0) as u32)
 }
 
 fn other_axis(axis: WidgetLayoutAxis) -> WidgetLayoutAxis {
-    match axis {
-        WidgetLayoutAxis::Horizontal => WidgetLayoutAxis::Vertical,
-        WidgetLayoutAxis::Vertical => WidgetLayoutAxis::Horizontal,
-    }
+    match axis { WidgetLayoutAxis::Horizontal => WidgetLayoutAxis::Vertical, WidgetLayoutAxis::Vertical => WidgetLayoutAxis::Horizontal }
+}
+
+fn axis_index(axis: WidgetLayoutAxis) -> usize {
+    match axis { WidgetLayoutAxis::Horizontal => 0, WidgetLayoutAxis::Vertical => 1 }
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) enum MarginNotificationOrder {
-    #[default]
-    Physical,
-    Start,
-    End,
-}
+pub(super) enum MarginNotificationOrder { #[default] Physical, Start, End }
 
 #[derive(Clone, Copy)]
 pub(super) struct LayoutNotificationPolicy {
-    pub(super) direction: crate::widget_layout::WidgetLayoutDirection,
+    pub(super) direction: WidgetLayoutDirection,
     pub(super) margin_order: MarginNotificationOrder,
 }
 
 impl WidgetState {
-    pub fn margin_start(&self) -> i16 {
-        self.layout_properties().margins().start(self.direction())
+    pub fn margin_start(&self) -> i16 { self.layout_properties().margins().start(self.direction()) }
+    pub fn margin_end(&self) -> i16 { self.layout_properties().margins().end(self.direction()) }
+    pub fn margin_left(&self) -> i16 { self.layout_properties().margins().left }
+    pub fn margin_right(&self) -> i16 { self.layout_properties().margins().right }
+    pub fn margin_top(&self) -> i16 { self.layout_properties().margins().top }
+    pub fn margin_bottom(&self) -> i16 { self.layout_properties().margins().bottom }
+
+    pub fn set_margin_start(&self, margin: i16) {
+        let dir = self.direction();
+        let m = margin.max(0);
+        let _ = self.update_layout_ordered(|p| p.margins = p.margins.with_start(dir, m), MarginNotificationOrder::Start);
     }
 
-    pub fn margin_end(&self) -> i16 {
-        self.layout_properties().margins().end(self.direction())
+    pub fn set_margin_end(&self, margin: i16) {
+        let dir = self.direction();
+        let m = margin.max(0);
+        let _ = self.update_layout_ordered(|p| p.margins = p.margins.with_end(dir, m), MarginNotificationOrder::End);
     }
 
-    pub fn set_margin_start(&self, margin: i16) -> Result<(), WidgetLayoutError> {
-        let direction = self.direction();
-        self.update_layout_ordered(
-            |properties| properties.margins = properties.margins.with_start(direction, margin),
-            MarginNotificationOrder::Start,
-        )
-    }
+    pub fn set_margin_left(&self, m: i16) { let _ = self.update_layout(|p| p.margins.left = m.max(0)); }
+    pub fn set_margin_right(&self, m: i16) { let _ = self.update_layout(|p| p.margins.right = m.max(0)); }
+    pub fn set_margin_top(&self, m: i16) { let _ = self.update_layout(|p| p.margins.top = m.max(0)); }
+    pub fn set_margin_bottom(&self, m: i16) { let _ = self.update_layout(|p| p.margins.bottom = m.max(0)); }
+    pub(super) fn bump_layout_revision(&self) { self.inner.layout_revision.set(self.inner.layout_revision.get().wrapping_add(1)); }
 
-    pub fn set_margin_end(&self, margin: i16) -> Result<(), WidgetLayoutError> {
-        let direction = self.direction();
-        self.update_layout_ordered(
-            |properties| properties.margins = properties.margins.with_end(direction, margin),
-            MarginNotificationOrder::End,
-        )
-    }
-
-    pub fn set_margin_left(&self, margin: i16) -> Result<(), WidgetLayoutError> {
-        self.update_layout(|properties| properties.margins.left = margin)
-    }
-
-    pub fn set_margin_right(&self, margin: i16) -> Result<(), WidgetLayoutError> {
-        self.update_layout(|properties| properties.margins.right = margin)
-    }
-
-    pub fn set_margin_top(&self, margin: i16) -> Result<(), WidgetLayoutError> {
-        self.update_layout(|properties| properties.margins.top = margin)
-    }
-
-    pub fn set_margin_bottom(&self, margin: i16) -> Result<(), WidgetLayoutError> {
-        self.update_layout(|properties| properties.margins.bottom = margin)
-    }
-
-    pub(super) fn bump_layout_revision(&self) {
-        let revision = &self.inner.layout_revision;
-        revision.set(revision.get().wrapping_add(1));
-    }
-
-    fn call_class<T>(
-        &self,
-        callback: impl FnOnce(&dyn WidgetClass) -> T,
-    ) -> Result<T, WidgetClassError> {
+    fn call_class<T>(&self, f: impl FnOnce(&dyn WidgetClass) -> T) -> Result<T, ToolkitError> {
         self.ensure_live()?;
-        Ok(callback(self.inner.class.as_ref()))
+        Ok(f(self.inner.class.as_ref()))
     }
 
-    pub fn request_mode(&self) -> Result<WidgetRequestMode, WidgetClassError> {
-        if let Some(mode) = self.inner.frame.request_cache.borrow().mode {
-            return Ok(mode);
-        }
-        let mode = self.call_class(|class| class.get_request_mode(self))?;
+    pub fn request_mode(&self) -> Result<WidgetRequestMode, ToolkitError> {
+        if let Some(mode) = self.inner.frame.request_cache.borrow().mode { return Ok(mode); }
+        let mode = self.call_class(|c| c.get_request_mode(self))?;
         self.inner.frame.request_cache.borrow_mut().mode = Some(mode);
         Ok(mode)
     }
 
-    /// Drops the cached requests without queueing a resize: GtkPopover's tail moving to the
-    /// other axis between the measurements of one placement.
     pub(crate) fn discard_request_cache(&self) {
         self.inner.frame.committed_layout.set(None);
         *self.inner.frame.request_cache.borrow_mut() = WidgetSizeRequestCache::default();
     }
 
     fn ensure_request_cache(&self) {
-        let dirty = std::mem::replace(&mut self.inner.frame.request.borrow_mut().resize, false);
-        if dirty {
+        if std::mem::replace(&mut self.inner.frame.request.borrow_mut().resize, false) {
             *self.inner.frame.request_cache.borrow_mut() = WidgetSizeRequestCache::default();
         }
     }
 
-    pub fn has_baseline_support(&self) -> Result<bool, WidgetClassError> {
-        self.call_class(|class| class.has_baseline_support(self))
+    pub fn has_baseline_support(&self) -> Result<bool, ToolkitError> { self.call_class(|c| c.has_baseline_support(self)) }
+
+    pub fn adjust_size_request(&self, axis: WidgetLayoutAxis, req: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError> {
+        self.call_class(|c| c.adjust_size_request(self, axis, req))?
     }
 
-    pub fn adjust_size_request(
-        &self,
-        axis: WidgetLayoutAxis,
-        request: WidgetAxisSize,
-    ) -> Result<WidgetAxisSize, WidgetClassError> {
-        Ok(self.call_class(|class| class.adjust_size_request(self, axis, request))??)
+    pub fn adjust_size_allocation(&self, axis: WidgetLayoutAxis, alloc: WidgetAxisAllocation) -> Result<WidgetAxisAllocation, ToolkitError> {
+        self.call_class(|c| c.adjust_size_allocation(self, axis, alloc))?
     }
 
-    pub fn adjust_size_allocation(
-        &self,
-        axis: WidgetLayoutAxis,
-        allocation: WidgetAxisAllocation,
-    ) -> Result<WidgetAxisAllocation, WidgetClassError> {
-        Ok(self.call_class(|class| class.adjust_size_allocation(self, axis, allocation))??)
+    pub fn adjust_baseline_request(&self, baselines: WidgetBaselines) -> Result<WidgetBaselines, ToolkitError> {
+        self.call_class(|c| c.adjust_baseline_request(self, baselines))?
     }
 
-    pub fn adjust_baseline_request(
-        &self,
-        baselines: WidgetBaselines,
-    ) -> Result<WidgetBaselines, WidgetClassError> {
-        Ok(self.call_class(|class| class.adjust_baseline_request(self, baselines))??)
+    pub fn adjust_baseline_allocation(&self, baseline: i32) -> Result<i32, ToolkitError> {
+        self.call_class(|c| c.adjust_baseline_allocation(self, baseline))?
     }
 
-    pub fn adjust_baseline_allocation(&self, baseline: i32) -> Result<i32, WidgetClassError> {
-        Ok(self.call_class(|class| class.adjust_baseline_allocation(self, baseline))??)
-    }
-
-    /// Raw class measurements let container policy apply margins and baseline adjustments once;
-    /// like gtk_widget_ensure_resize they consume a pending resize, so later ones reach parents.
-    pub(crate) fn preferred_content_axis(
-        &self,
-        axis: WidgetLayoutAxis,
-        for_size: i32,
-    ) -> Result<WidgetAxisSize, WidgetClassError> {
-        if for_size < -1 {
-            return Err(WidgetClassError::InvalidRequest);
-        }
-        self.ensure_request_cache();
-        let raw = self.call_class(|class| match (axis, for_size) {
-            (WidgetLayoutAxis::Horizontal, -1) => class.get_preferred_width(self),
-            (WidgetLayoutAxis::Vertical, -1) => class.get_preferred_height(self),
-            (WidgetLayoutAxis::Horizontal, height) => {
-                class.get_preferred_width_for_height(self, height)
-            }
-            (WidgetLayoutAxis::Vertical, width) => {
-                class.get_preferred_height_for_width(self, width)
-            }
-        })?;
-        if raw.minimum < 0 || raw.natural < raw.minimum {
-            return Err(WidgetClassError::InvalidRequest);
-        }
-        Ok(raw)
-    }
-
-    pub(crate) fn preferred_content_height_and_baseline_for_width(
-        &self,
-        width: i32,
-    ) -> Result<AxisRequest, WidgetClassError> {
-        if width < -1 {
-            return Err(WidgetClassError::InvalidRequest);
-        }
-        self.ensure_request_cache();
-        let supports_baseline = self.has_baseline_support()?;
-        let (raw, baseline) = self.call_class(|class| {
-            if supports_baseline {
-                class.get_preferred_height_and_baseline_for_width(self, width)
-            } else if width < 0 {
-                (class.get_preferred_height(self), NO_BASELINES)
-            } else {
-                (
-                    class.get_preferred_height_for_width(self, width),
-                    NO_BASELINES,
-                )
-            }
-        })?;
-        if raw.minimum < 0 || raw.natural < raw.minimum {
-            return Err(WidgetClassError::InvalidRequest);
-        }
-        Ok((raw, baseline))
-    }
-
-    pub(crate) fn bind_size_group_registry(
-        &self,
-        registry: &crate::size_group::SizeGroupRegistry,
-        id: crate::size_group::SizeGroupWidgetId,
-    ) -> Result<(), WidgetError> {
+    pub(crate) fn bind_size_group_registry(&self, registry: &SizeGroupRegistry, id: SizeGroupWidgetId) -> Result<(), WidgetError> {
         self.ensure_live()?;
-        if let Some((known, known_id)) = self.inner.size_group.borrow().as_ref() {
-            if let Some(known) = known.upgrade() {
-                if !known.shares_registry_with(registry) {
-                    return Err(WidgetError::HierarchyUnavailable);
-                }
-                if *known_id == id {
-                    return Ok(());
-                }
-            }
+        if let Some((known, known_id)) = self.inner.size_group.borrow().as_ref() && let Some(known) = known.upgrade()
+        {
+            if !known.shares_registry_with(registry) { return Err(err_unavail()); }
+            if *known_id == id { return Ok(()); }
         }
         *self.inner.size_group.borrow_mut() = Some((registry.downgrade(), id));
-        self.inner
-            .size_group_owner
-            .replace(Some(crate::size_group::SizeGroupWidgetOwner::new(
-                registry, id,
-            )));
+        self.inner.size_group_owner.replace(Some(SizeGroupWidgetOwner::new(registry, id)));
         Ok(())
     }
 
-    pub(crate) fn retain_size_group_membership(
-        &self,
-        group: &crate::size_group::SizeGroup,
-    ) -> Result<(), WidgetError> {
+    pub(crate) fn retain_size_group_membership(&self, group: &SizeGroup) -> Result<(), WidgetError> {
         self.ensure_live()?;
-        self.inner
-            .size_group_owner
-            .borrow_mut()
-            .as_mut()
-            .ok_or(WidgetError::HierarchyUnavailable)?
-            .retain(group)
+        self.inner.size_group_owner.borrow_mut().as_mut().ok_or_else(err_unavail)?.retain(group)
     }
 
-    pub(crate) fn release_size_group_membership(&self, id: crate::size_group::SizeGroupId) {
-        let _retired = self
-            .inner
-            .size_group_owner
-            .borrow_mut()
-            .as_mut()
-            .and_then(|owner| owner.release(id));
+    pub(crate) fn release_size_group_membership(&self, id: SizeGroupId) {
+        let _ = self.inner.size_group_owner.borrow_mut().as_mut().and_then(|o| o.release(id));
     }
 
-    pub(crate) fn release_size_group_registry(&self, id: crate::size_group::SizeGroupWidgetId) {
-        let matched = self
-            .inner
-            .size_group
-            .borrow()
-            .as_ref()
-            .is_some_and(|(_, known)| *known == id);
-        if matched {
+    pub(crate) fn release_size_group_registry(&self, id: SizeGroupWidgetId) {
+        if self.inner.size_group.borrow().as_ref().is_some_and(|(_, known)| *known == id) {
             self.inner.size_group.replace(None);
             self.inner.size_group_owner.replace(None);
         }
     }
 
-    fn size_group_binding(
-        &self,
-    ) -> Option<(
-        crate::size_group::SizeGroupRegistry,
-        crate::size_group::SizeGroupWidgetId,
-    )> {
-        self.inner
-            .size_group
-            .borrow()
-            .as_ref()
-            .and_then(|(registry, id)| registry.upgrade().map(|registry| (registry, *id)))
+    fn size_group_binding(&self) -> Option<(SizeGroupRegistry, SizeGroupWidgetId)> {
+        self.inner.size_group.borrow().as_ref().and_then(|(r, id)| r.upgrade().map(|r| (r, *id)))
     }
 
-    fn ungrouped_request(
-        &self,
-        axis: WidgetLayoutAxis,
-        for_size: i32,
-    ) -> Result<AxisRequest, WidgetClassError> {
-        if for_size < -1 {
-            return Err(WidgetClassError::InvalidRequest);
-        }
-        self.validate_pending_style()
-            .map_err(|_| WidgetError::HierarchyUnavailable)?;
+    fn ungrouped_request(&self, axis: WidgetLayoutAxis, for_size: i32) -> Result<AxisRequest, ToolkitError> {
+        if for_size < -1 { return Err(err_invalid_req()); }
+        self.validate_pending_style().map_err(|_| err_unavail())?;
         self.ensure_request_cache();
-        // A cache hit needs no fresh style capture; a measurement captures it first.
         let mut styled = false;
         if self.inner.frame.request_cache.borrow().mode.is_none() {
-            self.prepare_style_for_request()
-                .map_err(|_| WidgetError::HierarchyUnavailable)?;
+            self.prepare_style_for_request().map_err(|_| err_unavail())?;
             styled = true;
         }
         let mode = self.request_mode()?;
-        let mut constraint = if mode == WidgetRequestMode::ConstantSize {
-            -1
-        } else {
-            for_size
-        };
+        let mut constraint = if mode == WidgetRequestMode::ConstantSize { -1 } else { for_size };
         let cache_key = constraint;
-        let cached =
-            self.inner.frame.request_cache.borrow().axes[axis_index(axis)].lookup(cache_key);
-        if let Some(cached) = cached {
+        if let Some(cached) = self.inner.frame.request_cache.borrow().axes[axis_index(axis)].lookup(cache_key) {
             return Ok((cached.size, cached.baselines));
         }
-        if !styled {
-            self.prepare_style_for_request()
-                .map_err(|_| WidgetError::HierarchyUnavailable)?;
-        }
+        if !styled { self.prepare_style_for_request().map_err(|_| err_unavail())?; }
         if constraint >= 0 {
             let opposite = other_axis(axis);
             let request = self.preferred_axis(opposite, -1)?;
-            let allocation = self.adjust_size_allocation(
+            let alloc = self.adjust_size_allocation(
                 opposite,
-                WidgetAxisAllocation {
-                    request,
-                    position: 0,
-                    size: constraint,
-                },
+                WidgetAxisAllocation { request, position: 0, size: constraint },
             )?;
-            constraint = allocation.size.max(allocation.request.minimum);
+            constraint = alloc.size.max(alloc.request.minimum);
         }
         let children = self.style_traversal();
+        if constraint < -1 { return Err(err_invalid_req()); }
+        self.ensure_request_cache();
         let (raw, baseline) = if axis == WidgetLayoutAxis::Vertical {
-            self.preferred_content_height_and_baseline_for_width(constraint)?
+            let supports_baseline = self.has_baseline_support()?;
+            self.call_class(|c| {
+                if supports_baseline {
+                    c.get_preferred_height_and_baseline_for_width(self, constraint)
+                } else if constraint < 0 {
+                    (c.get_preferred_height(self), NO_BASELINES)
+                } else { (c.get_preferred_height_for_width(self, constraint), NO_BASELINES) }
+            })?
         } else {
-            (self.preferred_content_axis(axis, constraint)?, NO_BASELINES)
+            let raw = self.call_class(|c| match constraint {
+                -1 => c.get_preferred_width(self),
+                h => c.get_preferred_width_for_height(self, h),
+            })?;
+            (raw, NO_BASELINES)
         };
         drop(children);
+        if raw.minimum < 0 || raw.natural < raw.minimum { return Err(err_invalid_req()); }
         let adjusted = self.adjust_size_request(axis, raw)?;
-        // Pinned GTK ignores malformed/decreasing size adjustments rather than
-        // allowing them to reduce the concrete class's original requisition.
-        let size = if adjusted.minimum < raw.minimum
-            || adjusted.natural < raw.natural
-            || adjusted.minimum > adjusted.natural
-        {
-            raw
-        } else {
-            adjusted
-        };
-        let baselines = if axis == WidgetLayoutAxis::Vertical
-            && self.vertical_alignment_with_baseline() == WidgetAlignment::Baseline
-            && baseline.minimum != -1
-            && baseline.natural != -1
-        {
-            // GTK adjusts any baseline pair without a -1 member, negative ones included.
-            self.adjust_baseline_request(baseline)?
-        } else {
-            NO_BASELINES
-        };
-        self.inner.frame.request_cache.borrow_mut().axes[axis_index(axis)]
-            .commit(cache_key, WidgetCachedRequest { size, baselines });
+        let size = if adjusted.minimum < raw.minimum || adjusted.natural < raw.natural || adjusted.minimum > adjusted.natural
+        { raw } else { adjusted };
+        let baselines = if axis == WidgetLayoutAxis::Vertical && self.vertical_alignment_with_baseline() == WidgetAlignment::Baseline
+            && baseline.minimum != -1 && baseline.natural != -1
+        { self.adjust_baseline_request(baseline)? } else { NO_BASELINES };
+        self.inner.frame.request_cache.borrow_mut().axes[axis_index(axis)].commit(cache_key, WidgetCachedRequest { size, baselines });
         Ok((size, baselines))
     }
 
-    fn measured_request(
-        &self,
-        axis: WidgetLayoutAxis,
-        for_size: i32,
-    ) -> Result<AxisRequest, WidgetClassError> {
+    fn measured_request(&self, axis: WidgetLayoutAxis, for_size: i32) -> Result<AxisRequest, ToolkitError> {
         self.ensure_live()?;
-        if for_size < -1 {
-            return Err(WidgetClassError::InvalidRequest);
-        }
+        if for_size < -1 { return Err(err_invalid_req()); }
         if !self.is_visible() && !self.is_toplevel() {
-            return Ok((
-                WidgetAxisSize {
-                    minimum: 0,
-                    natural: 0,
-                },
-                NO_BASELINES,
-            ));
+            return Ok((WidgetAxisSize { minimum: 0, natural: 0 }, NO_BASELINES));
         }
-        let size_group = |error| WidgetClassError::SizeGroup(Box::new(error));
-        let Some((registry, id)) = self.size_group_binding() else {
-            return self.ungrouped_request(axis, for_size);
-        };
-        if !registry.has_widget_memberships(id).map_err(size_group)? {
-            return self.ungrouped_request(axis, for_size);
-        }
-        for peer in registry.peers(id, axis).map_err(size_group)?.peers {
-            if let Some(peer) = peer.widget.upgrade() {
-                peer.ensure_computed_style()
-                    .map_err(|_| WidgetError::HierarchyUnavailable)?;
-            }
+        let Some((registry, id)) = self.size_group_binding() else { return self.ungrouped_request(axis, for_size); };
+        if !registry.has_widget_memberships(id).map_err(err_size_group)? { return self.ungrouped_request(axis, for_size); }
+        for peer in registry.peers(id, axis).map_err(err_size_group)?.peers {
+            if let Some(peer) = peer.widget.upgrade() { peer.ensure_computed_style().map_err(|_| err_unavail())?; }
         }
         let mut provider_error = None;
         let measured = registry.measure(id, axis, u32::try_from(for_size).ok(), &mut |query| {
-            let peer = query
-                .peer
-                .widget
-                .upgrade()
-                .ok_or(crate::size_group::SizeGroupError::DestroyedWidget)?;
-            match peer.ungrouped_request(query.axis, query.for_size.map_or(-1, |size| size as i32))
-            {
-                Ok((size, baselines)) => Ok(crate::size_group::SizeGroupRequest {
+            let peer = query.peer.widget.upgrade().ok_or_else(|| {
+                ToolkitError::new(ErrorDomain::Layout, ErrorKind::Destroyed, "size group: destroyed widget")
+            })?;
+            match peer.ungrouped_request(query.axis, query.for_size.map_or(-1, |s| s as i32)) {
+                Ok((size, baselines)) => Ok(SizeGroupRequest {
                     size: RequestedSize::new(size.minimum as u32, size.natural as u32)?,
-                    baselines: (query.include_baselines
-                        && baselines.minimum >= 0
-                        && baselines.natural >= 0)
-                        .then_some(baselines),
+                    baselines: (query.include_baselines && baselines.minimum >= 0 && baselines.natural >= 0).then_some(baselines),
                 }),
                 Err(error) => {
                     provider_error = Some(error);
-                    Err(crate::size_group::SizeGroupError::ProviderRejected(
-                        "widget class request".into(),
+                    Err(ToolkitError::new(
+                        ErrorDomain::Layout,
+                        ErrorKind::InvalidArgument,
+                        "size group: provider rejected: widget class request",
                     ))
                 }
             }
         });
-        let measured = match measured {
-            Ok(value) => value,
-            Err(error) => return Err(provider_error.unwrap_or_else(|| size_group(error))),
-        };
+        let measured = match measured { Ok(v) => v, Err(e) => return Err(provider_error.unwrap_or_else(|| err_size_group(e))) };
         Ok((
-            WidgetAxisSize {
-                minimum: measured.size.minimum() as i32,
-                natural: measured.size.natural() as i32,
-            },
+            WidgetAxisSize { minimum: measured.size.minimum() as i32, natural: measured.size.natural() as i32 },
             measured.baselines.unwrap_or(NO_BASELINES),
         ))
     }
 
-    /// The size-group request of a member of a group covering the axis, margins included, for
-    /// containers that otherwise measure raw content; None when no group links this axis.
-    pub(crate) fn grouped_request(
-        &self,
-        axis: WidgetLayoutAxis,
-        for_size: i32,
-    ) -> Result<Option<WidgetAxisSize>, WidgetClassError> {
-        let Some((registry, id)) = self.size_group_binding() else {
-            return Ok(None);
-        };
-        let size_group = |error| WidgetClassError::SizeGroup(Box::new(error));
-        if !registry.has_widget_memberships(id).map_err(size_group)? {
-            return Ok(None);
-        }
-        let peers = registry.peers(id, axis).map_err(size_group)?;
-        if peers.peers.len() < 2 {
-            return Ok(None);
-        }
-        self.measured_request(axis, for_size)
-            .map(|(size, _)| Some(size))
+    pub(crate) fn grouped_request(&self, axis: WidgetLayoutAxis, for_size: i32) -> Result<Option<WidgetAxisSize>, ToolkitError> {
+        let Some((registry, id)) = self.size_group_binding() else { return Ok(None) };
+        if !registry.has_widget_memberships(id).map_err(err_size_group)?
+            || registry.peers(id, axis).map_err(err_size_group)?.peers.len() < 2
+        { return Ok(None); }
+        self.measured_request(axis, for_size).map(|(s, _)| Some(s))
     }
 
-    pub fn preferred_axis(
-        &self,
-        axis: WidgetLayoutAxis,
-        for_size: i32,
-    ) -> Result<WidgetAxisSize, WidgetClassError> {
-        self.measured_request(axis, for_size)
-            .map(|request| request.0)
+    pub fn preferred_axis(&self, axis: WidgetLayoutAxis, for_size: i32) -> Result<WidgetAxisSize, ToolkitError> {
+        self.measured_request(axis, for_size).map(|r| r.0)
     }
 
-    pub fn preferred_height_and_baseline_for_width(
-        &self,
-        width: i32,
-    ) -> Result<AxisRequest, WidgetClassError> {
+    pub fn preferred_height_and_baseline_for_width(&self, width: i32) -> Result<AxisRequest, ToolkitError> {
         self.measured_request(WidgetLayoutAxis::Vertical, width)
     }
 
-    pub fn get_preferred_height_and_baseline_for_width(
-        &self,
-        width: i32,
-    ) -> Result<AxisRequest, WidgetClassError> {
+    pub fn get_preferred_height_and_baseline_for_width(&self, width: i32) -> Result<AxisRequest, ToolkitError> {
         self.measured_request(WidgetLayoutAxis::Vertical, width)
     }
 
-    pub fn get_preferred_width(&self) -> Result<WidgetAxisSize, WidgetClassError> {
-        self.preferred_axis(WidgetLayoutAxis::Horizontal, -1)
-    }
+    pub fn get_preferred_width(&self) -> Result<WidgetAxisSize, ToolkitError> { self.preferred_axis(WidgetLayoutAxis::Horizontal, -1) }
+    pub fn get_preferred_height(&self) -> Result<WidgetAxisSize, ToolkitError> { self.preferred_axis(WidgetLayoutAxis::Vertical, -1) }
 
-    pub fn get_preferred_height(&self) -> Result<WidgetAxisSize, WidgetClassError> {
-        self.preferred_axis(WidgetLayoutAxis::Vertical, -1)
-    }
-
-    pub fn get_preferred_width_for_height(
-        &self,
-        height: i32,
-    ) -> Result<WidgetAxisSize, WidgetClassError> {
-        if height < 0 {
-            return Err(WidgetClassError::InvalidRequest);
-        }
+    pub fn get_preferred_width_for_height(&self, height: i32) -> Result<WidgetAxisSize, ToolkitError> {
+        if height < 0 { return Err(err_invalid_req()); }
         self.preferred_axis(WidgetLayoutAxis::Horizontal, height)
     }
 
-    pub fn get_preferred_height_for_width(
-        &self,
-        width: i32,
-    ) -> Result<WidgetAxisSize, WidgetClassError> {
-        if width < 0 {
-            return Err(WidgetClassError::InvalidRequest);
-        }
+    pub fn get_preferred_height_for_width(&self, width: i32) -> Result<WidgetAxisSize, ToolkitError> {
+        if width < 0 { return Err(err_invalid_req()); }
         self.preferred_axis(WidgetLayoutAxis::Vertical, width)
     }
 
-    pub fn get_child_requisition(&self) -> Result<Requisition, WidgetClassError> {
-        self.preferred_requests(false).map(|request| request.0)
+    pub fn get_child_requisition(&self) -> Result<Requisition, ToolkitError> {
+        self.preferred_requests_with_baselines(false).map(|r| r.0)
     }
 
-    pub fn get_requisition(&self) -> Result<Requisition, WidgetClassError> {
-        self.get_child_requisition()
-    }
+    pub fn get_requisition(&self) -> Result<Requisition, ToolkitError> { self.get_child_requisition() }
+    pub fn get_preferred_size(&self) -> Result<(Requisition, Requisition), ToolkitError> { self.preferred_size() }
+    pub fn allocated_size(&self) -> (GdkRectangle, i32) { (self.inner.allocated_size.get(), self.inner.allocated_size_baseline.get()) }
 
-    pub fn request_requisition(&self) -> Result<Requisition, WidgetClassError> {
-        self.get_child_requisition()
-    }
-
-    pub fn get_preferred_size(&self) -> Result<(Requisition, Requisition), WidgetClassError> {
-        self.preferred_size()
-    }
-
-    pub fn allocated_size(&self) -> (GdkRectangle, i32) {
-        (
-            self.inner.allocated_size.get(),
-            self.inner.allocated_size_baseline.get(),
-        )
-    }
-
-    pub fn connect_size_allocate(
-        &self,
-        callback: impl Fn(&GdkRectangle) + 'static,
-    ) -> Result<HandlerId, WidgetError> {
+    pub fn connect_size_allocate(&self, cb: impl Fn(&GdkRectangle) + 'static) -> Result<HandlerId, WidgetError> {
         self.ensure_live()?;
-        Ok(self.inner.allocated.connect(callback))
+        Ok(self.inner.allocated.connect(cb))
     }
 
-    pub fn disconnect_size_allocate(&self, handler: HandlerId) -> bool {
-        self.inner.allocated.disconnect(handler)
-    }
-
-    pub(crate) fn own_allocation_needed(&self) -> bool {
-        self.inner.allocation_needed.get()
-    }
+    pub fn disconnect_size_allocate(&self, handler: HandlerId) -> bool { self.inner.allocated.disconnect(handler) }
+    pub(crate) fn own_allocation_needed(&self) -> bool { self.inner.allocation_needed.get() }
 
     pub(crate) fn needs_allocate(&self) -> bool {
-        if !self.is_visible() || !self.is_child_visible() {
-            return false;
-        }
-        let request = self.inner.frame.request.borrow();
-        self.own_allocation_needed() || request.resize || request.allocate_child
+        if !self.is_visible() || !self.is_child_visible() { return false; }
+        let req = self.inner.frame.request.borrow();
+        self.own_allocation_needed() || req.resize || req.allocate_child
     }
 
-    // Dirty descendants are independent of the parent's geometry; a failed child
-    // allocation leaves the pending child flag set.
-    pub(crate) fn ensure_allocate(&self) -> Result<(), WidgetClassError> {
+    pub(crate) fn ensure_allocate(&self) -> Result<(), ToolkitError> {
         self.ensure_live()?;
-        if !self.needs_allocate() {
-            return Ok(());
-        }
+        if !self.needs_allocate() { return Ok(()); }
         self.ensure_request_cache();
         if self.own_allocation_needed() {
-            let (allocation, baseline) = self.allocated_size();
-            return self.size_allocate_with_baseline(allocation, baseline);
+            let (alloc, baseline) = self.allocated_size();
+            return self.size_allocate_with_baseline(alloc, baseline);
         }
         self.ensure_child_allocations()
     }
 
-    fn check_resize_or_allocate(&self) -> Result<(), WidgetClassError> {
-        if self.needs_allocate() && self.call_class(|class| class.check_resize(self))?? {
-            return Ok(());
-        }
+    fn check_resize_or_allocate(&self) -> Result<(), ToolkitError> {
+        if self.needs_allocate() && self.call_class(|c| c.check_resize(self))?? { return Ok(()); }
         self.ensure_allocate()
     }
 
-    fn ensure_child_allocations(&self) -> Result<(), WidgetClassError> {
-        if !std::mem::replace(
-            &mut self.inner.frame.request.borrow_mut().allocate_child,
-            false,
-        ) {
-            return Ok(());
-        }
-        let result = (|| -> Result<(), WidgetClassError> {
-            let owner = self.capture_owning_body()?;
-            let children = owner.all_children()?;
-            children
-                .iter()
-                .try_for_each(|child| child.widget_state().ensure_allocate())
+    fn ensure_child_allocations(&self) -> Result<(), ToolkitError> {
+        if !std::mem::replace(&mut self.inner.frame.request.borrow_mut().allocate_child, false) { return Ok(()); }
+        let result = (|| -> Result<(), ToolkitError> {
+            let children = self.capture_owning_body()?.all_children()?;
+            children.iter().try_for_each(|c| c.widget_state().ensure_allocate())
         })();
-        if result.is_err() {
-            self.inner.frame.request.borrow_mut().allocate_child = true;
-        }
+        if result.is_err() { self.inner.frame.request.borrow_mut().allocate_child = true; }
         result
     }
 
-    /// A failed allocation remains pending without undoing committed geometry.
-    pub fn size_allocate_with_baseline(
-        &self,
-        allocation: GdkRectangle,
-        baseline: i32,
-    ) -> Result<(), WidgetClassError> {
+    pub fn size_allocate_with_baseline(&self, allocation: GdkRectangle, baseline: i32) -> Result<(), ToolkitError> {
         self.ensure_live()?;
-        if !self.is_visible() && !self.is_toplevel() {
-            return Ok(());
-        }
-        // GTK warns about a negative size and allocates it like an empty one (1x1).
-        let allocation = GdkRectangle {
-            width: allocation.width.max(0),
-            height: allocation.height.max(0),
-            ..allocation
-        };
+        if !self.is_visible() && !self.is_toplevel() { return Ok(()); }
+        let allocation = GdkRectangle { width: allocation.width.max(0), height: allocation.height.max(0),..allocation };
         let allocation_needed = self.inner.allocation_needed.replace(false);
         let result = self.commit_allocation(allocation, baseline, allocation_needed);
-        if result.is_err() {
-            self.inner.allocation_needed.set(true);
-        }
+        if result.is_err() { self.inner.allocation_needed.set(true); }
         result
     }
 
-    fn commit_allocation(
-        &self,
-        allocation: GdkRectangle,
-        baseline: i32,
-        allocation_needed: bool,
-    ) -> Result<(), WidgetClassError> {
+    fn commit_allocation(&self, allocation: GdkRectangle, baseline: i32, allocation_needed: bool) -> Result<(), ToolkitError> {
         let baseline = if baseline != NO_WIDGET_BASELINE
-            && (self.vertical_alignment_with_baseline() != WidgetAlignment::Baseline
-                || !self.has_baseline_support()?)
-        {
-            NO_WIDGET_BASELINE
-        } else {
-            baseline
-        };
-        // The offered size and the adjusted allocation can differ (margins,
-        // alignment). Reuse the adjustment only while both are still current.
+            && (self.vertical_alignment_with_baseline() != WidgetAlignment::Baseline || !self.has_baseline_support()?)
+        { NO_WIDGET_BASELINE } else { baseline };
         let frame = &self.inner.frame;
-        if !allocation_needed
-            && !self.inner.allocation_needed.get()
-            && !frame.request.borrow().resize
-            && frame.committed_layout.get() == Some(self.inner.layout_revision.get())
+        if !allocation_needed && !self.inner.allocation_needed.get()
+            && !frame.request.borrow().resize && frame.committed_layout.get() == Some(self.inner.layout_revision.get())
             && self.allocated_size() == (allocation, baseline)
-        {
-            return self.ensure_child_allocations();
-        }
+        { return self.ensure_child_allocations(); }
         frame.committed_layout.set(None);
-        let previous_allocation = self.allocation();
-        let previous_clip = self.clip();
-        let previous_baseline = self.allocated_baseline();
+        let prev_alloc = self.allocation();
+        let prev_clip = self.clip();
+        let prev_base = self.allocated_baseline();
         self.inner.allocated_size.set(allocation);
         self.inner.allocated_size_baseline.set(baseline);
-        let (width_request, height_request) =
-            if self.request_mode()? == WidgetRequestMode::HeightForWidth {
-                let width = self.preferred_axis(WidgetLayoutAxis::Horizontal, -1)?;
-                let height = self.preferred_axis(WidgetLayoutAxis::Vertical, allocation.width)?;
-                (width, height)
-            } else {
-                let height = self.preferred_axis(WidgetLayoutAxis::Vertical, -1)?;
-                let width = self.preferred_axis(WidgetLayoutAxis::Horizontal, allocation.height)?;
-                (width, height)
-            };
-        let horizontal = self.adjust_size_allocation(
-            WidgetLayoutAxis::Horizontal,
-            WidgetAxisAllocation {
-                request: width_request,
-                position: allocation.x,
-                size: allocation.width,
-            },
-        )?;
-        let vertical = self.adjust_size_allocation(
-            WidgetLayoutAxis::Vertical,
-            WidgetAxisAllocation {
-                request: height_request,
-                position: allocation.y,
-                size: allocation.height,
-            },
-        )?;
-        let adjusted_baseline = if baseline >= 0 {
-            self.adjust_baseline_allocation(baseline)?
+        let (w_req, h_req) = if self.request_mode()? == WidgetRequestMode::HeightForWidth {
+            (self.preferred_axis(WidgetLayoutAxis::Horizontal, -1)?, self.preferred_axis(WidgetLayoutAxis::Vertical, allocation.width)?)
         } else {
-            baseline
+            let h = self.preferred_axis(WidgetLayoutAxis::Vertical, -1)?;
+            (self.preferred_axis(WidgetLayoutAxis::Horizontal, allocation.height)?, h)
         };
-        let adjusted = GdkRectangle {
-            x: horizontal.position,
-            y: vertical.position,
-            width: horizontal.size,
-            height: vertical.size,
-        };
-        let inside = adjusted.x >= allocation.x
-            && adjusted.y >= allocation.y
-            && i64::from(adjusted.x) + i64::from(adjusted.width)
-                <= i64::from(allocation.x) + i64::from(allocation.width)
-            && i64::from(adjusted.y) + i64::from(adjusted.height)
-                <= i64::from(allocation.y) + i64::from(allocation.height);
-        let mut adjusted = if inside { adjusted } else { allocation };
+        let horiz = self.adjust_size_allocation(
+            WidgetLayoutAxis::Horizontal,
+            WidgetAxisAllocation { request: w_req, position: allocation.x, size: allocation.width },
+        )?;
+        let vert = self.adjust_size_allocation(
+            WidgetLayoutAxis::Vertical,
+            WidgetAxisAllocation { request: h_req, position: allocation.y, size: allocation.height },
+        )?;
+        let adj_base = if baseline >= 0 { self.adjust_baseline_allocation(baseline)? } else { baseline };
+        let candidate = GdkRectangle { x: horiz.position, y: vert.position, width: horiz.size, height: vert.size };
+        let inside = candidate.x >= allocation.x && candidate.y >= allocation.y
+            && i64::from(candidate.x) + i64::from(candidate.width) <= i64::from(allocation.x) + i64::from(allocation.width)
+            && i64::from(candidate.y) + i64::from(candidate.height) <= i64::from(allocation.y) + i64::from(allocation.height);
+        let mut adjusted = if inside { candidate } else { allocation };
         adjusted.width = adjusted.width.max(1);
         adjusted.height = adjusted.height.max(1);
-        let allocation_changed =
-            previous_allocation != adjusted || previous_baseline != adjusted_baseline;
-        if !allocation_needed && !self.inner.allocation_needed.get() && !allocation_changed {
-            return self.ensure_child_allocations();
-        }
+        let alloc_changed = prev_alloc != adjusted || prev_base != adj_base;
+        if !allocation_needed && !self.inner.allocation_needed.get() && !alloc_changed { return self.ensure_child_allocations(); }
         self.bump_layout_revision();
-        self.inner.allocated_baseline.set(adjusted_baseline);
+        self.inner.allocated_baseline.set(adj_base);
         let children = self.style_traversal();
-        self.inner
-            .class
-            .size_allocate(self, adjusted, adjusted_baseline)?;
+        self.inner.class.size_allocate(self, adjusted, adj_base)?;
         drop(children);
-        if self.allocation() == adjusted {
-            frame
-                .committed_layout
-                .set(Some(self.inner.layout_revision.get()));
-        }
+        if self.allocation() == adjusted { frame.committed_layout.set(Some(self.inner.layout_revision.get())); }
         self.inner.allocated.emit(&adjusted);
         self.ensure_request_cache();
         self.inner.allocation_needed.set(false);
-        {
-            let mut request = self.inner.frame.request.borrow_mut();
-            request.allocate = false;
-            request.allocate_child = false;
-        }
-        let current_clip = self.clip();
-        let size_changed = previous_allocation.width != adjusted.width
-            || previous_allocation.height != adjusted.height
-            || previous_clip.width != current_clip.width
-            || previous_clip.height != current_clip.height;
-        let position_changed = previous_allocation.x != adjusted.x
-            || previous_allocation.y != adjusted.y
-            || previous_clip.x != current_clip.x
-            || previous_clip.y != current_clip.y;
+        { let mut req = self.inner.frame.request.borrow_mut(); req.allocate = false; req.allocate_child = false; }
+        let cur_clip = self.clip();
+        let size_changed = prev_alloc.width != adjusted.width || prev_alloc.height != adjusted.height
+            || prev_clip.width != cur_clip.width || prev_clip.height != cur_clip.height;
+        let pos_changed = prev_alloc.x != adjusted.x || prev_alloc.y != adjusted.y
+            || prev_clip.x != cur_clip.x || prev_clip.y != cur_clip.y;
         if self.get_mapped() && self.inner.frame.redraw_on_allocate.get() {
-            let rectangles = [previous_clip, current_clip];
-            let moved = !self.get_has_window() && position_changed;
-            let resized = size_changed || previous_baseline != adjusted_baseline;
-            if moved {
-                self.invalidate_allocation_damage(&rectangles, WindowDamageRecursion::None, false)?;
-            }
-            if resized {
-                self.invalidate_allocation_damage(
-                    &rectangles,
-                    WindowDamageRecursion::OwnedWindows,
-                    true,
-                )?;
-            }
-            if moved || resized {
-                self.queue_draw()?;
-            }
+            let rects = [prev_clip, cur_clip];
+            let moved = !self.get_has_window() && pos_changed;
+            let resized = size_changed || prev_base != adj_base;
+            if moved { self.invalidate_allocation_damage(&rects, WindowDamageRecursion::None, false)?; }
+            if resized { self.invalidate_allocation_damage(&rects, WindowDamageRecursion::OwnedWindows, true)?; }
+            if moved || resized { self.queue_draw()?; }
         }
-        if allocation_changed || previous_clip != current_clip {
-            if let Some(parent) = self.checked_container_parent()? {
-                let redraw = parent.tagged_container().is_some_and(|container| {
-                    container.reallocate_redraws() && parent.get_realized()
-                });
-                if redraw {
-                    parent.invalidate_allocation_damage(
-                        &[parent.clip()],
-                        WindowDamageRecursion::OwnedWindows,
-                        true,
-                    )?;
-                    parent.queue_draw()?;
-                }
+        if alloc_changed || prev_clip != cur_clip {
+            if let Some(parent) = self.checked_container_parent()?
+                && parent.tagged_container().is_some_and(|c| c.reallocate_redraws() && parent.get_realized())
+            {
+                parent.invalidate_allocation_damage(&[parent.clip()], WindowDamageRecursion::OwnedWindows, true)?;
+                parent.queue_draw()?;
             }
         }
         self.ensure_child_allocations()
     }
 
-    // Native damage in window coordinates (allocations, clips), recursing as selected. Below a
-    // raster toplevel there is no window and the callers' queue_draw repaints.
     fn invalidate_allocation_damage(
         &self,
         rectangles: &[GdkRectangle],
         recursion: WindowDamageRecursion,
         translate_own_window: bool,
-    ) -> Result<(), WidgetClassError> {
-        if !self.get_realized() || (self.get_window().is_none() && self.in_raster_toplevel()) {
+    ) -> Result<(), ToolkitError> {
+        if !self.get_realized() { return Ok(()); }
+        if self.get_window().is_none() && self.in_raster_toplevel() {
+            let mut added = false;
+            {
+                let mut req = self.inner.frame.request.borrow_mut();
+                for &rect in rectangles {
+                    if rect.width > 0 && rect.height > 0 && !req.allocation_damage.contains(&rect) {
+                        req.allocation_damage.push(rect);
+                        added = true;
+                    }
+                }
+            }
+            if added {
+                self.invalidate_retained_drawing();
+                self.request_widget_phase(GdkFramePhase::Paint)?;
+            }
             return Ok(());
         }
-        let window = self.get_window().ok_or(WidgetError::HierarchyUnavailable)?;
-        window
-            .native_display()
-            .worker()
-            .wait_native(self.invalidate_damage(rectangles, recursion, translate_own_window))
-            .map_err(GdkWindowError::Worker)
-            .map_err(WidgetNativeError::Native)
-            .and_then(|result| result)
-            .map_err(|error| WidgetClassError::Native(Box::new(error)))
+        let window = self.get_window().ok_or_else(err_unavail)?;
+        window.native_display().worker().wait_native(self.invalidate_damage(rectangles, recursion, translate_own_window))
+            .map_err(err_worker).and_then(|r| r).map_err(err_native_wrap)
     }
 
     async fn invalidate_damage(
@@ -810,26 +473,18 @@ impl WidgetState {
         rectangles: &[GdkRectangle],
         recursion: WindowDamageRecursion,
         translate_own_window: bool,
-    ) -> Result<(), WidgetNativeError> {
-        let window = self.get_window().ok_or(WidgetNativeError::MissingWindow)?;
+    ) -> Result<(), ToolkitError> {
+        let window = self.get_window().ok_or_else(err_missing_win)?;
         let scale = window.get_scale_factor();
         let mut region = GdkWindowRegion::default();
-        for rectangle in rectangles {
-            if rectangle.width <= 0 || rectangle.height <= 0 {
-                continue;
-            }
-            let physical = pixel_rect(rectangle)
-                .ok()
-                .and_then(|logical| scale.damage_rect(logical).ok())
-                .ok_or(GdkWindowError::CoordinateRange)?;
+        for rect in rectangles {
+            if rect.width <= 0 || rect.height <= 0 { continue; }
+            let physical = pixel_rect(rect).ok().and_then(|logical| scale.damage_rect(logical).ok()).ok_or_else(err_coord_range)?;
             region.union_rectangle(physical);
         }
-        if region.is_empty() {
-            return Ok(());
-        }
-        let relative = translate_own_window && self.get_has_window() && self.has_container_parent();
+        if region.is_empty() { return Ok(()); }
         let weak = self.downgrade();
-        if relative {
+        if translate_own_window && self.get_has_window() && self.has_container_parent() {
             let [x, y] = window.damage_position().await?;
             region = region.translated(-x, -y)?;
         }
@@ -837,332 +492,161 @@ impl WidgetState {
             WindowDamageRecursion::None => window.invalidate_region(&region, false).await,
             WindowDamageRecursion::AllWindows => window.invalidate_region(&region, true).await,
             WindowDamageRecursion::OwnedWindows => {
-                window
-                    .invalidate_maybe_recurse(&region, |child| {
+                window.invalidate_maybe_recurse(&region, |child| {
                         child.get_user_data().is_some_and(|data| {
-                            data.downcast_ref::<WeakWidgetState>()
-                                .is_some_and(|owner| owner.inner.ptr_eq(&weak.inner))
+                            data.downcast_ref::<WeakWidgetState>().is_some_and(|o| o.ptr_eq(&weak))
                         })
-                    })
-                    .await
+                    }).await
             }
         }?;
         Ok(())
     }
 
-    // The base class commits its logical allocation before configuring its realized window;
-    // native failure keeps that prefix. Submission does not assert presentation.
-    pub fn size_allocate_default(&self, allocation: GdkRectangle) -> Result<(), WidgetClassError> {
+    pub fn size_allocate_default(&self, allocation: GdkRectangle) -> Result<(), ToolkitError> {
         self.set_allocation(allocation)?;
-        if !self.get_realized() || !self.get_has_window() {
+        if !self.get_realized() || !self.get_has_window() || (self.get_window().is_none() && self.in_raster_toplevel()) {
             return Ok(());
         }
-        // Below a raster toplevel a windowed class is realized windowless: nothing to move.
-        if self.get_window().is_none() && self.in_raster_toplevel() {
-            return Ok(());
-        }
-        let result = (|| -> Result<(), WidgetNativeError> {
-            let window = self.get_window().ok_or(WidgetNativeError::MissingWindow)?;
-            window
-                .native_display()
-                .worker()
-                .wait_native(window.move_resize(
+        (|| -> Result<(), ToolkitError> {
+            let window = self.get_window().ok_or_else(err_missing_win)?;
+            window.native_display().worker().wait_native(window.move_resize(
                     f64::from(allocation.x),
                     f64::from(allocation.y),
                     f64::from(allocation.width),
                     f64::from(allocation.height),
-                ))
-                .map_err(|error| WidgetNativeError::Native(GdkWindowError::Worker(error)))??;
+                )).map_err(err_worker)??;
             Ok(())
-        })();
-        result.map_err(|error| WidgetClassError::Native(Box::new(error)))
+        })().map_err(err_native_wrap)
     }
 
-    pub fn allocation(&self) -> GdkRectangle {
-        self.inner.allocation.get()
-    }
+    pub fn allocation(&self) -> GdkRectangle { self.inner.allocation.get() }
+    pub fn clip(&self) -> GdkRectangle { self.inner.clip.get() }
+    pub fn allocated_width(&self) -> i32 { self.allocation().width }
+    pub fn allocated_height(&self) -> i32 { self.allocation().height }
+    pub fn allocated_baseline(&self) -> i32 { self.inner.allocated_baseline.get() }
 
-    pub fn clip(&self) -> GdkRectangle {
-        self.inner.clip.get()
-    }
-
-    pub fn allocated_width(&self) -> i32 {
-        self.allocation().width
-    }
-
-    pub fn allocated_height(&self) -> i32 {
-        self.allocation().height
-    }
-
-    pub fn allocated_baseline(&self) -> i32 {
-        self.inner.allocated_baseline.get()
-    }
-
-    /// gtk_widget_set_allocation: stores any rectangle, negative sizes included, and resets the
-    /// clip to it without moving windows; only visible or toplevel widgets accept it, as in GTK.
-    pub fn set_allocation(&self, allocation: GdkRectangle) -> Result<(), WidgetClassError> {
-        if !self.is_visible() && !self.is_toplevel() {
-            return Err(WidgetClassError::InvalidRequest);
-        }
+    pub fn set_allocation(&self, allocation: GdkRectangle) -> Result<(), ToolkitError> {
+        if !self.is_visible() && !self.is_toplevel() { return Err(err_invalid_req()); }
         self.store_allocation(allocation)
     }
 
-    // Owners that place internal children directly, outside size_allocate, store the result
-    // even for currently hidden children; their computed sizes must not be negative.
-    pub(crate) fn set_allocation_unchecked(
-        &self,
-        allocation: GdkRectangle,
-    ) -> Result<(), WidgetClassError> {
-        if allocation.width < 0 || allocation.height < 0 {
-            return Err(WidgetClassError::InvalidRequest);
-        }
+    pub(crate) fn set_allocation_unchecked(&self, allocation: GdkRectangle) -> Result<(), ToolkitError> {
+        if allocation.width < 0 || allocation.height < 0 { return Err(err_invalid_req()); }
         self.store_allocation(allocation)
     }
 
-    fn store_allocation(&self, allocation: GdkRectangle) -> Result<(), WidgetClassError> {
+    fn store_allocation(&self, allocation: GdkRectangle) -> Result<(), ToolkitError> {
         self.ensure_live()?;
         self.bump_layout_revision();
-        if self.inner.allocation.get() != allocation {
-            self.invalidate_retained_drawing();
-        }
+        if self.inner.allocation.get() != allocation { self.invalidate_retained_drawing(); }
         self.inner.allocation.set(allocation);
         self.inner.clip.set(allocation);
         Ok(())
     }
 
-    // A class publishes its completed clip during allocation; ancestors resolve clips from their
-    // actual children, so this commit must not rewrite an ancestor mid-allocation.
-    pub(crate) fn set_allocation_clip(&self, clip: GdkRectangle) -> Result<(), WidgetClassError> {
+    pub(crate) fn set_allocation_clip(&self, clip: GdkRectangle) -> Result<(), ToolkitError> {
         self.ensure_live()?;
-        if clip.width < 0 || clip.height < 0 {
-            return Err(WidgetClassError::InvalidRequest);
-        }
+        if clip.width < 0 || clip.height < 0 { return Err(err_invalid_req()); }
         self.bump_layout_revision();
-        if self.inner.clip.get() != clip {
-            self.invalidate_retained_drawing();
-        }
+        if self.inner.clip.get() != clip { self.invalidate_retained_drawing(); }
         self.inner.clip.set(clip);
         Ok(())
     }
 
-    pub fn set_clip(&self, clip: GdkRectangle) -> Result<(), WidgetClassError> {
-        // gtk_widget_set_clip returns without a change for a hidden non-toplevel widget.
-        if !self.is_visible() && !self.is_toplevel() {
-            return Ok(());
-        }
+    pub fn set_clip(&self, clip: GdkRectangle) -> Result<(), ToolkitError> {
+        if !self.is_visible() && !self.is_toplevel() { return Ok(()); }
         self.set_allocation_clip(clip)?;
-        let window = self.get_window().map(|window| window.native_window());
-        let mut inherited_clip = clip;
+        let window = self.get_window().map(|w| w.native_window());
+        let mut inherited = clip;
         let mut parent = self.checked_container_parent()?;
         while let Some(widget) = parent {
-            if widget.get_window().map(|window| window.native_window()) != window {
-                break;
-            }
-            let expanded = widget
-                .clip()
-                .union(&inherited_clip)
-                .map_err(|_| WidgetClassError::InvalidRequest)?;
-            if expanded == widget.clip() {
-                break;
-            }
+            if widget.get_window().map(|w| w.native_window()) != window { break; }
+            let expanded = widget.clip().union(&inherited).map_err(|_| err_invalid_req())?;
+            if expanded == widget.clip() { break; }
             widget.bump_layout_revision();
             widget.inner.clip.set(expanded);
-            inherited_clip = expanded;
+            inherited = expanded;
             parent = widget.checked_container_parent()?;
         }
         Ok(())
     }
 
-    pub fn intersect(
-        &self,
-        rectangle: &GdkRectangle,
-    ) -> Result<Option<GdkRectangle>, GeometryError> {
+    pub fn intersect(&self, rectangle: &GdkRectangle) -> Result<Option<GdkRectangle>, GeometryError> {
         let allocation = self.allocation();
         let mut intersection = allocation.intersect(rectangle)?;
-        if self.get_has_window() {
-            if let Some(rectangle) = &mut intersection {
-                rectangle.x = rectangle.x.checked_sub(allocation.x).ok_or(OVERFLOW)?;
-                rectangle.y = rectangle.y.checked_sub(allocation.y).ok_or(OVERFLOW)?;
-            }
-        }
+        if self.get_has_window() && let Some(rect) = &mut intersection
+        { rect.x = rect.x.checked_sub(allocation.x).ok_or(OVERFLOW)?; rect.y = rect.y.checked_sub(allocation.y).ok_or(OVERFLOW)?; }
         Ok(intersection)
     }
 
-    /// Allocation-space intersection stays in the parent's coordinates even for
-    /// windowed widgets; unlike intersect, this operation never translates it.
-    pub fn region_intersect(
-        &self,
-        region: &GdkWindowRegion,
-    ) -> Result<GdkWindowRegion, GeometryError> {
-        let allocation = self.allocation();
-        if allocation.width < 0 || allocation.height < 0 {
-            return Err(OVERFLOW);
-        }
-        Ok(region.intersection(pixel_rect(&allocation)?))
-    }
+    pub fn layout_properties(&self) -> WidgetLayoutProperties { self.inner.layout.get() }
+    pub fn horizontal_alignment(&self) -> WidgetAlignment { self.layout_properties().horizontal_alignment() }
+    pub fn vertical_alignment(&self) -> WidgetAlignment { self.layout_properties().vertical_alignment() }
+    pub fn vertical_alignment_with_baseline(&self) -> WidgetAlignment { self.layout_properties().vertical_alignment_with_baseline() }
+    pub fn size_request(&self) -> WidgetSizeRequest { self.layout_properties().size_request() }
+    pub fn horizontal_expand(&self) -> bool { self.layout_properties().expansion(WidgetLayoutAxis::Horizontal).requested }
+    pub fn horizontal_expand_set(&self) -> bool { self.layout_properties().expansion(WidgetLayoutAxis::Horizontal).explicitly_set }
+    pub fn vertical_expand(&self) -> bool { self.layout_properties().expansion(WidgetLayoutAxis::Vertical).requested }
+    pub fn vertical_expand_set(&self) -> bool { self.layout_properties().expansion(WidgetLayoutAxis::Vertical).explicitly_set }
 
-    pub fn visible_through_ancestors(&self) -> bool {
-        let mut current = Some(self.clone());
-        while let Some(widget) = current {
-            if !widget.is_visible() {
-                return false;
-            }
-            current = widget.container_parent();
-        }
-        true
-    }
-
-    pub fn layout_properties(&self) -> WidgetLayoutProperties {
-        self.inner.layout.get()
-    }
-
-    pub fn horizontal_alignment(&self) -> WidgetAlignment {
-        self.layout_properties().horizontal_alignment()
-    }
-
-    pub fn vertical_alignment(&self) -> WidgetAlignment {
-        self.layout_properties().vertical_alignment()
-    }
-
-    pub fn vertical_alignment_with_baseline(&self) -> WidgetAlignment {
-        self.layout_properties().vertical_alignment_with_baseline()
-    }
-
-    pub fn margin_left(&self) -> i16 {
-        self.layout_properties().margins().left
-    }
-
-    pub fn margin_right(&self) -> i16 {
-        self.layout_properties().margins().right
-    }
-
-    pub fn margin_top(&self) -> i16 {
-        self.layout_properties().margins().top
-    }
-
-    pub fn margin_bottom(&self) -> i16 {
-        self.layout_properties().margins().bottom
-    }
-
-    pub fn size_request(&self) -> WidgetSizeRequest {
-        self.layout_properties().size_request()
-    }
-
-    /// Read the widget's own horizontal flag, excluding automatic child expansion.
-    pub fn horizontal_expand(&self) -> bool {
-        self.layout_properties()
-            .expansion(WidgetLayoutAxis::Horizontal)
-            .requested
-    }
-
-    pub fn horizontal_expand_set(&self) -> bool {
-        self.layout_properties()
-            .expansion(WidgetLayoutAxis::Horizontal)
-            .explicitly_set
-    }
-
-    /// Read the widget's own vertical flag, excluding automatic child expansion.
-    pub fn vertical_expand(&self) -> bool {
-        self.layout_properties()
-            .expansion(WidgetLayoutAxis::Vertical)
-            .requested
-    }
-
-    pub fn vertical_expand_set(&self) -> bool {
-        self.layout_properties()
-            .expansion(WidgetLayoutAxis::Vertical)
-            .explicitly_set
-    }
-
-    pub(super) fn update_layout(
-        &self,
-        edit: impl FnOnce(&mut WidgetLayoutProperties),
-    ) -> Result<(), WidgetLayoutError> {
+    pub(super) fn update_layout(&self, edit: impl FnOnce(&mut WidgetLayoutProperties)) -> Result<(), ToolkitError> {
         self.update_layout_ordered(edit, MarginNotificationOrder::Physical)
     }
 
-    // The notification policy stays installed while resize queueing and change observers run.
     fn update_layout_ordered(
         &self,
         edit: impl FnOnce(&mut WidgetLayoutProperties),
         margin_order: MarginNotificationOrder,
-    ) -> Result<(), WidgetLayoutError> {
+    ) -> Result<(), ToolkitError> {
         self.ensure_live()?;
         let previous = self.inner.layout.get();
         let mut current = previous;
         edit(&mut current);
-        if previous == current {
-            return Ok(());
-        }
-        let policy = LayoutNotificationPolicy {
+        if previous == current { return Ok(()); }
+        let prev_policy = self.inner.layout_notification_policy.replace(Some(LayoutNotificationPolicy {
             direction: self.direction(),
             margin_order,
-        };
-        let previous_policy = self.inner.layout_notification_policy.replace(Some(policy));
+        }));
         self.bump_layout_revision();
         self.inner.layout.set(current);
         let queued = if previous.horizontal_expansion != current.horizontal_expansion
             || previous.vertical_expansion != current.vertical_expansion
-        {
-            self.queue_compute_expand()
-        } else {
-            self.queue_resize()
-        };
+        { self.queue_compute_expand() } else { self.queue_resize() };
         if queued.is_ok() {
-            self.inner
-                .changed
-                .emit(&WidgetChange::Layout(PropertyChange { previous, current }));
+            self.inner.changed.emit(&WidgetChange::Layout(PropertyChange { previous, current }));
         }
-        self.inner.layout_notification_policy.set(previous_policy);
-        Ok(queued?)
+        self.inner.layout_notification_policy.set(prev_policy);
+        queued
     }
 
-    /// Commit one stored alignment; baseline-aware interpretation is explicit.
-    pub fn set_alignment(
-        &self,
-        axis: WidgetLayoutAxis,
-        alignment: WidgetAlignment,
-    ) -> Result<(), WidgetLayoutError> {
-        if axis == WidgetLayoutAxis::Horizontal && alignment == WidgetAlignment::Baseline {
-            return Err(WidgetLayoutError::InvalidAlignment);
-        }
-        self.update_layout(|properties| match axis {
-            WidgetLayoutAxis::Horizontal => properties.horizontal = alignment,
-            WidgetLayoutAxis::Vertical => properties.vertical = alignment,
-        })
+    pub fn set_alignment(&self, axis: WidgetLayoutAxis, alignment: WidgetAlignment) {
+        let alignment = if axis == WidgetLayoutAxis::Horizontal && alignment == WidgetAlignment::Baseline {
+            WidgetAlignment::Fill
+        } else { alignment };
+        let _ = self.update_layout(|p| match axis {
+            WidgetLayoutAxis::Horizontal => p.horizontal = alignment,
+            WidgetLayoutAxis::Vertical => p.vertical = alignment,
+        });
     }
 
-    /// Commit all signed physical margins at once.
-    pub fn set_margins(&self, margins: WidgetMargins) -> Result<(), WidgetLayoutError> {
-        self.update_layout(|properties| properties.margins = margins)
+    pub fn set_margins(&self, margins: WidgetMargins) {
+        let clamped = margins.clamped();
+        let _ = self.update_layout(|p| p.margins = clamped);
     }
 
-    /// Set both explicit minimum dimensions; -1 unsets and zero normalizes to one.
-    /// Margins are excluded from stored requests.
-    pub fn set_size_request(&self, width: i32, height: i32) -> Result<(), WidgetLayoutError> {
-        let request = WidgetSizeRequest::new(width, height)?;
-        self.update_layout(|properties| properties.size_request = request)
+    pub fn set_size_request(&self, width: i32, height: i32) {
+        let req = WidgetSizeRequest::clamped(width, height);
+        let _ = self.update_layout(|p| p.size_request = req);
     }
 
-    /// Explicitly set one expansion flag and its override, including setting false
-    /// on a default false flag. This preserves GTK's separate expand-set policy.
-    pub fn set_expand(
-        &self,
-        axis: WidgetLayoutAxis,
-        expand: bool,
-    ) -> Result<(), WidgetLayoutError> {
-        // gtk_widget_set_expand notifies the flag and its expand-set twin under one freeze,
-        // the twin even when it was already set.
+    pub fn set_expand(&self, axis: WidgetLayoutAxis, expand: bool) -> Result<(), ToolkitError> {
         let _freeze = self.freeze_property_notify();
         let before = self.layout_properties();
-        self.update_layout(|properties| {
-            let expansion = WidgetExpansion {
-                requested: expand,
-                explicitly_set: true,
-            };
+        self.update_layout(|p| {
+            let exp = WidgetExpansion { requested: expand, explicitly_set: true };
             match axis {
-                WidgetLayoutAxis::Horizontal => properties.horizontal_expansion = expansion,
-                WidgetLayoutAxis::Vertical => properties.vertical_expansion = expansion,
+                WidgetLayoutAxis::Horizontal => p.horizontal_expansion = exp,
+                WidgetLayoutAxis::Vertical => p.vertical_expansion = exp,
             }
         })?;
         if self.layout_properties() != before {
@@ -1174,34 +658,14 @@ impl WidgetState {
         Ok(())
     }
 
-    /// Enable/disable the override without changing the stored expansion flag.
-    /// Automatic subtree computation remains supplied by the owning container.
-    pub fn set_expand_override(
-        &self,
-        axis: WidgetLayoutAxis,
-        explicitly_set: bool,
-    ) -> Result<(), WidgetLayoutError> {
-        self.update_layout(|properties| match axis {
-            WidgetLayoutAxis::Horizontal => {
-                properties.horizontal_expansion.explicitly_set = explicitly_set
-            }
-            WidgetLayoutAxis::Vertical => {
-                properties.vertical_expansion.explicitly_set = explicitly_set
-            }
+    pub fn set_expand_override(&self, axis: WidgetLayoutAxis, explicitly_set: bool) -> Result<(), ToolkitError> {
+        self.update_layout(|p| match axis {
+            WidgetLayoutAxis::Horizontal => p.horizontal_expansion.explicitly_set = explicitly_set,
+            WidgetLayoutAxis::Vertical => p.vertical_expansion.explicitly_set = explicitly_set,
         })
     }
 
-    fn preferred_requests(
-        &self,
-        with_natural: bool,
-    ) -> Result<(Requisition, Option<Requisition>), WidgetClassError> {
-        let (minimum, natural, _) = self.preferred_requests_with_baselines(with_natural)?;
-        Ok((minimum, natural))
-    }
-
-    pub(crate) fn preferred_minimum_and_baseline(
-        &self,
-    ) -> Result<(Requisition, i32), WidgetClassError> {
+    pub(crate) fn preferred_minimum_and_baseline(&self) -> Result<(Requisition, i32), ToolkitError> {
         let (minimum, _, baselines) = self.preferred_requests_with_baselines(false)?;
         Ok((minimum, baselines.minimum))
     }
@@ -1209,99 +673,57 @@ impl WidgetState {
     fn preferred_requests_with_baselines(
         &self,
         with_natural: bool,
-    ) -> Result<(Requisition, Option<Requisition>, WidgetBaselines), WidgetClassError> {
+    ) -> Result<(Requisition, Option<Requisition>, WidgetBaselines), ToolkitError> {
         self.ensure_live()?;
         let first_axis = if self.request_mode()? == WidgetRequestMode::HeightForWidth {
             WidgetLayoutAxis::Horizontal
-        } else {
-            WidgetLayoutAxis::Vertical
-        };
+        } else { WidgetLayoutAxis::Vertical };
         let second_axis = other_axis(first_axis);
         let (first, first_baselines) = self.measured_request(first_axis, -1)?;
-        let (second_min, minimum_baselines) = self.measured_request(second_axis, first.minimum)?;
-        let second_nat = if with_natural {
-            Some(self.measured_request(second_axis, first.natural)?)
-        } else {
-            None
+        let (second_min, min_baselines) = self.measured_request(second_axis, first.minimum)?;
+        let second_nat = if with_natural { Some(self.measured_request(second_axis, first.natural)?) } else { None };
+        let req = |a: i32, b: i32| match first_axis {
+            WidgetLayoutAxis::Horizontal => Requisition { width: a, height: b },
+            WidgetLayoutAxis::Vertical => Requisition { width: b, height: a },
         };
-        let requisition = |first: i32, second: i32| match first_axis {
-            WidgetLayoutAxis::Horizontal => Requisition {
-                width: first,
-                height: second,
-            },
-            WidgetLayoutAxis::Vertical => Requisition {
-                width: second,
-                height: first,
-            },
-        };
-        let minimum = requisition(first.minimum, second_min.minimum);
-        let natural = second_nat.map(|(second, _)| requisition(first.natural, second.natural));
+        let minimum = req(first.minimum, second_min.minimum);
+        let natural = second_nat.map(|(s, _)| req(first.natural, s.natural));
         let baselines = if first_axis == WidgetLayoutAxis::Horizontal {
-            WidgetBaselines {
-                minimum: minimum_baselines.minimum,
-                natural: second_nat.map_or(NO_WIDGET_BASELINE, |(_, baselines)| baselines.natural),
-            }
-        } else {
-            first_baselines
-        };
+            WidgetBaselines { minimum: min_baselines.minimum, natural: second_nat.map_or(NO_WIDGET_BASELINE, |(_, b)| b.natural) }
+        } else { first_baselines };
         Ok((minimum, natural, baselines))
     }
 
-    pub fn preferred_size(&self) -> Result<(Requisition, Requisition), WidgetClassError> {
-        let (minimum, natural) = self.preferred_requests(true)?;
-        Ok((minimum, natural.ok_or(WidgetClassError::InvalidRequest)?))
+    pub fn preferred_size(&self) -> Result<(Requisition, Requisition), ToolkitError> {
+        let (minimum, natural, _) = self.preferred_requests_with_baselines(true)?;
+        Ok((minimum, natural.ok_or_else(err_invalid_req)?))
     }
 
-    pub fn size_allocate(&self, allocation: GdkRectangle) -> Result<(), WidgetClassError> {
+    pub fn size_allocate(&self, allocation: GdkRectangle) -> Result<(), ToolkitError> {
         self.size_allocate_with_baseline(allocation, NO_WIDGET_BASELINE)
     }
 }
 
-// Own allocation and pending child allocation are distinct canonical flags;
-// neither flag promises executed layout.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WidgetFrameRequest {
-    pub resize: bool,
-    pub allocate: bool,
-    pub allocate_child: bool,
-    pub compute_expand: bool,
-    pub damage: Vec<GdkRectangle>,
-    pub whole_damage: bool,
+pub(super) struct WidgetFrameRequest {
+    pub(super) resize: bool,
+    pub(super) allocate: bool,
+    pub(super) allocate_child: bool,
+    pub(super) compute_expand: bool,
+    pub(super) damage: Vec<GdkRectangle>,
+    pub(super) allocation_damage: Vec<GdkRectangle>,
+    pub(super) whole_damage: bool,
 }
-
-#[derive(Clone)]
-pub struct WidgetLayoutRequest {
-    pub widget: WidgetState,
-    pub request: WidgetFrameRequest,
-}
-
-// One lazy renderer per frame owner keeps the device, pipelines and upload
-// buffers alive across native child paints. Reuse completed small layers so
-// repeated icons and borders need no dispatch or GPU readback.
-type WidgetRendererOwner = Rc<WidgetRenderer>;
 
 #[derive(Default)]
-pub(super) struct WidgetRenderer {
-    layers: RefCell<
-        std::collections::VecDeque<(
-            crate::vector_render::VectorScene,
-            crate::image::ImageSnapshot,
-        )>,
-    >,
-}
+pub(super) struct WidgetRenderer { layers: RefCell<VecDeque<(VectorScene, ImageSnapshot)>> }
 
 impl WidgetRenderer {
-    fn render(
-        &self,
-        scene: crate::vector_render::VectorScene,
-    ) -> Result<crate::image::ImageSnapshot, crate::renderer::RenderError> {
-        // Bound retained pixel and geometry storage to eight MiB per owner.
+    fn render(&self, scene: VectorScene) -> Result<ImageSnapshot, ToolkitError> {
         const MAX_LAYERS: usize = 32;
         const MAX_LAYER_BYTES: usize = 256 * 1024;
-        let cacheable = scene.storage_bytes() <= MAX_LAYER_BYTES
-            && scene.dimensions().pixel_count()
-                <= ((MAX_LAYER_BYTES - scene.storage_bytes())
-                    / std::mem::size_of::<crate::surface::RgbaPixel>()) as u64;
+        let cacheable = scene.storage_bytes() <= MAX_LAYER_BYTES && scene.dimensions().pixel_count()
+                <= ((MAX_LAYER_BYTES - scene.storage_bytes()) / std::mem::size_of::<RgbaPixel>()) as u64;
         if cacheable {
             let mut layers = self.layers.borrow_mut();
             if let Some(index) = layers.iter().position(|(key, _)| *key == scene) {
@@ -1312,14 +734,10 @@ impl WidgetRenderer {
             }
         }
         let surface = crate::vector_cpu::render_vector_cpu(&scene)?;
-        let image = crate::image::ImageSnapshot::from_pixels(Arc::new(
-            crate::image::ImagePixels::new(surface, scene.output_profile()),
-        ));
+        let image = ImageSnapshot::from_pixels(Arc::new(ImagePixels::new(surface, scene.output_profile())));
         if cacheable {
             let mut layers = self.layers.borrow_mut();
-            if layers.len() == MAX_LAYERS {
-                layers.pop_back();
-            }
+            if layers.len() == MAX_LAYERS { layers.pop_back(); }
             layers.push_front((scene, image.clone()));
         }
         Ok(image)
@@ -1327,47 +745,22 @@ impl WidgetRenderer {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct WidgetDrawClip {
-    bounds: [f64; 4],
-}
+pub(super) struct WidgetDrawClip { bounds: [f64; 4] }
 
 impl WidgetDrawClip {
-    fn from_rect(rectangle: PixelRect) -> Self {
-        Self {
-            bounds: [
-                rectangle.x() as f64,
-                rectangle.y() as f64,
-                rectangle.right() as f64,
-                rectangle.bottom() as f64,
-            ],
-        }
+    fn from_rect(r: PixelRect) -> Self {
+        Self { bounds: [r.x() as f64, r.y() as f64, r.right() as f64, r.bottom() as f64] }
     }
 
     fn intersection(self, other: Self) -> Self {
         let x = self.bounds[0].max(other.bounds[0]);
         let y = self.bounds[1].max(other.bounds[1]);
-        Self {
-            bounds: [
-                x,
-                y,
-                self.bounds[2].min(other.bounds[2]).max(x),
-                self.bounds[3].min(other.bounds[3]).max(y),
-            ],
-        }
+        Self { bounds: [x, y, self.bounds[2].min(other.bounds[2]).max(x), self.bounds[3].min(other.bounds[3]).max(y)] }
     }
 
     fn translated(self, x: f64, y: f64) -> Result<Self, GeometryError> {
-        let bounds = [
-            self.bounds[0] + x,
-            self.bounds[1] + y,
-            self.bounds[2] + x,
-            self.bounds[3] + y,
-        ];
-        if bounds.iter().any(|value| {
-            !value.is_finite() || value.abs() > crate::vector_path::MAX_PATH_COORDINATE
-        }) {
-            return Err(OVERFLOW);
-        }
+        let bounds = [self.bounds[0] + x, self.bounds[1] + y, self.bounds[2] + x, self.bounds[3] + y];
+        if bounds.iter().any(|v| !v.is_finite() || v.abs() > MAX_PATH_COORDINATE) { return Err(OVERFLOW); }
         Ok(Self { bounds })
     }
 
@@ -1376,97 +769,51 @@ impl WidgetDrawClip {
     }
 
     fn mapped_bounds(self, transform: VectorTransform) -> Result<PixelRect, GeometryError> {
-        let mut minimum = [f64::INFINITY; 2];
-        let mut maximum = [f64::NEG_INFINITY; 2];
+        let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         for [x, y] in [
             [self.bounds[0], self.bounds[1]],
             [self.bounds[2], self.bounds[1]],
             [self.bounds[0], self.bounds[3]],
             [self.bounds[2], self.bounds[3]],
         ] {
-            let point = crate::vector_path::PathPoint::new(x, y).map_err(|_| OVERFLOW)?;
-            let point = transform.apply(point).map_err(|_| OVERFLOW)?;
-            minimum[0] = minimum[0].min(point.x());
-            minimum[1] = minimum[1].min(point.y());
-            maximum[0] = maximum[0].max(point.x());
-            maximum[1] = maximum[1].max(point.y());
+            let pt = transform.apply(PathPoint::new(x, y).map_err(|_| OVERFLOW)?).map_err(|_| OVERFLOW)?;
+            min[0] = min[0].min(pt.x());
+            min[1] = min[1].min(pt.y());
+            max[0] = max[0].max(pt.x());
+            max[1] = max[1].max(pt.y());
         }
-        let x = minimum[0].floor() as i64;
-        let y = minimum[1].floor() as i64;
+        let (x, y) = (min[0].floor() as i64, min[1].floor() as i64);
         let empty = self.bounds[0] == self.bounds[2] || self.bounds[1] == self.bounds[3];
-        let extent = |maximum: f64, origin: i64| -> Result<u32, GeometryError> {
-            if empty {
-                return Ok(0);
-            }
-            u32::try_from(maximum.ceil() as i64 - origin).map_err(|_| OVERFLOW)
+        let extent = |hi: f64, lo: i64| -> Result<u32, GeometryError> {
+            if empty { Ok(0) } else { u32::try_from(hi.ceil() as i64 - lo).map_err(|_| OVERFLOW) }
         };
-        PixelRect::new(x, y, extent(maximum[0], x)?, extent(maximum[1], y)?)
+        PixelRect::new(x, y, extent(max[0], x)?, extent(max[1], y)?)
     }
 }
 
-// Drawing authority owns a CPU surface and local clip; fills honor opacity and no RefCell
-// borrow is held during draw handlers. Vector scenes render in device pixels.
 #[derive(Clone)]
 pub struct WidgetDrawContext {
-    pub(super) target: Rc<RefCell<crate::surface::CpuSurface>>,
+    pub(super) target: Rc<RefCell<CpuSurface>>,
     pub(super) origin: [i64; 2],
     pub(super) device_offset: [i64; 2],
     pub(super) device_clip: Option<PixelRect>,
-    // Disjoint damage in native scratch coordinates, shared by descendants.
     pub(super) native_damage: Option<Rc<GdkWindowRegion>>,
     pub(super) basis: Option<VectorTransform>,
     pub(super) sample_clip: Option<WidgetDrawClip>,
-    pub(super) output_profile: crate::color::RgbProfile,
+    pub(super) output_profile: RgbProfile,
     pub(super) draw_all_windows: bool,
-    pub(super) scale: crate::scaling::ScaleFactor,
+    pub(super) scale: ScaleFactor,
     pub(super) renderer: WidgetRendererOwner,
-    pub(super) native_frame: Option<crate::gdk_window::WeakGdkDrawingContext>,
-    /// The event window of an unbuffered expose (gtk_cairo_set_event_window).
-    pub(super) direct_window: Option<crate::gdk_window::WeakGdkWindow>,
+    pub(super) native_frame: Option<WeakGdkDrawingContext>,
+    pub(super) direct_window: Option<WeakGdkWindow>,
     pub(super) direct_surface: bool,
-    pub(super) gpu_list: Option<Rc<RefCell<crate::gpu::GpuDrawList>>>,
+    pub(super) gpu_list: Option<Rc<RefCell<GpuDrawList>>>,
     pub clip: PixelRect,
     pub opacity: f64,
 }
 
-#[derive(Debug)]
-pub(crate) enum WidgetVectorPaintError {
-    Widget(WidgetError),
-    Geometry(GeometryError),
-    Transform(crate::vector_transform::VectorTransformError),
-    Prepare(crate::vector_render::VectorRenderError),
-    Render(crate::renderer::RenderError),
-    Image(crate::image::ImageError),
-}
-
-impl std::fmt::Display for WidgetVectorPaintError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Widget(error) => error.fmt(formatter),
-            Self::Geometry(error) => error.fmt(formatter),
-            Self::Transform(error) => error.fmt(formatter),
-            Self::Prepare(error) => error.fmt(formatter),
-            Self::Render(error) => write!(formatter, "{error:?}"),
-            Self::Image(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for WidgetVectorPaintError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Widget(error) => Some(error),
-            Self::Geometry(error) => Some(error),
-            Self::Transform(error) => Some(error),
-            Self::Prepare(error) => Some(error),
-            Self::Image(error) => Some(error),
-            Self::Render(_) => None,
-        }
-    }
-}
-
 impl WidgetDrawContext {
-    pub fn new(target: Rc<RefCell<crate::surface::CpuSurface>>, clip: PixelRect) -> Self {
+    pub fn new(target: Rc<RefCell<CpuSurface>>, clip: PixelRect) -> Self {
         Self {
             target,
             origin: [0; 2],
@@ -1475,9 +822,9 @@ impl WidgetDrawContext {
             native_damage: None,
             basis: None,
             sample_clip: None,
-            output_profile: crate::color::RgbProfile::Srgb,
+            output_profile: RgbProfile::Srgb,
             draw_all_windows: false,
-            scale: crate::scaling::ScaleFactor::default(),
+            scale: ScaleFactor::default(),
             renderer: Rc::default(),
             native_frame: None,
             direct_window: None,
@@ -1488,20 +835,14 @@ impl WidgetDrawContext {
         }
     }
 
-    pub fn with_direct_surface(mut self, direct: bool) -> Self {
-        self.direct_surface = direct;
-        self
-    }
+    pub fn with_direct_surface(mut self, direct: bool) -> Self { self.direct_surface = direct; self }
+    pub(crate) fn records_gpu_commands(&self) -> bool { self.gpu_list.is_some() }
+    pub fn with_gpu_list(mut self, list: Rc<RefCell<GpuDrawList>>) -> Self { self.gpu_list = Some(list); self }
+    pub(crate) fn with_widget_renderer(mut self, widget: &WidgetState) -> Self { self.renderer = widget.inner.frame.renderer.clone(); self }
+    pub fn device_scale(&self) -> ScaleFactor { self.scale }
+    pub fn output_profile(&self) -> RgbProfile { self.output_profile }
 
-    pub(crate) fn records_gpu_commands(&self) -> bool {
-        self.gpu_list.is_some()
-    }
-
-    // Include ink from retained rows as well as newly drawn rows. This
-    // conservatively grows until the next complete frame, so scrolling
-    // past a long line never leaves the end of that line behind.
-    pub(crate) fn text_ink_width(&self, previous: Option<u32>, background: crate::surface::RgbaPixel) -> u32 {
-        use crate::gpu::GpuDrawOp;
+    pub(crate) fn text_ink_width(&self, previous: Option<u32>, background: RgbaPixel) -> u32 {
         let mut list = self.gpu_list.as_ref().unwrap().borrow_mut();
         let scrolling = !list.scrolls.is_empty();
         let full = PixelRect::new(0, 0, list.width, list.height).unwrap();
@@ -1514,13 +855,12 @@ impl WidgetDrawContext {
                 }
                 GpuDrawOp::GlyphQuad { rect, .. }
                 | GpuDrawOp::RoundedBox { rect, .. }
-                | GpuDrawOp::ImageQuad { rect, .. } => rect,
+                | GpuDrawOp::ImageQuad { rect, .. }
+                | GpuDrawOp::DmabufQuad { rect, .. } => rect,
             };
             right = right.max(rect.right().clamp(0, i64::from(list.width)) as u32);
         }
-        if scrolling {
-            list.clip = PixelRect::new(0, 0, right, list.height).unwrap();
-        }
+        if scrolling { list.clip = PixelRect::new(0, 0, right, list.height).unwrap(); }
         right
     }
 
@@ -1529,33 +869,24 @@ impl WidgetDrawContext {
         let Some(list) = &self.gpu_list else { return false };
         let mut list = list.borrow_mut();
         let Ok(full) = PixelRect::new(0, 0, list.width, list.height) else { return false };
-        if !frame.can_scroll() || list.clip != full || self.device_rectangle(bounds) != Ok(full)
-            || self.clip.intersection(bounds) != Some(bounds)
+        if !frame.can_scroll() || list.clip != full
+            || self.device_rectangle(bounds) != Ok(full) || self.clip.intersection(bounds) != Some(bounds)
             || dy == 0 || dy.unsigned_abs() >= full.height()
-            || !list.ops.iter().all(|op| matches!(op,
-                crate::gpu::GpuDrawOp::FillRect { rect, .. } if *rect == full))
-        {
-            return false;
-        }
-        // Discard the native background clear. The caller fills the strips.
+            || !list.ops.iter().all(|op| matches!(op, GpuDrawOp::FillRect { rect, .. } if *rect == full))
+        { return false; }
         list.ops.clear();
         list.scrolls.push((full, dy));
         true
     }
 
-    pub fn with_gpu_list(mut self, list: Rc<RefCell<crate::gpu::GpuDrawList>>) -> Self {
-        self.gpu_list = Some(list);
-        self
-    }
-
     pub(crate) fn from_device_transform(
-        target: Rc<RefCell<crate::surface::CpuSurface>>,
+        target: Rc<RefCell<CpuSurface>>,
         device_clip: PixelRect,
         transform: VectorTransform,
-        scale: crate::scaling::ScaleFactor,
-        profile: crate::color::RgbProfile,
-        frame: Option<crate::gdk_window::WeakGdkDrawingContext>,
-    ) -> Result<Self, crate::vector_transform::VectorTransformError> {
+        scale: ScaleFactor,
+        profile: RgbProfile,
+        frame: Option<WeakGdkDrawingContext>,
+    ) -> Result<Self, ToolkitError> {
         let logical = transform.inverse()?.pixel_bounds(device_clip)?;
         Ok(Self {
             device_clip: Some(device_clip),
@@ -1563,151 +894,76 @@ impl WidgetDrawContext {
             scale,
             output_profile: profile,
             native_frame: frame,
-            draw_all_windows: true,
-            ..Self::new(target, logical)
+            draw_all_windows: true,..Self::new(target, logical)
         })
     }
 
-    // Compose logical geometry and its local clip before the current device
-    // basis. Native-frame authority and physical clip bounds remain independent.
-    pub fn with_transform(
-        mut self,
-        transform: VectorTransform,
-    ) -> Result<Self, crate::vector_transform::VectorTransformError> {
-        transform.inverse()?;
-        let basis = transform.then(self.basis())?;
-        basis.inverse()?;
-        self.basis = Some(basis);
-        Ok(self)
-    }
+    fn basis(&self) -> VectorTransform { self.basis.unwrap_or_else(|| VectorTransform::from_scale(self.scale)) }
 
-    fn basis(&self) -> VectorTransform {
-        self.basis
-            .unwrap_or_else(|| VectorTransform::from_scale(self.scale))
-    }
-
-    fn device_transform(
-        &self,
-    ) -> Result<VectorTransform, crate::vector_transform::VectorTransformError> {
-        VectorTransform::translation(-(self.origin[0] as f64), -(self.origin[1] as f64))?
-            .then(self.basis())?
-            .then(VectorTransform::translation(
-                -(self.device_offset[0] as f64),
-                -(self.device_offset[1] as f64),
-            )?)
+    fn device_transform(&self) -> Result<VectorTransform, ToolkitError> {
+        VectorTransform::translation(-(self.origin[0] as f64), -(self.origin[1] as f64))?.then(self.basis())?
+            .then(VectorTransform::translation(-(self.device_offset[0] as f64), -(self.device_offset[1] as f64))?)
     }
 
     fn effective_clip(&self) -> WidgetDrawClip {
         let public = WidgetDrawClip::from_rect(self.clip);
-        self.sample_clip
-            .map_or(public, |clip| public.intersection(clip))
+        self.sample_clip.map_or(public, |c| public.intersection(c))
     }
 
-    pub(crate) fn with_widget_renderer(mut self, widget: &WidgetState) -> Self {
-        self.renderer = widget.inner.frame.renderer.clone();
-        self
+    fn is_aligned_unit_opacity(&self) -> Result<bool, WidgetError> {
+        Ok(self.basis.is_none() && self.scale.denominator() == 1
+            && self.checked_opacity()? == 1.0 && self.effective_clip().bounds.iter().all(|e| e.fract() == 0.0))
     }
 
-    /// A context bound to a native frame is usable only while that frame and its scale last.
     pub(super) fn check_current(&self) -> Result<(), WidgetError> {
-        if self.native_frame.as_ref().is_some_and(|frame| {
-            frame.upgrade().is_none_or(|frame| {
-                !frame.is_valid() || frame.get_window().get_scale_factor() != self.scale
-            })
-        }) {
-            return Err(WidgetError::HierarchyUnavailable);
+        if self.native_frame.as_ref().is_some_and(|f| {
+            f.upgrade().is_none_or(|f| !f.is_valid() || f.get_window().get_scale_factor() != self.scale)
+        }) {  return Err(err_unavail());
         }
         Ok(())
     }
 
     fn checked_opacity(&self) -> Result<f64, WidgetError> {
         self.check_current()?;
-        if !self.opacity.is_finite() {
-            return Err(WidgetError::HierarchyUnavailable);
-        }
+        if !self.opacity.is_finite() { return Err(err_unavail()); }
         Ok(self.opacity.clamp(0.0, 1.0))
     }
 
-    pub fn device_scale(&self) -> crate::scaling::ScaleFactor {
-        self.scale
-    }
-
-    pub fn output_profile(&self) -> crate::color::RgbProfile {
-        self.output_profile
-    }
-
-    pub fn with_scale(mut self, scale: crate::scaling::ScaleFactor) -> Result<Self, WidgetError> {
+    pub fn with_scale(mut self, scale: ScaleFactor) -> Result<Self, WidgetError> {
         self.check_current()?;
-        if self
-            .native_frame
-            .as_ref()
-            .and_then(|frame| frame.upgrade())
-            .is_some_and(|frame| frame.get_window().get_scale_factor() != scale)
-        {
-            return Err(WidgetError::HierarchyUnavailable);
+        if self.native_frame.as_ref().and_then(|f| f.upgrade()).is_some_and(|f| f.get_window().get_scale_factor() != scale) {
+            return Err(err_unavail());
         }
         if let (Some(basis), true) = (self.basis, scale != self.scale) {
             let old = f64::from(self.scale.numerator()) / f64::from(self.scale.denominator());
             let new = f64::from(scale.numerator()) / f64::from(scale.denominator());
             let ratio = new / old;
-            let scaled = VectorTransform::scaling(ratio, ratio)
-                .and_then(|scaling| basis.then(scaling))
-                .map_err(|_| WidgetError::HierarchyUnavailable)?;
-            self.basis = Some(scaled);
+            self.basis = Some(VectorTransform::scaling(ratio, ratio).and_then(|s| basis.then(s)).map_err(|_| err_unavail())?);
         }
         self.scale = scale;
         Ok(self)
     }
 
-    pub fn with_renderer(mut self, _renderer: crate::renderer::Renderer) -> Self {
-        self.renderer = Rc::new(WidgetRenderer::default());
-        self
-    }
-
-    pub fn target_window(&self) -> Result<Option<crate::gdk_window::GdkWindow>, WidgetError> {
+    pub fn target_window(&self) -> Result<Option<GdkWindow>, WidgetError> {
         self.check_current()?;
-        if self.draw_all_windows {
-            return Ok(None);
-        }
-        Ok(self
-            .native_frame
-            .as_ref()
-            .and_then(|frame| frame.upgrade())
-            .map(|frame| frame.get_window())
-            .or_else(|| {
-                self.direct_window
-                    .as_ref()
-                    .and_then(|window| window.upgrade())
-            }))
+        if self.draw_all_windows { return Ok(None); }
+        Ok(self.native_frame.as_ref().and_then(|f| f.upgrade())
+            .map(|f| f.get_window()).or_else(|| self.direct_window.as_ref().and_then(|w| w.upgrade())))
     }
 
     pub(crate) fn translated(&self, x: i64, y: i64) -> Result<Self, GeometryError> {
-        let inverse_x = x.checked_neg().ok_or(OVERFLOW)?;
-        let inverse_y = y.checked_neg().ok_or(OVERFLOW)?;
+        let (ix, iy) = (x.checked_neg().ok_or(OVERFLOW)?, y.checked_neg().ok_or(OVERFLOW)?);
         Ok(Self {
-            origin: [
-                self.origin[0].checked_sub(x).ok_or(OVERFLOW)?,
-                self.origin[1].checked_sub(y).ok_or(OVERFLOW)?,
-            ],
-            clip: self.clip.translated(inverse_x, inverse_y)?,
-            sample_clip: self
-                .sample_clip
-                .map(|clip| clip.translated(inverse_x as f64, inverse_y as f64))
-                .transpose()?,
-            ..self.clone()
+            origin: [self.origin[0].checked_sub(x).ok_or(OVERFLOW)?, self.origin[1].checked_sub(y).ok_or(OVERFLOW)?],
+            clip: self.clip.translated(ix, iy)?,
+            sample_clip: self.sample_clip.map(|c| c.translated(ix as f64, iy as f64)).transpose()?,..self.clone()
         })
     }
 
-    pub(crate) fn translated_native(
-        &self,
-        x: i64,
-        y: i64,
-        native_scale: crate::scaling::ScaleFactor,
-    ) -> Result<Self, GeometryError> {
+    pub(crate) fn translated_native(&self, x: i64, y: i64, native_scale: ScaleFactor) -> Result<Self, GeometryError> {
         let clip = self.device_clip_rectangle(self.clip)?;
         let mut translated = self.clone();
-        let dx = native_scale.physical_to_logical(x);
-        let dy = native_scale.physical_to_logical(y);
+        let (dx, dy) = (native_scale.physical_to_logical(x), native_scale.physical_to_logical(y));
         let sample_clip = self.effective_clip().translated(-dx, -dy)?;
         if self.basis.is_none() && self.scale == native_scale {
             translated.device_offset = [
@@ -1715,11 +971,7 @@ impl WidgetDrawContext {
                 self.device_offset[1].checked_sub(y).ok_or(OVERFLOW)?,
             ];
         } else {
-            translated.basis = Some(
-                VectorTransform::translation(dx, dy)
-                    .and_then(|translation| translation.then(self.basis()))
-                    .map_err(|_| OVERFLOW)?,
-            );
+            translated.basis = Some(VectorTransform::translation(dx, dy).and_then(|t| t.then(self.basis())).map_err(|_| OVERFLOW)?);
         }
         translated.device_clip = Some(clip);
         translated.sample_clip = Some(sample_clip);
@@ -1728,220 +980,189 @@ impl WidgetDrawContext {
     }
 
     fn device_rectangle(&self, rectangle: PixelRect) -> Result<PixelRect, GeometryError> {
-        if self.basis.is_some() {
-            return self
-                .device_transform()
-                .and_then(|transform| transform.pixel_bounds(rectangle))
-                .map_err(|_| OVERFLOW);
-        }
+        if self.basis.is_some() { return self.device_transform().and_then(|t| t.pixel_bounds(rectangle)).map_err(|_| OVERFLOW); }
         let local = rectangle.translated(
             self.origin[0].checked_neg().ok_or(OVERFLOW)?,
             self.origin[1].checked_neg().ok_or(OVERFLOW)?,
         )?;
-        self.scale
-            .snap_rect(local)
-            .map_err(|_| OVERFLOW)?
-            .translated(
+        self.scale.snap_rect(local).map_err(|_| OVERFLOW)?.translated(
                 self.device_offset[0].checked_neg().ok_or(OVERFLOW)?,
                 self.device_offset[1].checked_neg().ok_or(OVERFLOW)?,
             )
     }
 
     fn device_clip_rectangle(&self, rectangle: PixelRect) -> Result<PixelRect, GeometryError> {
-        let clip = self
-            .effective_clip()
-            .intersection(WidgetDrawClip::from_rect(rectangle));
-        let transform = self.device_transform().map_err(|_| OVERFLOW)?;
-        let physical = clip.mapped_bounds(transform)?;
+        let clip = self.effective_clip().intersection(WidgetDrawClip::from_rect(rectangle));
+        let physical = clip.mapped_bounds(self.device_transform().map_err(|_| OVERFLOW)?)?;
         match self.device_clip {
-            Some(clip) => Ok(physical
-                .intersection(clip)
-                .unwrap_or(PixelRect::new(0, 0, 0, 0)?)),
+            Some(c) => Ok(physical.intersection(c).unwrap_or(PixelRect::new(0, 0, 0, 0)?)),
             None => Ok(physical),
         }
     }
 
-    fn logical_surface_bounds(
-        &self,
-        dimensions: crate::geometry::PixelDimensions,
-    ) -> Result<PixelRect, GeometryError> {
+    fn logical_surface_bounds(&self, dimensions: PixelDimensions) -> Result<PixelRect, GeometryError> {
         if self.basis.is_some() {
-            return self
-                .device_transform()
-                .and_then(|transform| transform.inverse())
-                .and_then(|inverse| inverse.pixel_bounds(dimensions.bounds()))
+            return self.device_transform().and_then(|t| t.inverse()).and_then(|inv| inv.pixel_bounds(dimensions.bounds()))
                 .map_err(|_| OVERFLOW);
         }
-        let bounds = dimensions
-            .bounds()
-            .translated(self.device_offset[0], self.device_offset[1])?;
-        self.scale
-            .inverse()
-            .damage_rect(bounds)
-            .map_err(|_| OVERFLOW)?
-            .translated(self.origin[0], self.origin[1])
+        let bounds = dimensions.bounds().translated(self.device_offset[0], self.device_offset[1])?;
+        self.scale.inverse().damage_rect(bounds).map_err(|_| OVERFLOW)?.translated(self.origin[0], self.origin[1])
     }
 
     fn has_fractional_clip(&self) -> bool {
-        self.sample_clip.is_some()
-            && (self.scale.denominator() != 1
-                || self
-                    .effective_clip()
-                    .bounds
-                    .iter()
-                    .any(|edge| edge.fract() != 0.0))
+        self.sample_clip.is_some() && (self.scale.denominator() != 1 || self.effective_clip().bounds.iter().any(|e| e.fract() != 0.0))
     }
 
-    pub(crate) fn paint_image(
-        &self,
-        image: &crate::image::ImageSnapshot,
-        bounds: PixelRect,
-    ) -> Result<crate::image::ImageGeometry, crate::image::ImageError> {
+    fn push_shared_image(&self, list: &RefCell<GpuDrawList>, pixels: &Arc<ImagePixels>, image: PixelRect, area: PixelRect, opacity: f64) -> bool {
+        let d = pixels.dimensions();
+        if opacity != 1.0 || pixels.profile() != self.output_profile || (d.width(), d.height()) != (image.width(), image.height()) {
+            return false;
+        }
+        push_image_quad(list, area, QuadPixels::Shared {
+            image: pixels.clone(), x: (area.x() - image.x()) as u32, y: (area.y() - image.y()) as u32,
+        });
+        true
+    }
+
+    fn push_rendered_image_quad(&self, list: &RefCell<GpuDrawList>, image: &ImageSnapshot, physical_image: PixelRect, area: PixelRect, opacity: f64) -> Result<(), ToolkitError> {
+        let mut local = CpuSurface::new(PixelDimensions::new(area.width(), area.height())?, RgbaPixel::TRANSPARENT)?;
+        let shifted = physical_image.translated(-area.x(), -area.y())?;
+        image.paint_region(&mut local, shifted, PixelRect::new(0, 0, area.width(), area.height())?, self.output_profile, opacity)?;
+        push_image_quad(list, area, QuadPixels::Owned(local.into_pixels()));
+        Ok(())
+    }
+
+    pub(crate) fn paint_image(&self, image: &ImageSnapshot, bounds: PixelRect) -> Result<ImageGeometry, ToolkitError> {
         let opacity = self.checked_opacity()?;
         let dimensions = self.target.borrow().dimensions();
         let mut geometry = image.geometry(bounds, self.clip)?;
         let logical_bounds = self.logical_surface_bounds(dimensions)?;
-        geometry.painted = geometry
-            .painted
-            .and_then(|rectangle| rectangle.intersection(logical_bounds));
+        geometry.painted = geometry.painted.and_then(|r| r.intersection(logical_bounds));
         let (Some(logical_image), Some(logical_clip), Some(pixels)) =
             (geometry.image, geometry.painted, image.storage.pixels())
-        else {
-            return Ok(geometry);
-        };
+        else { return Ok(geometry); };
         if self.basis.is_some() || self.has_fractional_clip() {
-            let (visited, _) = self.paint_scaled_pixels(pixels, logical_image, logical_clip)?;
-            if visited == 0 {
-                geometry.painted = None;
-            }
+            if self.paint_scaled_pixels(pixels, logical_image, logical_clip)?.0 == 0 { geometry.painted = None; }
             return Ok(geometry);
         }
-        let physical_image = self.device_rectangle(logical_image)?;
-        let physical_clip = self.device_clip_rectangle(logical_clip)?;
+        let (physical_image, physical_clip) = (self.device_rectangle(logical_image)?, self.device_clip_rectangle(logical_clip)?);
         if physical_image.is_empty() || physical_clip.is_empty() {
             geometry.painted = None;
             return Ok(geometry);
         }
         if let Some(gpu_list) = &self.gpu_list {
-            if let Some(area) = physical_image
-                .intersection(physical_clip)
-                .and_then(|area| area.intersection(dimensions.bounds()))
-            {
-                let dims = crate::geometry::PixelDimensions::new(area.width(), area.height())?;
-                let mut local =
-                    crate::surface::CpuSurface::new(dims, crate::surface::RgbaPixel::TRANSPARENT)?;
-                let shifted_image = physical_image.translated(-area.x(), -area.y())?;
-                let shifted_clip = PixelRect::new(0, 0, area.width(), area.height())?;
-                image.paint_region(
-                    &mut local,
-                    shifted_image,
-                    shifted_clip,
-                    self.output_profile,
-                    opacity,
-                )?;
-                gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::ImageQuad {
-                    rect: area,
-                    clip: area,
-                    src_w: area.width(),
-                    src_h: area.height(),
-                    pixels: local.pixels().to_vec(),
-                });
+            if let Some(area) = physical_image.intersection(physical_clip).and_then(|a| a.intersection(dimensions.bounds())) {
+                if !self.push_shared_image(gpu_list, pixels, physical_image, area, opacity) {
+                    self.push_rendered_image_quad(gpu_list, image, physical_image, area, opacity)?;
+                }
             }
             return Ok(geometry);
         }
-        image.paint_region(
-            &mut self.target.borrow_mut(),
-            physical_image,
-            physical_clip,
-            self.output_profile,
-            opacity,
-        )?;
+        image.paint_region(&mut self.target.borrow_mut(), physical_image, physical_clip, self.output_profile, opacity)?;
         Ok(geometry)
     }
 
-    pub(crate) fn direct_physical_target(
-        &self,
-        logical_bounds: PixelRect,
-    ) -> Result<Option<(crate::scaling::ScaleFactor, PixelRect)>, crate::image::ImageError> {
-        if self.basis.is_some()
-            || self.has_fractional_clip()
-            || self.checked_opacity()? != 1.0
-        {
-            return Ok(None);
-        }
+    pub(crate) fn direct_physical_target(&self, logical_bounds: PixelRect) -> Result<Option<(ScaleFactor, PixelRect)>, ToolkitError> {
+        if self.basis.is_some() || self.has_fractional_clip() || self.checked_opacity()? != 1.0 { return Ok(None); }
         let physical = self.device_rectangle(logical_bounds)?;
         Ok((!physical.is_empty()).then_some((self.scale, physical)))
     }
 
-    pub(crate) fn paint_physical_image(
-        &self,
-        image: &crate::image::ImageSnapshot,
-        logical_bounds: PixelRect,
-    ) -> Result<(), crate::image::ImageError> {
-        let Some(logical_clip) = logical_bounds
-            .intersection(self.clip)
-            .and_then(|r| {
-                let dims = self.target.borrow().dimensions();
-                self.logical_surface_bounds(dims).ok().and_then(|b| r.intersection(b))
-            })
-        else {
-            return Ok(());
+    pub(crate) fn paint_physical_image(&self, image: &ImageSnapshot, logical_bounds: PixelRect) -> Result<(), ToolkitError> {
+        let Some(logical_clip) = logical_bounds.intersection(self.clip).and_then(|r| {
+            let dims = self.target.borrow().dimensions();
+            self.logical_surface_bounds(dims).ok().and_then(|b| r.intersection(b))
+        }) else {  return Ok(());
         };
-        let physical_image = self.device_rectangle(logical_bounds)?;
-        let physical_clip = self.device_clip_rectangle(logical_clip)?;
-        if physical_image.is_empty() || physical_clip.is_empty() {
-            return Ok(());
-        }
+        let (physical_image, physical_clip) = (self.device_rectangle(logical_bounds)?, self.device_clip_rectangle(logical_clip)?);
+        if physical_image.is_empty() || physical_clip.is_empty() { return Ok(()); }
         if let Some(gpu_list) = &self.gpu_list {
             if let Some(area) = physical_image.intersection(physical_clip) {
-                let dims = crate::geometry::PixelDimensions::new(area.width(), area.height())?;
-                let mut local =
-                    crate::surface::CpuSurface::new(dims, crate::surface::RgbaPixel::TRANSPARENT)?;
-                let shifted_image = physical_image.translated(-area.x(), -area.y())?;
-                let shifted_clip = PixelRect::new(0, 0, area.width(), area.height())?;
-                image.paint_region(
-                    &mut local,
-                    shifted_image,
-                    shifted_clip,
-                    self.output_profile,
-                    1.0,
-                )?;
-                gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::ImageQuad {
-                    rect: area,
-                    clip: area,
-                    src_w: area.width(),
-                    src_h: area.height(),
-                    pixels: local.pixels().to_vec(),
-                });
+                if image.storage.pixels().is_some_and(|p| self.push_shared_image(gpu_list, p, physical_image, area, 1.0)) {
+                    return Ok(());
+                }
+                self.push_rendered_image_quad(gpu_list, image, physical_image, area, 1.0)?;
             }
             return Ok(());
         }
-        image.paint_region(
-            &mut self.target.borrow_mut(),
-            physical_image,
-            physical_clip,
-            self.output_profile,
-            1.0,
-        )?;
+        image.paint_region(&mut self.target.borrow_mut(), physical_image, physical_clip, self.output_profile, 1.0)?;
         Ok(())
     }
 
-    // A transformed image/scalar operation samples source data in destination-primary linear light;
-    // the destination changes only after every pixel was sampled.
-    pub(crate) fn paint_scaled_pixels(
+    /// Presents a Linux [`DmabufFrame`] into `dst` (zero-copy `DmabufQuad` on GPU),
+    /// applying any `frame.corner_radii()` in logical pixels.
+    pub fn paint_dmabuf(&self, frame: &DmabufFrame, dst: PixelRect, linear_filter: bool) -> Result<(), ToolkitError> {
+        self.paint_dmabuf_rounded(frame, dst, frame.corner_radii(), linear_filter)
+    }
+
+    /// Presents a Linux [`DmabufFrame`] into `dst` clipped to anti-aliased rounded
+    /// corners `[top_left, top_right, bottom_right, bottom_left]` in logical pixels.
+    pub fn paint_dmabuf_rounded(
         &self,
-        pixels: &crate::image::ImagePixels,
-        bounds: PixelRect,
-        clip: PixelRect,
-    ) -> Result<(usize, usize), crate::image::ImageError> {
-        if bounds.is_empty() {
-            return Ok((0, 0));
+        frame: &DmabufFrame,
+        dst: PixelRect,
+        radii: [f32; 4],
+        linear_filter: bool,
+    ) -> Result<(), ToolkitError> {
+        let opacity = self.checked_opacity()?;
+        if dst.is_empty() || opacity <= 0.0 { return Ok(()); }
+        let (dims, lbounds) = { let d = self.target.borrow().dimensions(); (d, self.logical_surface_bounds(d)?) };
+        let Some(lclip) = dst.intersection(self.clip).and_then(|r| r.intersection(lbounds)) else { return Ok(()) };
+        let reject_zero_copy = |msg: &'static str| {
+            let err = ToolkitError::new(ErrorDomain::Render, ErrorKind::Unsupported, msg);
+            frame.record_import_result(Err(err.clone()));
+            Err(err)
+        };
+        if self.basis.is_some() || self.has_fractional_clip() {
+            if frame.requires_zero_copy() {
+                return reject_zero_copy("dmabuf: zero-copy GPU presentation unavailable under transformed or fractional clip");
+            }
+            let (cw, ch, raw) = read_dmabuf_rgba_cropped(frame).inspect_err(|err| frame.record_import_result(Err(err.clone())))?;
+            let surf = CpuSurface::from_pixels(PixelDimensions::new(cw, ch)?, raw)?;
+            self.paint_scaled_pixels(&ImagePixels::new(surf, self.output_profile), dst, lclip)?;
+            return Ok(());
         }
-        let dimensions = pixels.dimensions();
+        let pdst = self.device_rectangle(dst)?;
+        let Some(area) = pdst.intersection(self.device_clip_rectangle(lclip)?).and_then(|r| r.intersection(dims.bounds())) else { return Ok(()) };
+        let scale = f32::from(self.scale.numerator() as u16) / f32::from(self.scale.denominator() as u16);
+        let phys_radii = clamp_corner_radii(radii.map(|r| r * scale), pdst.width(), pdst.height());
+        if let Some(gpu_list) = &self.gpu_list {
+            if opacity == 1.0 {
+                gpu_list.borrow_mut().push(GpuDrawOp::DmabufQuad {
+                    rect: pdst,
+                    clip: area,
+                    radii: phys_radii,
+                    frame: frame.clone(),
+                    linear_filter,
+                });
+                return Ok(());
+            }
+            if frame.requires_zero_copy() { return reject_zero_copy("dmabuf: zero-copy GPU presentation requires opacity == 1.0"); }
+            let mut local = CpuSurface::new(PixelDimensions::new(area.width(), area.height())?, RgbaPixel::TRANSPARENT)?;
+            rasterize_dmabuf_cpu(
+                frame,
+                pdst.translated(-area.x(), -area.y())?,
+                PixelRect::new(0, 0, area.width(), area.height())?,
+                phys_radii,
+                linear_filter,
+                opacity,
+                &mut local,
+            ).inspect_err(|err| frame.record_import_result(Err(err.clone())))?;
+            push_image_quad(gpu_list, area, QuadPixels::Owned(local.into_pixels()));
+            return Ok(());
+        }
+        if frame.requires_zero_copy() { return reject_zero_copy("dmabuf: zero-copy GPU rendering unavailable on CPU draw context"); }
+        rasterize_dmabuf_cpu(frame, pdst, area, phys_radii, linear_filter, opacity, &mut self.target.borrow_mut())
+            .inspect_err(|err| frame.record_import_result(Err(err.clone())))
+    }
+
+    pub(crate) fn paint_scaled_pixels(&self, pixels: &ImagePixels, bounds: PixelRect, clip: PixelRect) -> Result<(usize, usize), ToolkitError> {
+        if bounds.is_empty() { return Ok((0, 0)); }
+        let d = pixels.dimensions();
         self.paint_affine_pixels(clip, |x, y| {
             pixels.sample_linear(
-                (x - bounds.x() as f64) * f64::from(dimensions.width()) / bounds.width() as f64,
-                (y - bounds.y() as f64) * f64::from(dimensions.height()) / bounds.height() as f64,
+                (x - bounds.x() as f64) * f64::from(d.width()) / bounds.width() as f64,
+                (y - bounds.y() as f64) * f64::from(d.height()) / bounds.height() as f64,
                 self.output_profile,
             )
         })
@@ -1950,267 +1171,145 @@ impl WidgetDrawContext {
     fn paint_affine_pixels(
         &self,
         logical_bounds: PixelRect,
-        sample: impl Fn(f64, f64) -> Result<crate::image::ImageLinearSample, crate::image::ImageError>,
-    ) -> Result<(usize, usize), crate::image::ImageError> {
+        sample: impl Fn(f64, f64) -> Result<ImageLinearSample, ToolkitError>,
+    ) -> Result<(usize, usize), ToolkitError> {
         let opacity = self.checked_opacity()?;
         let profile = self.output_profile;
         let target = self.target.borrow();
-        let Some(bounds) = self
-            .device_rectangle(logical_bounds)?
-            .intersection(self.device_clip_rectangle(self.clip)?)
-            .and_then(|bounds| bounds.intersection(target.dimensions().bounds()))
-        else {
-            return Ok((0, 0));
-        };
-        let inverse = self
-            .device_transform()
-            .and_then(|transform| transform.inverse())
-            .map_err(|_| OVERFLOW)?;
+        let Some(bounds) = self.device_rectangle(logical_bounds)?
+            .intersection(self.device_clip_rectangle(self.clip)?).and_then(|b| b.intersection(target.dimensions().bounds()))
+        else { return Ok((0, 0)); };
+        let inverse = self.device_transform().and_then(|t| t.inverse()).map_err(|_| OVERFLOW)?;
         let clip = self.effective_clip();
         let source_clip = WidgetDrawClip::from_rect(logical_bounds);
-        let offsets = crate::vector_render::VectorCoverage::FourSamples.offsets();
+        let offsets = VectorCoverage::FourSamples.offsets();
         let weight = opacity / offsets.len() as f64;
         let mut writes = Vec::new();
         let mut local = if self.gpu_list.is_some() {
-            let dims = crate::geometry::PixelDimensions::new(bounds.width(), bounds.height())?;
-            Some(crate::surface::CpuSurface::new(
-                dims,
-                crate::surface::RgbaPixel::TRANSPARENT,
-            )?)
-        } else {
-            None
-        };
-        let mut any_gpu_pixel = false;
-        let mut visited = 0usize;
-        let mut gamut_clipped = 0usize;
+            Some(CpuSurface::new(PixelDimensions::new(bounds.width(), bounds.height())?, RgbaPixel::TRANSPARENT)?)
+        } else { None };
+        let (mut any_gpu_pixel, mut visited, mut gamut_clipped) = (false, 0usize, 0usize);
         for y in bounds.y()..bounds.bottom() {
             for x in bounds.x()..bounds.right() {
-                let mut premultiplied = [0.0; 3];
-                let mut alpha = 0.0;
-                let mut admitted = false;
+                let (mut premul, mut alpha, mut admitted) = ([0.0; 3], 0.0, false);
                 for &[dx, dy] in offsets {
-                    let point = crate::vector_path::PathPoint::new(x as f64 + dx, y as f64 + dy)
-                        .map_err(|_| OVERFLOW)?;
-                    let point = inverse.apply(point).map_err(|_| OVERFLOW)?;
-                    if !clip.contains(point.x(), point.y())
-                        || !source_clip.contains(point.x(), point.y())
-                    {
-                        continue;
-                    }
+                    let pt = inverse.apply(PathPoint::new(x as f64 + dx, y as f64 + dy).map_err(|_| OVERFLOW)?).map_err(|_| OVERFLOW)?;
+                    if !clip.contains(pt.x(), pt.y()) || !source_clip.contains(pt.x(), pt.y()) { continue; }
                     admitted = true;
-                    let value = sample(point.x(), point.y())?;
+                    let value = sample(pt.x(), pt.y())?;
                     alpha += value.alpha;
-                    for (sum, value) in premultiplied.iter_mut().zip(value.premultiplied) {
-                        *sum += value;
-                    }
+                    for (sum, v) in premul.iter_mut().zip(value.premultiplied) { *sum += v; }
                 }
-                if !admitted {
-                    continue;
-                }
+                if !admitted { continue; }
                 visited += 1;
                 alpha = (alpha * weight).clamp(0.0, 1.0);
-                if alpha == 0.0 {
-                    continue;
-                }
+                if alpha == 0.0 { continue; }
                 if let Some(local_surf) = local.as_mut() {
-                    let linear =
-                        std::array::from_fn(|channel| (premultiplied[channel] * weight) / alpha);
-                    let result =
-                        crate::color::ProfiledColor::encode_output(linear, alpha, profile);
-                    local_surf.set_pixel(
-                        (x - bounds.x()) as u32,
-                        (y - bounds.y()) as u32,
-                        result.color.to_pixel(),
-                    )?;
+                    let linear = std::array::from_fn(|c| (premul[c] * weight) / alpha);
+                    let res = ProfiledColor::encode_output(linear, alpha, profile);
+                    local_surf.set_pixel((x - bounds.x()) as u32, (y - bounds.y()) as u32, res.color.to_pixel())?;
                     any_gpu_pixel = true;
-                    gamut_clipped += usize::from(result.gamut_clipped);
+                    gamut_clipped += usize::from(res.gamut_clipped);
                     continue;
                 }
-                let destination = target
-                    .pixel(x as u32, y as u32)
-                    .ok_or(crate::surface::SurfaceError::OutOfBounds)?;
-                let remaining = (f64::from(destination.alpha) / f64::from(u8::MAX)) * (1.0 - alpha);
-                let result_alpha = alpha + remaining;
-                let base = crate::color::ProfiledColor::linear_pixel(destination);
-                let linear = std::array::from_fn(|channel| {
-                    (premultiplied[channel] * weight + base[channel] * remaining) / result_alpha
-                });
-                let result =
-                    crate::color::ProfiledColor::encode_output(linear, result_alpha, profile);
-                writes.push((x as u32, y as u32, result.color.to_pixel()));
-                gamut_clipped += usize::from(result.gamut_clipped);
+                let dst = target.pixel(x as u32, y as u32).ok_or_else(|| {
+                    ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "surface: out of bounds")
+                })?;
+                let rem = (f64::from(dst.alpha) / f64::from(u8::MAX)) * (1.0 - alpha);
+                let out_a = alpha + rem;
+                let base = ProfiledColor::linear_pixel(dst);
+                let linear = std::array::from_fn(|c| (premul[c] * weight + base[c] * rem) / out_a);
+                let res = ProfiledColor::encode_output(linear, out_a, profile);
+                writes.push((x as u32, y as u32, res.color.to_pixel()));
+                gamut_clipped += usize::from(res.gamut_clipped);
             }
         }
         drop(target);
         if let (Some(gpu_list), Some(local_surf)) = (&self.gpu_list, local) {
-            if any_gpu_pixel {
-                gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::ImageQuad {
-                    rect: bounds,
-                    clip: bounds,
-                    src_w: bounds.width(),
-                    src_h: bounds.height(),
-                    pixels: local_surf.pixels().to_vec(),
-                });
-            }
+            if any_gpu_pixel { push_image_quad(gpu_list, bounds, QuadPixels::Owned(local_surf.into_pixels())); }
             return Ok((visited, gamut_clipped));
         }
         let mut target = self.target.borrow_mut();
-        for (x, y, pixel) in writes {
-            target.set_pixel(x, y, pixel)?;
-        }
+        for (x, y, px) in writes { target.set_pixel(x, y, px)?; }
         Ok((visited, gamut_clipped))
     }
 
-    // Batch glyph quads only after their masks and clips have been resolved.
-    // Other geometry in the same scene keeps its original paint order.
-    pub(crate) fn paint_text_masks(
-        &self,
-        background: &[crate::vector_render::VectorClippedFill],
-        text: &[crate::vector_render::VectorClippedFill],
-    ) -> Result<bool, WidgetVectorPaintError> {
-        use WidgetVectorPaintError as E;
-        if text.is_empty() || self.checked_opacity().map_err(E::Widget)? != 1.0 {
-            return Ok(false);
-        }
-        let transform = self.device_transform().map_err(E::Transform)?;
-        let Some(clip) = self
-            .device_clip_rectangle(self.clip)
-            .map_err(E::Geometry)?
-            .intersection(self.target.borrow().dimensions().bounds())
-        else {
+    pub(crate) fn paint_text_masks(&self, background: &[VectorClippedFill], text: &[VectorClippedFill]) -> Result<bool, ToolkitError> {
+        if text.is_empty() || self.checked_opacity()? != 1.0 { return Ok(false); }
+        let transform = self.device_transform()?;
+        let Some(clip) = self.device_clip_rectangle(self.clip)?.intersection(self.target.borrow().dimensions().bounds()) else {
             return Ok(true);
         };
-        // Native child windows carry a fractional clip even at integral scale.
-        // Only the device-space clip is range-checked: a scrolled document's
-        // own coordinates can lie far outside the renderer's limit.
         let [x0, y0, x1, y1] = self.effective_clip().bounds;
         let [sx, kx, ky, sy, dx, dy] = transform.coefficients();
-        if kx != 0.0 || ky != 0.0 || sx < 0.0 || sy < 0.0 {
-            return Ok(false);
-        }
-        let physical = crate::vector_render::VectorClipRect::new(
-            sx * x0 + dx,
-            sy * y0 + dy,
-            sx * x1 + dx,
-            sy * y1 + dy,
-        )
-        .map_err(E::Prepare)?;
+        if kx != 0.0 || ky != 0.0 || sx < 0.0 || sy < 0.0 { return Ok(false); }
+        let physical = VectorClipRect::new(sx * x0 + dx, sy * y0 + dy, sx * x1 + dx, sy * y1 + dy)?;
         struct Job {
-            mask: Rc<crate::text_renderer::Mask>,
+            mask: Arc<crate::text_renderer::Mask>,
             area: PixelRect,
             visible: PixelRect,
             clip: [f64; 4],
-            color: crate::surface::RgbaPixel,
+            color: RgbaPixel,
         }
+        let paths: Vec<Arc<crate::vector_path::FlattenedPath>> =
+            text.iter().map(|item| item.fill.path.clone()).collect();
+        let masks = crate::text_renderer::prewarm_glyph_masks(&paths, [sx, sy, dx, dy]);
         let mut jobs = Vec::with_capacity(text.len());
-        for item in text {
-            let Some((area, mask)) = crate::text_renderer::glyph(&item.fill.path, [sx, sy, dx, dy])
-            else {
-                return Ok(false);
-            };
-            let Some(visible) = area.intersection(clip) else {
-                continue;
-            };
-            let item_clip = match item.clip {
-                Some(own) => transform
-                    .apply_clip(own)
-                    .map_err(E::Transform)?
-                    .intersection(physical),
-                None => physical,
-            }
+        for (item, rendered) in text.iter().zip(masks) {
+            let Some((area, mask)) = rendered else { return Ok(false); };
+            let Some(visible) = area.intersection(clip) else { continue; };
+            let item_clip = match item.clip { Some(own) => transform.apply_clip(own)?.intersection(physical), None => physical }
             .bounds();
-            let color = item
-                .fill
-                .color
-                .convert(self.output_profile)
-                .color
-                .to_pixel();
-            jobs.push(Job {
-                mask,
-                area,
-                visible,
-                clip: item_clip,
-                color,
-            });
+            let color = item.fill.color.convert(self.output_profile).color.to_pixel();
+            jobs.push(Job { mask, area, visible, clip: item_clip, color });
         }
-        if !background.is_empty() {
-            self.paint_vector_fills(background)?;
-        }
-        let mut target = if self.gpu_list.is_none() {
-            Some(self.target.borrow_mut())
-        } else {
-            None
-        };
+        if !background.is_empty() { self.paint_vector_fills(background)?; }
+        let mut target = self.gpu_list.is_none().then(|| self.target.borrow_mut());
+        let overlap = |pos: f64, lo: f64, hi: f64| ((pos + 1.0).min(hi) - pos.max(lo)).max(0.0);
         for job in jobs {
-            let area = job.area;
-            let visible = job.visible;
-            if visible.is_empty() || job.color.alpha == 0 {
-                continue;
-            }
+            let (area, visible, color) = (job.area, job.visible, job.color);
+            if visible.is_empty() || color.alpha == 0 { continue; }
             let [left, top, right, bottom] = job.clip;
             if let Some(gpu_list) = &self.gpu_list {
-                let cx0 = left.floor() as i64;
-                let cy0 = top.floor() as i64;
-                let cx1 = right.ceil() as i64;
-                let cy1 = bottom.ceil() as i64;
-                let glyph_clip = if cx1 > cx0 && cy1 > cy0 {
-                    PixelRect::new(cx0, cy0, (cx1 - cx0) as u32, (cy1 - cy0) as u32)
-                        .ok()
-                        .and_then(|c| visible.intersection(c))
-                } else {
-                    None
-                };
-                if let Some(glyph_clip) = glyph_clip {
-                    gpu_list
-                        .borrow_mut()
-                        .push(crate::gpu::GpuDrawOp::GlyphQuad {
-                            key: job.mask.id,
-                            rect: area,
-                            clip: glyph_clip,
-                            color: job.color,
-                            mask_w: area.width(),
-                            mask_h: area.height(),
-                            coverage: job.mask.coverage.clone(),
-                        });
+                let (cx0, cy0, cx1, cy1) = (left.floor() as i64, top.floor() as i64, right.ceil() as i64, bottom.ceil() as i64);
+                if cx1 > cx0 && cy1 > cy0 && let Some(glyph_clip) = PixelRect::new(cx0, cy0, (cx1 - cx0) as u32, (cy1 - cy0) as u32)
+                        .ok().and_then(|c| visible.intersection(c))
+                {
+                    gpu_list.borrow_mut().push(GpuDrawOp::GlyphQuad {
+                        key: job.mask.id,
+                        rect: area,
+                        clip: glyph_clip,
+                        color,
+                        mask_w: area.width(),
+                        mask_h: area.height(),
+                        coverage: job.mask.coverage.clone(),
+                    });
                 }
                 continue;
             }
             let target = target.as_mut().expect("CPU target active");
-            // Most glyphs fit entirely inside the sample clip. Only glyphs
-            // straddling a fractional edge need per-pixel overlap math.
-            let whole = left <= visible.x() as f64
-                && top <= visible.y() as f64
-                && right >= visible.right() as f64
-                && bottom >= visible.bottom() as f64;
-            let overlap =
-                |pos: f64, low: f64, high: f64| ((pos + 1.0).min(high) - pos.max(low)).max(0.0);
+            let whole = left <= visible.x() as f64 && top <= visible.y() as f64
+                && right >= visible.right() as f64 && bottom >= visible.bottom() as f64;
             let stride = area.width() as usize;
-            let color = job.color;
             for y in visible.y()..visible.bottom() {
                 let row = (y - area.y()) as usize * stride;
                 let first = (visible.x() - area.x()) as usize;
                 let width = visible.width() as usize;
                 let coverage = &job.mask.coverage[row + first..row + first + width];
-                let Some(pixels) = target.row_mut(visible.x() as u32, y as u32, width) else {
-                    continue;
-                };
-                for (offset, (destination, &ink)) in pixels.iter_mut().zip(coverage).enumerate() {
-                    if ink == 0 {
-                        continue;
-                    }
+                let Some(pixels) = target.row_mut(visible.x() as u32, y as u32, width) else { continue; };
+                for (offset, (dst, &ink)) in pixels.iter_mut().zip(coverage).enumerate() {
+                    if ink == 0 { continue; }
                     let mut alpha = u32::from(ink) * u32::from(color.alpha);
                     if !whole {
-                        let x = (visible.x() + offset as i64) as f64;
-                        let part = overlap(x, left, right) * overlap(y as f64, top, bottom);
+                        let part = overlap((visible.x() + offset as i64) as f64, left, right) * overlap(y as f64, top, bottom);
                         alpha = (f64::from(alpha) * part).round() as u32;
                     }
-                    // Rounded division by 255.
                     let alpha = alpha + 128;
                     let alpha = (alpha + (alpha >> 8)) >> 8;
                     if alpha != 0 {
                         let mut pixel = color;
                         pixel.alpha = alpha as u8;
-                        *destination = pixel.source_over(*destination);
+                        *dst = pixel.source_over(*dst);
                     }
                 }
             }
@@ -2218,82 +1317,36 @@ impl WidgetDrawContext {
         Ok(true)
     }
 
-    pub(crate) fn paint_vector_fills(
-        &self,
-        fills: &[crate::vector_render::VectorClippedFill],
-    ) -> Result<(), WidgetVectorPaintError> {
-        self.paint_vector_fills_with_compositing(
-            fills,
-            crate::vector_render::VectorCompositing::QuantizedLayers,
-        )
+    pub(crate) fn paint_vector_fills(&self, fills: &[VectorClippedFill]) -> Result<(), ToolkitError> {
+        self.paint_vector_fills_with_compositing(fills, VectorCompositing::QuantizedLayers)
     }
 
-    pub(crate) fn paint_vector_fills_with_compositing(
-        &self,
-        fills: &[crate::vector_render::VectorClippedFill],
-        compositing: crate::vector_render::VectorCompositing,
-    ) -> Result<(), WidgetVectorPaintError> {
-        let paints: Vec<_> = fills
-            .iter()
-            // Transparent label backgrounds otherwise create a full vector scene
-            // and an intermediate image even when the only visible ink is text.
-            .filter(|fill| fill.fill.color.alpha() != 0.0)
-            .map(|fill| crate::vector_render::VectorClippedPaintFill {
-                fill: fill.fill.clone().into(),
-                clip: fill.clip,
-            })
+    pub(crate) fn paint_vector_fills_with_compositing(&self, fills: &[VectorClippedFill], compositing: VectorCompositing) -> Result<(), ToolkitError> {
+        let paints: Vec<_> = fills.iter()
+            .filter(|f| f.fill.color.alpha() != 0.0).map(|f| VectorClippedPaintFill { fill: f.fill.clone().into(), clip: f.clip })
             .collect();
         self.paint_vector_paints_with_compositing(&paints, compositing)
     }
 
-    pub(crate) fn paint_vector_paints(
-        &self,
-        fills: &[crate::vector_render::VectorClippedPaintFill],
-    ) -> Result<(), WidgetVectorPaintError> {
-        self.paint_vector_paints_with_compositing(
-            fills,
-            crate::vector_render::VectorCompositing::QuantizedLayers,
-        )
+    pub(crate) fn paint_vector_paints(&self, fills: &[VectorClippedPaintFill]) -> Result<(), ToolkitError> {
+        self.paint_vector_paints_with_compositing(fills, VectorCompositing::QuantizedLayers)
     }
 
-    pub(crate) fn paint_vector_paints_with_compositing(
-        &self,
-        fills: &[crate::vector_render::VectorClippedPaintFill],
-        compositing: crate::vector_render::VectorCompositing,
-    ) -> Result<(), WidgetVectorPaintError> {
-        use WidgetVectorPaintError as E;
-        let opacity = self.checked_opacity().map_err(E::Widget)?;
-        if fills.is_empty() || opacity <= 0.0 {
-            return Ok(());
-        }
-        // Keep runs in order, including selected text interleaved with backgrounds.
-        // Transformed solid text can also use the shared mask in VectorScene.
-        use crate::vector_render::{VectorClippedFill, VectorFill, VectorPaint};
-        let glyph = |p: &crate::vector_render::VectorClippedPaintFill| {
-            p.fill.path.glyph_origin.is_some() && matches!(p.fill.paint, VectorPaint::Solid(_))
-        };
-        if opacity == 1.0 && fills.iter().any(glyph) {
-            for run in fills.chunk_by(|a, b| glyph(a) == glyph(b)) {
-                if glyph(&run[0]) {
-                    let glyphs: Vec<_> = run
-                        .iter()
-                        .map(|item| {
-                            let VectorPaint::Solid(color) = item.fill.paint else {
-                                unreachable!()
-                            };
+    pub(crate) fn paint_vector_paints_with_compositing(&self, fills: &[VectorClippedPaintFill], compositing: VectorCompositing) -> Result<(), ToolkitError> {
+        let opacity = self.checked_opacity()?;
+        if fills.is_empty() || opacity <= 0.0 { return Ok(()); }
+        let is_glyph = |p: &VectorClippedPaintFill| p.fill.path.glyph_origin.is_some() && matches!(p.fill.paint, VectorPaint::Solid(_));
+        if opacity == 1.0 && fills.iter().any(is_glyph) {
+            for run in fills.chunk_by(|a, b| is_glyph(a) == is_glyph(b)) {
+                if is_glyph(&run[0]) {
+                    let glyphs: Vec<_> = run.iter().map(|item| {
+                            let VectorPaint::Solid(color) = item.fill.paint else { unreachable!() };
                             VectorClippedFill {
-                                fill: VectorFill {
-                                    color,
-                                    path: item.fill.path.clone(),
-                                    rule: item.fill.rule,
-                                },
+                                fill: VectorFill { color, path: item.fill.path.clone(), rule: item.fill.rule },
                                 clip: item.clip,
                             }
-                        })
-                        .collect();
-                    if self.paint_text_masks(&[], &glyphs)? {
-                        continue;
-                    }
+                        }).collect();
+                    if self.paint_text_masks(&[], &glyphs)? { continue; }
                 }
                 self.paint_scene(run, compositing)?;
             }
@@ -2302,396 +1355,137 @@ impl WidgetDrawContext {
         self.paint_scene(fills, compositing)
     }
 
-    fn paint_scene(
-        &self,
-        fills: &[crate::vector_render::VectorClippedPaintFill],
-        compositing: crate::vector_render::VectorCompositing,
-    ) -> Result<(), WidgetVectorPaintError> {
-        use WidgetVectorPaintError as E;
-        let opacity = self.checked_opacity().map_err(E::Widget)?;
+    fn paint_scene(&self, fills: &[VectorClippedPaintFill], compositing: VectorCompositing) -> Result<(), ToolkitError> {
         let dimensions = self.target.borrow().dimensions();
-        let logical_bounds = self.logical_surface_bounds(dimensions).map_err(E::Geometry)?;
-        let Some(clip) = self.clip.intersection(logical_bounds) else {
-            return Ok(());
-        };
-        // Fast path: when every fill in the batch is a pixel-aligned solid rectangle
-        // (e.g. Entry chrome/borders/selection/carets, CheckButton boxes), fill directly
-        // into the target surface instead of running the tiled 4x MSAA vector pipeline.
-        if self.basis.is_none()
-            && self.scale.denominator() == 1
-            && opacity == 1.0
-            && self
-                .effective_clip()
-                .bounds
-                .iter()
-                .all(|edge| edge.fract() == 0.0)
+        let Some(clip) = self.clip.intersection(self.logical_surface_bounds(dimensions)?) else { return Ok(()); };
+        if self.is_aligned_unit_opacity()? && let Some(rects) = extract_aligned_solid_rects(fills, compositing)
         {
-            if let Some(rects) =
-                extract_aligned_solid_rects(fills, compositing)
-            {
-                for (rect, pixel) in rects {
-                    if !rect.is_empty() && pixel.alpha != 0 {
-                        let _ = self.fill(rect, pixel).map_err(E::Widget)?;
-                    }
-                }
-                return Ok(());
+            for (rect, pixel) in rects {
+                if !rect.is_empty() && pixel.alpha != 0 { let _ = self.fill(rect, pixel)?; }
             }
-        }
-        let Some(physical_clip) = self
-            .device_clip_rectangle(clip)
-            .map_err(E::Geometry)?
-            .intersection(dimensions.bounds())
-            .filter(|clip| !clip.is_empty())
-        else {
             return Ok(());
-        };
-        let local_dimensions =
-            crate::geometry::PixelDimensions::new(physical_clip.width(), physical_clip.height())
-                .map_err(E::Geometry)?;
-        let transform = self
-            .device_transform()
-            .and_then(|transform| {
-                transform.then(VectorTransform::translation(
-                    -(physical_clip.x() as f64),
-                    -(physical_clip.y() as f64),
-                )?)
-            })
-            .map_err(E::Transform)?;
-        let bounds = self
-            .effective_clip()
-            .intersection(WidgetDrawClip::from_rect(clip))
-            .bounds;
-        let paint_clip =
-            crate::vector_render::VectorClipRect::new(bounds[0], bounds[1], bounds[2], bounds[3])
-                .map_err(E::Prepare)?;
-        let local = fills
-            .iter()
-            .map(|fill| {
-                fill.clone()
-                    .with_clip(paint_clip)
-                    .transformed_affine(transform)
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(E::Transform)?;
-        let scene = crate::vector_render::VectorScene::prepare_transformed_paints(
-            local_dimensions,
-            crate::surface::RgbaPixel::TRANSPARENT,
+        }
+        let Some(physical_clip) = self.device_clip_rectangle(clip)?.intersection(dimensions.bounds()).filter(|c| !c.is_empty())
+        else { return Ok(()); };
+        let local_dims = PixelDimensions::new(physical_clip.width(), physical_clip.height())?;
+        let transform = self.device_transform().and_then(|t| {
+            t.then(VectorTransform::translation(-(physical_clip.x() as f64), -(physical_clip.y() as f64))?)
+        })?;
+        let [b0, b1, b2, b3] = self.effective_clip().intersection(WidgetDrawClip::from_rect(clip)).bounds;
+        let paint_clip = VectorClipRect::new(b0, b1, b2, b3)?;
+        let local = fills.iter()
+            .map(|f| f.clone().with_clip(paint_clip).transformed_affine(transform)).collect::<Result<Vec<_>, _>>()?;
+        let scene = VectorScene::prepare_transformed_paints(
+            local_dims,
+            RgbaPixel::TRANSPARENT,
             self.output_profile,
-            crate::vector_render::VectorCoverage::FourSamples,
+            VectorCoverage::FourSamples,
             &local,
-        )
-        .map_err(E::Prepare)?
-        .with_compositing(compositing);
-        let image = self.renderer.render(scene).map_err(E::Render)?;
-        let opacity = self
-            .checked_opacity()
-            .map_err(crate::image::ImageError::from)
-            .map_err(E::Image)?;
+        )?.with_compositing(compositing);
+        let image = self.renderer.render(scene)?;
+        let opacity = self.checked_opacity()?;
         if let Some(gpu_list) = &self.gpu_list {
-            let mut local = crate::surface::CpuSurface::new(
-                local_dimensions,
-                crate::surface::RgbaPixel::TRANSPARENT,
-            )
-            .map_err(crate::image::ImageError::from)
-            .map_err(E::Image)?;
-            let local_rect = PixelRect::new(0, 0, physical_clip.width(), physical_clip.height())
-                .map_err(E::Geometry)?;
-            image
-                .paint_region(&mut local, local_rect, local_rect, self.output_profile, opacity)
-                .map_err(E::Image)?;
-            gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::ImageQuad {
-                rect: physical_clip,
-                clip: physical_clip,
-                src_w: physical_clip.width(),
-                src_h: physical_clip.height(),
-                pixels: local.pixels().to_vec(),
-            });
-            return Ok(());
+            return self.push_rendered_image_quad(gpu_list, &image, physical_clip, physical_clip, opacity);
         }
-        image
-            .paint_region(
-                &mut self.target.borrow_mut(),
-                physical_clip,
-                physical_clip,
-                self.output_profile,
-                opacity,
-            )
-            .map_err(E::Image)?;
+        image.paint_region(&mut self.target.borrow_mut(), physical_clip, physical_clip, self.output_profile, opacity)?;
         Ok(())
     }
 
-    // A solid, pixel-aligned CSS box needs neither a vector scene nor
-    // a texture readback. Fractional edges still use sampled coverage.
-    pub(crate) fn paint_opaque_background(
-        &self,
-        bounds: PixelRect,
-        style: &crate::css::CssComputedStyle,
-    ) -> Result<bool, WidgetError> {
-        if style.background_image.is_some()
-            || style.background_clip != crate::css::CssBackgroundBox::Border
-            || style.background.alpha() != 1.0
-            || self.basis.is_some()
-            || self.scale.denominator() != 1
-            || self.checked_opacity()? != 1.0
-            || self
-                .effective_clip()
-                .bounds
-                .iter()
-                .any(|edge| edge.fract() != 0.0)
-        {
-            return Ok(false);
-        }
-        let (Ok(rect), Ok(clip)) = (
-            self.device_rectangle(bounds),
-            self.device_clip_rectangle(self.clip),
-        ) else {
-            return Ok(false);
-        };
+    pub(crate) fn paint_opaque_background(&self, bounds: PixelRect, style: &CssComputedStyle) -> Result<bool, WidgetError> {
+        if style.background_image.is_some() || style.background_clip != CssBackgroundBox::Border
+            || style.background.alpha() != 1.0 || !self.is_aligned_unit_opacity()?
+        { return Ok(false); }
+        let (Ok(rect), Ok(clip)) = (self.device_rectangle(bounds), self.device_clip_rectangle(self.clip)) else { return Ok(false); };
         if let Some(area) = rect.intersection(clip) {
-            let pixel = style
-                .background
-                .convert(self.output_profile)
-                .color
-                .to_pixel();
+            let pixel = style.background.convert(self.output_profile).color.to_pixel();
             if let Some(gpu_list) = &self.gpu_list {
-                gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::FillRect {
-                    rect: area,
-                    color: pixel,
-                });
-            } else {
-                self.target.borrow_mut().fill_rect(area, pixel);
-            }
+                gpu_list.borrow_mut().push(GpuDrawOp::FillRect { rect: area, color: pixel });
+            } else { self.target.borrow_mut().fill_rect(area, pixel); }
         }
         Ok(true)
     }
 
+    fn emit_rounded_box(&self, rect: PixelRect, visible: PixelRect, radii: [f64; 4], fill: RgbaPixel, bw: f64, border: RgbaPixel) {
+        if let Some(gpu_list) = &self.gpu_list {
+            if bw <= 0.0 && radii.iter().all(|&r| r <= 0.0) {
+                gpu_list.borrow_mut().push(GpuDrawOp::FillRect { rect: visible, color: fill });
+            } else {
+                gpu_list.borrow_mut().push(GpuDrawOp::RoundedBox {
+                    rect, clip: visible, radii: radii.map(|v| v as f32), fill, border_width: bw as f32, border_color: border,
+                });
+            }
+        } else { rasterize_rounded_box_cpu(&mut self.target.borrow_mut(), rect, visible, radii, fill, bw, border); }
+    }
+
     /// Paints a uniform rounded box (with optional border) using the GPU SDF shader when
     /// available or the fast analytical CPU fallback otherwise.
-    pub fn fill_rounded_box(
-        &self,
-        bounds: PixelRect,
-        radius: f64,
-        fill: crate::surface::RgbaPixel,
-        border_width: u32,
-        border: crate::surface::RgbaPixel,
-    ) -> Result<bool, WidgetError> {
-        let opacity = self.checked_opacity()?;
-        if self.basis.is_some()
-            || self.scale.denominator() != 1
-            || opacity != 1.0
-            || self.output_profile != crate::color::RgbProfile::Srgb
-            || self
-                .effective_clip()
-                .bounds
-                .iter()
-                .any(|edge| edge.fract() != 0.0)
-        {
-            return Ok(false);
-        }
-        let (Ok(rect), Ok(clip)) = (
-            self.device_rectangle(bounds),
-            self.device_clip_rectangle(self.clip),
-        ) else {
-            return Ok(false);
-        };
+    pub fn fill_rounded_box(&self, bounds: PixelRect, radius: f64, fill: RgbaPixel, border_width: u32, border: RgbaPixel) -> Result<bool, WidgetError> {
+        if self.output_profile != RgbProfile::Srgb || !self.is_aligned_unit_opacity()? { return Ok(false); }
+        let (Ok(rect), Ok(clip)) = (self.device_rectangle(bounds), self.device_clip_rectangle(self.clip)) else { return Ok(false); };
         let target_bounds = self.target.borrow().dimensions().bounds();
-        let Some(visible) = rect
-            .intersection(clip)
-            .and_then(|area| area.intersection(target_bounds))
-        else {
-            return Ok(true);
-        };
+        let Some(visible) = rect.intersection(clip).and_then(|a| a.intersection(target_bounds)) else { return Ok(true); };
         let scale = f64::from(self.scale.numerator());
-        let w = f64::from(rect.width());
-        let h = f64::from(rect.height());
+        let (w, h) = (f64::from(rect.width()), f64::from(rect.height()));
         let r = (radius.max(0.0) * scale).min(w * 0.5).min(h * 0.5);
-        let radii = [r; 4];
         let bw = (f64::from(border_width) * scale).min(w * 0.5).min(h * 0.5);
-        if fill.alpha == 0 && (bw <= 0.0 || border.alpha == 0) {
-            return Ok(true);
-        }
-        if let Some(gpu_list) = &self.gpu_list {
-            gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::RoundedBox {
-                rect,
-                clip: visible,
-                radii: radii.map(|v| v as f32),
-                fill,
-                border_width: bw as f32,
-                border_color: border,
-            });
-        } else {
-            let mut target = self.target.borrow_mut();
-            rasterize_rounded_box_cpu(&mut target, rect, visible, radii, fill, bw, border);
-        }
+        if fill.alpha == 0 && (bw <= 0.0 || border.alpha == 0) { return Ok(true); }
+        self.emit_rounded_box(rect, visible, [r; 4], fill, bw, border);
         Ok(true)
     }
 
     /// Fast analytical rounded CSS box painter (background + uniform border).
     /// Returns `Ok(true)` when handled directly without allocating a `VectorScene`.
-    pub(crate) fn paint_rounded_css_box(
-        &self,
-        bounds: PixelRect,
-        style: &crate::css::CssComputedStyle,
-    ) -> Result<bool, WidgetError> {
-        if style.background_image.is_some()
-            || style.background_clip != crate::css::CssBackgroundBox::Border
-            || self.basis.is_some()
-            || self.scale.denominator() != 1
-            || self.checked_opacity()? != 1.0
-            || self.output_profile != crate::color::RgbProfile::Srgb
-            || self
-                .effective_clip()
-                .bounds
-                .iter()
-                .any(|edge| edge.fract() != 0.0)
-        {
-            return Ok(false);
-        }
-        let (Ok(rect), Ok(clip)) = (
-            self.device_rectangle(bounds),
-            self.device_clip_rectangle(self.clip),
-        ) else {
-            return Ok(false);
-        };
-        let mut target = self.target.borrow_mut();
-        let Some(visible) = rect
-            .intersection(clip)
-            .and_then(|area| area.intersection(target.dimensions().bounds()))
-        else {
-            return Ok(true);
-        };
+    pub(crate) fn paint_rounded_css_box(&self, bounds: PixelRect, style: &CssComputedStyle) -> Result<bool, WidgetError> {
+        if style.background_image.is_some() || style.background_clip != CssBackgroundBox::Border
+            || self.output_profile != RgbProfile::Srgb || !self.is_aligned_unit_opacity()?
+        { return Ok(false); }
+        let (Ok(rect), Ok(clip)) = (self.device_rectangle(bounds), self.device_clip_rectangle(self.clip)) else { return Ok(false); };
+        let target_bounds = self.target.borrow().dimensions().bounds();
+        let Some(visible) = rect.intersection(clip).and_then(|a| a.intersection(target_bounds)) else { return Ok(true); };
         let scale = f64::from(self.scale.numerator());
-        let w = f64::from(rect.width());
-        let h = f64::from(rect.height());
-        let resolve = |corner: crate::css::CssCornerRadius| -> (f64, f64) {
-            let rx = corner.x.resolve(f64::from(bounds.width())) * scale;
-            let ry = corner.y.resolve(f64::from(bounds.height())) * scale;
-            (rx.max(0.0), ry.max(0.0))
-        };
-        let tl = resolve(style.border_radii.top_left);
-        let tr = resolve(style.border_radii.top_right);
-        let br = resolve(style.border_radii.bottom_right);
-        let bl = resolve(style.border_radii.bottom_left);
-        // Keep exact circular corners on this fast analytical path; elliptical corners fall back.
-        if (tl.0 - tl.1).abs() > 1e-3
-            || (tr.0 - tr.1).abs() > 1e-3
-            || (br.0 - br.1).abs() > 1e-3
-            || (bl.0 - bl.1).abs() > 1e-3
-        {
-            return Ok(false);
-        }
-        let mut radii = [tl.0, tr.0, br.0, bl.0];
+        let (w, h) = (f64::from(rect.width()), f64::from(rect.height()));
+        let resolve = |c: CssCornerRadius| ((c.x.resolve(f64::from(bounds.width())) * scale).max(0.0), (c.y.resolve(f64::from(bounds.height())) * scale).max(0.0));
+        let corners = [
+            resolve(style.border_radii.top_left),
+            resolve(style.border_radii.top_right),
+            resolve(style.border_radii.bottom_right),
+            resolve(style.border_radii.bottom_left),
+        ];
+        if corners.iter().any(|&(rx, ry)| (rx - ry).abs() > 1e-3) { return Ok(false); }
+        let mut radii = corners.map(|(rx, _)| rx);
         let mut factor = 1.0_f64;
-        for (sum, span) in [
-            (radii[0] + radii[1], w),
-            (radii[3] + radii[2], w),
-            (radii[0] + radii[3], h),
-            (radii[1] + radii[2], h),
-        ] {
-            if sum > span && sum > 0.0 {
-                factor = factor.min(span / sum);
-            }
+        for (sum, span) in [(radii[0] + radii[1], w), (radii[3] + radii[2], w), (radii[0] + radii[3], h), (radii[1] + radii[2], h)] {
+            if sum > span && sum > 0.0 { factor = factor.min(span / sum); }
         }
-        for r in &mut radii {
-            *r *= factor;
-        }
-        let bg = style
-            .background
-            .convert(self.output_profile)
-            .color
-            .to_pixel();
-        let bw = (f64::from(style.border_width) * scale)
-            .min(w * 0.5)
-            .min(h * 0.5);
+        for r in &mut radii { *r *= factor; }
+        let bg = style.background.convert(self.output_profile).color.to_pixel();
+        let bw = (f64::from(style.border_width) * scale).min(w * 0.5).min(h * 0.5);
         let border = if bw > 0.0 && style.border.alpha() > 0.0 {
-            style
-                .border
-                .convert(self.output_profile)
-                .color
-                .to_pixel()
-        } else {
-            crate::surface::RgbaPixel::TRANSPARENT
-        };
-        let has_border = bw > 0.0 && border.alpha != 0;
-        let has_bg = bg.alpha != 0;
-        if !has_bg && !has_border {
-            return Ok(true);
-        }
-        if let Some(gpu_list) = &self.gpu_list {
-            drop(target);
-            if !has_border && radii.iter().all(|&r| r <= 0.0) {
-                gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::FillRect {
-                    rect: visible,
-                    color: bg,
-                });
-            } else {
-                gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::RoundedBox {
-                    rect,
-                    clip: visible,
-                    radii: radii.map(|v| v as f32),
-                    fill: bg,
-                    border_width: bw as f32,
-                    border_color: border,
-                });
-            }
-        } else {
-            rasterize_rounded_box_cpu(&mut target, rect, visible, radii, bg, bw, border);
-        }
+            style.border.convert(self.output_profile).color.to_pixel()
+        } else { RgbaPixel::TRANSPARENT };
+        let bw = if bw > 0.0 && border.alpha != 0 { bw } else { 0.0 };
+        if bg.alpha == 0 && bw <= 0.0 { return Ok(true); }
+        self.emit_rounded_box(rect, visible, radii, bg, bw, border);
         Ok(true)
     }
 
-    pub fn fill(
-        &self,
-        rect: PixelRect,
-        mut color: crate::surface::RgbaPixel,
-    ) -> Result<usize, WidgetError> {
+    pub fn fill(&self, rect: PixelRect, mut color: RgbaPixel) -> Result<usize, WidgetError> {
         let opacity = self.checked_opacity()?;
-        // A translated native child has a sample clip even when every
-        // boundary falls on a pixel edge. On GPU (or for opaque CPU fills),
-        // all samples inside an integer-aligned rectangle are identical.
-        let aligned = !self.has_fractional_clip()
-            && (self.gpu_list.is_some() || (color.alpha == u8::MAX && opacity == 1.0));
-        if self.basis.is_some() || (self.sample_clip.is_some() && !aligned) {
-            let source =
-                crate::color::ProfiledColor::from_pixel(color, crate::color::RgbProfile::Srgb);
+        if self.basis.is_some() || self.has_fractional_clip() {
+            let source = ProfiledColor::from_pixel(color, RgbProfile::Srgb);
             let alpha = source.alpha();
-            let premultiplied = source
-                .linear_in(self.output_profile)
-                .map(|value| value * alpha);
-            return self
-                .paint_affine_pixels(rect, |_, _| {
-                    Ok(crate::image::ImageLinearSample {
-                        premultiplied,
-                        alpha,
-                    })
-                })
-                .map(|(visited, _)| visited)
-                .map_err(|_| WidgetError::HierarchyUnavailable);
+            let premultiplied = source.linear_in(self.output_profile).map(|v| v * alpha);
+            return self.paint_affine_pixels(rect, |_, _| Ok(ImageLinearSample { premultiplied, alpha }))
+                .map(|(visited, _)| visited).map_err(|_| err_unavail());
         }
-        color = crate::color::ProfiledColor::from_pixel(color, crate::color::RgbProfile::Srgb)
-            .convert(self.output_profile)
-            .color
-            .to_pixel();
-        // Rectangles outside the representable device space paint nothing.
-        let Some(rect) = rect.intersection(self.clip) else {
-            return Ok(0);
-        };
-        let (Ok(rect), Ok(clip)) = (
-            self.device_rectangle(rect),
-            self.device_clip_rectangle(self.clip),
-        ) else {
-            return Ok(0);
-        };
-        let Some(rect) = rect.intersection(clip) else {
-            return Ok(0);
-        };
+        color = ProfiledColor::from_pixel(color, RgbProfile::Srgb).convert(self.output_profile).color.to_pixel();
+        let Some(rect) = rect.intersection(self.clip) else { return Ok(0); };
+        let (Ok(rect), Ok(clip)) = (self.device_rectangle(rect), self.device_clip_rectangle(self.clip)) else { return Ok(0); };
+        let Some(rect) = rect.intersection(clip) else { return Ok(0); };
         color.alpha = (f64::from(color.alpha) * opacity).round() as u8;
         if let Some(gpu_list) = &self.gpu_list {
             if color.alpha != 0 {
-                gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::FillRect {
-                    rect,
-                    color,
-                });
+                gpu_list.borrow_mut().push(GpuDrawOp::FillRect { rect, color });
             }
             return Ok(rect.width() as usize * rect.height() as usize);
         }
@@ -2717,8 +1511,6 @@ pub struct WidgetTick {
     pub clock: GdkFrameClock,
 }
 
-type WidgetTickCallback = Rc<dyn Fn(&WidgetTick) -> bool>;
-
 pub(super) struct WidgetFrameBinding {
     paint: Option<WidgetNativeTask>,
     paint_deferred: bool,
@@ -2731,21 +1523,11 @@ pub(super) struct WidgetFrameBinding {
 
 impl Drop for WidgetFrameBinding {
     fn drop(&mut self) {
-        if let Some(task) = self.paint.take() {
-            task.cancel();
-        }
-        for handler in self.handlers.drain(..) {
-            self.clock.disconnect(handler);
-        }
-        if self.updating {
-            let _ = self.clock.end_updating();
-        }
+        if let Some(task) = self.paint.take() { task.cancel(); }
+        for handler in self.handlers.drain(..) { self.clock.disconnect(handler); }
+        if self.updating { let _ = self.clock.end_updating(); }
     }
 }
-
-// GTK3.24.52 request-cache policy: independent base sizes and five inclusive constraint ranges per
-// axis; equal results extend a range, new ones replace slots circularly; resize clears all.
-const WIDGET_CACHED_REQUEST_RANGES: usize = 5;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct WidgetCachedRequest {
@@ -2770,21 +1552,12 @@ struct WidgetAxisRequestCache {
 
 impl WidgetAxisRequestCache {
     fn lookup(&self, for_size: i32) -> Option<WidgetCachedRequest> {
-        if for_size < 0 {
-            return self.base;
-        }
-        self.ranges
-            .iter()
-            .flatten()
-            .find(|range| range.lower <= for_size && range.upper >= for_size)
-            .map(|range| range.value)
+        if for_size < 0 { return self.base; }
+        self.ranges.iter().flatten().find(|r| r.lower <= for_size && r.upper >= for_size).map(|r| r.value)
     }
 
     fn commit(&mut self, for_size: i32, value: WidgetCachedRequest) {
-        if for_size < 0 {
-            self.base = Some(value);
-            return;
-        }
+        if for_size < 0 { self.base = Some(value); return; }
         for range in self.ranges.iter_mut().flatten() {
             if range.value == value {
                 range.lower = range.lower.min(for_size);
@@ -2795,14 +1568,8 @@ impl WidgetAxisRequestCache {
         if self.count < WIDGET_CACHED_REQUEST_RANGES {
             self.last = self.count;
             self.count += 1;
-        } else {
-            self.last = (self.last + 1) % WIDGET_CACHED_REQUEST_RANGES;
-        }
-        self.ranges[self.last] = Some(WidgetCachedRequestRange {
-            lower: for_size,
-            upper: for_size,
-            value,
-        });
+        } else { self.last = (self.last + 1) % WIDGET_CACHED_REQUEST_RANGES; }
+        self.ranges[self.last] = Some(WidgetCachedRequestRange { lower: for_size, upper: for_size, value });
     }
 }
 
@@ -2812,20 +1579,12 @@ struct WidgetSizeRequestCache {
     axes: [WidgetAxisRequestCache; 2],
 }
 
-fn axis_index(axis: WidgetLayoutAxis) -> usize {
-    match axis {
-        WidgetLayoutAxis::Horizontal => 0,
-        WidgetLayoutAxis::Vertical => 1,
-    }
-}
-
-// One isolated drawing group, owned by the widget that requested retention.
 struct RetainedLayer {
     area: PixelRect,
     transform: VectorTransform,
-    profile: crate::color::RgbProfile,
+    profile: RgbProfile,
     window: Option<crate::X11Window>,
-    pixels: crate::surface::CpuSurface,
+    pixels: Arc<ImagePixels>,
     handled: bool,
 }
 
@@ -2840,15 +1599,14 @@ pub(super) struct WidgetFrameState {
     pub(super) request: RefCell<WidgetFrameRequest>,
     measurement_revision: Cell<u64>,
     committed_layout: Cell<Option<u64>>,
-    native_pixels: Cell<Option<crate::surface::CpuSurface>>,
+    native_pixels: Cell<Option<CpuSurface>>,
     request_cache: RefCell<WidgetSizeRequestCache>,
     need_compute_expand: Cell<bool>,
     computed_expand: Cell<(bool, bool)>,
     pub(super) error: Cell<Option<WidgetError>>,
-    class_error: RefCell<Option<WidgetClassError>>,
+    class_error: RefCell<Option<ToolkitError>>,
     pub(super) binding: RefCell<Option<WidgetFrameBinding>>,
     pub(super) draw: Signal<WidgetDraw, bool>,
-    pub(super) layout: Signal<WidgetLayoutRequest>,
     pub(super) flags: Cell<WidgetStateFlags>,
     pub(super) flags_changed: Signal<WidgetStateFlagsChange>,
     pub(super) flags_changed_after: Signal<WidgetStateFlagsChange>,
@@ -2883,7 +1641,6 @@ impl Default for WidgetFrameState {
             class_error: RefCell::new(None),
             binding: RefCell::new(None),
             draw: Signal::new(),
-            layout: Signal::new(),
             flags: Cell::new(WidgetStateFlags::DIR_LTR),
             flags_changed: Signal::new(),
             flags_changed_after: Signal::new(),
@@ -2901,28 +1658,16 @@ impl Default for WidgetFrameState {
 
 impl WidgetState {
     pub fn disconnect_frame_handler(&self, id: HandlerId) -> bool {
-        self.inner.frame.draw.disconnect(id)
-            || self.inner.frame.layout.disconnect(id)
-            || self.inner.frame.flags_changed.disconnect(id)
-            || self.inner.frame.flags_changed_after.disconnect(id)
-            || self.inner.frame.state_changed.disconnect(id)
-            || self.inner.frame.state_changed_after.disconnect(id)
+        let f = &self.inner.frame;
+        f.draw.disconnect(id) || f.flags_changed.disconnect(id)
+            || f.flags_changed_after.disconnect(id) || f.state_changed.disconnect(id) || f.state_changed_after.disconnect(id)
     }
 
     pub(crate) fn request_widget_phase(&self, phase: GdkFramePhase) -> Result<(), WidgetError> {
-        let Some(owner) = self.frame_owner()? else {
-            return Ok(());
-        };
-        let clock = owner
-            .attached_frame_clock()
-            .ok_or(WidgetError::HierarchyUnavailable)?;
-        clock
-            .request_phase(crate::frame_pacing::GdkFramePhases::phase(phase))
-            .map_err(|_| WidgetError::HierarchyUnavailable)
+        let Some(owner) = self.frame_owner()? else { return Ok(()); };
+        owner.attached_frame_clock().ok_or_else(err_unavail)?.request_phase(GdkFramePhases::phase(phase)).map_err(|_| err_unavail())
     }
 
-    /// Keep the last rendered group across hide/show. Use for stable pages whose
-    /// contents request redraw when changed, including while the page is hidden.
     pub fn set_retain_drawing(&self, enabled: bool) -> Result<(), WidgetError> {
         self.ensure_live()?;
         let frame = &self.inner.frame;
@@ -2937,9 +1682,8 @@ impl WidgetState {
         let mut current = Some(self.clone());
         while let Some(widget) = current {
             let frame = &widget.inner.frame;
-            if let Some(revision) = frame.retain_revision.get() {
-                // A draw handler may request another redraw before its group is done.
-                frame.retain_revision.set(Some(revision.wrapping_add(1)));
+            if let Some(rev) = frame.retain_revision.get() {
+                frame.retain_revision.set(Some(rev.wrapping_add(1)));
                 frame.retained.borrow_mut().take();
             }
             current = widget.container_parent();
@@ -2949,54 +1693,27 @@ impl WidgetState {
     pub fn queue_draw(&self) -> Result<(), WidgetError> {
         self.ensure_live()?;
         self.invalidate_retained_drawing();
-        {
-            let mut request = self.inner.frame.request.borrow_mut();
-            request.whole_damage = true;
-            request.damage.clear();
-        }
+        { let mut req = self.inner.frame.request.borrow_mut(); req.whole_damage = true; req.damage.clear(); }
         self.request_widget_phase(GdkFramePhase::Paint)
     }
 
-    pub fn queue_draw_area(
-        &self,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-    ) -> Result<(), WidgetError> {
-        if width <= 0 || height <= 0 {
-            return self.ensure_live();
-        }
-        self.queue_draw_region(&[GdkRectangle {
-            x,
-            y,
-            width,
-            height,
-        }])
+    pub fn queue_draw_area(&self, x: i32, y: i32, width: i32, height: i32) -> Result<(), WidgetError> {
+        if width <= 0 || height <= 0 { return self.ensure_live(); }
+        self.queue_draw_region(&[GdkRectangle { x, y, width, height }])
     }
 
     pub fn queue_draw_region(&self, rectangles: &[GdkRectangle]) -> Result<(), WidgetError> {
         self.ensure_live()?;
         self.invalidate_retained_drawing();
-        let bounds = GdkRectangle {
-            x: 0,
-            y: 0,
-            width: self.allocated_width(),
-            height: self.allocated_height(),
-        };
+        let bounds = GdkRectangle { x: 0, y: 0, width: self.allocated_width(), height: self.allocated_height() };
         {
-            let mut request = self.inner.frame.request.borrow_mut();
-            for rectangle in rectangles {
-                if request.whole_damage {
-                    break;
-                }
-                match rectangle.intersect(&bounds) {
-                    Ok(Some(rectangle)) => request.damage.push(rectangle),
+            let mut req = self.inner.frame.request.borrow_mut();
+            for rect in rectangles {
+                if req.whole_damage { break; }
+                match rect.intersect(&bounds) {
+                    Ok(Some(r)) => req.damage.push(r),
                     Ok(None) => {}
-                    Err(_) => {
-                        request.whole_damage = true;
-                        request.damage.clear();
-                    }
+                    Err(_) => { req.whole_damage = true; req.damage.clear(); }
                 }
             }
         }
@@ -3004,11 +1721,7 @@ impl WidgetState {
     }
 
     pub fn queue_resize(&self) -> Result<(), WidgetError> {
-        if self.get_realized() {
-            self.queue_draw()?;
-        } else {
-            self.invalidate_retained_drawing();
-        }
+        if self.get_realized() { self.queue_draw()?; } else { self.invalidate_retained_drawing(); }
         self.queue_layout_request(true)
     }
 
@@ -3018,33 +1731,25 @@ impl WidgetState {
     }
 
     pub fn queue_allocate(&self) -> Result<(), WidgetError> {
-        if self.get_realized() {
-            self.queue_draw()?;
-        }
+        if self.get_realized() { self.queue_draw()?; }
         self.queue_layout_request(false)
     }
 
     pub fn queue_compute_expand(&self) -> Result<(), WidgetError> {
         self.ensure_live()?;
-        if self.inner.frame.need_compute_expand.get() {
-            return Ok(());
-        }
+        if self.inner.frame.need_compute_expand.get() { return Ok(()); }
         let mut widgets = Vec::new();
         let mut cursor = Some(self.clone());
         while let Some(widget) = cursor {
             cursor = widget.checked_container_parent()?;
             widgets.push(widget);
         }
-        // Mark the complete ancestry before scheduling work. Dirty ancestors do
-        // not terminate the walk: a higher cache can already have been consumed.
         for widget in &widgets {
             widget.inner.frame.need_compute_expand.set(true);
             widget.inner.frame.request.borrow_mut().compute_expand = true;
         }
         self.queue_resize()?;
-        for widget in &widgets {
-            widget.request_widget_phase(GdkFramePhase::Layout)?;
-        }
+        for widget in &widgets { widget.request_widget_phase(GdkFramePhase::Layout)?; }
         Ok(())
     }
 
@@ -3053,391 +1758,234 @@ impl WidgetState {
         self.inner.frame.need_compute_expand.get() || computed.0 || computed.1
     }
 
-    // Resize invalidates measurements of the widget, its size-group peers and visible ancestors;
-    // a container handler may absorb the request instead of forwarding it to its parent.
     pub(super) fn queue_layout_request(&self, resize: bool) -> Result<(), WidgetError> {
         let mut pending = vec![self.clone()];
         let mut visited = Vec::<WidgetState>::new();
         while let Some(widget) = pending.pop() {
-            if visited.iter().any(|known| known.shares_state_with(&widget)) {
-                continue;
-            }
-            if resize && widget.inner.frame.request.borrow().resize {
-                continue;
-            }
+            if visited.iter().any(|k| k.shares_state_with(&widget)) || (resize && widget.inner.frame.request.borrow().resize)
+            { continue; }
             let newly_requested = resize || !widget.inner.frame.request.borrow().allocate_child;
             let own_allocate = resize || widget.shares_state_with(self);
             if resize {
-                let revision = &widget.inner.frame.measurement_revision;
-                revision.set(revision.get().wrapping_add(1));
+                let rev = &widget.inner.frame.measurement_revision;
+                rev.set(rev.get().wrapping_add(1));
             }
-            if own_allocate {
-                widget.inner.allocation_needed.set(true);
-            }
+            if own_allocate { widget.inner.allocation_needed.set(true); }
             {
-                let mut request = widget.inner.frame.request.borrow_mut();
-                request.resize |= resize;
-                request.allocate |= own_allocate;
-                request.allocate_child = true;
+                let mut req = widget.inner.frame.request.borrow_mut();
+                req.resize |= resize;
+                req.allocate |= own_allocate;
+                req.allocate_child = true;
             }
             if let Some((registry, id)) = widget.size_group_binding().filter(|_| resize) {
-                let peers = registry
-                    .resize_peers(id)
-                    .map_err(|_| WidgetError::HierarchyUnavailable)?;
+                let peers = registry.resize_peers(id).map_err(|_| err_unavail())?;
                 pending.extend(peers.iter().filter_map(WeakWidgetState::upgrade));
             }
             visited.push(widget.clone());
             let resize_queue = match widget.tagged_container() {
-                Some(container) => {
-                    container
-                        .queue_resize_handler(newly_requested)
-                        .map_err(|error| {
-                            widget.retain_frame_class_error(WidgetClassError::ContainerResize(
-                                Box::new(error),
-                            ))
-                        })?
-                }
-                None => crate::container::ContainerResizeQueue::Parent,
+                Some(container) => container.queue_resize_handler(newly_requested)
+                    .map_err(|e| widget.retain_frame_class_error(err_container_resize(e)))?,
+                None => ContainerResizeQueue::Parent,
             };
-            if resize_queue == crate::container::ContainerResizeQueue::Parent && widget.is_visible()
-            {
-                if let Some(parent) = widget.checked_container_parent()? {
-                    pending.push(parent);
-                }
-            }
-            if !widget.is_destroyed()
-                && resize_queue != crate::container::ContainerResizeQueue::Handled
-            {
+            if resize_queue == ContainerResizeQueue::Parent && widget.is_visible()
+                && let Some(parent) = widget.checked_container_parent()?
+            { pending.push(parent); }
+            if !widget.is_destroyed() && resize_queue != ContainerResizeQueue::Handled {
                 widget.request_widget_phase(GdkFramePhase::Layout)?;
             }
         }
         Ok(())
     }
 
-    // Concrete content invalidations can request a new measurement without
-    // changing base geometry; the counter advances on every resize request.
-    pub(crate) fn measurement_revision(&self) -> Option<u64> {
-        Some(self.inner.frame.measurement_revision.get())
-    }
-
-    pub fn pending_frame_request(&self) -> WidgetFrameRequest {
-        self.inner.frame.request.borrow().clone()
-    }
+    pub(crate) fn measurement_revision(&self) -> Option<u64> { Some(self.inner.frame.measurement_revision.get()) }
 
     pub fn draw(&self, context: &WidgetDrawContext) -> Result<bool, WidgetError> {
         match self.draw_checked(context) {
             Ok(handled) => Ok(handled),
-            Err(WidgetClassError::Widget(error)) => Err(error),
-            Err(error) => {
-                self.inner.native.borrow_mut().draw_error =
-                    Some(WidgetNativeError::Class(Box::new(error)));
-                Err(WidgetError::HierarchyUnavailable)
+            Err(ref error) if format!("{error:?}").contains("widget:") || error.detail().starts_with("widget class: widget") => {
+                Err(error.to_widget_error())
             }
+            Err(error) => { self.inner.native.borrow_mut().draw_error = Some(error.into()); Err(err_unavail()) }
         }
     }
 
-    fn emit_draw(&self, context: WidgetDrawContext) -> Result<bool, WidgetClassError> {
-        let event = WidgetDraw {
-            widget: self.clone(),
-            context,
-        };
+    fn emit_draw(&self, context: WidgetDrawContext) -> Result<bool, ToolkitError> {
+        let event = WidgetDraw { widget: self.clone(), context };
         let _children = self.style_traversal();
         let mut handled = self.inner.frame.draw.emit_handled(&event).is_some();
-        if !handled && !self.is_destroyed() {
-            handled = self.inner.class.draw_checked(&event)?;
-        }
+        if !handled && !self.is_destroyed() { handled = self.inner.class.draw_checked(&event)?; }
         self.ensure_live()?;
         Ok(handled)
     }
 
-    // The native scratch surface isolates the frame already. Preserve private
-    // layers for effects, custom drawing and externally owned targets.
-    pub fn draw_checked(&self, context: &WidgetDrawContext) -> Result<bool, WidgetClassError> {
+    pub fn draw_checked(&self, context: &WidgetDrawContext) -> Result<bool, ToolkitError> {
         self.ensure_live()?;
         context.check_current()?;
-        if !self.is_effectively_visible() {
-            return Ok(false);
-        }
-        let drawing = |error| WidgetClassError::Drawing(Box::new(error));
+        if !self.is_effectively_visible() { return Ok(false); }
         let dimensions = context.target.borrow().dimensions();
-        let device_clip = context
-            .device_clip_rectangle(context.clip)
-            .map_err(drawing)?;
-        let clipped = device_clip.intersection(dimensions.bounds());
-        let native = context.native_frame.is_some()
-            || context.direct_window.is_some()
-            || context.direct_surface;
+        let clipped = context.device_clip_rectangle(context.clip).map_err(err_drawing)?.intersection(dimensions.bounds());
+        let native = context.native_frame.is_some() || context.direct_window.is_some() || context.direct_surface;
         if native {
-            let Some(area) = clipped else {
-                return Ok(false);
-            };
-            if context.native_damage.as_ref().is_some_and(|region| {
-                !region
-                    .rectangles()
-                    .iter()
-                    .any(|rect| rect.intersection(area).is_some())
-            }) {
+            let Some(area) = clipped else { return Ok(false); };
+            if context.native_damage.as_ref().is_some_and(|r| !r.rectangles().iter().any(|d| d.intersection(area).is_some())) {
                 return Ok(false);
             }
         }
-        // Measuring and style validation already committed the native frame's alpha.
-        // A draw handler can still change a later child's style during this frame.
         if context.native_frame.is_none() || !self.style_is_validated() {
-            self.refresh_css_opacity()
-                .map_err(|error| WidgetClassError::Style(Box::new(error)))?;
-            if !self.is_effectively_visible() {
-                return Ok(false);
-            }
+            self.refresh_css_opacity().map_err(err_style)?;
+            if !self.is_effectively_visible() { return Ok(false); }
         }
         let frame = &self.inner.frame;
         let revision = frame.retain_revision.get().filter(|_| clipped.is_some());
-        if native
-            && revision.is_none()
-            && context.opacity == 1.0
-            && self.inner.class.can_draw_directly()
+        if native && revision.is_none() && context.opacity == 1.0 && self.inner.class.can_draw_directly()
             && self.drawing_effective_opacity(context.native_frame.is_some())? == 1.0
         {
-            return self.emit_draw(WidgetDrawContext {
-                device_clip: clipped,
-                ..context.clone()
-            });
+            return self.emit_draw(WidgetDrawContext { device_clip: clipped, ..context.clone() });
         }
-        // The group covers only the visible device area: its context shifts device pixels there.
-        let area = clipped.unwrap_or(dimensions.bounds());
-        let blit = |pixels: &crate::surface::CpuSurface,
-                    bounds: PixelRect|
-         -> Result<(), WidgetClassError> {
+        let whole = revision.zip(clipped).and_then(|(_, visible)| {
+            let own = self.clip();
+            let clip = PixelRect::new(own.x.into(), own.y.into(), own.width.try_into().ok()?, own.height.try_into().ok()?).ok()?;
+            let ctx = WidgetDrawContext { clip, device_clip: None, sample_clip: None, ..context.clone() };
+            let area = ctx.device_clip_rectangle(clip).ok()?.intersection(dimensions.bounds())?;
+            (area.intersection(visible) == Some(visible)).then_some((ctx, area))
+        });
+        let (context, area) = match &whole {
+            Some((ctx, area)) => (ctx, *area),
+            None => (context, clipped.unwrap_or(dimensions.bounds())),
+        };
+        let blit = |image: &Arc<ImagePixels>, bounds: PixelRect| -> Result<(), ToolkitError> {
             if let Some(clip) = clipped {
-                let opacity = self.drawing_effective_opacity(context.native_frame.is_some())?
-                    * context.opacity.clamp(0.0, 1.0);
-                let source = clip.translated(-bounds.x(), -bounds.y()).map_err(drawing)?;
-                if let Some(gpu_list) = &context.gpu_list {
+                let opacity = self.drawing_effective_opacity(context.native_frame.is_some())? * context.opacity.clamp(0.0, 1.0);
+                let source = clip.translated(-bounds.x(), -bounds.y()).map_err(err_drawing)?;
+                let pixels = image.surface();
+                if let Some(gpu_list) = context.gpu_list.as_ref().filter(|_| opacity == 1.0) {
+                    push_image_quad(gpu_list, clip, QuadPixels::Shared {
+                        image: image.clone(), x: source.x() as u32, y: source.y() as u32,
+                    });
+                } else if let Some(gpu_list) = &context.gpu_list {
                     let mut out = Vec::with_capacity(clip.width() as usize * clip.height() as usize);
                     for row in 0..source.height() {
                         let y = source.y() as u32 + row;
                         for col in 0..source.width() {
-                            let x = source.x() as u32 + col;
-                            let mut px = pixels
-                                .pixel(x, y)
-                                .unwrap_or(crate::surface::RgbaPixel::TRANSPARENT);
-                            if opacity < 1.0 {
-                                px.alpha = (f64::from(px.alpha) * opacity).round() as u8;
-                            }
+                            let mut px = pixels.pixel(source.x() as u32 + col, y).unwrap_or(RgbaPixel::TRANSPARENT);
+                            if opacity < 1.0 { px.alpha = (f64::from(px.alpha) * opacity).round() as u8; }
                             out.push(px);
                         }
                     }
-                    gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::ImageQuad {
-                        rect: clip,
-                        clip,
-                        src_w: clip.width(),
-                        src_h: clip.height(),
-                        pixels: out,
-                    });
+                    push_image_quad(gpu_list, clip, QuadPixels::Owned(out));
                 } else {
-                    context
-                        .target
-                        .borrow_mut()
-                        .blit_with_opacity(pixels, source, clip.x(), clip.y(), opacity)
-                        .map_err(|error| WidgetClassError::Drawing(Box::new(error)))?;
+                    context.target.borrow_mut().blit_with_opacity(pixels, source, clip.x(), clip.y(), opacity).map_err(err_drawing)?;
                 }
             }
             Ok(())
         };
         let key = if revision.is_some() {
-            let transform = context.device_transform().map_err(|_| drawing(OVERFLOW))?;
-            let window = context
-                .target_window()?
-                .map(|target| target.native_window());
-            if let Some(layer) = frame.retained.borrow().as_ref()
-                && layer.transform == transform
-                && layer.profile == context.output_profile
-                && layer.window == window
-                && layer.area.intersection(area) == Some(area)
-            {
-                blit(&layer.pixels, layer.area)?;
-                return Ok(layer.handled);
-            }
+            let transform = context.device_transform().map_err(|_| err_drawing(OVERFLOW))?;
+            let window = context.target_window()?.map(|t| t.native_window());
+            if let Some(layer) = frame.retained.borrow().as_ref() && layer.transform == transform
+                && layer.profile == context.output_profile && layer.window == window && layer.area.intersection(area) == Some(area)
+            { blit(&layer.pixels, layer.area)?; return Ok(layer.handled); }
             Some((transform, window))
-        } else {
-            None
-        };
-        let group_dimensions =
-            crate::geometry::PixelDimensions::new(area.width(), area.height()).map_err(drawing)?;
-        let group = crate::surface::CpuSurface::new(
-            group_dimensions,
-            crate::surface::RgbaPixel::TRANSPARENT,
-        )
-        .map_err(|error| WidgetClassError::Drawing(Box::new(error)))?;
-        let group = Rc::new(RefCell::new(group));
-        let shift = |offset: i64, origin: i64| offset.checked_add(origin).ok_or(OVERFLOW);
+        } else { None };
+        let group_dims = PixelDimensions::new(area.width(), area.height()).map_err(err_drawing)?;
+        let group = Rc::new(RefCell::new(CpuSurface::new(group_dims, RgbaPixel::TRANSPARENT).map_err(err_drawing)?));
+        let shift = |o: i64, d: i64| o.checked_add(d).ok_or(OVERFLOW);
         let handled = self.emit_draw(WidgetDrawContext {
             target: group.clone(),
             opacity: 1.0,
-            device_offset: [
-                shift(context.device_offset[0], area.x()).map_err(drawing)?,
-                shift(context.device_offset[1], area.y()).map_err(drawing)?,
-            ],
-            device_clip: context
-                .device_clip
-                .map(|clip| clip.translated(-area.x(), -area.y()))
-                .transpose()
-                .map_err(drawing)?,
+            device_offset: [shift(context.device_offset[0], area.x()).map_err(err_drawing)?, shift(context.device_offset[1], area.y()).map_err(err_drawing)?],
+            device_clip: context.device_clip.map(|c| c.translated(-area.x(), -area.y())).transpose().map_err(err_drawing)?,
             native_damage: None,
-            gpu_list: None,
-            ..context.clone()
+            gpu_list: None,..context.clone()
         })?;
-        blit(&group.borrow(), area)?;
-        if let Some((transform, window)) = key
-            && frame.retain_revision.get() == revision
-            && let Ok(pixels) = Rc::try_unwrap(group)
+        let pixels = Arc::new(ImagePixels::new(
+            Rc::try_unwrap(group).map_or_else(|g| g.borrow().clone(), RefCell::into_inner),
+            context.output_profile,
+        ));
+        blit(&pixels, area)?;
+        if let Some((transform, window)) = key && frame.retain_revision.get() == revision
         {
             frame.retained.replace(Some(Box::new(RetainedLayer {
                 area,
                 transform,
                 profile: context.output_profile,
                 window,
-                pixels: pixels.into_inner(),
+                pixels,
                 handled,
             })));
         }
         Ok(handled)
     }
 
-    pub fn take_native_draw_error(&self) -> Option<WidgetNativeError> {
-        self.inner.native.borrow_mut().draw_error.take()
-    }
+    pub fn take_native_draw_error(&self) -> Option<ToolkitError> { self.inner.native.borrow_mut().draw_error.take() }
 
-    // Rendering uses private scratch pixels, then copies only the frame's clip; callbacks never
-    // get the native surface. Returns whether a handler or the class handled the draw.
-    pub(super) async fn draw_native_frame(
-        &self,
-        frame: &crate::gdk_window::GdkDrawingContext,
-    ) -> Result<bool, WidgetNativeError> {
+    pub(super) async fn draw_native_frame(&self, frame: &GdkDrawingContext) -> Result<bool, ToolkitError> {
         if !self.get_double_buffered() {
-            return Err(WidgetNativeError::UnbufferedPaintUnsupported);
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Unsupported, "widget native: unbuffered paint unsupported"));
         }
-        self.draw_native_target(NativeDrawTarget::Frame { frame, limit: None })
-            .await
+        self.draw_native_target(NativeDrawTarget::Frame { frame, limit: None }).await
     }
 
-    async fn draw_native_target(
-        &self,
-        output: NativeDrawTarget<'_>,
-    ) -> Result<bool, WidgetNativeError> {
+    async fn draw_native_target(&self, output: NativeDrawTarget<'_>) -> Result<bool, ToolkitError> {
         self.ensure_live()?;
         if !self.get_realized() {
-            return Err(WidgetNativeError::NotRealized);
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "widget native: not realized"));
         }
-        if self.is_toplevel() {
-            self.synchronize_native_opacity().await?;
-        }
-        let widget_window = self.get_window().ok_or(WidgetNativeError::MissingWindow)?;
+        if self.is_toplevel() { self.synchronize_native_opacity().await?; }
+        let widget_window = self.get_window().ok_or_else(err_missing_win)?;
         let target = output.window()?;
         let offset = match target.drawing_offset_to(&widget_window).await? {
             Some(offset) => offset,
-            // A registered bin reparented into a float draws untranslated.
             None if self.owns_registered_window(&target) => [0, 0],
-            None => return Err(WidgetNativeError::WrongWindow),
+            None => return Err(err_wrong_win()),
         };
-        let drawing = |error| WidgetNativeError::Drawing(Box::new(error));
         let scale = target.get_scale_factor();
-        let allocation = self.allocation();
-        let origin = if self.get_has_window() {
-            [i64::from(allocation.x), i64::from(allocation.y)]
-        } else {
-            [0; 2]
-        };
-        let dimensions = output.dimensions().map_err(drawing)?;
+        let alloc = self.allocation();
+        let origin = if self.get_has_window() { [i64::from(alloc.x), i64::from(alloc.y)] } else { [0; 2] };
+        let dimensions = output.dimensions().map_err(err_native_drawing)?;
         let clip = output.clip().intersection(dimensions.bounds());
-        let Some(first) = clip.rectangles().first() else {
-            return Ok(false);
+        let Some(first) = clip.rectangles().first() else { return Ok(false); };
+        let (x, y, right, bottom) = clip.rectangles().iter().fold(
+            (first.x(), first.y(), first.right(), first.bottom()),
+            |(x0, y0, x1, y1), r| (x0.min(r.x()), y0.min(r.y()), x1.max(r.right()), y1.max(r.bottom())),
+        );
+        let bounds = u32::try_from(right - x).ok()
+            .zip(u32::try_from(bottom - y).ok()).and_then(|(w, h)| PixelRect::new(x, y, w, h).ok()).ok_or_else(err_coord_range)?;
+        let to_logical = |b: PixelRect| {
+            b.translated(offset[0], offset[1]).ok()
+                .and_then(|b| scale.inverse().damage_rect(b).ok()).and_then(|b| b.translated(origin[0], origin[1]).ok())
+                .ok_or_else(err_coord_range)
         };
-        let edges = (first.x(), first.y(), first.right(), first.bottom());
-        let (x, y, right, bottom) = clip.rectangles().iter().fold(edges, |edges, rectangle| {
-            (
-                edges.0.min(rectangle.x()),
-                edges.1.min(rectangle.y()),
-                edges.2.max(rectangle.right()),
-                edges.3.max(rectangle.bottom()),
-            )
-        });
-        let bounds = u32::try_from(right - x)
-            .ok()
-            .zip(u32::try_from(bottom - y).ok())
-            .and_then(|(width, height)| PixelRect::new(x, y, width, height).ok())
-            .ok_or(GdkWindowError::CoordinateRange)?;
-        let logical_clip = bounds
-            .translated(offset[0], offset[1])
-            .ok()
-            .and_then(|bounds| scale.inverse().damage_rect(bounds).ok())
-            .and_then(|bounds| bounds.translated(origin[0], origin[1]).ok())
-            .ok_or(GdkWindowError::CoordinateRange)?;
-        let gpu_2d = if let Some(frame) = output.frame() {
-            let has_alpha = output.has_alpha().unwrap_or(true);
-            target
-                .begin_gpu_2d_frame(dimensions.width(), dimensions.height(), has_alpha)
+        let logical_clip = to_logical(bounds)?;
+        let gpu_2d = output.frame().and_then(|frame| {
+            target.begin_gpu_2d_frame(dimensions.width(), dimensions.height(), output.has_alpha().unwrap_or(true))
                 .map(|needs_full| (frame, needs_full))
-        } else {
-            None
-        };
+        });
         let (bounds, logical_clip, native_damage) = if let Some((_, true)) = &gpu_2d {
             let full = dimensions.bounds();
-            let full_logical = full
-                .translated(offset[0], offset[1])
-                .ok()
-                .and_then(|b| scale.inverse().damage_rect(b).ok())
-                .and_then(|b| b.translated(origin[0], origin[1]).ok())
-                .ok_or(GdkWindowError::CoordinateRange)?;
-            (full, full_logical, None)
-        } else {
-            (
-                bounds,
-                logical_clip,
-                (gpu_2d.is_none() && clip.rectangles().len() > 1).then(|| Rc::new(clip.clone())),
-            )
-        };
-        if target.get_background_pattern().is_none() {
-            self.sync_window_background_from_css(&target);
-        }
-        let clear_bg = if target.get_background_pattern().is_some()
-            || !output.has_alpha().unwrap_or(true)
-        {
-            Some(target.opaque_clear_pixel())
-        } else {
-            None
-        };
+            (full, to_logical(full)?, None)
+        } else { (bounds, logical_clip, (gpu_2d.is_none() && clip.rectangles().len() > 1).then(|| Rc::new(clip.clone()))) };
+        if target.get_background_pattern().is_none() { self.sync_window_background_from_css(&target); }
+        let clear_bg = (target.get_background_pattern().is_some() || !output.has_alpha().unwrap_or(true))
+            .then(|| target.opaque_clear_pixel());
         let gpu_list = gpu_2d.as_ref().map(|_| {
-            let mut list = crate::gpu::GpuDrawList::new(
-                dimensions.width(),
-                dimensions.height(),
-                bounds,
-            );
+            let mut list = GpuDrawList::new(dimensions.width(), dimensions.height(), bounds);
             if let Some(color) = clear_bg {
-                list.push(crate::gpu::GpuDrawOp::FillRect {
-                    rect: bounds,
-                    color,
-                });
+                list.push(GpuDrawOp::FillRect { rect: bounds, color });
             }
             Rc::new(RefCell::new(list))
         });
-        // Take ownership before callbacks. A nested paint or retained draw
-        // context must never borrow or overwrite another frame's pixels.
         let cache = &self.inner.frame.native_pixels;
-        let cpu_clear = clear_bg.unwrap_or(crate::surface::RgbaPixel::TRANSPARENT);
-        let pixels = match cache
-            .take()
-            .filter(|pixels| pixels.dimensions() == dimensions)
-        {
-            Some(mut pixels) => {
+        let cpu_clear = clear_bg.unwrap_or(RgbaPixel::TRANSPARENT);
+        let pixels = match cache.take().filter(|p| p.dimensions() == dimensions) {
+            Some(mut p) => {
                 if gpu_list.is_none() {
-                    pixels.fill_rect(bounds, cpu_clear);
+                    for rect in clip.rectangles() { p.fill_rect(*rect, cpu_clear); }
                 }
-                pixels
+                p
             }
-            None => {
-                crate::surface::CpuSurface::deferred(dimensions, cpu_clear)
-                    .map_err(GdkWindowError::Surface)?
-            }
+            None => CpuSurface::deferred(dimensions, cpu_clear)
+                .map_err(|e| ToolkitError::message(ErrorDomain::Window, ErrorKind::Native, format!("gdk window: surface: {:?}", e)))?,
         };
         let mut target_pixels = Rc::new(RefCell::new(pixels));
         let context = WidgetDrawContext {
@@ -3446,194 +1994,99 @@ impl WidgetState {
             device_clip: Some(bounds),
             native_damage,
             scale,
-            renderer: self
-                .frame_owner()?
-                .as_ref()
-                .unwrap_or(self)
-                .inner
-                .frame
-                .renderer
-                .clone(),
-            native_frame: output.frame().map(|frame| frame.downgrade()),
+            renderer: self.frame_owner()?.as_ref().unwrap_or(self).inner.frame.renderer.clone(),
+            native_frame: output.frame().map(|f| f.downgrade()),
             direct_window: output.frame().is_none().then(|| target.downgrade()),
-            gpu_list: gpu_list.clone(),
-            ..WidgetDrawContext::new(target_pixels.clone(), logical_clip)
+            gpu_list: gpu_list.clone(),..WidgetDrawContext::new(target_pixels.clone(), logical_clip)
         };
-        let handled = self
-            .draw_checked(&context)
-            .map_err(|error| WidgetNativeError::Class(Box::new(error)))?;
+        let handled = self.draw_checked(&context).map_err(|e| ToolkitError::from(Box::new(e)))?;
         drop(context);
         if let (Some((frame, _)), Some(list)) = (gpu_2d, gpu_list) {
-            let list = match Rc::try_unwrap(list) {
-                Ok(cell) => cell.into_inner(),
-                Err(rc) => rc.borrow().clone(),
-            };
+            let list = match Rc::try_unwrap(list) { Ok(cell) => cell.into_inner(), Err(rc) => rc.borrow().clone() };
             frame.set_gpu_draw_list(list);
-            if let Ok(pixels) = Rc::try_unwrap(target_pixels) {
-                cache.replace(Some(pixels.into_inner()));
-            }
+            if let Ok(pixels) = Rc::try_unwrap(target_pixels) { cache.replace(Some(pixels.into_inner())); }
             return Ok(handled);
         }
-        let replace_alpha_group = self.get_has_window()
-            && target.shares_object_with(&widget_window)
-            && output.has_alpha().map_err(drawing)?;
-        output
-            .with_surface(&clip, |target| {
+        let replace_alpha_group = self.get_has_window() && target.shares_object_with(&widget_window)
+            && output.has_alpha().map_err(err_native_drawing)?;
+        output.with_surface(&clip, |target| {
                 let target_bounds = target.dimensions().bounds();
-                // A complete replacement can exchange buffers. Leave pixels
-                // held by a draw callback intact, even after the frame ends.
-                if clip.rectangles() == [target_bounds] && target.dimensions() == dimensions {
-                    if let Some(pixels) = Rc::get_mut(&mut target_pixels) {
-                        let pixels = pixels.get_mut();
-                        if replace_alpha_group
-                            || crate::surface::RgbaPixel::all_opaque(pixels.pixels())
-                        {
-                            std::mem::swap(target, pixels);
-                            return Ok(());
-                        }
+                if clip.rectangles() == [target_bounds] && target.dimensions() == dimensions
+                    && let Some(pixels) = Rc::get_mut(&mut target_pixels)
+                {
+                    let pixels = pixels.get_mut();
+                    if replace_alpha_group || RgbaPixel::all_opaque(pixels.pixels()) {
+                        std::mem::swap(target, pixels);
+                        return Ok(());
                     }
                 }
                 let pixels = target_pixels.borrow();
-                for rectangle in clip.rectangles() {
-                    let Some(rectangle) = rectangle
-                        .intersection(target_bounds)
-                        .and_then(|rectangle| rectangle.intersection(pixels.dimensions().bounds()))
-                    else {
+                for rect in clip.rectangles() {
+                    let Some(rect) = rect.intersection(target_bounds).and_then(|r| r.intersection(pixels.dimensions().bounds())) else {
                         continue;
                     };
                     if replace_alpha_group {
-                        target.copy_rect_from(
-                            &pixels,
-                            (rectangle.x() as u32, rectangle.y() as u32),
-                            rectangle,
-                        );
-                    } else {
-                        target.blit(&pixels, rectangle, rectangle.x(), rectangle.y())?;
-                    }
+                        target.copy_rect_from(&pixels, (rect.x() as u32, rect.y() as u32), rect);
+                    } else { target.blit(&pixels, rect, rect.x(), rect.y())?; }
                 }
                 Ok(())
-            })
-            .map_err(drawing)?;
-        if let Ok(pixels) = Rc::try_unwrap(target_pixels) {
-            cache.set(Some(pixels.into_inner()));
-        }
+            }).map_err(err_native_drawing)?;
+        if let Ok(pixels) = Rc::try_unwrap(target_pixels) { cache.set(Some(pixels.into_inner())); }
         Ok(handled)
     }
 
-    /// gtk_widget_send_expose: draws the widget for the event region into the window's current
-    /// paint, or else straight onto the window as gdk_cairo_create does; GTK returns FALSE.
-    pub async fn send_expose(
-        &self,
-        event: &crate::gdk_event::GdkEvent,
-    ) -> Result<bool, WidgetNativeError> {
+    pub async fn send_expose(&self, event: &GdkEvent) -> Result<bool, ToolkitError> {
         self.ensure_live()?;
         if !self.get_realized() {
-            return Err(WidgetNativeError::NotRealized);
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "widget native: not realized"));
         }
-        if event.get_event_type() != crate::gdk_event::GdkEventType::Expose {
-            return Err(WidgetNativeError::InvalidExpose);
-        }
-        let identity = event.get_window().ok_or(WidgetNativeError::InvalidExpose)?;
-        let id = u32::try_from(identity.native_id()).map_err(|_| WidgetNativeError::WrongWindow)?;
+        if event.get_event_type() != GdkEventType::Expose { return Err(err_invalid_expose()); }
+        let identity = event.get_window().ok_or_else(err_invalid_expose)?;
+        let id = u32::try_from(identity.native_id()).map_err(|_| err_wrong_win())?;
         let window = match event.get_native_window_owner() {
-            Some(window) => window,
-            None => self
-                .get_window()
-                .ok_or(WidgetNativeError::MissingWindow)?
-                .native_display()
-                .lookup_native_window(id)
-                .ok_or(WidgetNativeError::WrongWindow)?,
+            Some(w) => w,
+            None => self.get_window().ok_or_else(err_missing_win)?.native_display().lookup_native_window(id).ok_or_else(err_wrong_win)?,
         };
-        if window.native_window().id() != id || window.get_display() != *identity.display() {
-            return Err(WidgetNativeError::WrongWindow);
-        }
-        let crate::gdk_event::GdkEventPayload::Expose { region, .. } = event.payload() else {
-            return Err(WidgetNativeError::InvalidExpose);
-        };
+        if window.native_window().id() != id || window.get_display() != *identity.display() { return Err(err_wrong_win()); }
+        let GdkEventPayload::Expose { region, .. } = event.payload() else { return Err(err_invalid_expose()); };
         let scale = window.get_scale_factor();
         let mut rectangles = Vec::with_capacity(region.len());
-        for rectangle in region {
-            if rectangle.width < 0 || rectangle.height < 0 {
-                return Err(WidgetNativeError::InvalidExpose);
-            }
-            let physical = pixel_rect(rectangle)
-                .ok()
-                .and_then(|logical| scale.damage_rect(logical).ok())
-                .ok_or(GdkWindowError::CoordinateRange)?;
+        for rect in region {
+            if rect.width < 0 || rect.height < 0 { return Err(err_invalid_expose()); }
+            let physical = pixel_rect(rect).ok().and_then(|l| scale.damage_rect(l).ok()).ok_or_else(err_coord_range)?;
             rectangles.push(physical);
         }
         let region = GdkWindowRegion::new(rectangles);
         if let Some(frame) = window.current_paint() {
-            let output = NativeDrawTarget::Frame {
-                frame: &frame,
-                limit: Some(&region),
-            };
-            self.draw_native_target(output).await?;
+            self.draw_native_target(NativeDrawTarget::Frame { frame: &frame, limit: Some(&region) }).await?;
             return Ok(false);
         }
         let drawing = window.begin_direct_drawing().await?;
         let alpha = window.get_visual().await?.is_rgba_8888();
         let clip = region.intersection(drawing.dimensions().bounds());
-        let output = NativeDrawTarget::Direct {
-            drawing: &drawing,
-            clip,
-            alpha,
-        };
-        self.draw_native_target(output).await?;
+        self.draw_native_target(NativeDrawTarget::Direct { drawing: &drawing, clip, alpha }).await?;
         Ok(false)
     }
 
-    pub fn connect_draw(
-        &self,
-        callback: impl Fn(&WidgetDraw) -> bool + 'static,
-    ) -> Result<HandlerId, WidgetError> {
+    pub fn connect_draw(&self, cb: impl Fn(&WidgetDraw) -> bool + 'static) -> Result<HandlerId, WidgetError> {
         self.ensure_live()?;
-        Ok(self.inner.frame.draw.connect(callback))
-    }
-
-    pub fn connect_layout_request(
-        &self,
-        callback: impl Fn(&WidgetLayoutRequest) + 'static,
-    ) -> Result<HandlerId, WidgetError> {
-        self.ensure_live()?;
-        Ok(self.inner.frame.layout.connect(callback))
+        Ok(self.inner.frame.draw.connect(cb))
     }
 
     fn take_frame_binding(&self) -> Vec<WeakWidgetState> {
-        self.inner
-            .frame
-            .binding
-            .take()
-            .map(|binding| binding.participants.values().cloned().collect())
-            .unwrap_or_default()
+        self.inner.frame.binding.take().map(|b| b.participants.values().cloned().collect()).unwrap_or_default()
     }
 
-    // Explicit callers may attach a clock and optional draw target; native realization also binds
-    // the toplevel clock, keeping an explicit target. Rebinding preserves pending work.
-    pub fn attach_frame_clock(
-        &self,
-        clock: &GdkFrameClock,
-        target: Option<WidgetDrawContext>,
-    ) -> Result<(), WidgetError> {
+    pub fn attach_frame_clock(&self, clock: &GdkFrameClock, target: Option<WidgetDrawContext>) -> Result<(), WidgetError> {
         self.ensure_live()?;
         let previous = self.take_frame_binding();
-        let handlers = [
-            GdkFramePhase::Update,
-            GdkFramePhase::Layout,
-            GdkFramePhase::Paint,
-        ]
-        .into_iter()
-        .map(|phase| {
-            let weak = self.downgrade();
-            clock.connect_phase(phase, move |clock| {
-                if let Some(widget) = weak.upgrade() {
-                    if let Err(error) = widget.dispatch_widget_phase(clock, phase) {
-                        widget.inner.frame.error.set(Some(error));
-                    }
-                }
-            })
-        })
-        .collect();
+        let handlers = [GdkFramePhase::Update, GdkFramePhase::Layout, GdkFramePhase::Paint].into_iter().map(|phase| {
+                let weak = self.downgrade();
+                clock.connect_phase(phase, move |clock| {
+                    if let Some(w) = weak.upgrade() && let Err(e) = w.dispatch_widget_phase(clock, phase)
+                    { w.inner.frame.error.set(Some(e)); }
+                })
+            }).collect();
         self.inner.frame.binding.replace(Some(WidgetFrameBinding {
             paint: None,
             paint_deferred: false,
@@ -3645,58 +2098,37 @@ impl WidgetState {
         }));
         let tree = self.capture_frame_tree()?;
         self.synchronize_bound_tick_clock()?;
-        let needs_layout = tree.iter().any(|widget| {
-            let request = widget.inner.frame.request.borrow();
-            request.resize
-                || request.allocate
-                || request.allocate_child
-                || request.compute_expand
-                || widget.inner.styling.pending_update.get().is_some()
-        });
-        if needs_layout {
-            self.request_widget_phase(GdkFramePhase::Layout)?;
+        if tree.iter().any(|w| {
+            let r = w.inner.frame.request.borrow();
+            r.resize || r.allocate || r.allocate_child || r.compute_expand || w.inner.styling.pending_update.get().is_some()
+        }) {  self.request_widget_phase(GdkFramePhase::Layout)?;
         }
-        let needs_paint = tree.iter().any(|widget| {
-            let request = widget.inner.frame.request.borrow();
-            request.whole_damage || !request.damage.is_empty()
-        });
-        if needs_paint {
-            self.queue_draw()?;
+        if tree.iter().any(|w| {
+            let r = w.inner.frame.request.borrow();
+            r.whole_damage || !r.damage.is_empty() || !r.allocation_damage.is_empty()
+        }) {  self.queue_draw()?;
         }
         for source in previous {
-            if let Some(widget) = source.upgrade().filter(|widget| !widget.is_destroyed()) {
-                widget.synchronize_tick_clock()?;
-            }
+            if let Some(w) = source.upgrade().filter(|w| !w.is_destroyed()) { w.synchronize_tick_clock()?; }
         }
         Ok(())
     }
 
     pub fn detach_frame_clock(&self) {
         for source in self.take_frame_binding() {
-            if let Some(widget) = source.upgrade().filter(|widget| !widget.is_destroyed()) {
-                if let Err(error) = widget.synchronize_tick_clock() {
-                    widget.inner.frame.error.set(Some(error));
-                }
-            }
+            if let Some(w) = source.upgrade().filter(|w| !w.is_destroyed()) && let Err(e) = w.synchronize_tick_clock()
+            { w.inner.frame.error.set(Some(e)); }
         }
     }
 
-    // Registration belongs to the retained Widget. A destroyed widget can own
-    // removable callbacks without reacquiring a frame clock or presentation.
-    pub fn add_tick_callback(
-        &self,
-        callback: impl Fn(&WidgetTick) -> bool + 'static,
-    ) -> Result<WidgetTickId, WidgetError> {
+    pub fn add_tick_callback(&self, cb: impl Fn(&WidgetTick) -> bool + 'static) -> Result<WidgetTickId, WidgetError> {
         let frame = &self.inner.frame;
         let sequence = frame.next_tick.get() + 1;
         frame.next_tick.set(sequence);
-        let id = WidgetTickId {
-            owner: frame.owner,
-            sequence,
-        };
-        frame.ticks.borrow_mut().insert(id, Rc::new(callback));
+        let id = WidgetTickId { owner: frame.owner, sequence };
+        frame.ticks.borrow_mut().insert(id, Rc::new(cb));
         if let Err(error) = self.synchronize_tick_clock() {
-            let _retired = frame.ticks.borrow_mut().remove(&id);
+            frame.ticks.borrow_mut().remove(&id);
             let _ = self.synchronize_tick_clock();
             return Err(error);
         }
@@ -3710,57 +2142,29 @@ impl WidgetState {
     }
 
     pub(super) fn synchronize_tick_clock(&self) -> Result<(), WidgetError> {
-        if self.is_destroyed() {
-            return Ok(());
-        }
-        let Some(owner) = self.frame_owner()? else {
-            return Ok(());
-        };
+        if self.is_destroyed() { return Ok(()); }
+        let Some(owner) = self.frame_owner()? else { return Ok(()); };
         if self.inner.frame.ticks.borrow().is_empty() {
             let mut binding = owner.inner.frame.binding.borrow_mut();
-            let binding = binding.as_mut().ok_or(WidgetError::HierarchyUnavailable)?;
-            if binding
-                .participants
-                .remove(&self.inner.frame.owner)
-                .is_none()
-            {
-                return Ok(());
-            }
-        } else {
-            owner.admit_frame_participant(self)?;
-        }
+            let binding = binding.as_mut().ok_or_else(err_unavail)?;
+            if binding.participants.remove(&self.inner.frame.owner).is_none() { return Ok(()); }
+        } else { owner.admit_frame_participant(self)?; }
         owner.synchronize_bound_tick_clock()
     }
 
-    fn dispatch_widget_phase(
-        &self,
-        clock: &GdkFrameClock,
-        phase: GdkFramePhase,
-    ) -> Result<(), WidgetError> {
+    fn dispatch_widget_phase(&self, clock: &GdkFrameClock, phase: GdkFramePhase) -> Result<(), WidgetError> {
         self.ensure_live()?;
-        if !self.is_effectively_visible()
-            && (phase != GdkFramePhase::Update
-                || self.inner.frame.realized_clock.borrow().is_none())
-        {
-            return self.synchronize_bound_tick_clock();
-        }
-        if phase == GdkFramePhase::Update
-            && self
-                .inner
-                .frame
-                .binding
-                .borrow()
-                .as_ref()
-                .is_some_and(|binding| binding.participants.is_empty())
-        {
-            return Ok(());
-        }
+        if !self.is_effectively_visible() && (phase != GdkFramePhase::Update || self.inner.frame.realized_clock.borrow().is_none())
+        { return self.synchronize_bound_tick_clock(); }
+        if phase == GdkFramePhase::Update && self.inner.frame.binding.borrow().as_ref().is_some_and(|b| b.participants.is_empty())
+        { return Ok(()); }
         let tree = self.capture_frame_tree()?;
         self.synchronize_bound_tick_clock()?;
         match phase {
             GdkFramePhase::Update => self.dispatch_frame_ticks(clock, &tree),
             GdkFramePhase::Layout => {
                 let _styles = WidgetFrameStyleScope::enter(&tree);
+                if tree.iter().all(|w| w.inner.styling.pending_update.get().is_none()) { return self.dispatch_frame_layout(&tree); }
                 self.validate_frame_styles(&tree)?;
                 let current = self.capture_frame_tree()?;
                 self.dispatch_frame_layout(&current)
@@ -3770,203 +2174,112 @@ impl WidgetState {
         }
     }
 
-    // Popup clipping needs the native bin's fractional logical offset. The public GTK integer
-    // getter below deliberately truncates each window position and retains that contract.
-    pub(crate) fn translate_coordinates_exact(
-        &self,
-        destination: &WidgetState,
-        x: f64,
-        y: f64,
-    ) -> Result<Option<(f64, f64)>, WidgetError> {
+    pub(crate) fn translate_coordinates_exact(&self, dst: &WidgetState, x: f64, y: f64) -> Result<Option<(f64, f64)>, WidgetError> {
         self.ensure_ancestry_live()?;
-        destination.ensure_ancestry_live()?;
+        dst.ensure_ancestry_live()?;
         let root = self.get_toplevel()?;
-        if !x.is_finite()
-            || !y.is_finite()
-            || !root.shares_state_with(&destination.get_toplevel()?)
-            || !self.get_realized()
-            || !destination.get_realized()
-        {
+        if !x.is_finite() || !y.is_finite() || !root.shares_state_with(&dst.get_toplevel()?) || !self.get_realized() || !dst.get_realized() {
             return Ok(None);
         }
         let Some(common) = root.get_window() else {
-            return Ok(self
-                .translate_coordinates(destination, 0, 0)?
-                .map(|(dx, dy)| (x + f64::from(dx), y + f64::from(dy))));
+            return Ok(self.translate_coordinates(dst, 0, 0)?.map(|(dx, dy)| (x + f64::from(dx), y + f64::from(dy))));
         };
-        let offset = |widget: &WidgetState| -> Option<(f64, f64)> {
-            let allocation = widget.allocation();
-            let mut window = widget.get_window()?;
-            let (mut x, mut y) = (f64::from(allocation.x), f64::from(allocation.y));
-            if widget.get_has_window() && matches!(widget.checked_container_parent(), Ok(Some(_))) {
-                let (wx, wy) = window.logical_position()?;
-                x -= wx;
-                y -= wy;
-            }
-            while !window.shares_object_with(&common) {
-                let (wx, wy) = window.logical_position()?;
-                x += wx;
-                y += wy;
-                window = window.logical_parent_window()?;
-            }
-            Some((x, y))
-        };
-        let (Some((sx, sy)), Some((dx, dy))) = (offset(self), offset(destination)) else {
+        let (Some((sx, sy)), Some((dx, dy))) = (self.window_chain_offset(&common, false), dst.window_chain_offset(&common, false)) else {
             return Ok(None);
         };
-        let point = (x + sx - dx, y + sy - dy);
-        Ok((point.0.is_finite() && point.1.is_finite()).then_some(point))
+        let pt = (x + sx - dx, y + sy - dy);
+        Ok((pt.0.is_finite() && pt.1.is_finite()).then_some(pt))
     }
 
-    /// gtk_widget_translate_coordinates: None without common ancestor, realization or window path;
-    /// walks cached GdkWindow positions (bin scroll/borders), raster trees use allocations.
-    pub fn translate_coordinates(
-        &self,
-        destination: &WidgetState,
-        x: i32,
-        y: i32,
-    ) -> Result<Option<(i32, i32)>, WidgetError> {
+    pub fn translate_coordinates(&self, dst: &WidgetState, x: i32, y: i32) -> Result<Option<(i32, i32)>, WidgetError> {
         self.ensure_ancestry_live()?;
-        destination.ensure_ancestry_live()?;
-        let chain = |widget: &WidgetState| -> Result<Vec<WidgetState>, WidgetError> {
-            let mut result = Vec::new();
-            let mut current = Some(widget.clone());
-            while let Some(widget) = current {
-                current = widget.checked_container_parent()?;
-                result.push(widget);
-            }
-            Ok(result)
+        dst.ensure_ancestry_live()?;
+        let chain = |w: &WidgetState| -> Result<Vec<WidgetState>, WidgetError> {
+            let mut out = Vec::new();
+            let mut cur = Some(w.clone());
+            while let Some(w) = cur { cur = w.checked_container_parent()?; out.push(w); }
+            Ok(out)
         };
-        let source = chain(self)?;
-        let target = chain(destination)?;
-        let Some(ancestor) = source
-            .iter()
-            .find(|a| target.iter().any(|b| a.shares_state_with(b)))
-        else {
-            return Ok(None);
-        };
-        if !self.get_realized() || !destination.get_realized() {
-            return Ok(None);
-        }
-        let offsets = match (
-            self.get_window(),
-            destination.get_window(),
-            ancestor.get_window(),
-        ) {
+        let (source, target) = (chain(self)?, chain(dst)?);
+        let Some(ancestor) = source.iter().find(|a| target.iter().any(|b| a.shares_state_with(b))) else { return Ok(None); };
+        if !self.get_realized() || !dst.get_realized() { return Ok(None); }
+        let offsets = match (self.get_window(), dst.get_window(), ancestor.get_window()) {
             (Some(_), Some(_), Some(common)) => (
-                self.window_chain_offset(&common),
-                destination.window_chain_offset(&common),
+                self.window_chain_offset(&common, true).map(|(a, b)| (a as i64, b as i64)),
+                dst.window_chain_offset(&common, true).map(|(a, b)| (a as i64, b as i64)),
             ),
-            _ => (
-                raster_allocation_offset(&source),
-                raster_allocation_offset(&target),
-            ),
+            _ => (raster_allocation_offset(&source), raster_allocation_offset(&target)),
         };
-        let (Some((sx, sy)), Some((dx, dy))) = offsets else {
-            return Ok(None);
-        };
-        Ok(i32::try_from(i64::from(x) + sx - dx)
-            .ok()
-            .zip(i32::try_from(i64::from(y) + sy - dy).ok()))
+        let (Some((sx, sy)), Some((dx, dy))) = offsets else { return Ok(None); };
+        Ok(i32::try_from(i64::from(x) + sx - dx).ok().zip(i32::try_from(i64::from(y) + sy - dy).ok()))
     }
 
-    // Allocation origin in the common window: window relative (a windowed child subtracts its
-    // window position), then each window's truncated position up to the common window, as GTK.
-    fn window_chain_offset(&self, common: &GdkWindow) -> Option<(i64, i64)> {
-        let allocation = self.allocation();
+    fn window_chain_offset(&self, common: &GdkWindow, truncate: bool) -> Option<(f64, f64)> {
+        let alloc = self.allocation();
         let mut window = self.get_window()?;
-        let (mut x, mut y) = (i64::from(allocation.x), i64::from(allocation.y));
+        let (mut x, mut y) = (f64::from(alloc.x), f64::from(alloc.y));
+        let adj = |v: f64| if truncate { (v as i64) as f64 } else { v };
         if self.get_has_window() && matches!(self.checked_container_parent(), Ok(Some(_))) {
             let (wx, wy) = window.logical_position()?;
-            x -= wx as i64;
-            y -= wy as i64;
+            x -= adj(wx);
+            y -= adj(wy);
         }
         while !window.shares_object_with(common) {
             let (wx, wy) = window.logical_position()?;
-            x += wx as i64;
-            y += wy as i64;
+            x += adj(wx);
+            y += adj(wy);
             window = window.logical_parent_window()?;
         }
         Some((x, y))
     }
 
     pub(super) fn frame_owner(&self) -> Result<Option<Self>, WidgetError> {
-        let mut current = Some(self.clone());
-        while let Some(widget) = current {
-            if widget.inner.frame.binding.borrow().is_some() {
-                return Ok(Some(widget));
-            }
-            current = widget.checked_container_parent()?;
+        let mut cur = Some(self.clone());
+        while let Some(w) = cur {
+            if w.inner.frame.binding.borrow().is_some() { return Ok(Some(w)); }
+            cur = w.checked_container_parent()?;
         }
         Ok(None)
     }
 
-    /// Resizing a native child replaces the surface being painted by its frame owner.
     pub(crate) fn native_paint_in_flight(&self) -> bool {
-        self.frame_owner().ok().flatten().is_some_and(|owner| {
-            owner.inner.frame.binding.borrow().as_ref().is_some_and(|binding| binding.paint.is_some())
-        })
+        self.frame_owner().ok().flatten().is_some_and(|o| o.inner.frame.binding.borrow().as_ref().is_some_and(|b| b.paint.is_some()))
     }
 
     pub fn bound_frame_clock(&self) -> Result<Option<GdkFrameClock>, WidgetError> {
-        Ok(self
-            .frame_owner()?
-            .and_then(|owner| owner.attached_frame_clock()))
+        Ok(self.frame_owner()?.and_then(|o| o.attached_frame_clock()))
     }
 
-    pub fn attached_frame_clock(&self) -> Option<GdkFrameClock> {
-        self.inner
-            .frame
-            .binding
-            .borrow()
-            .as_ref()
-            .map(|binding| binding.clock.clone())
-    }
+    pub fn attached_frame_clock(&self) -> Option<GdkFrameClock> { self.inner.frame.binding.borrow().as_ref().map(|b| b.clock.clone()) }
+    pub fn take_frame_error(&self) -> Option<WidgetError> { self.inner.frame.error.take() }
+    pub fn take_frame_class_error(&self) -> Option<ToolkitError> { self.inner.frame.class_error.borrow_mut().take() }
 
-    pub fn take_frame_error(&self) -> Option<WidgetError> {
-        self.inner.frame.error.take()
-    }
-
-    pub fn take_frame_class_error(&self) -> Option<WidgetClassError> {
-        self.inner.frame.class_error.borrow_mut().take()
-    }
-
-    fn retain_frame_class_error(&self, error: WidgetClassError) -> WidgetError {
-        let result = match &error {
-            WidgetClassError::Widget(error) => *error,
-            _ => WidgetError::HierarchyUnavailable,
-        };
+    fn retain_frame_class_error(&self, error: ToolkitError) -> WidgetError {
+        let s = format!("{error:?}");
+        let result = if [
+            "widget:", "InvalidMarkup", "AlreadyParented", "ToplevelParent", "ParentCycle",
+            "ParentMismatch", "Destroyed", "Hidden", "Insensitive", "RevisionExhausted",
+        ].iter().any(|k| s.contains(k))
+        { ToolkitError::from_source(&error).to_widget_error() } else { err_unavail() };
         self.inner.frame.class_error.replace(Some(error));
         result
     }
 
     fn admit_frame_participant(&self, widget: &Self) -> Result<(), WidgetError> {
         let mut binding = self.inner.frame.binding.borrow_mut();
-        let binding = binding.as_mut().ok_or(WidgetError::HierarchyUnavailable)?;
-        binding
-            .participants
-            .entry(widget.inner.frame.owner)
-            .or_insert_with(|| widget.downgrade());
+        binding.as_mut().ok_or_else(err_unavail)?.participants.entry(widget.inner.frame.owner).or_insert_with(|| widget.downgrade());
         Ok(())
     }
 
-    // Only widgets with tick callbacks need tracking across clock changes.
-    // Layout and paint already walk the current tree in parent-first order.
     fn capture_frame_tree(&self) -> Result<Vec<WidgetState>, WidgetError> {
         let mut nodes = Vec::new();
         let mut pending = vec![self.clone()];
         while let Some(widget) = pending.pop() {
-            if !widget.shares_state_with(self) && widget.inner.frame.binding.borrow().is_some() {
-                continue;
-            }
-            if !widget.inner.frame.ticks.borrow().is_empty() {
-                self.admit_frame_participant(&widget)?;
-            }
+            if !widget.shares_state_with(self) && widget.inner.frame.binding.borrow().is_some() { continue; }
+            if !widget.inner.frame.ticks.borrow().is_empty() { self.admit_frame_participant(&widget)?; }
             if let Some(body) = widget.capture_owned_body()? {
-                let children = body
-                    .all_children()
-                    .map_err(|_| WidgetError::HierarchyUnavailable)?;
-                pending.extend(children.iter().rev().map(|child| child.widget_state()));
+                let children = body.all_children().map_err(|_| err_unavail())?;
+                pending.extend(children.iter().rev().map(|c| c.widget_state()));
             }
             nodes.push(widget);
         }
@@ -3974,193 +2287,102 @@ impl WidgetState {
     }
 
     pub(super) fn synchronize_bound_tick_clock(&self) -> Result<(), WidgetError> {
-        let (participants, clock) = self
-            .inner
-            .frame
-            .binding
-            .borrow()
-            .as_ref()
-            .map(|binding| (binding.participants.clone(), binding.clock.clone()))
-            .ok_or(WidgetError::HierarchyUnavailable)?;
-        let mut current = BTreeMap::new();
-        let mut foreign = Vec::new();
-        let mut needed = false;
-        for (identity, source) in participants {
-            let Some(widget) = source.upgrade().filter(|widget| !widget.is_destroyed()) else {
-                continue;
-            };
-            let has_ticks = !widget.inner.frame.ticks.borrow().is_empty();
-            if !has_ticks {
-                continue;
-            }
-            if widget
-                .frame_owner()?
-                .is_some_and(|owner| owner.shares_state_with(self))
-            {
+        let (participants, clock) = self.inner.frame.binding
+            .borrow().as_ref().map(|b| (b.participants.clone(), b.clock.clone())).ok_or_else(err_unavail)?;
+        let (mut current, mut foreign, mut needed) = (BTreeMap::new(), Vec::new(), false);
+        for (id, source) in participants {
+            let Some(widget) = source.upgrade().filter(|w| !w.is_destroyed()) else { continue; };
+            if widget.inner.frame.ticks.borrow().is_empty() { continue; }
+            if widget.frame_owner()?.is_some_and(|o| o.shares_state_with(self)) {
                 needed |= widget.tick_admitted_by(self, &clock);
-                current.insert(identity, source);
-            } else {
-                foreign.push(widget);
-            }
+                current.insert(id, source);
+            } else { foreign.push(widget); }
         }
         let changed = {
             let mut binding = self.inner.frame.binding.borrow_mut();
-            let binding = binding.as_mut().ok_or(WidgetError::HierarchyUnavailable)?;
+            let binding = binding.as_mut().ok_or_else(err_unavail)?;
             binding.participants = current;
             std::mem::replace(&mut binding.updating, needed) != needed
         };
         if changed {
-            let result = if needed {
-                clock.begin_updating()
-            } else {
-                clock.end_updating()
-            };
-            if result.is_err() && needed {
-                if let Some(binding) = self.inner.frame.binding.borrow_mut().as_mut() {
-                    binding.updating = false;
-                }
-            }
-            result.map_err(|_| WidgetError::HierarchyUnavailable)?;
+            let result = if needed { clock.begin_updating() } else { clock.end_updating() };
+            if result.is_err() && needed && let Some(binding) = self.inner.frame.binding.borrow_mut().as_mut()
+            { binding.updating = false; }
+            result.map_err(|_| err_unavail())?;
         }
-        for widget in foreign {
-            widget.synchronize_tick_clock()?;
-        }
+        for widget in foreign { widget.synchronize_tick_clock()?; }
         Ok(())
     }
 
     fn validate_frame_styles(&self, tree: &[WidgetState]) -> Result<(), WidgetError> {
-        let work: Vec<_> = tree
-            .iter()
-            .map(|widget| (widget, widget.inner.styling.pending_update.get()))
-            .collect();
-        if work.iter().all(|(_, epoch)| epoch.is_none()) {
-            return Ok(());
-        }
-        // The widgets above the one being validated, outermost first: its style continues
-        // from its parent's path, as in the other walks down the tree.
-        let mut above: Vec<(&WidgetState, Option<crate::style_context::StyleTraversal>)> =
-            Vec::new();
+        let work: Vec<_> = tree.iter().map(|w| (w, w.inner.styling.pending_update.get())).collect();
+        if work.iter().all(|(_, e)| e.is_none()) { return Ok(()); }
+        let mut above: Vec<(&WidgetState, Option<crate::style_context::StyleTraversal>)> = Vec::new();
         let mut result = Ok(());
         for (widget, epoch) in work {
             let parent = widget.container_parent();
-            while above.last().is_some_and(|(top, _)| {
-                !parent
-                    .as_ref()
-                    .is_some_and(|parent| parent.shares_state_with(top))
-            }) {
-                above.pop();
-            }
+            while above.last().is_some_and(|(top, _)| !parent.as_ref().is_some_and(|p| p.shares_state_with(top))) { above.pop(); }
             if let Some(epoch) = epoch.filter(|_| widget.is_effectively_visible()) {
                 result = widget.validate_style_update(Some(epoch)).map(drop);
-                if result.is_err() {
-                    break;
-                }
+                if result.is_err() { break; }
             }
             above.push((widget, widget.style_traversal()));
         }
         while above.pop().is_some() {}
-        result.map_err(|error| {
-            self.retain_frame_class_error(WidgetClassError::Style(Box::new(error)))
-        })
+        result.map_err(|e| self.retain_frame_class_error(err_style(e)))
     }
 
-    // Layout flags are consumed before allocation; a failed pass restores them so the next
-    // frame retries. Layout requests are delivered only after the pass succeeded.
     fn dispatch_frame_layout(&self, tree: &[WidgetState]) -> Result<(), WidgetError> {
         let mut work = Vec::new();
         for widget in tree {
             let request = {
-                let mut pending = widget.inner.frame.request.borrow_mut();
+                let mut p = widget.inner.frame.request.borrow_mut();
                 WidgetFrameRequest {
-                    resize: pending.resize,
-                    allocate: pending.allocate,
-                    allocate_child: pending.allocate_child,
-                    compute_expand: std::mem::take(&mut pending.compute_expand),
-                    ..WidgetFrameRequest::default()
+                    resize: p.resize,
+                    allocate: p.allocate,
+                    allocate_child: p.allocate_child,
+                    compute_expand: std::mem::take(&mut p.compute_expand),..WidgetFrameRequest::default()
                 }
             };
-            if request.resize
-                || request.allocate
-                || request.allocate_child
-                || request.compute_expand
-            {
+            if request.resize || request.allocate || request.allocate_child || request.compute_expand {
                 work.push((widget.clone(), request));
             }
         }
-        if work.is_empty() {
-            return Ok(());
-        }
+        if work.is_empty() { return Ok(()); }
         if let Err(error) = self.run_frame_layout(tree, &work) {
-            for (widget, request) in &work {
-                widget.restore_frame_request(request);
-            }
+            for (widget, request) in &work { widget.restore_frame_request(request); }
             return Err(error);
-        }
-        for (widget, request) in work {
-            widget.inner.frame.layout.emit(&WidgetLayoutRequest {
-                widget: widget.clone(),
-                request,
-            });
         }
         for widget in tree {
             if widget.is_effectively_visible()
-                && widget.tagged_container().is_some_and(|container| {
-                    container.resize_mode() == crate::container::ContainerResizeMode::Queue
-                        && widget.needs_allocate()
-                })
-            {
-                widget.request_widget_phase(GdkFramePhase::Layout)?;
-            }
+                && widget.tagged_container().is_some_and(|c| c.resize_mode() == ContainerResizeMode::Queue && widget.needs_allocate())
+            { widget.request_widget_phase(GdkFramePhase::Layout)?; }
         }
         Ok(())
     }
 
-    // The captured tree is parent-first. A clean parent does not consume a descendant's
-    // independent allocation request.
-    fn run_frame_layout(
-        &self,
-        tree: &[WidgetState],
-        work: &[(WidgetState, WidgetFrameRequest)],
-    ) -> Result<(), WidgetError> {
-        if work.iter().any(|(_, request)| request.compute_expand) {
+    fn run_frame_layout(&self, tree: &[WidgetState], work: &[(WidgetState, WidgetFrameRequest)]) -> Result<(), WidgetError> {
+        if work.iter().any(|(_, r)| r.compute_expand) {
             for axis in [WidgetLayoutAxis::Horizontal, WidgetLayoutAxis::Vertical] {
-                self.compute_expand(axis)
-                    .map_err(|error| self.retain_frame_class_error(error))?;
+                self.compute_expand(axis).map_err(|e| self.retain_frame_class_error(e))?;
             }
         }
-        if !work
-            .iter()
-            .any(|(_, request)| request.resize || request.allocate || request.allocate_child)
-        {
-            return Ok(());
-        }
+        if !work.iter().any(|(_, r)| r.resize || r.allocate || r.allocate_child) { return Ok(()); }
         for widget in tree {
-            if !widget.is_effectively_visible() {
-                continue;
-            }
+            if !widget.is_effectively_visible() { continue; }
             let result = match widget.tagged_container() {
-                Some(container) if container.resize_frame_pending() => container
-                    .dispatch_resize_frame()
-                    .map_err(|error| WidgetClassError::ContainerResize(Box::new(error))),
-                Some(container)
-                    if container.resize_mode() != crate::container::ContainerResizeMode::Parent =>
-                {
-                    Ok(())
-                }
+                Some(c) if c.resize_frame_pending() => c.dispatch_resize_frame().map_err(err_container_resize),
+                Some(c) if c.resize_mode() != ContainerResizeMode::Parent => Ok(()),
                 _ => widget.check_resize_or_allocate(),
             };
-            result.map_err(|error| self.retain_frame_class_error(error))?;
+            result.map_err(|e| self.retain_frame_class_error(e))?;
         }
         Ok(())
     }
 
     fn restore_frame_request(&self, request: &WidgetFrameRequest) {
-        if self.is_destroyed() {
-            return;
-        }
-        if request.resize || request.allocate {
-            self.inner.allocation_needed.set(true);
-        }
+        if self.is_destroyed() { return; }
+        if request.resize || request.allocate { self.inner.allocation_needed.set(true); }
         let mut pending = self.inner.frame.request.borrow_mut();
         pending.resize |= request.resize;
         pending.allocate |= request.allocate;
@@ -4168,224 +2390,120 @@ impl WidgetState {
         pending.compute_expand |= request.compute_expand;
     }
 
-    fn dispatch_frame_ticks(
-        &self,
-        clock: &GdkFrameClock,
-        tree: &[WidgetState],
-    ) -> Result<(), WidgetError> {
-        let sources: Vec<_> = tree
-            .iter()
-            .map(|widget| {
-                let ids: Vec<_> = widget
-                    .inner
-                    .frame
-                    .ticks
-                    .borrow()
-                    .keys()
-                    .rev()
-                    .copied()
-                    .collect();
-                (widget, ids)
-            })
-            .collect();
+    fn dispatch_frame_ticks(&self, clock: &GdkFrameClock, tree: &[WidgetState]) -> Result<(), WidgetError> {
+        let sources: Vec<_> = tree.iter()
+            .map(|w| (w, w.inner.frame.ticks.borrow().keys().rev().copied().collect::<Vec<_>>())).collect();
         for (widget, ids) in sources {
             for id in ids {
-                if !widget.tick_admitted_by(self, clock) {
-                    break;
-                }
-                let callback = widget.inner.frame.ticks.borrow().get(&id).cloned();
-                let Some(callback) = callback else {
-                    continue;
-                };
-                let tick = WidgetTick {
-                    widget: widget.clone(),
-                    clock: clock.clone(),
-                };
-                if !callback(&tick) {
-                    widget.remove_tick_callback(id);
-                }
+                if !widget.tick_admitted_by(self, clock) { break; }
+                let Some(callback) = widget.inner.frame.ticks.borrow().get(&id).cloned() else { continue; };
+                if !callback(&WidgetTick { widget: widget.clone(), clock: clock.clone() }) { widget.remove_tick_callback(id); }
             }
         }
         self.synchronize_bound_tick_clock()
     }
 
-    // Raster trees need the same coordinate conversion as native draws even
-    // before realization, when translate_coordinates is unavailable.
     fn raster_damage_origin(&self, widget: &WidgetState) -> Option<(i64, i64)> {
-        if self.shares_state_with(widget) {
-            return Some((0, 0));
-        }
+        if self.shares_state_with(widget) { return Some((0, 0)); }
         let mut chain = vec![widget.clone()];
-        while !chain.last()?.shares_state_with(self) {
-            let parent = chain.last()?.checked_container_parent().ok()??;
-            chain.push(parent);
-        }
+        while !chain.last()?.shares_state_with(self) { chain.push(chain.last()?.checked_container_parent().ok()??); }
         raster_allocation_offset(&chain)
     }
 
-    // Damage is consumed before painting. A failed paint restores it for the next frame.
     fn dispatch_frame_paint(&self, tree: &[WidgetState]) -> Result<(), WidgetError> {
-        let target = self
-            .inner
-            .frame
-            .binding
-            .borrow()
-            .as_ref()
-            .and_then(|binding| binding.target.clone());
-        let Some(target) = target else {
+        let Some(target) = self.inner.frame.binding.borrow().as_ref().and_then(|b| b.target.clone()) else {
             return self.dispatch_native_frame_paint(tree);
         };
-        let work: Vec<_> = tree
-            .iter()
-            .filter_map(|widget| {
-                let mut pending = widget.inner.frame.request.borrow_mut();
-                let whole = std::mem::take(&mut pending.whole_damage);
-                let rectangles = std::mem::take(&mut pending.damage);
-                (whole || !rectangles.is_empty()).then(|| (widget.clone(), whole, rectangles))
-            })
-            .collect();
-        if work.is_empty() {
-            return Ok(());
-        }
+        let work: Vec<_> = tree.iter().filter_map(|w| {
+                let mut p = w.inner.frame.request.borrow_mut();
+                let whole = std::mem::take(&mut p.whole_damage);
+                let rects = std::mem::take(&mut p.damage);
+                let alloc_rects = std::mem::take(&mut p.allocation_damage);
+                (whole || !rects.is_empty() || !alloc_rects.is_empty())
+                    .then(|| (w.clone(), whole, rects, alloc_rects))
+            }).collect();
+        if work.is_empty() { return Ok(()); }
         let mut damage = GdkWindowRegion::default();
-        for (widget, whole, rectangles) in &work {
+        for (widget, whole, rectangles, alloc_rectangles) in &work {
             if *whole && widget.shares_state_with(self) {
                 damage = GdkWindowRegion::new([target.clip]);
                 break;
             }
-            let Some((x, y)) = self.raster_damage_origin(widget) else {
-                // A foreign drawing space cannot be mapped reliably.
-                damage = GdkWindowRegion::new([target.clip]);
-                break;
-            };
+            let Some((x, y)) = self.raster_damage_origin(widget) else { damage = GdkWindowRegion::new([target.clip]); break; };
             let mut add = |rect: GdkRectangle, dx: i64, dy: i64| {
-                if let Some(clip) = pixel_rect(&rect)
-                    .and_then(|r| r.translated(dx, dy))
-                    .ok()
-                    .and_then(|r| r.intersection(target.clip))
-                {
+                if let Some(clip) = pixel_rect(&rect).and_then(|r| r.translated(dx, dy)).ok().and_then(|r| r.intersection(target.clip)) {
                     damage.union_rectangle(clip);
                 }
             };
+            let alloc = widget.allocation();
+            let clip_origin_x = x - i64::from(alloc.x);
+            let clip_origin_y = y - i64::from(alloc.y);
             if *whole {
-                let allocation = widget.allocation();
-                add(
-                    widget.clip(),
-                    x - i64::from(allocation.x),
-                    y - i64::from(allocation.y),
-                );
+                add(widget.clip(), clip_origin_x, clip_origin_y);
             } else {
-                for rect in rectangles {
-                    add(*rect, x, y);
-                }
+                for rect in rectangles { add(*rect, x, y); }
+            }
+            for rect in alloc_rectangles {
+                add(*rect, clip_origin_x, clip_origin_y);
             }
         }
         let result = damage.rectangles().iter().try_for_each(|&clip| {
-            self.draw(&WidgetDrawContext {
-                clip,
-                ..target.clone()
-            })
-            .map(drop)
+            self.draw(&WidgetDrawContext { clip, ..target.clone() }).map(drop)
         });
         if result.is_err() {
-            for (widget, whole, rectangles) in work {
-                if widget.is_destroyed() {
-                    continue;
-                }
-                let mut pending = widget.inner.frame.request.borrow_mut();
-                if whole {
-                    pending.whole_damage = true;
-                    pending.damage.clear();
-                } else if !pending.whole_damage {
-                    pending.damage.extend(rectangles);
-                }
+            for (widget, whole, rectangles, alloc_rectangles) in work {
+                if widget.is_destroyed() { continue; }
+                let mut p = widget.inner.frame.request.borrow_mut();
+                if whole { p.whole_damage = true; p.damage.clear(); }
+                else if !p.whole_damage { p.damage.extend(rectangles); }
+                p.allocation_damage.extend(alloc_rectangles);
             }
         }
         result
     }
 
-    // gdk_window_paint_on_clock for a native frame owner: queued widget damage invalidates the
-    // widgets' windows, then the owner's window tree processes updates through the widgets.
     fn dispatch_native_frame_paint(&self, tree: &[WidgetState]) -> Result<(), WidgetError> {
-        let window = match self.get_window() {
-            Some(window) if self.get_realized() && !self.in_raster_toplevel() => window,
-            _ => return Ok(()),
-        };
-        // One update in flight per native root. Leave damage on the widgets
-        // until this frame releases the backing surface.
-        if let Some(binding) = self.inner.frame.binding.borrow_mut().as_mut()
-            && binding.paint.is_some()
-        {
-            binding.paint_deferred = true;
-            return Ok(());
-        }
+        let Some(window) = self.get_window().filter(|_| self.get_realized() && !self.in_raster_toplevel()) else { return Ok(()); };
+        if let Some(binding) = self.inner.frame.binding.borrow_mut().as_mut() && binding.paint.is_some()
+        { binding.paint_deferred = true; return Ok(()); }
         let context = self.native_work_context()?;
-        // One invalidation per shared window: windowless widgets damage their window's area.
         let mut groups: Vec<(WidgetState, Vec<GdkRectangle>)> = Vec::new();
         for widget in tree {
-            let (whole, rectangles) = {
-                let mut pending = widget.inner.frame.request.borrow_mut();
+            let (whole, rects, alloc_rects) = {
+                let mut p = widget.inner.frame.request.borrow_mut();
                 (
-                    std::mem::take(&mut pending.whole_damage),
-                    std::mem::take(&mut pending.damage),
+                    std::mem::take(&mut p.whole_damage),
+                    std::mem::take(&mut p.damage),
+                    std::mem::take(&mut p.allocation_damage),
                 )
             };
-            if (!whole && rectangles.is_empty())
-                || !widget.get_mapped()
-                || widget.get_window().is_none()
-            {
-                continue;
-            }
-            let damage = if whole {
+            if (!whole && rects.is_empty() && alloc_rects.is_empty()) || !widget.get_mapped() || widget.get_window().is_none() { continue; }
+            let mut damage = if whole {
                 vec![widget.clip()]
             } else {
-                let allocation = widget.allocation();
-                rectangles
-                    .iter()
-                    .map(|rectangle| GdkRectangle {
-                        x: rectangle.x.saturating_add(allocation.x),
-                        y: rectangle.y.saturating_add(allocation.y),
-                        ..*rectangle
-                    })
-                    .collect()
+                let alloc = widget.allocation();
+                rects.iter().map(|r| GdkRectangle { x: r.x.saturating_add(alloc.x), y: r.y.saturating_add(alloc.y), ..*r }).collect()
             };
+            damage.extend(alloc_rects);
             let shared = groups.iter_mut().find(|(owner, _)| {
-                !widget.get_has_window()
-                    && !owner.get_has_window()
-                    && owner
-                        .get_window()
-                        .zip(widget.get_window())
-                        .is_some_and(|(left, right)| left.shares_object_with(&right))
+                !widget.get_has_window() && !owner.get_has_window()
+                    && owner.get_window().zip(widget.get_window()).is_some_and(|(l, r)| l.shares_object_with(&r))
             });
             match shared {
-                Some((_, rectangles)) => rectangles.extend(damage),
+                Some((_, list)) => list.extend(damage),
                 None => groups.push((widget.clone(), damage)),
             }
         }
         let worker = window.native_display().worker();
         let paint = async move {
             for (widget, damage) in groups {
-                if widget.is_drawable() {
-                    widget
-                        .invalidate_damage(&damage, WindowDamageRecursion::AllWindows, true)
-                        .await?;
-                }
+                if widget.is_drawable() { widget.invalidate_damage(&damage, WindowDamageRecursion::AllWindows, true).await?; }
             }
-            window
-                .process_updates(true)
-                .await
-                .map_err(WidgetNativeError::Native)
+            window.process_updates(true).await.map_err(ToolkitError::from)
         };
-        // Manually driven clocks have no event loop to resume a suspended frame.
         let Some(context) = context else {
-            return worker
-                .wait_native(paint)
-                .map_err(GdkWindowError::Worker)
-                .map_err(WidgetNativeError::Native)
-                .and_then(|result| result)
-                .map_err(|error| {
-                    self.retain_frame_class_error(WidgetClassError::Native(Box::new(error)))
-                });
+            return worker.wait_native(paint).map_err(err_worker).and_then(|r| r)
+                .map_err(|e| self.retain_frame_class_error(err_native_wrap(e)));
         };
         let owner = self.downgrade();
         let id = context.spawn_local(async move {
@@ -4394,218 +2512,129 @@ impl WidgetState {
             let mut deferred = None;
             if let Some(binding) = owner.inner.frame.binding.borrow_mut().as_mut() {
                 binding.paint = None;
-                if std::mem::take(&mut binding.paint_deferred) {
-                    deferred = Some(binding.clock.clone());
-                }
+                if std::mem::take(&mut binding.paint_deferred) { deferred = Some(binding.clock.clone()); }
             }
-            // This paint already reached its deadline while the surface was busy.
             if let Some(clock) = deferred {
-                let _ = clock.request_phase(crate::frame_pacing::GdkFramePhases::phase(
-                    GdkFramePhase::Paint,
-                ));
+                let _ = clock.request_phase(GdkFramePhases::phase(GdkFramePhase::Paint));
                 let _ = clock.flush_input_frame();
             }
             if let Err(error) = result {
-                let error =
-                    owner.retain_frame_class_error(WidgetClassError::Native(Box::new(error)));
-                owner.inner.frame.error.set(Some(error));
+                let err = owner.retain_frame_class_error(err_native_wrap(error));
+                owner.inner.frame.error.set(Some(err));
             }
         });
         if let Some(binding) = self.inner.frame.binding.borrow_mut().as_mut() {
-            binding.paint = Some(WidgetNativeTask {
-                context: context.downgrade(),
-                id,
-            });
+            binding.paint = Some(WidgetNativeTask { context: context.downgrade(), id });
         }
         Ok(())
     }
 
-    pub fn compute_expand(&self, axis: WidgetLayoutAxis) -> Result<bool, WidgetClassError> {
+    pub fn compute_expand(&self, axis: WidgetLayoutAxis) -> Result<bool, ToolkitError> {
         self.ensure_live()?;
-        if !self.is_visible() {
-            return Ok(false);
-        }
+        if !self.is_visible() { return Ok(false); }
         let frame = &self.inner.frame;
-        // The flag clears before the class runs so a nested queue_compute_expand stays pending.
         if frame.need_compute_expand.replace(false) {
             let policy = self.layout_properties();
-            let h = policy.horizontal_expansion;
-            let v = policy.vertical_expansion;
+            let (h, v) = (policy.horizontal_expansion, policy.vertical_expansion);
             let mut result = (false, false);
             if !(h.explicitly_set && v.explicitly_set) {
-                let computed = self
-                    .call_class(|class| class.compute_expand(self, &mut result.0, &mut result.1))
-                    .and_then(|computed| computed);
-                if let Err(error) = computed {
+                if let Err(err) = self.call_class(|c| c.compute_expand(self, &mut result.0, &mut result.1)).and_then(|r| r) {
                     frame.need_compute_expand.set(true);
-                    return Err(error);
+                    return Err(err);
                 }
             }
-            // Explicit axes ignore class output; both axes share one lazy cache.
-            if h.explicitly_set {
-                result.0 = h.requested;
-            }
-            if v.explicitly_set {
-                result.1 = v.requested;
-            }
+            if h.explicitly_set { result.0 = h.requested; }
+            if v.explicitly_set { result.1 = v.requested; }
             frame.computed_expand.set(result);
         }
         let result = frame.computed_expand.get();
-        Ok(if axis == WidgetLayoutAxis::Horizontal {
-            result.0
-        } else {
-            result.1
-        })
+        Ok(if axis == WidgetLayoutAxis::Horizontal { result.0 } else { result.1 })
     }
 
-    /// gtk_container_compute_expand: any child, internal ones included (forall), that
-    /// computes an expanding axis makes that axis expand.
-    pub(super) fn compute_expand_default(
-        &self,
-        horizontal: &mut bool,
-        vertical: &mut bool,
-    ) -> Result<(), WidgetClassError> {
-        let Some(object) = self.owned_body() else {
-            return Ok(());
-        };
-        let children = object
-            .all_children()
-            .map_err(|_| WidgetError::HierarchyUnavailable)?;
-        for child in children.iter() {
-            let widget = child.widget_state();
-            if !*horizontal {
-                *horizontal = widget.compute_expand(WidgetLayoutAxis::Horizontal)?;
-            }
-            if !*vertical {
-                *vertical = widget.compute_expand(WidgetLayoutAxis::Vertical)?;
-            }
+    pub(super) fn compute_expand_default(&self, horizontal: &mut bool, vertical: &mut bool) -> Result<(), ToolkitError> {
+        let Some(object) = self.owned_body() else { return Ok(()); };
+        for child in object.all_children().map_err(|_| err_unavail())?.iter() {
+            let w = child.widget_state();
+            if !*horizontal { *horizontal = w.compute_expand(WidgetLayoutAxis::Horizontal)?; }
+            if !*vertical { *vertical = w.compute_expand(WidgetLayoutAxis::Vertical)?; }
         }
         Ok(())
     }
 }
 
-// Destination of a native widget draw: a begun paint frame, optionally limited to an expose
-// region, or unbuffered drawing straight onto the window over a clip region.
 enum NativeDrawTarget<'a> {
-    Frame {
-        frame: &'a crate::gdk_window::GdkDrawingContext,
-        limit: Option<&'a GdkWindowRegion>,
-    },
-    Direct {
-        drawing: &'a crate::gdk_window::GdkDirectDrawing,
-        clip: GdkWindowRegion,
-        alpha: bool,
-    },
+    Frame { frame: &'a GdkDrawingContext, limit: Option<&'a GdkWindowRegion> },
+    Direct { drawing: &'a GdkDirectDrawing, clip: GdkWindowRegion, alpha: bool },
 }
 
 impl NativeDrawTarget<'_> {
-    fn window(&self) -> Result<crate::gdk_window::GdkWindow, WidgetNativeError> {
+    fn window(&self) -> Result<GdkWindow, ToolkitError> {
         match self {
             Self::Frame { frame, .. } => Ok(frame.get_window()),
-            Self::Direct { drawing, .. } => drawing
-                .window()
-                .ok_or(WidgetNativeError::Native(GdkWindowError::Destroyed)),
+            Self::Direct { drawing, .. } => drawing.window().ok_or_else(|| {
+                ToolkitError::new(ErrorDomain::Window, ErrorKind::Destroyed, "gdk window: destroyed")
+            }),
         }
     }
 
-    fn frame(&self) -> Option<&crate::gdk_window::GdkDrawingContext> {
-        match self {
-            Self::Frame { frame, .. } => Some(frame),
-            Self::Direct { .. } => None,
-        }
+    fn frame(&self) -> Option<&GdkDrawingContext> {
+        match self { Self::Frame { frame, .. } => Some(frame), Self::Direct { .. } => None }
     }
 
     fn clip(&self) -> GdkWindowRegion {
         match self {
-            Self::Frame { frame, limit } => match limit {
-                Some(limit) => frame.drawable_clip().intersection_region(limit),
-                None => frame.drawable_clip(),
-            },
+            Self::Frame { frame, limit: Some(limit) } => frame.drawable_clip().intersection_region(limit),
+            Self::Frame { frame, limit: None } => frame.drawable_clip(),
             Self::Direct { clip, .. } => clip.clone(),
         }
     }
 
-    fn dimensions(
-        &self,
-    ) -> Result<crate::geometry::PixelDimensions, crate::gdk_cairo::GdkRasterError> {
+    fn dimensions(&self) -> Result<PixelDimensions, ToolkitError> {
         match self {
             Self::Frame { frame, .. } => frame.raster_dimensions(),
             Self::Direct { drawing, .. } => Ok(drawing.dimensions()),
         }
     }
 
-    fn has_alpha(&self) -> Result<bool, crate::gdk_cairo::GdkRasterError> {
+    fn has_alpha(&self) -> Result<bool, ToolkitError> {
         match self {
             Self::Frame { frame, .. } => frame.raster_has_alpha(),
             Self::Direct { alpha, .. } => Ok(*alpha),
         }
     }
 
-    // Runs the copy over the clip region inside the frame or the direct surface; direct drawing
-    // submits the touched rectangles to the server.
-    fn with_surface(
-        &self,
-        clip: &GdkWindowRegion,
-        operation: impl FnOnce(
-            &mut crate::surface::CpuSurface,
-        ) -> Result<(), crate::gdk_cairo::GdkRasterError>,
-    ) -> Result<(), crate::gdk_cairo::GdkRasterError> {
+    fn with_surface(&self, clip: &GdkWindowRegion, op: impl FnOnce(&mut CpuSurface) -> Result<(), ToolkitError>) -> Result<(), ToolkitError> {
         match self {
-            Self::Frame { frame, .. } => frame.with_raster_surface(|surface, _| operation(surface)),
-            Self::Direct { drawing, .. } => drawing.with_surface(clip, operation),
+            Self::Frame { frame, .. } => frame.with_raster_surface(|s, _| op(s)),
+            Self::Direct { drawing, .. } => drawing.with_surface(clip, op),
         }
     }
 }
 
-// Windowless walk: own allocation, then per ancestor the class origin of the window holding the
-// child below it plus, for a windowed ancestor with a parent, its allocation (window position).
 fn raster_allocation_offset(chain: &[WidgetState]) -> Option<(i64, i64)> {
     let first = chain.first()?.allocation();
     let mut offset = (i64::from(first.x), i64::from(first.y));
     for pair in chain.windows(2) {
         let (child, parent) = (&pair[0], &pair[1]);
-        let origin = parent
-            .inner
-            .class
-            .raster_child_window_origin(parent, child)?;
+        let origin = parent.inner.class.raster_child_window_origin(parent, child)?;
         offset.0 += i64::from(origin.x);
         offset.1 += i64::from(origin.y);
         if parent.get_has_window() && matches!(parent.checked_container_parent(), Ok(Some(_))) {
-            let allocation = parent.allocation();
-            offset.0 += i64::from(allocation.x);
-            offset.1 += i64::from(allocation.y);
+            let alloc = parent.allocation();
+            offset.0 += i64::from(alloc.x);
+            offset.1 += i64::from(alloc.y);
         }
     }
     Some(offset)
 }
 
-
-fn aligned_contour_bounds(
-    pts: &[crate::vector_path::PathPoint],
-) -> Option<(f64, f64, f64, f64)> {
-    let pts = if pts.len() == 5 && pts[0] == pts[4] {
-        &pts[..4]
-    } else {
-        pts
-    };
-    if pts.len() != 4 {
-        return None;
-    }
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
+fn aligned_contour_bounds(pts: &[PathPoint]) -> Option<(f64, f64, f64, f64)> {
+    let pts = if pts.len() == 5 && pts[0] == pts[4] { &pts[..4] } else { pts };
+    if pts.len() != 4 { return None; }
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     for i in 0..4 {
-        let a = pts[i];
-        let b = pts[(i + 1) % 4];
-        if a.x().fract() != 0.0 || a.y().fract() != 0.0 {
-            return None;
-        }
-        let horiz = a.y() == b.y();
-        let vert = a.x() == b.x();
-        if horiz == vert {
-            return None;
-        }
+        let (a, b) = (pts[i], pts[(i + 1) % 4]);
+        if a.x().fract() != 0.0 || a.y().fract() != 0.0 || (a.y() == b.y()) == (a.x() == b.x()) { return None; }
         min_x = min_x.min(a.x());
         max_x = max_x.max(a.x());
         min_y = min_y.min(a.y());
@@ -4615,61 +2644,40 @@ fn aligned_contour_bounds(
 }
 
 fn push_clipped_aligned_rect(
-    out: &mut Vec<(PixelRect, crate::surface::RgbaPixel)>,
+    out: &mut Vec<(PixelRect, RgbaPixel)>,
     mut min_x: f64,
     mut min_y: f64,
     mut max_x: f64,
     mut max_y: f64,
-    clip: Option<crate::vector_render::VectorClipRect>,
-    pixel: crate::surface::RgbaPixel,
+    clip: Option<VectorClipRect>,
+    pixel: RgbaPixel,
 ) -> Option<()> {
     if let Some(clip) = clip {
         let [cx0, cy0, cx1, cy1] = clip.bounds();
-        if cx0.fract() != 0.0 || cy0.fract() != 0.0 || cx1.fract() != 0.0 || cy1.fract() != 0.0 {
-            return None;
-        }
+        if cx0.fract() != 0.0 || cy0.fract() != 0.0 || cx1.fract() != 0.0 || cy1.fract() != 0.0 { return None; }
         min_x = min_x.max(cx0);
         min_y = min_y.max(cy0);
         max_x = max_x.min(cx1);
         max_y = max_y.min(cy1);
     }
-    if max_x <= min_x || max_y <= min_y {
-        return Some(());
-    }
+    if max_x <= min_x || max_y <= min_y { return Some(()); }
     let w = u32::try_from((max_x - min_x) as i64).ok()?;
     let h = u32::try_from((max_y - min_y) as i64).ok()?;
-    let rect = PixelRect::new(min_x as i64, min_y as i64, w, h).ok()?;
-    out.push((rect, pixel));
+    out.push((PixelRect::new(min_x as i64, min_y as i64, w, h).ok()?, pixel));
     Some(())
 }
 
-fn extract_aligned_solid_rects(
-    fills: &[crate::vector_render::VectorClippedPaintFill],
-    compositing: crate::vector_render::VectorCompositing,
-) -> Option<Vec<(PixelRect, crate::surface::RgbaPixel)>> {
-    use crate::vector_path::PathFillRule;
-    use crate::vector_render::{VectorCompositing, VectorPaint};
+fn extract_aligned_solid_rects(fills: &[VectorClippedPaintFill], compositing: VectorCompositing) -> Option<Vec<(PixelRect, RgbaPixel)>> {
     let mut out = Vec::with_capacity(fills.len());
     for item in fills {
-        let VectorPaint::Solid(color) = item.fill.paint else {
-            return None;
-        };
-        let pixel = color
-            .convert(crate::color::RgbProfile::Srgb)
-            .color
-            .to_pixel();
-        if pixel.alpha == 0 {
-            continue;
-        }
-        // Keep translucent LinearSamples on the linear-light vector path for exact gamma blending.
-        if pixel.alpha < u8::MAX && compositing == VectorCompositing::LinearSamples {
-            return None;
-        }
+        let VectorPaint::Solid(color) = item.fill.paint else { return None; };
+        let pixel = color.convert(RgbProfile::Srgb).color.to_pixel();
+        if pixel.alpha == 0 { continue; }
+        if pixel.alpha < u8::MAX && compositing == VectorCompositing::LinearSamples { return None; }
         match item.fill.path.contours().len() {
             1 => {
-                let (min_x, min_y, max_x, max_y) =
-                    aligned_contour_bounds(item.fill.path.contour_points(0)?)?;
-                push_clipped_aligned_rect(&mut out, min_x, min_y, max_x, max_y, item.clip, pixel)?;
+                let (x0, y0, x1, y1) = aligned_contour_bounds(item.fill.path.contour_points(0)?)?;
+                push_clipped_aligned_rect(&mut out, x0, y0, x1, y1, item.clip, pixel)?;
             }
             2 if item.fill.rule == PathFillRule::EvenOdd => {
                 let a = aligned_contour_bounds(item.fill.path.contour_points(0)?)?;
@@ -4678,22 +2686,11 @@ fn extract_aligned_solid_rects(
                     (a, b)
                 } else if b.0 <= a.0 && b.1 <= a.1 && b.2 >= a.2 && b.3 >= a.3 {
                     (b, a)
-                } else {
-                    return None;
-                };
-                // Decompose rectangular even-odd border ring into 4 non-overlapping edge rects.
-                push_clipped_aligned_rect(
-                    &mut out, outer.0, outer.1, outer.2, inner.1, item.clip, pixel,
-                )?;
-                push_clipped_aligned_rect(
-                    &mut out, outer.0, inner.3, outer.2, outer.3, item.clip, pixel,
-                )?;
-                push_clipped_aligned_rect(
-                    &mut out, outer.0, inner.1, inner.0, inner.3, item.clip, pixel,
-                )?;
-                push_clipped_aligned_rect(
-                    &mut out, inner.2, inner.1, outer.2, inner.3, item.clip, pixel,
-                )?;
+                } else { return None; };
+                push_clipped_aligned_rect(&mut out, outer.0, outer.1, outer.2, inner.1, item.clip, pixel)?;
+                push_clipped_aligned_rect(&mut out, outer.0, inner.3, outer.2, outer.3, item.clip, pixel)?;
+                push_clipped_aligned_rect(&mut out, outer.0, inner.1, inner.0, inner.3, item.clip, pixel)?;
+                push_clipped_aligned_rect(&mut out, inner.2, inner.1, outer.2, inner.3, item.clip, pixel)?;
             }
             _ => return None,
         }
@@ -4702,68 +2699,38 @@ fn extract_aligned_solid_rects(
 }
 
 #[inline]
-fn blend_pixel_over(
-    dst: crate::surface::RgbaPixel,
-    src: crate::surface::RgbaPixel,
-    cov: f64,
-) -> crate::surface::RgbaPixel {
+fn blend_pixel_over(dst: RgbaPixel, src: RgbaPixel, cov: f64) -> RgbaPixel {
     let a = ((f64::from(src.alpha) * cov).round() as i32).clamp(0, 255) as u32;
-    if a == 0 {
-        return dst;
-    }
-    if a == 255 {
-        return crate::surface::RgbaPixel::new(src.red, src.green, src.blue, 255);
-    }
+    if a == 0 { return dst; }
+    if a == 255 { return RgbaPixel::new(src.red, src.green, src.blue, 255); }
     let inv = 255 - a;
     let out_a = a + (u32::from(dst.alpha) * inv + 127) / 255;
-    if out_a == 0 {
-        return crate::surface::RgbaPixel::TRANSPARENT;
-    }
+    if out_a == 0 { return RgbaPixel::TRANSPARENT; }
     let mix = |sc: u8, dc: u8| -> u8 {
         let num = u32::from(sc) * a + (u32::from(dc) * u32::from(dst.alpha) * inv + 127) / 255;
         ((num + out_a / 2) / out_a).min(255) as u8
     };
-    crate::surface::RgbaPixel::new(
-        mix(src.red, dst.red),
-        mix(src.green, dst.green),
-        mix(src.blue, dst.blue),
-        out_a.min(255) as u8,
-    )
+    RgbaPixel::new(mix(src.red, dst.red), mix(src.green, dst.green), mix(src.blue, dst.blue), out_a.min(255) as u8)
 }
 
 fn rasterize_rounded_box_cpu(
-    target: &mut crate::surface::CpuSurface,
+    target: &mut CpuSurface,
     rect: PixelRect,
     visible: PixelRect,
     radii: [f64; 4], // [tl, tr, br, bl]
-    bg: crate::surface::RgbaPixel,
+    bg: RgbaPixel,
     bw: f64,
-    border: crate::surface::RgbaPixel,
+    border: RgbaPixel,
 ) {
-    let rx0 = rect.x();
-    let ry0 = rect.y();
-    let rx1 = rect.right();
-    let ry1 = rect.bottom();
+    let (rx0, ry0, rx1, ry1) = (rect.x(), rect.y(), rect.right(), rect.bottom());
     let bw_i = bw.ceil() as i64;
     let top_band = radii[0].max(radii[1]).ceil().max(bw) as i64;
     let bot_band = radii[2].max(radii[3]).ceil().max(bw) as i64;
 
-    let fill_clamped = |surface: &mut crate::surface::CpuSurface,
-                        x0: i64,
-                        y0: i64,
-                        x1: i64,
-                        y1: i64,
-                        color: crate::surface::RgbaPixel| {
-        if color.alpha == 0 {
-            return;
-        }
-        let cx0 = x0.max(visible.x());
-        let cy0 = y0.max(visible.y());
-        let cx1 = x1.min(visible.right());
-        let cy1 = y1.min(visible.bottom());
-        if cx1 <= cx0 || cy1 <= cy0 {
-            return;
-        }
+    let fill_clamped = |surface: &mut CpuSurface, x0: i64, y0: i64, x1: i64, y1: i64, color: RgbaPixel| {
+        if color.alpha == 0 { return; }
+        let (cx0, cy0, cx1, cy1) = (x0.max(visible.x()), y0.max(visible.y()), x1.min(visible.right()), y1.min(visible.bottom()));
+        if cx1 <= cx0 || cy1 <= cy0 { return; }
         if let Ok(area) = PixelRect::new(cx0, cy0, (cx1 - cx0) as u32, (cy1 - cy0) as u32) {
             if color.alpha == u8::MAX {
                 surface.fill_rect(area, color);
@@ -4771,11 +2738,7 @@ fn rasterize_rounded_box_cpu(
                 for y in cy0..cy1 {
                     for x in cx0..cx1 {
                         if let Some(dst) = surface.pixel(x as u32, y as u32) {
-                            let _ = surface.set_pixel(
-                                x as u32,
-                                y as u32,
-                                blend_pixel_over(dst, color, 1.0),
-                            );
+                            let _ = surface.set_pixel(x as u32, y as u32, blend_pixel_over(dst, color, 1.0));
                         }
                     }
                 }
@@ -4783,7 +2746,6 @@ fn rasterize_rounded_box_cpu(
         }
     };
 
-    // Fast straight middle band (between top and bottom corner bands).
     let mid_y0 = (ry0 + top_band).min(ry1);
     let mid_y1 = (ry1 - bot_band).max(mid_y0);
     if mid_y1 > mid_y0 {
@@ -4792,112 +2754,53 @@ fn rasterize_rounded_box_cpu(
             fill_clamped(target, (rx1 - bw_i).max(rx0), mid_y0, rx1, mid_y1, border);
         }
         let ix0 = (rx0 + bw_i).min(rx1);
-        let ix1 = (rx1 - bw_i).max(ix0);
-        fill_clamped(target, ix0, mid_y0, ix1, mid_y1, bg);
+        fill_clamped(target, ix0, mid_y0, (rx1 - bw_i).max(ix0), mid_y1, bg);
     }
 
-    // Top and bottom bands: flat center strips + exact analytical AA on the 4 corner squares.
-    let paint_band = |surface: &mut crate::surface::CpuSurface,
-                      y0: i64,
-                      y1: i64,
-                      left_r: f64,
-                      right_r: f64,
-                      is_top: bool| {
-        let cy0 = y0.max(visible.y());
-        let cy1 = y1.min(visible.bottom());
-        if cy1 <= cy0 {
-            return;
-        }
-        let left_w = left_r.ceil().max(bw) as i64;
-        let right_w = right_r.ceil().max(bw) as i64;
-        let flat_x0 = (rx0 + left_w).min(rx1);
-        let flat_x1 = (rx1 - right_w).max(flat_x0);
+    let paint_band = |surface: &mut CpuSurface, y0: i64, y1: i64, left_r: f64, right_r: f64, is_top: bool| {
+        let (cy0, cy1) = (y0.max(visible.y()), y1.min(visible.bottom()));
+        if cy1 <= cy0 { return; }
+        let flat_x0 = (rx0 + left_r.ceil().max(bw) as i64).min(rx1);
+        let flat_x1 = (rx1 - right_r.ceil().max(bw) as i64).max(flat_x0);
         if flat_x1 > flat_x0 {
             if is_top {
-                if bw_i > 0 && border.alpha != 0 {
-                    fill_clamped(surface, flat_x0, y0, flat_x1, (y0 + bw_i).min(y1), border);
-                }
+                if bw_i > 0 && border.alpha != 0 { fill_clamped(surface, flat_x0, y0, flat_x1, (y0 + bw_i).min(y1), border); }
                 fill_clamped(surface, flat_x0, (y0 + bw_i).min(y1), flat_x1, y1, bg);
             } else {
                 let by0 = (y1 - bw_i).max(y0);
                 fill_clamped(surface, flat_x0, y0, flat_x1, by0, bg);
-                if bw_i > 0 && border.alpha != 0 {
-                    fill_clamped(surface, flat_x0, by0, flat_x1, y1, border);
-                }
+                if bw_i > 0 && border.alpha != 0 { fill_clamped(surface, flat_x0, by0, flat_x1, y1, border); }
             }
         }
-        let corner_ranges = [
-            (rx0, flat_x0, left_r, true),
-            (flat_x1, rx1, right_r, false),
-        ];
-        for (x0, x1, radius, is_left) in corner_ranges {
-            let cx0 = x0.max(visible.x());
-            let cx1 = x1.min(visible.right());
-            if cx1 <= cx0 {
-                continue;
-            }
-            let cx = if is_left {
-                rx0 as f64 + radius
-            } else {
-                rx1 as f64 - radius
-            };
-            let cy = if is_top {
-                ry0 as f64 + radius
-            } else {
-                ry1 as f64 - radius
-            };
+        for (x0, x1, radius, is_left) in [(rx0, flat_x0, left_r, true), (flat_x1, rx1, right_r, false)] {
+            let (cx0, cx1) = (x0.max(visible.x()), x1.min(visible.right()));
+            if cx1 <= cx0 { continue; }
+            let cx = if is_left { rx0 as f64 + radius } else { rx1 as f64 - radius };
+            let cy = if is_top { ry0 as f64 + radius } else { ry1 as f64 - radius };
             let inner_r = (radius - bw).max(0.0);
             for y in cy0..cy1 {
                 let py = y as f64 + 0.5;
-                let dy = if is_top {
-                    (cy - py).max(0.0)
-                } else {
-                    (py - cy).max(0.0)
-                };
+                let dy = if is_top { (cy - py).max(0.0) } else { (py - cy).max(0.0) };
                 for x in cx0..cx1 {
                     let px = x as f64 + 0.5;
-                    let dx = if is_left {
-                        (cx - px).max(0.0)
-                    } else {
-                        (px - cx).max(0.0)
-                    };
+                    let dx = if is_left { (cx - px).max(0.0) } else { (px - cx).max(0.0) };
                     let outer_cov = if radius > 0.0 && dx > 0.0 && dy > 0.0 {
-                        let d = (dx * dx + dy * dy).sqrt() - radius;
-                        (0.5 - d).clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    };
-                    if outer_cov <= 0.0 {
-                        continue;
-                    }
-                    let mut dst = surface
-                        .pixel(x as u32, y as u32)
-                        .unwrap_or(crate::surface::RgbaPixel::TRANSPARENT);
+                        (0.5 - ((dx * dx + dy * dy).sqrt() - radius)).clamp(0.0, 1.0)
+                    } else { 1.0 };
+                    if outer_cov <= 0.0 { continue; }
+                    let mut dst = surface.pixel(x as u32, y as u32).unwrap_or(RgbaPixel::TRANSPARENT);
                     if bw > 0.0 && border.alpha != 0 {
                         let inner_cov = if inner_r > 0.0 && dx > 0.0 && dy > 0.0 {
-                            let d = (dx * dx + dy * dy).sqrt() - inner_r;
-                            (0.5 - d).clamp(0.0, 1.0)
+                            (0.5 - ((dx * dx + dy * dy).sqrt() - inner_r)).clamp(0.0, 1.0)
                         } else {
-                            let edge_x = if is_left {
-                                px - rx0 as f64
-                            } else {
-                                rx1 as f64 - px
-                            };
-                            let edge_y = if is_top {
-                                py - ry0 as f64
-                            } else {
-                                ry1 as f64 - py
-                            };
+                            let edge_x = if is_left { px - rx0 as f64 } else { rx1 as f64 - px };
+                            let edge_y = if is_top { py - ry0 as f64 } else { ry1 as f64 - py };
                             (edge_x.min(edge_y) - bw + 0.5).clamp(0.0, 1.0)
                         };
                         let bg_cov = inner_cov.min(outer_cov);
                         let border_cov = (outer_cov - bg_cov).max(0.0);
-                        if bg_cov > 0.0 && bg.alpha != 0 {
-                            dst = blend_pixel_over(dst, bg, bg_cov);
-                        }
-                        if border_cov > 0.0 {
-                            dst = blend_pixel_over(dst, border, border_cov);
-                        }
+                        if bg_cov > 0.0 && bg.alpha != 0 { dst = blend_pixel_over(dst, bg, bg_cov); }
+                        if border_cov > 0.0 { dst = blend_pixel_over(dst, border, border_cov); }
                     } else if bg.alpha != 0 {
                         dst = blend_pixel_over(dst, bg, outer_cov);
                     }

@@ -1,152 +1,78 @@
 //! Module: hex_toolkit.switch
 //! Purpose: Own switch position, delayed backend state and caller-clock animation.
-//! Created: 2026-10-05
-//! Architecture: handled signals dispatch requests and ordinary signals publish commits; a
-//! weak WidgetClass measures and paints the switch node and slider sub-node,
-//! owns the input-only event window, and multipress/pan gestures drive the handle.
-//! Provenance: GTK3.24.52 gtkswitch.c, GTK team, LGPL-2.0-or-later; independently
-//! translated active/state distinction, handled accumulator, half-width geometry
-//! and 100ms ease-out animation.
 
-use crate::container::{CssBoxExtents, draw_css_box, draw_css_outline, draw_css_style_box};
-use crate::gdk_event::GdkEventMask;
+use crate::container::{
+    CssBoxExtents, create_widget_child_window, destroy_widget_child_window, draw_css_box,
+    draw_css_outline, draw_css_style_box, wait_window,
+};
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
+use crate::event_controller::{ClassHandlerSlot, ControllerError, EventControllerKey, PropagationPhase};
+use crate::gdk_event::{GdkEventMask, GdkEventPayload, GdkNotifyType};
 use crate::gdk_window::GdkWindow;
-use crate::geometry::{GdkRectangle, GeometryError, PixelRect};
-use crate::gesture::{EventSequenceState, Gesture, GesturePanDirection};
+use crate::geometry::{GdkRectangle, PixelRect};
+use crate::gesture::{EventSequenceState, Gesture, GestureMultiPress, GesturePan, GesturePanDirection};
 use crate::signal::{HandlerId, Signal};
 use crate::widget::{
-    WidgetChange, WidgetClass, WidgetClassError, WidgetDraw, WidgetError, WidgetEvent,
-    WidgetNativeClassFuture, WidgetNativeError, WidgetState, WidgetStateFlags,
+    WidgetChange, WidgetClass, WidgetDraw, WidgetEvent, WidgetNativeClassFuture, WidgetState,
+    WidgetStateFlags, WidgetTickId,
 };
 use crate::widget_layout::{WidgetAxisSize, WidgetLayoutAxis};
-use crate::widget_object::{OwnedWidget, WidgetObject};
+use crate::widget_object::{
+    OwnedWidget, WidgetActivationConnection, WidgetActivationObserver, WidgetActivationReceipt,
+    WidgetObject,
+};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-const SWITCH_ACTIVATION_KEYS: [&str; 4] = ["space", "KP_Space", "Return", "KP_Enter"];
-
-/// GTK switch animation duration, in caller monotonic nanoseconds.
+const ACTIVATION_KEYS: [&str; 4] = ["space", "KP_Space", "Return", "KP_Enter"];
 pub const SWITCH_ANIMATION_DURATION_NS: u64 = 100_000_000;
 const SWITCH_HANDLE_PARTS: u32 = 2;
-const SWITCH_NANOSECONDS_PER_MICROSECOND: u64 = 1000;
-const SWITCH_SLIDER_NODE: &str = "slider";
-/// GtkBuiltinIcon request when the slider node sets no CSS minimum size.
+const NS_PER_US: u64 = 1000;
+const SLIDER_NODE: &str = "slider";
 const SWITCH_SLIDER_DEFAULT_SIZE: i32 = 16;
-/// The pan handle switches state once it passes the middle of its travel.
-const SWITCH_PAN_THRESHOLD: f64 = 0.5;
+const PAN_THRESHOLD: f64 = 0.5;
 
-/// Switch-owned request identity; a later active transition supersedes it.
+fn sw_err(e: impl std::fmt::Debug) -> ToolkitError {
+    ToolkitError::message(ErrorDomain::Widget, ErrorKind::InvalidArgument, format!("switch: widget: {e:?}"))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SwitchRequestId(u64);
 
-/// Visual/backend state; backend state selects the trough color while handle position
-/// selects its location.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SwitchSnapshot {
     pub active: bool,
-    /// Last explicitly accepted backend state.
     pub state: bool,
-    /// Unit horizontal handle travel, zero at left and one at right.
     pub handle_position: f64,
     pub animating: bool,
-    /// Explicit policy; true by default, without a native settings dependency.
     pub animations_enabled: bool,
     pub pending_request: Option<SwitchRequestId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SwitchChangeKind {
-    /// Requested active position changed; emitted after state-set/default work.
-    Active,
-    /// Accepted backend state changed; emitted after active synchronization.
-    State,
-    Visual,
-    /// A pending backend request completed without a property transition.
-    RequestCompleted,
-    Destroyed,
-}
+pub enum SwitchChangeKind { Active, State, Visual, RequestCompleted, Destroyed }
 
-/// Values before and after a committed transition; reentry may make later getters differ.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SwitchChange {
-    pub kind: SwitchChangeKind,
-    pub previous: SwitchSnapshot,
-    pub current: SwitchSnapshot,
-}
+pub struct SwitchChange { pub kind: SwitchChangeKind, pub previous: SwitchSnapshot, pub current: SwitchSnapshot }
 
-/// Active transition presented to boolean-returning backend handlers.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SwitchStateRequest {
-    pub id: SwitchRequestId,
-    pub state: bool,
-    pub snapshot: SwitchSnapshot,
-}
+pub(crate) struct SwitchStateRequest { pub id: SwitchRequestId, pub state: bool, pub snapshot: SwitchSnapshot }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SwitchError {
-    Widget(WidgetError),
-    /// Frame time preceded the last accepted time in this transition.
-    NonMonotonicTime,
-    StaleRequest,
-    /// Snapshot handle position is nonfinite or outside unit travel.
-    InvalidHandlePosition,
-    Geometry(GeometryError),
-}
-
-impl std::fmt::Display for SwitchError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "switch operation rejected: {self:?}")
-    }
-}
-
-impl std::error::Error for SwitchError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Widget(error) => Some(error),
-            Self::Geometry(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SwitchPropertyNotification {
-    pub name: &'static str,
-    pub value: bool,
-}
-
-// State-set uses run-last class dispatch; activate is run-first. A subclass can
-// defer backend state by returning false, leaving the request pending.
-pub trait SwitchClass {
-    fn activate(&self, switch: &Switch) -> Result<(), SwitchError> {
-        switch.activate_default()
-    }
-
-    /// Returns whether the backend state is now synchronized with the request.
-    fn state_set(&self, switch: &Switch, active: bool) -> Result<bool, SwitchError> {
-        switch.state_set_default(active)?;
-        Ok(true)
-    }
-}
+pub struct SwitchPropertyNotification { pub name: &'static str, pub value: bool }
 
 #[derive(Clone, Copy, Default)]
-struct Animation {
-    first_frame: Option<u64>,
-    last_frame: Option<u64>,
-}
+struct Animation { first_frame: Option<u64>, last_frame: Option<u64> }
 
-struct State {
-    snapshot: SwitchSnapshot,
-    next_request: u64,
-    animation: Option<Animation>,
-}
+struct State { snapshot: SwitchSnapshot, next_request: u64, animation: Option<Animation> }
+struct SwitchGestures { press: Gesture, pan: Gesture }
 
-struct Inner {
+#[doc(hidden)]
+pub struct Inner {
     widget: WidgetState,
-    class: RefCell<Option<Rc<dyn SwitchClass>>>,
-    tick: Cell<Option<crate::widget::WidgetTickId>>,
+    tick: Cell<Option<WidgetTickId>>,
     property_notify: Signal<SwitchPropertyNotification>,
-    keyboard: RefCell<Option<crate::event_controller::EventControllerKey>>,
+    keyboard: RefCell<Option<EventControllerKey>>,
     state: RefCell<State>,
     changed: Signal<SwitchChange>,
     state_set: Signal<SwitchStateRequest, bool>,
@@ -155,997 +81,457 @@ struct Inner {
     event_window: RefCell<Option<GdkWindow>>,
     gestures: RefCell<Option<SwitchGestures>>,
     in_switch: Cell<bool>,
-    class_error: RefCell<Option<WidgetClassError>>,
-}
-
-// GTK's bubble-phase multipress gesture toggles on release; the horizontal pan gesture drags
-// the handle when the press started on it.
-struct SwitchGestures {
-    press: Gesture,
-    pan: Gesture,
+    class_error: RefCell<Option<ToolkitError>>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        if let Some(keyboard) = self.keyboard.get_mut().take() {
-            let _ = keyboard.controller().detach();
+        if let Some(k) = self.keyboard.get_mut().take() { let _ = k.controller().detach(); }
+        if let Some(g) = self.gestures.get_mut().take() {
+            let _ = g.press.controller().detach();
+            let _ = g.pan.controller().detach();
         }
-        if let Some(gestures) = self.gestures.get_mut().take() {
-            let _ = gestures.press.controller().detach();
-            let _ = gestures.pan.controller().detach();
-        }
-        if let Some(id) = self.tick.take() {
-            self.widget.remove_tick_callback(id);
-        }
-        if let Some(handler) = self.base_handler.take() {
-            self.widget.disconnect_changed(handler);
-        }
+        if let Some(t) = self.tick.take() { self.widget.remove_tick_callback(t); }
+        if let Some(h) = self.base_handler.take() { self.widget.disconnect_changed(h); }
     }
-}
-
-/// Shared switch: true state-set handlers defer backend acknowledgment to
-/// complete_request/set_state.
-#[derive(Clone)]
-pub struct Switch {
-    inner: Rc<Inner>,
 }
 
 #[derive(Clone)]
-pub struct WeakSwitch {
-    inner: Weak<Inner>,
-}
+pub struct Switch { inner: Rc<Inner> }
 
-impl WeakSwitch {
-    pub fn upgrade(&self) -> Option<Switch> {
-        self.inner.upgrade().map(|inner| Switch { inner })
-    }
-}
+crate::impl_rc_handle!(Switch => Inner, inner);
+pub type WeakSwitch = crate::handle::WeakHandle<Switch>;
 
-impl Default for Switch {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl Default for Switch { fn default() -> Self { Self::new() } }
 
 impl WidgetObject for Switch {
-    fn activation_signal(&self) -> Option<&'static str> {
-        Some("activate")
+    fn activation_signal(&self) -> Option<&'static str> { Some("activate") }
+    fn emit_activation(&self) -> Option<WidgetActivationReceipt> { Some(WidgetActivationReceipt::new(self.activate())) }
+    fn connect_action_activation(&self, cb: WidgetActivationObserver) -> Result<Option<WidgetActivationConnection>, ToolkitError> {
+        let src = self.clone();
+        let h = self.inner.activated.connect(move |_| cb());
+        Ok(Some(WidgetActivationConnection::new(self.widget(), move || { src.disconnect(h); })))
     }
-
-    fn emit_activation(&self) -> Option<crate::widget_object::WidgetActivationReceipt> {
-        Some(crate::widget_object::WidgetActivationReceipt::new(
-            self.activate(),
-        ))
-    }
-
-    fn connect_action_activation(
-        &self,
-        callback: crate::widget_object::WidgetActivationObserver,
-    ) -> Result<
-        Option<crate::widget_object::WidgetActivationConnection>,
-        crate::widget_object::WidgetActivationError,
-    > {
-        let source = self.clone();
-        let handler = self.on_activated(move |_| callback());
-        Ok(Some(crate::widget_object::WidgetActivationConnection::new(
-            self.widget(),
-            move || {
-                source.disconnect(handler);
-            },
-        )))
-    }
-
-    fn widget_state(&self) -> WidgetState {
-        self.widget()
-    }
+    fn widget_state(&self) -> WidgetState { self.widget() }
 }
 
 impl Switch {
-    /// gtk_switch_new: hidden, sensitive and focusable with active and state false, its class,
-    /// key activation, multipress and pan gestures installed.
     pub fn new() -> Self {
-        let switch = Self {
+        let sw = Self {
             inner: Rc::new_cyclic(|weak| Inner {
-                widget: WidgetState::with_builtin_class(
-                    Rc::new(SwitchWidgetClass(weak.clone())),
-                    "GtkSwitch",
-                    "switch",
-                ),
-                class: RefCell::new(None),
-                tick: Cell::new(None),
-                property_notify: Signal::new(),
-                keyboard: RefCell::new(None),
+                widget: WidgetState::with_builtin_class(Rc::new(SwitchWidgetClass(weak.clone())), "GtkSwitch", "switch"),
+                tick: Cell::new(None), property_notify: Signal::new(), keyboard: RefCell::new(None),
                 state: RefCell::new(State {
-                    snapshot: SwitchSnapshot {
-                        active: false,
-                        state: false,
-                        handle_position: 0.0,
-                        animating: false,
-                        animations_enabled: true,
-                        pending_request: None,
-                    },
-                    next_request: 0,
-                    animation: None,
+                    snapshot: SwitchSnapshot { active: false, state: false, handle_position: 0.0, animating: false, animations_enabled: true, pending_request: None },
+                    next_request: 0, animation: None,
                 }),
-                changed: Signal::new(),
-                state_set: Signal::new(),
-                activated: Signal::new(),
-                base_handler: Cell::new(None),
-                event_window: RefCell::new(None),
-                gestures: RefCell::new(None),
-                in_switch: Cell::new(false),
-                class_error: RefCell::new(None),
+                changed: Signal::new(), state_set: Signal::new(), activated: Signal::new(),
+                base_handler: Cell::new(None), event_window: RefCell::new(None),
+                gestures: RefCell::new(None), in_switch: Cell::new(false), class_error: RefCell::new(None),
             }),
         };
-        let widget = switch.widget();
-        widget
-            .set_has_window(false)
-            .expect("fresh windowless Switch");
-        widget.set_can_focus(true).expect("fresh focusable Switch");
-        let weak = switch.downgrade();
-        widget
-            .set_owned_body_capture(move || weak.upgrade().map(OwnedWidget::new))
-            .expect("fresh Switch body capture");
-        let weak = switch.downgrade();
-        widget
-            .set_activation_callback(Some(Rc::new(move || {
-                let Some(switch) = weak.upgrade() else {
-                    return Ok(false);
-                };
-                switch
-                    .activate()
-                    .map(|()| true)
-                    .map_err(|error| match error {
-                        SwitchError::Widget(error) => error,
-                        _ => WidgetError::HierarchyUnavailable,
-                    })
-            })))
-            .expect("fresh Switch activation hook");
-        let keyboard = crate::event_controller::EventControllerKey::new(&widget)
-            .expect("fresh Switch key controller");
-        // Activation keys stand in for key bindings, run after the bubble controllers.
-        keyboard
-            .controller()
-            .run_as_class_handler(crate::event_controller::ClassHandlerSlot::AfterChainUp);
-        let weak = switch.downgrade();
-        keyboard.connect_key_pressed(move |event| {
-            let modifiers = event.state
-                & crate::accelerator::ACCEL_MODIFIER_MASK
-                & !(crate::accelerator::ACCEL_LOCK | crate::accelerator::ACCEL_MOD2);
-            if modifiers != 0
-                || !SWITCH_ACTIVATION_KEYS
-                    .iter()
-                    .any(|name| event.keyval == crate::keysym::keyval_from_name(name))
-            {
-                return false;
-            }
-            let Some(switch) = weak.upgrade() else {
-                return false;
-            };
-            let _ = switch.widget().activate();
-            true
+        let w = sw.widget();
+        w.set_has_window(false).expect("fresh windowless Switch");
+        w.set_can_focus(true).expect("fresh focusable Switch");
+        let wk = sw.downgrade();
+        w.set_owned_body_capture(move || wk.upgrade().map(OwnedWidget::new)).expect("fresh Switch body capture");
+        let wk = sw.downgrade();
+        w.set_activation_callback(Some(Rc::new(move || {
+            wk.upgrade().map_or(Ok(false), |s| s.activate().map(|()| true).map_err(|e| e.to_widget_error()))
+        }))).expect("fresh Switch activation hook");
+        let kb = EventControllerKey::new(&w).expect("fresh Switch key controller");
+        kb.controller().run_as_class_handler(ClassHandlerSlot::AfterChainUp);
+        let wk = sw.downgrade();
+        kb.connect_key_pressed(move |ev| {
+            let mods = ev.state & crate::accelerator::ACCEL_MODIFIER_MASK & !(crate::accelerator::ACCEL_LOCK | crate::accelerator::ACCEL_MOD2);
+            if mods != 0 || !ACTIVATION_KEYS.iter().any(|n| ev.keyval == crate::keysym::keyval_from_name(n)) { return false; }
+            if let Some(s) = wk.upgrade() { let _ = s.widget().activate(); true } else { false }
         });
-        *switch.inner.keyboard.borrow_mut() = Some(keyboard);
-        switch
-            .install_gestures()
-            .expect("fresh Switch pointer gestures");
-        widget
-            .style_class()
-            .set_accessible_role(crate::accessibility::AccessibleRole::TOGGLE_BUTTON);
-        let weak = switch.downgrade();
-        let handler = widget
-            .connect_changed(move |change| {
-                if matches!(change, WidgetChange::Destroyed) {
-                    if let Some(switch) = weak.upgrade() {
-                        switch.record_destruction();
-                    }
-                }
-            })
-            .expect("fresh switch base state is live");
-        switch.inner.base_handler.set(Some(handler));
-        let read = switch.downgrade();
-        let write = switch.downgrade();
-        widget
-            .install_action_presentation(Some(Rc::new(
-                crate::action::WidgetActionPresentation::toggle(
-                    move || {
-                        read.upgrade()
-                            .map(|switch| switch.is_active())
-                            .ok_or(crate::action::WidgetActionSyncError::Stale)
-                    },
-                    move |active| {
-                        write
-                            .upgrade()
-                            .ok_or(crate::action::WidgetActionSyncError::Stale)?
-                            .set_active(active)
-                            .map_err(|error| {
-                                crate::action::WidgetActionSyncError::Source(Some(Box::new(error)))
-                            })
-                    },
-                ),
-            )))
-            .expect("fresh Switch action projection");
-        switch
+        *sw.inner.keyboard.borrow_mut() = Some(kb);
+        sw.install_gestures().expect("fresh Switch pointer gestures");
+        w.style_class().set_accessible_role(crate::accessibility::AccessibleRole::TOGGLE_BUTTON);
+        let wk = sw.downgrade();
+        let h = w.connect_changed(move |c| {
+            if matches!(c, WidgetChange::Destroyed) { if let Some(s) = wk.upgrade() { s.record_destruction(); } }
+        }).expect("fresh switch base state is live");
+        sw.inner.base_handler.set(Some(h));
+        let (r, wr) = (sw.downgrade(), sw.downgrade());
+        w.install_action_presentation(Some(Rc::new(crate::action::WidgetActionPresentation::toggle(
+            move || r.upgrade().map(|s| s.is_active()).ok_or_else(|| ToolkitError::new(ErrorDomain::Action, ErrorKind::Stale, "widget action sync: stale")),
+            move |active| wr.upgrade().ok_or_else(|| ToolkitError::new(ErrorDomain::Action, ErrorKind::Stale, "widget action sync: stale"))?
+                .set_active(active).map_err(|e| ToolkitError::message(ErrorDomain::Action, ErrorKind::InvalidArgument, format!("widget action sync: source: {:?}", Some(Box::new(e))))),
+        )))).expect("fresh Switch action projection");
+        sw
     }
 
-    pub fn widget(&self) -> WidgetState {
-        self.inner.widget.clone()
-    }
+    pub fn widget(&self) -> WidgetState { self.inner.widget.clone() }
+    pub fn downgrade(&self) -> WeakSwitch { crate::handle::RcHandle::downgrade(self) }
+    pub fn snapshot(&self) -> SwitchSnapshot { self.inner.state.borrow().snapshot }
+    pub fn is_active(&self) -> bool { self.snapshot().active }
+    pub fn state(&self) -> bool { self.snapshot().state }
+    pub fn take_class_error(&self) -> Option<ToolkitError> { self.inner.class_error.borrow_mut().take() }
 
-    pub fn downgrade(&self) -> WeakSwitch {
-        WeakSwitch {
-            inner: Rc::downgrade(&self.inner),
-        }
+    fn commit(&self, f: impl FnOnce(&mut State) -> bool) -> Option<(SwitchSnapshot, SwitchSnapshot)> {
+        let mut s = self.inner.state.borrow_mut();
+        let prev = s.snapshot;
+        f(&mut s).then_some((prev, s.snapshot))
     }
-
-    pub fn snapshot(&self) -> SwitchSnapshot {
-        self.inner.state.borrow().snapshot
+    fn update(&self, kind: SwitchChangeKind, f: impl FnOnce(&mut State) -> bool) {
+        if let Some((prev, cur)) = self.commit(f) { self.notify(kind, prev, cur); }
     }
-
-    pub fn is_active(&self) -> bool {
-        self.snapshot().active
-    }
-
-    pub fn state(&self) -> bool {
-        self.snapshot().state
-    }
-
-    /// Applies a change to the stored snapshot, returning it before and after when applied.
-    fn commit(
-        &self,
-        change: impl FnOnce(&mut State) -> bool,
-    ) -> Option<(SwitchSnapshot, SwitchSnapshot)> {
-        let mut state = self.inner.state.borrow_mut();
-        let previous = state.snapshot;
-        change(&mut state).then_some((previous, state.snapshot))
-    }
-
-    fn update(&self, kind: SwitchChangeKind, change: impl FnOnce(&mut State) -> bool) {
-        if let Some((previous, current)) = self.commit(change) {
-            self.notify(kind, previous, current);
-        }
-    }
-
     fn notify(&self, kind: SwitchChangeKind, previous: SwitchSnapshot, current: SwitchSnapshot) {
-        let widget = self.widget();
-        let _ = widget.queue_allocate().and_then(|()| widget.queue_draw());
+        let w = self.widget();
+        let _ = w.queue_allocate().and_then(|()| w.queue_draw());
         let _ = self.synchronize_tick();
-        self.inner.changed.emit(&SwitchChange {
-            kind,
-            previous,
-            current,
-        });
-        let property = match kind {
+        self.inner.changed.emit(&SwitchChange { kind, previous, current });
+        let prop = match kind {
             SwitchChangeKind::Active => Some(("active", current.active)),
             SwitchChangeKind::State => Some(("state", current.state)),
             _ => None,
         };
-        if let Some((name, value)) = property {
-            self.widget().notify_property(name);
-            self.inner
-                .property_notify
-                .emit(&SwitchPropertyNotification { name, value });
+        if let Some((name, value)) = prop {
+            w.notify_property(name);
+            self.inner.property_notify.emit(&SwitchPropertyNotification { name, value });
         }
     }
 
-    /// Observe committed local changes; capture weak handles.
-    pub fn on_changed(&self, callback: impl Fn(&SwitchChange) + 'static) -> HandlerId {
-        self.inner.changed.connect(callback)
-    }
-
-    /// Return true to stop later handlers and default backend synchronization.
-    /// A retained request identity permits a separately scheduled completion.
-    pub fn on_state_set(
-        &self,
-        callback: impl Fn(&SwitchStateRequest) -> bool + 'static,
-    ) -> HandlerId {
-        self.inner.state_set.connect(callback)
-    }
-
-    /// Observe run-first activation after its default has started or committed.
-    pub fn on_activated(&self, callback: impl Fn(&SwitchSnapshot) + 'static) -> HandlerId {
-        self.inner.activated.connect(callback)
-    }
-
+    pub fn on_changed(&self, cb: impl Fn(&SwitchChange) + 'static) -> HandlerId { self.inner.changed.connect(cb) }
     pub fn disconnect(&self, id: HandlerId) -> bool {
-        self.inner.changed.disconnect(id)
-            || self.inner.state_set.disconnect(id)
-            || self.inner.activated.disconnect(id)
+        self.inner.changed.disconnect(id) || self.inner.state_set.disconnect(id) || self.inner.activated.disconnect(id)
+    }
+    pub fn set_blocked(&self, id: HandlerId, b: bool) -> bool {
+        self.inner.changed.set_blocked(id, b) || self.inner.state_set.set_blocked(id, b) || self.inner.activated.set_blocked(id, b)
     }
 
-    pub fn set_blocked(&self, id: HandlerId, blocked: bool) -> bool {
-        self.inner.changed.set_blocked(id, blocked)
-            || self.inner.state_set.set_blocked(id, blocked)
-            || self.inner.activated.set_blocked(id, blocked)
-    }
-
-    /// Commit requested position and issue state-set before active notification.
-    /// This also stops animation when active already equals the requested value.
-    pub fn set_active(&self, active: bool) -> Result<(), SwitchError> {
-        self.widget().ensure_live().map_err(SwitchError::Widget)?;
-        let mut request = None;
-        let Some((previous, current)) = self.commit(|state| {
-            let previous = state.snapshot;
-            if previous.active == active && !previous.animating {
-                return false;
+    pub fn set_active(&self, active: bool) -> Result<(), ToolkitError> {
+        self.widget().ensure_live().map_err(sw_err)?;
+        let mut req = None;
+        let Some((prev, cur)) = self.commit(|s| {
+            let p = s.snapshot;
+            if p.active == active && !p.animating { return false; }
+            if p.active != active {
+                s.next_request += 1;
+                let id = SwitchRequestId(s.next_request);
+                req = Some(id);
+                s.snapshot.pending_request = Some(id);
+                s.snapshot.handle_position = if active { 1.0 } else { 0.0 };
             }
-            if previous.active != active {
-                state.next_request += 1;
-                let id = SwitchRequestId(state.next_request);
-                request = Some(id);
-                state.snapshot.pending_request = Some(id);
-                state.snapshot.handle_position = if active { 1.0 } else { 0.0 };
-            }
-            state.snapshot.active = active;
-            state.snapshot.animating = false;
-            state.animation = None;
+            s.snapshot.active = active;
+            s.snapshot.animating = false;
+            s.animation = None;
             true
-        }) else {
-            return Ok(());
-        };
-        let Some(id) = request else {
-            self.notify(SwitchChangeKind::Visual, previous, current);
-            return Ok(());
-        };
-        let event = SwitchStateRequest {
-            id,
-            state: active,
-            snapshot: current,
-        };
-        let mut result = Ok(());
-        if self.inner.state_set.emit_handled(&event).is_none() {
-            let class = self.inner.class.borrow().clone();
-            let synchronized = match class {
-                Some(class) => class.state_set(self, active),
-                None => self.state_set_default(active).map(|()| true),
-            };
-            // An already matching backend needs no state event, but the request has completed.
-            result = match synchronized {
-                Ok(true) => {
-                    self.clear_request(id);
-                    Ok(())
-                }
-                Ok(false) => Ok(()),
-                Err(error) => Err(error),
-            };
+        }) else { return Ok(()); };
+        let Some(id) = req else { self.notify(SwitchChangeKind::Visual, prev, cur); return Ok(()); };
+        let mut res = Ok(());
+        if self.inner.state_set.emit_handled(&SwitchStateRequest { id, state: active, snapshot: cur }).is_none() {
+            if self.widget().get_action_name().is_some() { let _ = self.widget().activate_bound_action(); }
+            res = self.set_state(active).map(|()| self.clear_request(id));
         }
-        self.notify(SwitchChangeKind::Active, previous, current);
-        result
+        self.notify(SwitchChangeKind::Active, prev, cur);
+        res
     }
 
-    pub fn state_set_default(&self, active: bool) -> Result<(), SwitchError> {
-        if self.widget().get_action_name().is_some() {
-            let _ = self.widget().activate_bound_action();
-        }
-        self.set_state(active)
-    }
-
-    /// Commit backend state and synchronize active before state notification.
-    /// As GTK does, an unchanged backend state is a no-op even if active differs.
-    pub fn set_state(&self, backend: bool) -> Result<(), SwitchError> {
-        self.widget().ensure_live().map_err(SwitchError::Widget)?;
-        let (previous, current) = {
-            let mut state = self.inner.state.borrow_mut();
-            let previous = state.snapshot;
-            if previous.state == backend {
-                return Ok(());
-            }
-            state.snapshot.state = backend;
-            state.snapshot.pending_request = None;
-            (previous, state.snapshot)
+    pub fn set_state(&self, backend: bool) -> Result<(), ToolkitError> {
+        self.widget().ensure_live().map_err(sw_err)?;
+        let (prev, cur) = {
+            let mut s = self.inner.state.borrow_mut();
+            let p = s.snapshot;
+            if p.state == backend { return Ok(()); }
+            s.snapshot.state = backend;
+            s.snapshot.pending_request = None;
+            (p, s.snapshot)
         };
-        let result = self.set_active(backend);
-        let widget = self.widget();
-        let flagged = if backend {
-            widget.set_state_flags(WidgetStateFlags::CHECKED, false)
-        } else {
-            widget.unset_state_flags(WidgetStateFlags::CHECKED)
-        };
-        self.notify(SwitchChangeKind::State, previous, current);
-        result.and(flagged.map_err(SwitchError::Widget))
+        let res = self.set_active(backend);
+        let w = self.widget();
+        let flagged = if backend { w.set_state_flags(WidgetStateFlags::CHECKED, false) } else { w.unset_state_flags(WidgetStateFlags::CHECKED) };
+        self.notify(SwitchChangeKind::State, prev, cur);
+        res.and(flagged.map_err(sw_err))
     }
 
-    /// Acknowledges an outstanding request, including a rejection returning the prior backend
-    /// value; reconciles active even if backend is unchanged.
-    pub fn complete_request(&self, id: SwitchRequestId, backend: bool) -> Result<(), SwitchError> {
+    pub fn complete_request(&self, id: SwitchRequestId, backend: bool) -> Result<(), ToolkitError> {
         if self.snapshot().pending_request != Some(id) {
-            return Err(SwitchError::StaleRequest);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "switch: stale request"));
         }
-        if self.state() == backend {
-            self.set_active(backend)?;
-        } else {
-            self.set_state(backend)?;
-        }
+        if self.state() == backend { self.set_active(backend)?; } else { self.set_state(backend)?; }
         self.clear_request(id);
         Ok(())
     }
 
     fn clear_request(&self, id: SwitchRequestId) {
-        self.update(SwitchChangeKind::RequestCompleted, |state| {
-            state
-                .snapshot
-                .pending_request
-                .take_if(|pending| *pending == id)
-                .is_some()
-        });
+        self.update(SwitchChangeKind::RequestCompleted, |s| s.snapshot.pending_request.take_if(|p| *p == id).is_some());
     }
 
     fn record_destruction(&self) {
-        self.update(SwitchChangeKind::Destroyed, |state| {
-            state.snapshot.animating = false;
-            state.snapshot.pending_request = None;
-            state.animation = None;
-            true
-        });
-        // Dispose destroys the handlers, including those pending in a running emission.
+        self.update(SwitchChangeKind::Destroyed, |s| { s.snapshot.animating = false; s.snapshot.pending_request = None; s.animation = None; true });
         self.inner.state_set.disconnect_all();
         self.inner.activated.disconnect_all();
         self.inner.property_notify.disconnect_all();
     }
 
-    /// Set explicit animation policy. Disabling does not advance an existing
-    /// transition automatically; the next frame completes it without interpolation.
-    pub fn set_animations_enabled(&self, enabled: bool) {
-        self.update(SwitchChangeKind::Visual, |state| {
-            let changed = state.snapshot.animations_enabled != enabled;
-            state.snapshot.animations_enabled = enabled;
-            changed
-        });
+    pub fn set_animations_enabled(&self, on: bool) {
+        self.update(SwitchChangeKind::Visual, |s| std::mem::replace(&mut s.snapshot.animations_enabled, on) != on);
     }
 
-    /// Starts the 100ms caller-clock transition, or toggles at once without animations; like
-    /// gtk_switch_activate it needs no visible or sensitive ancestry (a destroyed one refuses).
-    pub fn activate_default(&self) -> Result<(), SwitchError> {
-        self.inner
-            .widget
-            .ensure_live()
-            .map_err(SwitchError::Widget)?;
-        self.begin_toggle_animation()
-    }
-
-    // gtk_switch_begin_toggle_animation: a frame-clock transition, or an immediate toggle when
-    // animations are disabled.
-    fn begin_toggle_animation(&self) -> Result<(), SwitchError> {
-        if self.snapshot().animations_enabled
-            && self.widget().setting_boolean("gtk-enable-animations", true)
-        {
-            self.update(SwitchChangeKind::Visual, |state| {
-                state.animation = Some(Animation::default());
-                state.snapshot.animating = true;
-                true
-            });
+    fn begin_toggle_animation(&self) -> Result<(), ToolkitError> {
+        if self.snapshot().animations_enabled && self.widget().setting_boolean("gtk-enable-animations", true) {
+            self.update(SwitchChangeKind::Visual, |s| { s.animation = Some(Animation::default()); s.snapshot.animating = true; true });
             Ok(())
-        } else {
-            self.set_active(!self.is_active())
-        }
+        } else { self.set_active(!self.is_active()) }
     }
 
-    /// Advances explicit monotonic frames with GTK ease-out cubic travel; active changes only at
-    /// completion. Backward time rejects before mutation.
-    pub fn advance_frame(&self, now_ns: u64) -> Result<(), SwitchError> {
-        let (mut animation, snapshot) = {
-            let state = self.inner.state.borrow();
-            let Some(animation) = state.animation else {
-                return Ok(());
-            };
-            (animation, state.snapshot)
+    pub fn advance_frame(&self, now_ns: u64) -> Result<(), ToolkitError> {
+        let (mut anim, snap) = {
+            let s = self.inner.state.borrow();
+            let Some(a) = s.animation else { return Ok(()); };
+            (a, s.snapshot)
         };
-        if animation.last_frame.is_some_and(|last| now_ns < last) {
-            return Err(SwitchError::NonMonotonicTime);
+        if anim.last_frame.is_some_and(|l| now_ns < l) {
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "switch: non monotonic time"));
         }
-        let first = animation.first_frame.unwrap_or(now_ns);
-        if now_ns - first > SWITCH_ANIMATION_DURATION_NS || !snapshot.animations_enabled {
-            return self.set_active(!snapshot.active);
+        let first = anim.first_frame.unwrap_or(now_ns);
+        if now_ns - first > SWITCH_ANIMATION_DURATION_NS || !snap.animations_enabled {
+            return self.set_active(!snap.active);
         }
-        let elapsed = (now_ns - first) as f64 / SWITCH_ANIMATION_DURATION_NS as f64;
-        let remaining = 1.0 - elapsed;
-        let eased = 1.0 - remaining * remaining * remaining;
-        animation.first_frame = Some(first);
-        animation.last_frame = Some(now_ns);
-        self.update(SwitchChangeKind::Visual, |state| {
-            state.snapshot.handle_position = if snapshot.active { 1.0 - eased } else { eased };
-            state.animation = Some(animation);
+        let rem = 1.0 - (now_ns - first) as f64 / SWITCH_ANIMATION_DURATION_NS as f64;
+        let eased = 1.0 - rem * rem * rem;
+        anim.first_frame = Some(first); anim.last_frame = Some(now_ns);
+        self.update(SwitchChangeKind::Visual, |s| {
+            s.snapshot.handle_position = if snap.active { 1.0 - eased } else { eased };
+            s.animation = Some(anim);
             true
         });
         Ok(())
     }
 
-    pub fn set_class(&self, class: Option<Rc<dyn SwitchClass>>) {
-        drop(self.inner.class.replace(class));
-    }
-
-    pub fn activate(&self) -> Result<(), SwitchError> {
-        self.widget().ensure_live().map_err(SwitchError::Widget)?;
-        let class = self.inner.class.borrow().clone();
-        match class {
-            Some(class) => class.activate(self)?,
-            None => self.activate_default()?,
-        }
-        if !self.widget().is_destroyed() {
-            self.inner.activated.emit(&self.snapshot());
-        }
+    pub fn activate(&self) -> Result<(), ToolkitError> {
+        self.widget().ensure_live().map_err(sw_err)?;
+        self.begin_toggle_animation()?;
+        if !self.widget().is_destroyed() { self.inner.activated.emit(&self.snapshot()); }
         Ok(())
     }
 
-    pub fn property(&self, name: &str) -> Option<bool> {
-        match name {
-            "active" => Some(self.is_active()),
-            "state" => Some(self.state()),
-            _ => None,
-        }
+    crate::signal_methods! {
+        pub connect connect_property_notify(&SwitchPropertyNotification) => [inner.property_notify];
+        pub disconnect disconnect_property_notify => [inner.property_notify];
     }
 
-    /// One property write with notifications frozen until it finishes.
-    pub fn set_property(&self, name: &str, value: bool) -> Result<(), SwitchError> {
-        let _freeze = self.widget().freeze_property_notify();
-        match name {
-            "active" => self.set_active(value),
-            "state" => self.set_state(value),
-            _ => Err(SwitchError::StaleRequest),
-        }
-    }
-
-    pub fn connect_property_notify(
-        &self,
-        callback: impl Fn(&SwitchPropertyNotification) + 'static,
-    ) -> HandlerId {
-        self.inner.property_notify.connect(callback)
-    }
-
-    pub fn disconnect_property_notify(&self, id: HandlerId) -> bool {
-        self.inner.property_notify.disconnect(id)
-    }
-
-    fn synchronize_tick(&self) -> Result<(), SwitchError> {
+    fn synchronize_tick(&self) -> Result<(), ToolkitError> {
         if !self.snapshot().animating || self.widget().is_destroyed() {
-            if let Some(id) = self.inner.tick.take() {
-                self.widget().remove_tick_callback(id);
+            if let Some(id) = self.inner.tick.take() { self.widget().remove_tick_callback(id); }
+            return Ok(());
+        }
+        if self.inner.tick.get().is_some() { return Ok(()); }
+        let wk = self.downgrade();
+        let id = self.widget().add_tick_callback(move |ev| {
+            let Some(s) = wk.upgrade() else { return false; };
+            if let Some(t) = ev.clock.get_frame_time().ok().and_then(|t| u64::try_from(t).ok()?.checked_mul(NS_PER_US)) {
+                let _ = s.advance_frame(t);
             }
-            return Ok(());
-        }
-        if self.inner.tick.get().is_some() {
-            return Ok(());
-        }
-        let weak = self.downgrade();
-        let id = self
-            .widget()
-            .add_tick_callback(move |event| {
-                let Some(switch) = weak.upgrade() else {
-                    return false;
-                };
-                let time = event.clock.get_frame_time().ok().and_then(|time| {
-                    u64::try_from(time)
-                        .ok()?
-                        .checked_mul(SWITCH_NANOSECONDS_PER_MICROSECOND)
-                });
-                if let Some(time) = time {
-                    let _ = switch.advance_frame(time);
-                }
-                let active = switch.snapshot().animating && !switch.widget().is_destroyed();
-                if !active {
-                    switch.inner.tick.set(None);
-                }
-                active
-            })
-            .map_err(SwitchError::Widget)?;
+            let active = s.snapshot().animating && !s.widget().is_destroyed();
+            if !active { s.inner.tick.set(None); }
+            active
+        }).map_err(sw_err)?;
         self.inner.tick.set(Some(id));
         Ok(())
     }
-}
 
-impl SwitchSnapshot {
-    /// Derives the half-width handle from an explicit styled content allocation; odd widths keep
-    /// the extra pixel in travel. No text/CSS measurement or RTL mirroring is inferred.
-    pub fn handle_bounds(self, content: PixelRect) -> Result<PixelRect, SwitchError> {
-        if !self.handle_position.is_finite() || !(0.0..=1.0).contains(&self.handle_position) {
-            return Err(SwitchError::InvalidHandlePosition);
+    fn install_gestures(&self) -> Result<(), ControllerError> {
+        let w = self.widget();
+        let press = GestureMultiPress::new(&w)?.gesture();
+        let pan = GesturePan::new_with_orientation(&w, crate::box_layout::BoxOrientation::Horizontal)?.gesture();
+        for g in [&press, &pan] {
+            g.set_touch_only(false);
+            g.set_exclusive(true);
+            g.controller().set_propagation_phase(PropagationPhase::Bubble)?;
         }
-        let width = content.width() / SWITCH_HANDLE_PARTS;
-        let travel = content.width() - width;
-        let offset = (self.handle_position * f64::from(travel)).round() as i64;
-        let x = content
-            .x()
-            .checked_add(offset)
-            .ok_or(SwitchError::Geometry(GeometryError::CoordinateOverflow))?;
-        PixelRect::new(x, content.y(), width, content.height()).map_err(SwitchError::Geometry)
-    }
-}
-
-impl Switch {
-    // gtk_switch_init adds the press, then the pan; the pan runs first, so its drag-end sees
-    // the press still owning a click and keeps the toggle animation the release starts.
-    fn install_gestures(&self) -> Result<(), crate::event_controller::ControllerError> {
-        let widget = self.widget();
-        let press = crate::gesture::GestureMultiPress::new(&widget)?.gesture();
-        let pan = crate::gesture::GesturePan::new_with_orientation(
-            &widget,
-            crate::box_layout::BoxOrientation::Horizontal,
-        )?
-        .gesture();
-        for gesture in [&press, &pan] {
-            gesture.set_touch_only(false);
-            gesture.set_exclusive(true);
-            gesture
-                .controller()
-                .set_propagation_phase(crate::event_controller::PropagationPhase::Bubble)?;
-        }
-        let weak = self.downgrade();
-        press.connect_pressed(move |press| {
-            if let Some(switch) = weak.upgrade() {
-                switch.press_pressed(press.position.x);
-            }
-        });
-        let weak = self.downgrade();
-        press.connect_released(move |_| {
-            if let Some(switch) = weak.upgrade() {
-                switch.press_released();
-            }
-        });
-        let weak = self.downgrade();
-        pan.connect_pan(move |event| {
-            if let Some(switch) = weak.upgrade() {
-                switch.pan_moved(event.direction, event.offset);
-            }
-        });
-        let weak = self.downgrade();
-        pan.connect_drag_end(move |_| {
-            if let Some(switch) = weak.upgrade() {
-                switch.pan_ended();
-            }
-        });
-        self.inner
-            .gestures
-            .replace(Some(SwitchGestures { press, pan }));
+        let wk = self.downgrade();
+        press.connect_pressed(move |p| { if let Some(s) = wk.upgrade() { s.press_pressed(p.position.x); } });
+        let wk = self.downgrade();
+        press.connect_released(move |_| { if let Some(s) = wk.upgrade() { s.press_released(); } });
+        let wk = self.downgrade();
+        pan.connect_pan(move |e| { if let Some(s) = wk.upgrade() { s.pan_moved(e.direction, e.offset); } });
+        let wk = self.downgrade();
+        pan.connect_drag_end(move |_| { if let Some(s) = wk.upgrade() { s.pan_ended(); } });
+        self.inner.gestures.replace(Some(SwitchGestures { press, pan }));
         Ok(())
     }
 
     fn gestures(&self) -> Option<(Gesture, Gesture)> {
-        let gestures = self.inner.gestures.borrow();
-        gestures
-            .as_ref()
-            .map(|gestures| (gestures.press.clone(), gestures.pan.clone()))
+        self.inner.gestures.borrow().as_ref().map(|g| (g.press.clone(), g.pan.clone()))
     }
-
-    // A press claims its sequence; one outside the draggable handle half denies the pan.
     fn press_pressed(&self, x: f64) {
-        let Some((press, pan)) = self.gestures() else {
-            return;
-        };
+        let Some((press, pan)) = self.gestures() else { return; };
         let _ = press.set_state(EventSequenceState::Claimed);
         self.inner.in_switch.set(true);
         let half = f64::from(self.widget().allocated_width()) / 2.0;
         let active = self.is_active();
-        if (active && x <= half) || (!active && x > half) {
-            let _ = pan.set_state(EventSequenceState::Denied);
-        }
+        if (active && x <= half) || (!active && x > half) { let _ = pan.set_state(EventSequenceState::Denied); }
     }
-
     fn press_released(&self) {
-        let Some((press, _)) = self.gestures() else {
-            return;
-        };
-        let sequence = press.get_current_sequence();
-        if self.inner.in_switch.get() && press.handles_sequence(sequence) {
-            let _ = self.begin_toggle_animation();
-        }
+        let Some((press, _)) = self.gestures() else { return; };
+        if self.inner.in_switch.get() && press.handles_sequence(press.get_current_sequence()) { let _ = self.begin_toggle_animation(); }
     }
-
-    // The handle follows the pan offset from its current end, clamped to its travel.
-    fn pan_moved(&self, direction: GesturePanDirection, offset: f64) {
-        let Some((_, pan)) = self.gestures() else {
-            return;
-        };
-        let offset = if direction == GesturePanDirection::Left {
-            -offset
-        } else {
-            offset
-        };
+    fn pan_moved(&self, dir: GesturePanDirection, off: f64) {
+        let Some((_, pan)) = self.gestures() else { return; };
+        let off = if dir == GesturePanDirection::Left { -off } else { off };
         let _ = pan.set_state(EventSequenceState::Claimed);
         let half = self.widget().allocated_width() / SWITCH_HANDLE_PARTS as i32;
-        if half <= 0 {
-            return;
-        }
-        let travel = if self.is_active() {
-            offset + f64::from(half)
-        } else {
-            offset
-        };
+        if half <= 0 { return; }
+        let travel = if self.is_active() { off + f64::from(half) } else { off };
         self.set_handle_position((travel / f64::from(half)).clamp(0.0, 1.0));
     }
-
-    // A claimed pan commits the half the handle is in; an unclaimed one resets the handle
-    // unless the press gesture owns the sequence.
     fn pan_ended(&self) {
-        let Some((press, pan)) = self.gestures() else {
-            return;
-        };
-        let sequence = pan.get_current_sequence();
-        let active = if pan.get_sequence_state(sequence) == EventSequenceState::Claimed {
-            self.snapshot().handle_position >= SWITCH_PAN_THRESHOLD
-        } else if !press.handles_sequence(sequence) {
-            self.is_active()
-        } else {
-            return;
-        };
+        let Some((press, pan)) = self.gestures() else { return; };
+        let seq = pan.get_current_sequence();
+        let active = if pan.get_sequence_state(seq) == EventSequenceState::Claimed {
+            self.snapshot().handle_position >= PAN_THRESHOLD
+        } else if !press.handles_sequence(seq) { self.is_active() } else { return; };
         self.set_handle_position(if active { 1.0 } else { 0.0 });
         let _ = self.set_active(active);
     }
-
-    fn set_handle_position(&self, position: f64) {
-        self.update(SwitchChangeKind::Visual, |state| {
-            let changed = state.snapshot.handle_position != position;
-            state.snapshot.handle_position = position;
-            changed
-        });
+    fn set_handle_position(&self, pos: f64) {
+        self.update(SwitchChangeKind::Visual, |s| std::mem::replace(&mut s.snapshot.handle_position, pos) != pos);
     }
 
-    /// The last measure, allocation or event-window failure of the widget class, cleared on read.
-    pub fn take_class_error(&self) -> Option<WidgetClassError> {
-        self.inner.class_error.borrow_mut().take()
+    fn slider_style(&self) -> Result<crate::css::CssComputedStyle, ToolkitError> {
+        let se = |e: ToolkitError| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Style, format!("widget class: style: {e:?}"));
+        let w = self.widget();
+        w.ensure_computed_style().map_err(se)?;
+        let ctx = w.get_style_context().map_err(se)?;
+        let flags = ctx.get_state();
+        Ok(ctx.capture().and_then(|c| c.child(SLIDER_NODE, &[], flags)).map_err(se)?.computed())
     }
 
-    fn slider_style(&self) -> Result<crate::css::CssComputedStyle, WidgetClassError> {
-        let style = |error: crate::style_context::StyleContextError| {
-            WidgetClassError::Style(Box::new(error.into()))
-        };
-        let widget = self.widget();
-        widget
-            .ensure_computed_style()
-            .map_err(|error| WidgetClassError::Style(Box::new(error)))?;
-        let context = widget
-            .get_style_context()
-            .map_err(|error| WidgetClassError::Style(Box::new(error)))?;
-        let flags = context.get_state();
-        Ok(context
-            .capture()
-            .and_then(|capture| capture.child(SWITCH_SLIDER_NODE, &[], flags))
-            .map_err(style)?
-            .computed())
-    }
-
-    // gtk_switch_get_content_size inside the switch node box.
-    fn measure_class(&self, axis: WidgetLayoutAxis) -> Result<WidgetAxisSize, WidgetClassError> {
-        let widget = self.widget();
-        widget
-            .ensure_computed_style()
-            .map_err(|error| WidgetClassError::Style(Box::new(error)))?;
-        let slider_style = self.slider_style()?;
-        let default = match axis {
-            WidgetLayoutAxis::Horizontal if slider_style.minimum_width == 0 => {
-                SWITCH_SLIDER_DEFAULT_SIZE
-            }
-            WidgetLayoutAxis::Vertical if slider_style.minimum_height == 0 => {
-                SWITCH_SLIDER_DEFAULT_SIZE
-            }
+    fn measure_class(&self, axis: WidgetLayoutAxis) -> Result<WidgetAxisSize, ToolkitError> {
+        let w = self.widget();
+        w.ensure_computed_style().map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Style, format!("widget class: style: {e:?}")))?;
+        let ss = self.slider_style()?;
+        let def = match axis {
+            WidgetLayoutAxis::Horizontal if ss.minimum_width == 0 => SWITCH_SLIDER_DEFAULT_SIZE,
+            WidgetLayoutAxis::Vertical if ss.minimum_height == 0 => SWITCH_SLIDER_DEFAULT_SIZE,
             _ => 0,
         };
-        let slider = CssBoxExtents::of_style(&slider_style)?.request(
-            axis,
-            WidgetAxisSize {
-                minimum: default,
-                natural: default,
-            },
-        )?;
+        let slider = CssBoxExtents::of_style(&ss)?.request(axis, WidgetAxisSize { minimum: def, natural: def })?;
         let content = match axis {
-            WidgetLayoutAxis::Horizontal => WidgetAxisSize {
-                minimum: slider.minimum.saturating_mul(SWITCH_HANDLE_PARTS as i32),
-                natural: slider.natural.saturating_mul(SWITCH_HANDLE_PARTS as i32),
-            },
+            WidgetLayoutAxis::Horizontal => WidgetAxisSize { minimum: slider.minimum.saturating_mul(2), natural: slider.natural.saturating_mul(2) },
             WidgetLayoutAxis::Vertical => slider,
         };
-        CssBoxExtents::of(&widget)?.request(axis, content)
+        CssBoxExtents::of(&w)?.request(axis, content)
     }
 
-    fn record_class_error(&self, error: WidgetClassError) {
-        self.inner.class_error.replace(Some(error));
-    }
-
-    // Paint the trough, sliding handle and keyboard focus outline.
-    fn draw_class(&self, draw: &WidgetDraw) -> Result<(), WidgetClassError> {
-        let widget = self.widget();
-        let allocation = widget.allocation();
-        draw_css_box(&widget, &draw.context, allocation)?;
-        let content = CssBoxExtents::of(&widget)?.content_box(allocation);
-        let drawing = |error: SwitchError| WidgetClassError::Drawing(Box::new(error));
-        let bounds = PixelRect::new(
-            i64::from(content.x),
-            i64::from(content.y),
-            content.width.max(0) as u32,
-            content.height.max(0) as u32,
-        )
-        .map_err(|error| drawing(SwitchError::Geometry(error)))?;
-        let slider = self.snapshot().handle_bounds(bounds).map_err(drawing)?;
-        let narrow =
-            |value: i64| i32::try_from(value).map_err(|_| WidgetClassError::InvalidRequest);
-        let slider = GdkRectangle {
-            x: narrow(slider.x())?,
-            y: narrow(slider.y())?,
-            width: narrow(i64::from(slider.width()))?,
-            height: narrow(i64::from(slider.height()))?,
-        };
+    fn draw_class(&self, draw: &WidgetDraw) -> Result<(), ToolkitError> {
+        let w = self.widget();
+        let alloc = w.allocation();
+        draw_css_box(&w, &draw.context, alloc)?;
+        let content = CssBoxExtents::of(&w)?.content_box(alloc);
+        let de = |e: ToolkitError| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Render, format!("widget class: drawing: {:?}", Box::new(e)));
+        let bounds = PixelRect::new(i64::from(content.x), i64::from(content.y), content.width.max(0) as u32, content.height.max(0) as u32).map_err(de)?;
+        let sl = self.snapshot().handle_bounds(bounds).map_err(de)?;
+        let n = |v: i64| i32::try_from(v).map_err(|_| ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget class: invalid request"));
+        let slider = GdkRectangle { x: n(sl.x())?, y: n(sl.y())?, width: n(i64::from(sl.width()))?, height: n(i64::from(sl.height()))? };
         draw_css_style_box(self.slider_style()?, &draw.context, slider)?;
-        if widget.has_visible_focus()? {
-            let root = widget
-                .get_style_context()
-                .and_then(|context| context.capture().map_err(Into::into))
-                .map_err(|error| WidgetClassError::Style(Box::new(error)))?
-                .computed();
-            draw_css_outline(&root, &draw.context, allocation)?;
+        if w.has_visible_focus()? {
+            let root = w.get_style_context().and_then(|c| c.capture())
+                .map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Style, format!("widget class: style: {e:?}")))?.computed();
+            draw_css_outline(&root, &draw.context, alloc)?;
         }
         Ok(())
     }
 
-    fn realize_class(&self, widget: &WidgetState) -> Result<(), WidgetNativeError> {
-        widget.realize_default()?;
-        let parent = widget
-            .get_parent_window()?
-            .ok_or(WidgetNativeError::MissingWindow)?;
-        let events = GdkEventMask::BUTTON_PRESS
-            .union(GdkEventMask::BUTTON_RELEASE)
-            .union(GdkEventMask::BUTTON1_MOTION)
-            .union(GdkEventMask::POINTER_MOTION)
-            .union(GdkEventMask::ENTER_NOTIFY)
-            .union(GdkEventMask::LEAVE_NOTIFY);
-        let window = crate::container::create_widget_child_window(
-            widget,
-            &parent,
-            widget.allocation(),
-            events,
-            true,
-        )?;
-        self.inner.event_window.replace(Some(window));
+    fn realize_class(&self, w: &WidgetState) -> Result<(), ToolkitError> {
+        w.realize_default()?;
+        let parent = w.get_parent_window()?.ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::NotFound, "widget native: missing window"))?;
+        let mask = GdkEventMask::BUTTON_PRESS.union(GdkEventMask::BUTTON_RELEASE).union(GdkEventMask::BUTTON1_MOTION)
+            .union(GdkEventMask::POINTER_MOTION).union(GdkEventMask::ENTER_NOTIFY).union(GdkEventMask::LEAVE_NOTIFY);
+        self.inner.event_window.replace(Some(create_widget_child_window(w, &parent, w.allocation(), mask, true)?));
         Ok(())
     }
 
-    fn is_event_window(&self, event: &WidgetEvent) -> bool {
-        let window = self.inner.event_window.borrow();
-        match (window.as_ref(), event.event.get_window()) {
-            (Some(window), Some(target)) => {
-                target.native_id() == u64::from(window.native_window().id())
-            }
+    fn is_event_window(&self, ev: &WidgetEvent) -> bool {
+        match (self.inner.event_window.borrow().as_ref(), ev.event.get_window()) {
+            (Some(w), Some(t)) => t.native_id() == u64::from(w.native_window().id()),
             _ => false,
         }
     }
 }
 
-/// GtkSwitch class: the switch gadget request and painting, its input-only event window and the
-/// prelight crossing handlers; failures of size requests are kept for take_class_error.
-struct SwitchWidgetClass(Weak<Inner>);
-
-impl SwitchWidgetClass {
-    fn owner(&self) -> Option<Switch> {
-        self.0.upgrade().map(|inner| Switch { inner })
+impl SwitchSnapshot {
+    pub fn handle_bounds(self, content: PixelRect) -> Result<PixelRect, ToolkitError> {
+        if !self.handle_position.is_finite() || !(0.0..=1.0).contains(&self.handle_position) {
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidGeometry, "switch: invalid handle position"));
+        }
+        let width = content.width() / SWITCH_HANDLE_PARTS;
+        let offset = (self.handle_position * f64::from(content.width() - width)).round() as i64;
+        let x = content.x().checked_add(offset).ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidGeometry, "switch: geometry: overflow"))?;
+        PixelRect::new(x, content.y(), width, content.height())
+            .map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::InvalidGeometry, format!("switch: geometry: {e:?}")))
     }
+}
 
+struct SwitchWidgetClass(Weak<Inner>);
+impl SwitchWidgetClass {
+    fn owner(&self) -> Option<Switch> { self.0.upgrade().map(|inner| Switch { inner }) }
     fn measure(&self, axis: WidgetLayoutAxis) -> WidgetAxisSize {
-        let unmeasured = WidgetAxisSize {
-            minimum: 0,
-            natural: 0,
-        };
-        let Some(switch) = self.owner() else {
-            return unmeasured;
-        };
-        switch.measure_class(axis).unwrap_or_else(|error| {
-            switch.record_class_error(error);
-            unmeasured
-        })
+        let zero = WidgetAxisSize { minimum: 0, natural: 0 };
+        let Some(sw) = self.owner() else { return zero; };
+        sw.measure_class(axis).unwrap_or_else(|e| { sw.inner.class_error.replace(Some(e)); zero })
     }
 }
 
 impl WidgetClass for SwitchWidgetClass {
-    fn get_preferred_width(&self, _widget: &WidgetState) -> WidgetAxisSize {
-        self.measure(WidgetLayoutAxis::Horizontal)
-    }
-
-    fn get_preferred_height(&self, _widget: &WidgetState) -> WidgetAxisSize {
-        self.measure(WidgetLayoutAxis::Vertical)
-    }
-
-    fn size_allocate(
-        &self,
-        widget: &WidgetState,
-        allocation: GdkRectangle,
-        _baseline: i32,
-    ) -> Result<(), WidgetClassError> {
-        widget.set_allocation(allocation)?;
-        let window = self
-            .owner()
-            .and_then(|switch| switch.inner.event_window.borrow().clone());
-        if let Some(window) = window {
-            crate::container::wait_window(
-                &window,
-                window.move_resize(
-                    f64::from(allocation.x),
-                    f64::from(allocation.y),
-                    f64::from(allocation.width),
-                    f64::from(allocation.height),
-                ),
-            )
-            .map_err(|error| WidgetClassError::Native(Box::new(error)))?;
+    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal) }
+    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical) }
+    fn size_allocate(&self, w: &WidgetState, a: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
+        w.set_allocation(a)?;
+        if let Some(win) = self.owner().and_then(|s| s.inner.event_window.borrow().clone()) {
+            wait_window(&win, win.move_resize(f64::from(a.x), f64::from(a.y), f64::from(a.width), f64::from(a.height)))
+                .map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Native, format!("widget class: native: {:?}", Box::new(e))))?;
         }
         Ok(())
     }
-
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, WidgetClassError> {
-        let switch = self.owner().ok_or(WidgetClassError::StaleOperation)?;
-        switch.draw_class(draw)?;
+    fn draw_checked(&self, d: &WidgetDraw) -> Result<bool, ToolkitError> {
+        self.owner().ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget class: stale operation"))?.draw_class(d)?;
         Ok(false)
     }
-
-    fn style_updated(&self, widget: &WidgetState) {
-        let _ = widget.queue_resize();
+    fn style_updated(&self, w: &WidgetState) { let _ = w.queue_resize(); }
+    fn realize(&self, w: &WidgetState) -> Result<(), ToolkitError> {
+        self.owner().ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Stale, "widget native: stale operation"))?.realize_class(w)
     }
-
-    fn realize(&self, widget: &WidgetState) -> Result<(), WidgetNativeError> {
-        let switch = self.owner().ok_or(WidgetNativeError::StaleOperation)?;
-        switch.realize_class(widget)
-    }
-
-    fn map<'a>(&'a self, widget: &'a WidgetState) -> WidgetNativeClassFuture<'a> {
+    fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> {
         Box::pin(async move {
-            let first = widget.map_default().await?;
-            let window = self
-                .owner()
-                .and_then(|switch| switch.inner.event_window.borrow().clone());
-            if let Some(window) = window {
-                window.show().await?;
-            }
+            let first = w.map_default().await?;
+            if let Some(win) = self.owner().and_then(|s| s.inner.event_window.borrow().clone()) { win.show().await?; }
             Ok(first)
         })
     }
-
-    fn unmap<'a>(&'a self, widget: &'a WidgetState) -> WidgetNativeClassFuture<'a> {
+    fn unmap<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> {
         Box::pin(async move {
-            let window = self
-                .owner()
-                .and_then(|switch| switch.inner.event_window.borrow().clone());
-            let hidden = match window {
-                Some(window) => Some(window.hide().await?),
-                None => None,
-            };
-            Ok(hidden.or(widget.unmap_default().await?))
+            let win = self.owner().and_then(|s| s.inner.event_window.borrow().clone());
+            let hidden = match win { Some(win) => Some(win.hide().await?), None => None };
+            Ok(hidden.or(w.unmap_default().await?))
         })
     }
-
-    fn unrealize<'a>(&'a self, widget: &'a WidgetState) -> WidgetNativeClassFuture<'a> {
+    fn unrealize<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> {
         Box::pin(async move {
-            let retired = self
-                .owner()
-                .and_then(|switch| switch.inner.event_window.borrow_mut().take());
-            let first = match retired {
-                Some(window) => {
-                    crate::container::destroy_widget_child_window(widget, &window).await?
-                }
-                None => None,
-            };
-            Ok(first.or(widget.unrealize_default().await?))
+            let retired = self.owner().and_then(|s| s.inner.event_window.borrow_mut().take());
+            let first = match retired { Some(win) => destroy_widget_child_window(w, &win).await?, None => None };
+            Ok(first.or(w.unrealize_default().await?))
         })
     }
-
-    fn enter_notify_event(&self, event: &WidgetEvent) -> bool {
-        if let Some(switch) = self.owner().filter(|switch| switch.is_event_window(event)) {
-            switch.inner.in_switch.set(true);
-            let _ = event
-                .widget
-                .set_state_flags(WidgetStateFlags::PRELIGHT, false);
+    fn enter_notify_event(&self, e: &WidgetEvent) -> bool {
+        if let Some(sw) = self.owner().filter(|s| s.is_event_window(e)) {
+            sw.inner.in_switch.set(true);
+            let _ = e.widget.set_state_flags(WidgetStateFlags::PRELIGHT, false);
         }
-        event.widget.button_event_default(event)
+        e.widget.button_event_default(e)
     }
-
-    fn leave_notify_event(&self, event: &WidgetEvent) -> bool {
-        let inferior = matches!(
-            event.event.payload(),
-            crate::gdk_event::GdkEventPayload::Crossing { detail, .. }
-                if *detail == crate::gdk_event::GdkNotifyType::Inferior as u32
-        );
-        if let Some(switch) = self
-            .owner()
-            .filter(|switch| switch.is_event_window(event) && !inferior)
-        {
-            switch.inner.in_switch.set(false);
-            let _ = event.widget.unset_state_flags(WidgetStateFlags::PRELIGHT);
+    fn leave_notify_event(&self, e: &WidgetEvent) -> bool {
+        let inf = matches!(e.event.payload(), GdkEventPayload::Crossing { detail, .. } if *detail == GdkNotifyType::Inferior as u32);
+        if let Some(sw) = self.owner().filter(|s| s.is_event_window(e) && !inf) {
+            sw.inner.in_switch.set(false);
+            let _ = e.widget.unset_state_flags(WidgetStateFlags::PRELIGHT);
         }
-        event.widget.button_event_default(event)
+        e.widget.button_event_default(e)
     }
 }
 

@@ -5,6 +5,19 @@ widgets and desktop behavior on X11, XWayland and Wayland, with direct system Vu
 hardware acceleration, smooth CPU fallback, exact fractional HiDPI scaling, and built-in
 audio playback, capture, routing and mixing—with no native GTK dependency and no runtime shader-compiler crates.
 
+## Highlights in 0.8.0
+
+- **True Multithreaded Architecture (MT01–MT08):**
+  - Ergonomic typed thread-pool and task grammar (`hextk::thread!`, `hextk::spawn!`, `hextk::channel()`, `Observable<T>`, `Shared<T>`, `ListModel<T>`) with dedicated `Audio`, `Gpu`, `Compute`, `FileIo`, and `Network` pools.
+  - Dedicated Render Thread (`RenderThread`), lock-free immutable `LayoutSnapshot` parallel layout solver, double-buffered compositor, and thread-per-window `UiIsland`s with automatic main-thread stall detection.
+- **Agnostic Guest ↔ Host Data Transfer & Zero-Copy DMABUF Display (VM01–VM10):**
+  - Non-starving Wayland queue drain, lazy `O_NONBLOCK` `AsyncPipeStream` clipboard/DnD, and streaming X11 `INCR` in core `hex-toolkit`.
+  - New optional sibling crate `hextk-transfer`: hypervisor-agnostic `TransferPeer` & global/per-session `SharingPolicy` (`SessionHub`), headless `SelectionBroker` (`ext-data-control-v1` / `zwlr-data-control-v1` / X11 `XFIXES`), zero-temp-file pluggable `MimeTranscoder` (UTF-16/CRLF, HTML fragments, 4K BGRA/DIB ↔ PNG in `< 30 ms`), metadata-first FUSE3 + XDG `FileTransfer` `TransferPortal` (25 GB / 5,000 files in `< 4 ms`), symmetric lazy `HostRangeReader` + `TransferHandle` progress/ETA, and `SandboxQuotas` + hardened FUSE3 (`ro,nosuid,nodev,noexec`).
+  - New optional sibling crate `hextk-vm-view`: agnostic `ScanoutSource` / `InputSink`, stateless `SCM_RIGHTS` `hextk-display-ipc` (`< 2 ms` crash/restart re-attach), zero-copy `RemoteSurfaceView` / `VmSurfaceView` (Wayland `zwp_linux_dmabuf_v1` + `wp_viewporter` + X11 DRI3/EGLImage + pointer capture), and policy-gated native `wl_surface` / `XDND v5` `SurfaceDndBridge`.
+- **Transparent Rounded Corners & Stability Fixes:**
+  - All 4 rounded CSD/CSS window corners are fully transparent across Wayland, composited X11, Vulkan 2D, OpenGL/EGL, and Wayland CSD shadows with zero premultiplied RGB halos.
+  - Fixed `Window::key_table` `RefCell` borrow panic and vacated `prev_clip` partial-damage invalidation in `frame.rs`.
+
 ## Highlights in 0.6.0
 
 - **Revision 10** fixes black Vulkan windows after snapping or maximizing.
@@ -92,6 +105,46 @@ window.set_gpu_preference(Some(GpuPreference::OpenGl));
 let active: GpuBackendKind = window.active_gpu_backend();
 ```
 
+## Multithreading & Concurrency Grammar
+
+HexTk ships with a built-in pure-Rust multithreading architecture (`#![deny(unsafe_code)]`) covering
+specialized CPU / File I/O / Network worker pools, frame-coalesced reactive bindings (`Observable<T>`,
+`UiProxy<W>`), a dedicated 120 Hz `RenderWorker` compositor + `GpuCanvas`, parallel `LayoutSnapshot`
+solving, off-thread `UiStream<T>` / `ModelSnapshot<T>` data pipelines, Thread-per-Window `UiIsland`s,
+and a dev-mode UI stall detector (`HEXTK_STALL_WARN_MS=16`). See
+[roadmaps/multithreading.md](roadmaps/multithreading.md) and the runnable programs in `examples/`.
+
+```rust
+use hex_toolkit::prelude::*;
+
+// Debounced latest-wins background I/O task with weak-safe UI delivery:
+let _handle = io!(
+    scope: &window,
+    key: "search",
+    debounce: 40.ms(),
+    timeout: 250.ms(),
+    use query => |ctx| {
+        run_search(&query, &ctx)
+    }
+    ui(&context, &results_label) => |hits| {
+        let _ = results_label.set_text(&hits);
+    }
+);
+
+// Display-paced custom GPU thread feeding a GpuCanvas:
+let producer = canvas.producer();
+let _gpu = thread!("gpu-viz", scope: &window, move surface = producer => |ctx| {
+    while ctx.every_frame(&surface) {
+        surface.present(render_frame());
+    }
+});
+
+// Independent top-level window on its own UI OS thread:
+let island = Window::spawn_on_own_thread("inspector", |window, session| {
+    // Runs on a dedicated MainContext/MainLoop isolated from other windows.
+})?;
+```
+
 ## Getting Started
 
 Install Rust 1.88+ (Rust 2024 edition), then clone and build:
@@ -110,7 +163,7 @@ The Cargo package is named `hex-toolkit`; its library crate is imported as `hex_
 On Ubuntu 26.04, install the development package and its system dependencies.
 
 ```sh
-sudo apt install ./libhextk-dev_0.6.0-10_amd64.deb
+sudo apt install ./libhextk-dev_0.8.0-1_amd64.deb
 ```
 
 ### Use the prebuilt library
@@ -122,7 +175,7 @@ to your application's Cargo.toml under `[dependencies]`:
 hex-toolkit = { path = "/usr/lib/x86_64-linux-gnu/hextk" }
 ```
 
-If your project already depends on the registry version `hex-toolkit = "=0.6.0"`,
+If your project already depends on the registry version `hex-toolkit = "=0.8.0"`,
 use the supplied Cargo configuration instead. This also covers transitive
 registry dependencies. It does not override an explicit source checkout path.
 
@@ -138,7 +191,7 @@ Use the source SDK for a different compiler, target or feature selection.
 ### Build from source
 
 Copy `/usr/share/doc/libhextk-dev/examples/cargo-config.toml` into your project's
-`.cargo/config.toml` and add `hex-toolkit = "=0.6.0"` to `Cargo.toml` to build completely
+`.cargo/config.toml` and add `hex-toolkit = "=0.8.0"` to `Cargo.toml` to build completely
 offline against `/usr/share/hextk/rust-vendor`.
 
 ## License

@@ -5,15 +5,9 @@
 //! size invariants and ordering, while widgets own measurement. Ported from
 //! GTK 3.24.52 gtksizerequest.c under LGPL-2.0-or-later; no C code is included.
 
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 /// GTK3's signed pixel-count upper bound, retained as an explicit contract.
-pub const MAX_PIXEL_COUNT: u32 = i32::MAX as u32;
-
-/// Invalid size requests or extra-space arguments.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LayoutError {
-    SizeOutOfRange,
-    NaturalBelowMinimum,
-}
+pub(crate) const MAX_PIXEL_COUNT: u32 = i32::MAX as u32;
 
 /// Pixel requests satisfy minimum <= natural <= MAX_PIXEL_COUNT.
 /// Distribution increases minimum in place; natural stays unchanged.
@@ -24,12 +18,12 @@ pub struct RequestedSize {
 }
 
 impl RequestedSize {
-    pub fn new(minimum: u32, natural: u32) -> Result<Self, LayoutError> {
+    pub fn new(minimum: u32, natural: u32) -> Result<Self, ToolkitError> {
         if minimum > MAX_PIXEL_COUNT || natural > MAX_PIXEL_COUNT {
-            return Err(LayoutError::SizeOutOfRange);
+            return Err(ToolkitError::new(ErrorDomain::Layout, ErrorKind::Overflow, "layout: size out of range"));
         }
         if natural < minimum {
-            return Err(LayoutError::NaturalBelowMinimum);
+            return Err(ToolkitError::new(ErrorDomain::Layout, ErrorKind::InvalidArgument, "layout: natural below minimum"));
         }
         Ok(Self { minimum, natural })
     }
@@ -45,12 +39,12 @@ impl RequestedSize {
 
 /// Grows children toward natural sizes and returns undistributed space: smaller gaps fill first,
 /// ties favor earlier children. Empty input keeps the extra; invalid extra changes nothing.
-pub fn distribute_natural_allocation(
+pub(crate) fn distribute_natural_allocation(
     mut extra_space: u32,
     sizes: &mut [RequestedSize],
-) -> Result<u32, LayoutError> {
+) -> Result<u32, ToolkitError> {
     if extra_space > MAX_PIXEL_COUNT {
-        return Err(LayoutError::SizeOutOfRange);
+        return Err(ToolkitError::new(ErrorDomain::Layout, ErrorKind::Overflow, "layout: size out of range"));
     }
     let mut order: Vec<_> = (0..sizes.len()).collect();
     order.sort_by_key(|&index| (sizes[index].natural - sizes[index].minimum, index));

@@ -22,6 +22,8 @@ pub(super) struct ShmSlot {
     size: usize,
     pub width: u32,
     pub height: u32,
+    // True once this slot has received an initial full-buffer write.
+    initialized: bool,
     // All backing changes since this particular slot was last submitted.
     missing: Vec<PixelRect>,
     busy: Arc<AtomicBool>,
@@ -137,28 +139,31 @@ impl ShmSlot {
             size,
             width: w,
             height: h,
+            initialized: false,
             missing: Vec::new(),
             busy,
             busy_raw,
         })
     }
 
-    pub fn is_busy(&self) -> bool {
+    pub(crate) fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Acquire)
     }
 
-    pub fn mark_busy(&self) {
+    pub(crate) fn mark_busy(&self) {
         self.busy.store(true, Ordering::Release);
     }
 
-    pub fn write_rgba(&mut self, pixels: &[RgbaPixel], alpha: bool) {
+    pub(crate) fn write_rgba(&mut self, pixels: &[RgbaPixel], alpha: bool) {
         let count = (self.width as usize)
             .saturating_mul(self.height as usize)
             .min(pixels.len());
         let dst = unsafe { std::slice::from_raw_parts_mut(self.data.cast::<u32>(), count) };
-        if self.missing.is_empty() {
-            // Newly allocated buffers and cursor images need every pixel.
+        if !self.initialized {
+            // Newly allocated buffers and cursor images need every pixel once.
             Self::convert(dst, pixels, alpha);
+            self.initialized = true;
+            self.missing.clear();
         } else {
             let stride = self.width as usize;
             for rect in self.missing.drain(..) {
@@ -231,7 +236,7 @@ pub(super) struct ShmSurface {
 }
 
 impl ShmSurface {
-    pub fn present_rect(
+    pub(crate) fn present_rect(
         &mut self,
         wl: &WaylandClientLib,
         shm: *mut WlProxy,
@@ -256,7 +261,7 @@ impl ShmSurface {
             // Keep the overlapping part of the last frame until Expose repaints it.
             let fill = if alpha { RgbaPixel::TRANSPARENT } else { RgbaPixel::BLACK };
             let mut next = vec![fill; w as usize * h as usize];
-            if self.alpha == alpha && self.width != 0 {
+            if self.width != 0 {
                 let overlap = w.min(self.width) as usize;
                 for (old, new) in self.backing.chunks_exact(self.width as usize)
                     .zip(next.chunks_exact_mut(w as usize))
@@ -273,26 +278,35 @@ impl ShmSurface {
             self.destroy_slots(wl);
         }
 
-        // Blit updated sub-rectangle into retained window backing.
-        for row in 0..src_h {
-            let ty = dst_y + row as i32;
-            if ty < 0 || ty >= h as i32 {
-                continue;
-            }
-            let src_off = (row as usize) * (src_w as usize);
-            let dst_off = (ty as usize) * (w as usize);
-            for col in 0..src_w {
-                let tx = dst_x + col as i32;
-                if tx < 0 || tx >= w as i32 {
-                    continue;
-                }
-                if let Some(&px) = src_pixels.get(src_off + col as usize) {
-                    let dst = &mut self.backing[dst_off + tx as usize];
-                    *dst = if composite_child && px.alpha < 255 {
-                        px.source_over(*dst)
-                    } else {
-                        px
-                    };
+        // Blit only the clamped sub-rectangle into retained window backing.
+        let copy_x0 = dst_x.max(0);
+        let copy_y0 = dst_y.max(0);
+        let copy_x1 = dst_x.saturating_add(src_w as i32).min(w as i32);
+        let copy_y1 = dst_y.saturating_add(src_h as i32).min(h as i32);
+        if copy_x1 > copy_x0 && copy_y1 > copy_y0 {
+            let sx0 = (copy_x0 - dst_x) as usize;
+            let sy0 = (copy_y0 - dst_y) as usize;
+            let copy_w = (copy_x1 - copy_x0) as usize;
+            let copy_h = (copy_y1 - copy_y0) as usize;
+            let src_stride = src_w as usize;
+            let dst_stride = w as usize;
+            for row in 0..copy_h {
+                let src_start = (sy0 + row) * src_stride + sx0;
+                let Some(src_row) = src_pixels.get(src_start..src_start + copy_w) else {
+                    break;
+                };
+                let dst_start = (copy_y0 as usize + row) * dst_stride + copy_x0 as usize;
+                let dst_row = &mut self.backing[dst_start..dst_start + copy_w];
+                if !composite_child || RgbaPixel::all_opaque(src_row) {
+                    dst_row.copy_from_slice(src_row);
+                } else {
+                    for (dst, &px) in dst_row.iter_mut().zip(src_row) {
+                        *dst = if px.alpha < 255 {
+                            px.source_over(*dst)
+                        } else {
+                            px
+                        };
+                    }
                 }
             }
         }
@@ -311,7 +325,7 @@ impl ShmSurface {
         Ok(())
     }
 
-    pub fn retry_pending(&mut self, wl: &WaylandClientLib, shm: *mut WlProxy,
+    pub(crate) fn retry_pending(&mut self, wl: &WaylandClientLib, shm: *mut WlProxy,
                          surface: *mut WlProxy, scale: i32) -> Result<(), String> {
         if self.pending.is_empty() {
             return Ok(());
@@ -349,8 +363,15 @@ impl ShmSurface {
                     wl.call(surface, 9, &mut args);
                 }
             } else {
-                let mut args = [0, 0, w as i32, h as i32].map(WlArgument::int);
-                wl.call(surface, 2, &mut args);
+                let s = i64::from(scale.max(1));
+                for rect in &self.pending {
+                    let x0 = rect.x().div_euclid(s) as i32;
+                    let y0 = rect.y().div_euclid(s) as i32;
+                    let x1 = (rect.right() + s - 1).div_euclid(s) as i32;
+                    let y1 = (rect.bottom() + s - 1).div_euclid(s) as i32;
+                    let mut args = [x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)].map(WlArgument::int);
+                    wl.call(surface, 2, &mut args);
+                }
             }
             self.pending.clear();
             // wl_surface.commit (opcode 6)
@@ -359,11 +380,11 @@ impl ShmSurface {
         Ok(())
     }
 
-    pub fn backing_pixels(&self) -> (u32, u32, &[RgbaPixel]) {
+    pub(crate) fn backing_pixels(&self) -> (u32, u32, &[RgbaPixel]) {
         (self.width, self.height, &self.backing)
     }
 
-    pub fn destroy_slots(&mut self, wl: &WaylandClientLib) {
+    pub(crate) fn destroy_slots(&mut self, wl: &WaylandClientLib) {
         for slot in &mut self.slots {
             if let Some(mut s) = slot.take() {
                 s.destroy(wl);
@@ -382,6 +403,7 @@ fn reused_shm_slot_updates_only_missed_rectangles() {
         size: std::mem::size_of_val(&words),
         width: 4,
         height: 3,
+        initialized: false,
         missing: Vec::new(),
         busy: Arc::new(AtomicBool::new(false)),
         busy_raw: ptr::null(),
@@ -395,4 +417,8 @@ fn reused_shm_slot_updates_only_missed_rectangles() {
     for (i, word) in words.into_iter().enumerate() {
         assert_eq!(word, if [1, 2, 5, 6, 11].contains(&i) { u32::MAX } else { 0xff00_0000 });
     }
+    // Once initialized, an empty missing list must not rewrite the whole buffer.
+    let snapshot = words;
+    slot.write_rgba(&[RgbaPixel::new(10, 20, 30, 255); 12], false);
+    assert_eq!(words, snapshot);
 }

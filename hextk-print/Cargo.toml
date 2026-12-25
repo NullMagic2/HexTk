@@ -1,0 +1,19 @@
+[package]
+name = "hextk-print"
+version = "0.8.0"
+edition = "2024"
+rust-version = "1.88"
+license = "LGPL-2.0-or-later"
+description = "Optional GTK3-compatible printing subsystem for HexTk (PrintOperation, PrintUnixDialog, PrintSettings)"
+
+[lib]
+name = "hextk_print"
+path = "src/lib.rs"
+test = true
+doctest = false
+
+[dependencies]
+hex-toolkit = { path = ".." }
+
+[lints.rust]
+unsafe_code = { level = "deny", priority = -1 }

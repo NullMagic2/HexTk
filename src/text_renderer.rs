@@ -8,11 +8,18 @@
 use crate::geometry::PixelRect;
 use crate::vector_path::{FlattenedPath, PathCoverageMask};
 use std::{
-    cell::RefCell,
-    collections::HashMap,
-    rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
+    collections::{HashMap, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    sync::{
+        Arc, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+const MASK_CACHE_SHARDS: usize = 16;
+const MASK_SHARD_MAX_BYTES: usize = 1024 * 1024;
+const MASK_SHARD_MAX_ENTRIES: usize = 2048;
+const PARALLEL_GLYPH_THRESHOLD: usize = 64;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct Key {
@@ -24,18 +31,33 @@ struct Key {
 
 pub(crate) struct Mask {
     pub id: u64,
-    pub coverage: Rc<[u8]>,
+    pub coverage: Arc<[u8]>,
     bounds: PixelRect,
 }
 
 #[derive(Default)]
 struct Cache {
-    masks: HashMap<Key, Rc<Mask>>,
+    masks: HashMap<Key, Arc<Mask>>,
     bytes: usize,
 }
 
-thread_local! {
-    static CACHE: RefCell<Cache> = RefCell::default();
+fn mask_cache_shards() -> &'static [RwLock<Cache>; MASK_CACHE_SHARDS] {
+    static SHARDS: OnceLock<[RwLock<Cache>; MASK_CACHE_SHARDS]> = OnceLock::new();
+    SHARDS.get_or_init(|| std::array::from_fn(|_| RwLock::new(Cache::default())))
+}
+
+fn mask_shard_index(key: &Key) -> usize {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    (hasher.finish() as usize) & (MASK_CACHE_SHARDS - 1)
+}
+
+/// Returns total cached glyph masks across all concurrent shards (diagnostic helper).
+pub fn cached_glyph_mask_count() -> usize {
+    mask_cache_shards()
+        .iter()
+        .map(|shard| shard.read().unwrap_or_else(PoisonError::into_inner).masks.len())
+        .sum()
 }
 
 // Round in physical pixels, including for negative coordinates and the carry
@@ -49,7 +71,7 @@ fn place(value: f64, whole: bool) -> (i64, u8) {
 pub(crate) fn glyph(
     path: &FlattenedPath,
     [sx, sy, dx, dy]: [f64; 4],
-) -> Option<(PixelRect, Rc<Mask>)> {
+) -> Option<(PixelRect, Arc<Mask>)> {
     let origin = path.glyph_origin?;
     let binary = path.coverage_mask() == PathCoverageMask::Center;
     let (x, px) = place(origin.x() * sx + dx, binary);
@@ -61,8 +83,12 @@ pub(crate) fn glyph(
         binary,
     };
     let cached = key.shape != 0;
+    let shard_idx = if cached { mask_shard_index(&key) } else { 0 };
     let known = if cached {
-        CACHE.with(|c| c.borrow().masks.get(&key).cloned())
+        let shard = mask_cache_shards()[shard_idx]
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        shard.masks.get(&key).cloned()
     } else {
         None
     };
@@ -82,19 +108,19 @@ pub(crate) fn glyph(
         if path.glyph_hinted || binary {
             fit_vertical(path, &mut points);
         }
-        let mask = Rc::new(scan(path, &points, binary)?);
+        let mask = Arc::new(scan(path, &points, binary)?);
         if cached {
-            CACHE.with(|c| {
-                let mut cache = c.borrow_mut();
-                if cache.bytes + mask.coverage.len() > 16 * 1024 * 1024
-                    || cache.masks.len() >= 32768
-                {
-                    cache.masks.clear();
-                    cache.bytes = 0;
-                }
-                cache.bytes += mask.coverage.len();
-                cache.masks.insert(key, mask.clone());
-            });
+            let mut cache = mask_cache_shards()[shard_idx]
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cache.bytes + mask.coverage.len() > MASK_SHARD_MAX_BYTES
+                || cache.masks.len() >= MASK_SHARD_MAX_ENTRIES
+            {
+                cache.masks.clear();
+                cache.bytes = 0;
+            }
+            cache.bytes += mask.coverage.len();
+            cache.masks.insert(key, mask.clone());
         }
         mask
     };
@@ -107,6 +133,41 @@ pub(crate) fn glyph(
     )
     .ok()?;
     Some((area, mask))
+}
+
+/// Rasterizes a batch of glyph outlines into the shared sharded mask cache in parallel.
+pub(crate) fn prewarm_glyph_masks(
+    paths: &[Arc<FlattenedPath>],
+    transform: [f64; 4],
+) -> Vec<Option<(PixelRect, Arc<Mask>)>> {
+    if paths.len() < PARALLEL_GLYPH_THRESHOLD || crate::concurrency::cpu_pool_workers() <= 1 {
+        return paths.iter().map(|p| glyph(p, transform)).collect();
+    }
+    let worker_count = crate::concurrency::cpu_pool_workers().min(paths.len());
+    let chunk_size = paths.len().div_ceil(worker_count);
+    let mut chunks: Vec<(usize, Vec<Arc<FlattenedPath>>)> = Vec::new();
+    for (idx, slice) in paths.chunks(chunk_size).enumerate() {
+        chunks.push((idx * chunk_size, slice.to_vec()));
+    }
+    let slots: Arc<std::sync::Mutex<Vec<Option<(PixelRect, Arc<Mask>)>>>> =
+        Arc::new(std::sync::Mutex::new(vec![None; paths.len()]));
+    let jobs: Vec<Box<dyn FnOnce() + Send>> = chunks
+        .into_iter()
+        .map(|(start, batch)| {
+            let slots = slots.clone();
+            Box::new(move || {
+                let local: Vec<Option<(PixelRect, Arc<Mask>)>> =
+                    batch.iter().map(|p| glyph(p, transform)).collect();
+                let mut out = slots.lock().unwrap_or_else(PoisonError::into_inner);
+                for (offset, item) in local.into_iter().enumerate() {
+                    out[start + offset] = item;
+                }
+            }) as Box<dyn FnOnce() + Send>
+        })
+        .collect();
+    let _ = crate::concurrency::run_cpu_parallel(jobs);
+    let mut guard = slots.lock().unwrap_or_else(PoisonError::into_inner);
+    std::mem::take(&mut *guard)
 }
 
 // Fit only the outer heights of connected bands. Counters and strokes share

@@ -1,19 +1,16 @@
 //! Module: hex_toolkit.clipboard
-//! Purpose: Share display-qualified clipboards with local providers and native futures.
-//! Created: 2026-10-27
-//! Architecture: A runtime owns clipboard identities and caller-thread providers; the X11
-//! adapter uses the selection worker, with direct/INCR transfers never on the UI thread.
-//! Providers stay lazy natively: the worker defers each request to a UI-thread task that runs
-//! the provider's get callback, and reports selection loss so the clear callback runs at once.
-//! Owner-event dispatch uses a run-first class and ordered callbacks.
-//! Provenance: GTK3.24.52 gtkclipboard.c/gtkselection.c, LGPL-2.0-or-later.
+//! Purpose: Display-qualified clipboards with lazy local providers, streaming pipes, and native X11/Wayland backends.
+//! Created: 2026-10-05
+//! Architecture: Connects widgets and selection callers to X11SelectionWorker and WaylandClipboardBridge
+//! via lazy ClipboardBackend traits and O_NONBLOCK AsyncPipeStream chunk pumps with O(1) RAM.
 
-use crate::context::{ContextError, MainContext, WeakMainContext};
+use crate::context::{MainContext, WeakMainContext};
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError, ToolkitResult};
 use crate::gdk_desktop::GdkDisplay;
 use crate::image::ImagePixels;
 use crate::selection_data::{
     SELECTION_PNG, SelectionByteOrder, SelectionData, SelectionFormat, SelectionTarget,
-    SelectionTargetEntry, SelectionTextLocale, SelectionUriError, SelectionUriService,
+    SelectionTargetEntry, SelectionTextLocale, SelectionUriService,
 };
 use crate::signal::{HandlerId, Signal};
 use crate::x11::{X11Atom, X11AtomName};
@@ -24,27 +21,27 @@ use crate::x11_selection::{
 };
 use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::future::Future;
+use std::io::{Read, Write};
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
-pub const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(30);
-/// gtk_clipboard_store waits this long for the clipboard manager.
-pub const CLIPBOARD_STORE_TIMEOUT: Duration = Duration::from_secs(10);
-const CLIPBOARD_WAIT_QUANTUM: Duration = Duration::from_millis(1);
+#[cfg(unix)]
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+pub(crate) const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const CLIPBOARD_STORE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const PIPE_CHUNK_BYTES: usize = 64 * 1024;
+pub const PIPE_CREDIT_WINDOW_CHUNKS: usize = 8;
+const PIPE_POLL_SLICE_MS: i32 = 25;
+const STREAM_DRAIN_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PRIORITY_DISPLAY_PASSES: usize = 64;
 const CLIPBOARD_SELECTION_NAME: &str = "CLIPBOARD";
-/// Socket timeout of a native display's selection connection.
-const CLIPBOARD_SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
-/// GTK's clipboard widget is a 1x1 unmapped window; the selection worker owns one like it.
-const CLIPBOARD_WINDOW_EXTENT: u16 = 1;
-/// Server times wrap; a time less than half the range behind another counts as older.
-const CLIPBOARD_TIME_HALF_RANGE: u32 = 1 << (u32::BITS - 1);
-/// GTK request_image order; each target is tried only after the previous one yields no image.
-const CLIPBOARD_IMAGE_REQUEST_TARGETS: [&str; 4] =
-    [SELECTION_PNG, "image/jpeg", "image/gif", "image/bmp"];
 const CLIPBOARD_TEXT_REQUEST_TARGETS: [&str; 4] = [
     crate::selection_data::SELECTION_TEXT_UTF8,
     crate::selection_data::SELECTION_UTF8,
@@ -52,77 +49,559 @@ const CLIPBOARD_TEXT_REQUEST_TARGETS: [&str; 4] = [
     crate::selection_data::SELECTION_STRING,
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ClipboardError {
-    Closed,
-    Unavailable,
-    InvalidValue,
-    Stale,
-    Timeout,
-    Codec(String),
-    Native(String),
-    Context(String),
+pub type ClipboardError = ToolkitError;
+pub type ClipboardFuture<T> = Pin<Box<dyn Future<Output = Result<T, ClipboardError>>>>;
+pub type ClipboardGet = Rc<dyn Fn(&Clipboard, &SelectionTarget, u32) -> Result<SelectionData, ClipboardError>>;
+pub type ClipboardStreamOpen =
+    Arc<dyn Fn(&SelectionTarget) -> ToolkitResult<Box<dyn Read + Send>> + Send + Sync>;
+pub(crate) type ClipboardClear = Rc<dyn Fn(&Clipboard)>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PipeDirection {
+    Read,
+    Write,
 }
 
-impl std::fmt::Display for ClipboardError {
+/// Non-blocking OS pipe endpoint carrying an OwnedFd for O(1)-RAM clipboard and DnD streaming.
+/// Operations return ToolkitResult and honor cooperative cancellation without blocking callers.
+pub struct AsyncPipeStream {
+    #[cfg(unix)]
+    file: std::fs::File,
+    direction: PipeDirection,
+    cancelled: Arc<AtomicBool>,
+    bytes_transferred: Arc<AtomicU64>,
+    credit_window_bytes: usize,
+}
+
+impl std::fmt::Debug for AsyncPipeStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "clipboard: {self:?}")
+        f.debug_struct("AsyncPipeStream")
+            .field("direction", &self.direction)
+            .field("cancelled", &self.is_cancelled())
+            .field("bytes_transferred", &self.bytes_transferred())
+            .field("credit_window_bytes", &self.credit_window_bytes)
+            .finish()
     }
 }
 
-impl std::error::Error for ClipboardError {}
+impl AsyncPipeStream {
+    #[cfg(target_os = "linux")]
+    pub fn pipe_pair() -> ToolkitResult<(Self, Self)> {
+        let (read_fd, write_fd) = crate::wayland::ffi::create_nonblocking_pipe()?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let reader = Self {
+            file: std::fs::File::from(read_fd),
+            direction: PipeDirection::Read,
+            cancelled: cancelled.clone(),
+            bytes_transferred: Arc::new(AtomicU64::new(0)),
+            credit_window_bytes: PIPE_CHUNK_BYTES * PIPE_CREDIT_WINDOW_CHUNKS,
+        };
+        let writer = Self {
+            file: std::fs::File::from(write_fd),
+            direction: PipeDirection::Write,
+            cancelled,
+            bytes_transferred: Arc::new(AtomicU64::new(0)),
+            credit_window_bytes: PIPE_CHUNK_BYTES * PIPE_CREDIT_WINDOW_CHUNKS,
+        };
+        Ok((reader, writer))
+    }
 
-pub type ClipboardFuture<T> = Pin<Box<dyn Future<Output = Result<T, ClipboardError>>>>;
-/// gtk_clipboard_set_with_data's get_func: converts the requested target, given the info of
-/// its target entry.
-pub type ClipboardGet =
-    Rc<dyn Fn(&Clipboard, &SelectionTarget, u32) -> Result<SelectionData, ClipboardError>>;
-pub type ClipboardClear = Rc<dyn Fn(&Clipboard)>;
+    #[cfg(not(target_os = "linux"))]
+    pub fn pipe_pair() -> ToolkitResult<(Self, Self)> {
+        Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::Unsupported, "pipe: unsupported platform"))
+    }
 
-/// Lazy provider handed to a backend claim. get converts one advertised target on the UI
-/// thread when a requestor asks for it; lost runs when another client takes the selection.
+    #[cfg(target_os = "linux")]
+    pub fn from_owned_read_fd(fd: OwnedFd) -> ToolkitResult<Self> {
+        crate::wayland::ffi::set_fd_nonblocking(fd.as_fd())?;
+        Ok(Self {
+            file: std::fs::File::from(fd),
+            direction: PipeDirection::Read,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            bytes_transferred: Arc::new(AtomicU64::new(0)),
+            credit_window_bytes: PIPE_CHUNK_BYTES * PIPE_CREDIT_WINDOW_CHUNKS,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn from_owned_write_fd(fd: OwnedFd) -> ToolkitResult<Self> {
+        crate::wayland::ffi::set_fd_nonblocking(fd.as_fd())?;
+        Ok(Self {
+            file: std::fs::File::from(fd),
+            direction: PipeDirection::Write,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            bytes_transferred: Arc::new(AtomicU64::new(0)),
+            credit_window_bytes: PIPE_CHUNK_BYTES * PIPE_CREDIT_WINDOW_CHUNKS,
+        })
+    }
+
+    #[cfg(unix)]
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+
+    #[cfg(unix)]
+    pub fn into_owned_fd(self) -> OwnedFd {
+        OwnedFd::from(self.file)
+    }
+
+    pub fn direction(&self) -> PipeDirection {
+        self.direction
+    }
+
+    pub fn bytes_transferred(&self) -> u64 {
+        self.bytes_transferred.load(Ordering::Acquire)
+    }
+
+    pub fn credit_window_bytes(&self) -> usize {
+        self.credit_window_bytes
+    }
+
+    pub fn with_credit_window_bytes(mut self, bytes: usize) -> Self {
+        self.credit_window_bytes = bytes.max(PIPE_CHUNK_BYTES);
+        self
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn cancel_token(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
+    }
+
+    pub fn with_cancel_token(mut self, token: Arc<AtomicBool>) -> Self {
+        self.cancelled = token;
+        self
+    }
+
+    pub fn try_read(&mut self, buf: &mut [u8]) -> ToolkitResult<Option<usize>> {
+        if self.direction != PipeDirection::Read {
+            return Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::InvalidArgument, "pipe: not readable"));
+        }
+        if self.is_cancelled() {
+            return Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::PermissionDenied, "pipe: cancelled"));
+        }
+        #[cfg(unix)]
+        {
+            match self.file.read(buf) {
+                Ok(n) => {
+                    self.bytes_transferred.fetch_add(n as u64, Ordering::Relaxed);
+                    Ok(Some(n))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(None),
+                Err(e) => Err(ToolkitError::message(ErrorDomain::Io, ErrorKind::Io, format!("pipe: read: {e}"))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = buf;
+            Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::Unsupported, "pipe: unsupported platform"))
+        }
+    }
+
+    pub fn try_write(&mut self, buf: &[u8]) -> ToolkitResult<Option<usize>> {
+        if self.direction != PipeDirection::Write {
+            return Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::InvalidArgument, "pipe: not writable"));
+        }
+        if self.is_cancelled() {
+            return Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::PermissionDenied, "pipe: cancelled"));
+        }
+        if buf.is_empty() {
+            return Ok(Some(0));
+        }
+        #[cfg(unix)]
+        {
+            match self.file.write(buf) {
+                Ok(n) => {
+                    self.bytes_transferred.fetch_add(n as u64, Ordering::Relaxed);
+                    Ok(Some(n))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(None),
+                Err(e) => Err(ToolkitError::message(ErrorDomain::Io, ErrorKind::Io, format!("pipe: write: {e}"))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::Unsupported, "pipe: unsupported platform"))
+        }
+    }
+
+    pub fn read_chunk(&mut self, buf: &mut [u8], timeout: Duration) -> ToolkitResult<usize> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(n) = self.try_read(buf)? {
+                return Ok(n);
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::Busy, "pipe: read timed out"));
+            };
+            let slice_ms = rem.as_millis().min(PIPE_POLL_SLICE_MS as u128).max(1) as i32;
+            #[cfg(target_os = "linux")]
+            {
+                let state = crate::wayland::ffi::poll_fd_ready(self.as_fd(), false, slice_ms)?;
+                if state == crate::wayland::ffi::PipePollState::Closed {
+                    return match self.try_read(buf)? {
+                        Some(n) => Ok(n),
+                        None => Ok(0),
+                    };
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = slice_ms;
+                return Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::Unsupported, "pipe: unsupported platform"));
+            }
+        }
+    }
+
+    pub fn write_chunk(&mut self, data: &[u8], timeout: Duration) -> ToolkitResult<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(n) = self.try_write(data)? {
+                return Ok(n);
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::Busy, "pipe: write timed out"));
+            };
+            let slice_ms = rem.as_millis().min(PIPE_POLL_SLICE_MS as u128).max(1) as i32;
+            #[cfg(target_os = "linux")]
+            {
+                let state = crate::wayland::ffi::poll_fd_ready(self.as_fd(), true, slice_ms)?;
+                if state == crate::wayland::ffi::PipePollState::Closed {
+                    return Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::Io, "pipe: peer closed"));
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = slice_ms;
+                return Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::Unsupported, "pipe: unsupported platform"));
+            }
+        }
+    }
+
+    pub fn write_all_streaming(
+        &mut self,
+        reader: &mut dyn Read,
+        timeout: Duration,
+    ) -> ToolkitResult<u64> {
+        let mut buf = vec![0u8; PIPE_CHUNK_BYTES];
+        let mut total = 0u64;
+        loop {
+            if self.is_cancelled() {
+                return Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::PermissionDenied, "pipe: cancelled"));
+            }
+            let n = reader.read(&mut buf).map_err(|e| {
+                ToolkitError::message(ErrorDomain::Io, ErrorKind::Io, format!("pipe: source read: {e}"))
+            })?;
+            if n == 0 {
+                return Ok(total);
+            }
+            let mut written = 0usize;
+            while written < n {
+                let wrote = self.write_chunk(&buf[written..n], timeout)?;
+                if wrote == 0 {
+                    return Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::Io, "pipe: zero-byte write"));
+                }
+                written += wrote;
+                total += wrote as u64;
+            }
+        }
+    }
+
+    pub fn read_to_vec_bounded(
+        &mut self,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> ToolkitResult<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; PIPE_CHUNK_BYTES];
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::Busy, "pipe: read timed out"));
+            };
+            let n = self.read_chunk(&mut buf, rem)?;
+            if n == 0 {
+                return Ok(out);
+            }
+            let avail = max_bytes.saturating_sub(out.len());
+            if avail == 0 {
+                return Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::Overflow, "pipe: payload exceeds limit"));
+            }
+            out.extend_from_slice(&buf[..n.min(avail)]);
+        }
+    }
+
+    pub fn pump_from_reader_background(
+        mut self,
+        mut reader: Box<dyn Read + Send>,
+    ) -> crate::concurrency::TaskHandle {
+        crate::concurrency::io_ctx(move |ctx| {
+            let mut buf = vec![0u8; PIPE_CHUNK_BYTES];
+            loop {
+                if !ctx.is_alive() || self.is_cancelled() {
+                    break;
+                }
+                let n = match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let mut offset = 0usize;
+                while offset < n {
+                    if !ctx.is_alive() || self.is_cancelled() {
+                        return;
+                    }
+                    match self.write_chunk(&buf[offset..n], Duration::from_secs(5)) {
+                        Ok(0) | Err(_) => return,
+                        Ok(wrote) => offset += wrote,
+                    }
+                }
+            }
+        })
+        .named("hextk-pipe-pump")
+        .run()
+    }
+}
+
+impl Read for AsyncPipeStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.try_read(buf) {
+            Ok(Some(n)) => Ok(n),
+            Ok(None) => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            Err(e) => Err(std::io::Error::other(e.to_string())),
+        }
+    }
+}
+
+impl Write for AsyncPipeStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.try_write(buf) {
+            Ok(Some(n)) => Ok(n),
+            Ok(None) => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            Err(e) => Err(std::io::Error::other(e.to_string())),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Summary of one priority-ordered Wayland display + pipe pump scheduling turn.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PriorityPumpReport {
+    pub display_events_drained: usize,
+    pub pipe_bytes_written: u64,
+    pub completed_pumps: usize,
+    pub failed_pumps: usize,
+    pub active_pumps: usize,
+}
+
+struct ActivePipePump {
+    generation: u64,
+    stream: AsyncPipeStream,
+    source: Box<dyn Read + Send>,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+    eof: bool,
+}
+
+/// Non-starving scheduler that always drains display events before writing bounded pipe chunks.
+/// Each active stream owns one fixed PIPE_CHUNK_BYTES buffer for strict O(1) memory usage.
+#[derive(Default)]
+pub struct PriorityPipeScheduler {
+    pumps: VecDeque<ActivePipePump>,
+}
+
+impl PriorityPipeScheduler {
+    pub fn new() -> Self {
+        Self { pumps: VecDeque::new() }
+    }
+
+    pub fn enqueue(
+        &mut self,
+        generation: u64,
+        stream: AsyncPipeStream,
+        source: Box<dyn Read + Send>,
+    ) {
+        self.pumps.push_back(ActivePipePump {
+            generation,
+            stream,
+            source,
+            buf: vec![0u8; PIPE_CHUNK_BYTES],
+            pos: 0,
+            len: 0,
+            eof: false,
+        });
+    }
+
+    pub fn cancel_generation(&mut self, generation: u64) {
+        self.pumps.retain(|pump| {
+            if pump.generation == generation {
+                pump.stream.cancel();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.pumps.len()
+    }
+
+    pub fn pump_step_with_priority(
+        &mut self,
+        mut drain_display: impl FnMut() -> usize,
+        chunk_budget: usize,
+    ) -> PriorityPumpReport {
+        let mut report = PriorityPumpReport::default();
+        report.display_events_drained += drain_display_exhaustively(&mut drain_display);
+
+        let budget = chunk_budget.max(1);
+        let mut steps = 0usize;
+        let mut inspected = 0usize;
+        let initial_len = self.pumps.len();
+
+        while steps < budget && inspected < initial_len.max(budget) {
+            let Some(mut pump) = self.pumps.pop_front() else {
+                break;
+            };
+            inspected += 1;
+
+            if pump.stream.is_cancelled() {
+                report.failed_pumps += 1;
+                continue;
+            }
+
+            if pump.pos == pump.len && !pump.eof {
+                match pump.source.read(&mut pump.buf) {
+                    Ok(0) => {
+                        pump.eof = true;
+                        report.completed_pumps += 1;
+                        continue;
+                    }
+                    Ok(n) => {
+                        pump.pos = 0;
+                        pump.len = n;
+                    }
+                    Err(_) => {
+                        report.failed_pumps += 1;
+                        continue;
+                    }
+                }
+            }
+
+            if pump.pos < pump.len {
+                match pump.stream.try_write(&pump.buf[pump.pos..pump.len]) {
+                    Ok(Some(0)) => {
+                        report.failed_pumps += 1;
+                        continue;
+                    }
+                    Ok(Some(wrote)) => {
+                        pump.pos += wrote;
+                        report.pipe_bytes_written += wrote as u64;
+                        steps += 1;
+                        self.pumps.push_back(pump);
+                        report.display_events_drained +=
+                            drain_display_exhaustively(&mut drain_display);
+                    }
+                    Ok(None) => {
+                        self.pumps.push_back(pump);
+                    }
+                    Err(_) => {
+                        report.failed_pumps += 1;
+                    }
+                }
+            }
+        }
+
+        report.display_events_drained += drain_display_exhaustively(&mut drain_display);
+        report.active_pumps = self.pumps.len();
+        report
+    }
+}
+
+fn drain_display_exhaustively(drain_display: &mut impl FnMut() -> usize) -> usize {
+    let mut total = 0usize;
+    for _ in 0..MAX_PRIORITY_DISPLAY_PASSES {
+        let drained = drain_display();
+        total += drained;
+        if drained == 0 {
+            break;
+        }
+    }
+    total
+}
+
+fn unavail() -> ClipboardError { ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "clipboard: unavailable") }
+fn closed() -> ClipboardError { ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "clipboard: closed") }
+fn invalid() -> ClipboardError { ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "clipboard: invalid value") }
+fn stale() -> ClipboardError { ToolkitError::new(ErrorDomain::Native, ErrorKind::Stale, "clipboard: stale") }
+fn is_fatal(e: &ClipboardError) -> bool { e.has_tag("clipboard: closed") || e.domain() == ErrorDomain::Toolkit }
+
 #[derive(Clone)]
 pub struct ClipboardServer {
     pub targets: Vec<SelectionTarget>,
     pub get: Rc<dyn Fn(&SelectionTarget) -> Result<SelectionData, ClipboardError>>,
     pub lost: Rc<dyn Fn()>,
+    pub stream_open: Option<ClipboardStreamOpen>,
+}
+
+impl ClipboardServer {
+    pub fn with_stream_open(mut self, stream_open: ClipboardStreamOpen) -> Self {
+        self.stream_open = Some(stream_open);
+        self
+    }
 }
 
 pub trait ClipboardBackend {
-    /// Return true only while actual selection-owner events for this display are
-    /// routed through the owning ClipboardRuntime. This authorizes target caching.
-    fn supports_owner_change_notifications(&self, _display: &GdkDisplay) -> bool {
-        false
-    }
-
-    fn owns(&self, _selection: SelectionTarget) -> ClipboardFuture<bool> {
-        Box::pin(async { Err(ClipboardError::Unavailable) })
-    }
-
+    fn supports_owner_change_notifications(&self, _display: &GdkDisplay) -> bool { false }
+    fn owns(&self, _selection: SelectionTarget) -> ClipboardFuture<bool> { Box::pin(async { Err(unavail()) }) }
     fn claim(&self, selection: SelectionTarget, server: ClipboardServer) -> ClipboardFuture<bool>;
-
     fn release(&self, selection: SelectionTarget) -> ClipboardFuture<()>;
+    fn set_store_targets(&self, selection: SelectionTarget, targets: Option<Vec<SelectionTarget>>) -> ClipboardFuture<()>;
+    fn request(&self, selection: SelectionTarget, target: SelectionTarget) -> ClipboardFuture<SelectionData>;
+    fn targets(&self, selection: SelectionTarget) -> ClipboardFuture<Vec<SelectionTarget>>;
+    fn store(&self, targets: Vec<SelectionTarget>) -> ClipboardFuture<()>;
 
-    /// Advertise SAVE_TARGETS for an owned selection at once; None withdraws it.
-    fn set_store_targets(
-        &self,
-        selection: SelectionTarget,
-        targets: Option<Vec<SelectionTarget>>,
-    ) -> ClipboardFuture<()>;
-
-    fn request(
+    fn open_read_stream(
         &self,
         selection: SelectionTarget,
         target: SelectionTarget,
-    ) -> ClipboardFuture<SelectionData>;
+    ) -> ClipboardFuture<AsyncPipeStream> {
+        let req = self.request(selection, target);
+        Box::pin(async move {
+            let data = req.await?;
+            let bytes = data.data().ok_or_else(unavail)?.to_vec();
+            let (reader, writer) = AsyncPipeStream::pipe_pair()?;
+            writer
+                .pump_from_reader_background(Box::new(std::io::Cursor::new(bytes)))
+                .detach();
+            Ok(reader)
+        })
+    }
 
-    fn targets(&self, selection: SelectionTarget) -> ClipboardFuture<Vec<SelectionTarget>>;
-
-    /// Hand CLIPBOARD to the manager; an empty list lets the manager choose from TARGETS.
-    fn store(&self, targets: Vec<SelectionTarget>) -> ClipboardFuture<()>;
+    fn write_stream(
+        &self,
+        _selection: SelectionTarget,
+        _target: SelectionTarget,
+    ) -> ClipboardFuture<AsyncPipeStream> {
+        Box::pin(async { Err(unavail()) })
+    }
 }
 
-/// One native claim: the worker offer and the provider that answers its deferred targets.
 struct ServedClaim {
     selection: X11Atom,
     offer: Arc<X11SelectionOffer>,
@@ -139,415 +618,341 @@ struct X11BackendState {
     last_times: RefCell<Vec<(X11Atom, u32)>>,
 }
 
-/// The first claim starts a serving task on the context (weak both ways, ending with the
-/// worker); once the context is dropped, claims fail with a context error.
 #[derive(Clone)]
 pub struct X11ClipboardBackend(Rc<X11BackendState>);
 
 impl X11ClipboardBackend {
-    pub fn new(
-        context: MainContext,
-        worker: X11SelectionWorker,
-        timestamp: Rc<dyn Fn() -> u32>,
-    ) -> Self {
+    pub fn new(context: MainContext, worker: X11SelectionWorker, timestamp: Rc<dyn Fn() -> u32>) -> Self {
         Self(Rc::new(X11BackendState {
-            worker,
-            timestamp,
-            context: context.downgrade(),
-            claims: RefCell::new(Vec::new()),
-            serving: Cell::new(false),
-            last_times: RefCell::new(Vec::new()),
+            worker, timestamp, context: context.downgrade(),
+            claims: RefCell::new(Vec::new()), serving: Cell::new(false), last_times: RefCell::new(Vec::new()),
         }))
     }
 
-    /// The backend of an open native display: a selection worker on its own connection to the
-    /// display's server (with its Xauthority cookie) owning a 1x1 unmapped window.
-    pub fn connect(
-        context: MainContext,
-        display: &GdkDisplay,
-        timestamp: Rc<dyn Fn() -> u32>,
-    ) -> Result<Self, ClipboardError> {
-        display
-            .native_display()
-            .ok_or(ClipboardError::Unavailable)?;
+    pub fn connect(context: MainContext, display: &GdkDisplay, timestamp: Rc<dyn Fn() -> u32>) -> Result<Self, ClipboardError> {
+        display.native_display().ok_or_else(unavail)?;
         let name = display.name().to_owned();
-        let address = crate::x11::X11Display::parse(&name).map_err(native)?;
+        let addr = crate::x11::X11Display::parse(&name).map_err(native)?;
         let cookie = crate::toolkit_init::xauthority_cookie(&name);
         let worker = X11SelectionWorker::with_factory(move || {
-            let mut connection = crate::x11::X11Connection::connect(
-                address,
-                cookie.as_ref(),
-                CLIPBOARD_SOCKET_TIMEOUT,
-            )?;
-            let geometry = crate::x11::X11WindowGeometry {
-                x: 0,
-                y: 0,
-                width: CLIPBOARD_WINDOW_EXTENT,
-                height: CLIPBOARD_WINDOW_EXTENT,
-            };
-            let (window, _) =
-                connection.create_window(geometry, crate::x11::X11EventMask::PROPERTY_CHANGED)?;
-            crate::x11_selection::X11SelectionSession::new(connection, window)
-        })
-        .map_err(native)?;
+            let mut conn = crate::x11::X11Connection::connect(addr, cookie.as_ref(), Duration::from_secs(5))?;
+            let geom = crate::x11::X11WindowGeometry { x: 0, y: 0, width: 1, height: 1 };
+            let (win, _) = conn.create_window(geom, crate::x11::X11EventMask::PROPERTY_CHANGED)?;
+            crate::x11_selection::X11SelectionSession::new(conn, win)
+        }).map_err(native)?;
         Ok(Self::new(context, worker, timestamp))
     }
 
-    async fn operation(
-        &self,
-        operation: X11SelectionOperation,
-    ) -> Result<X11SelectionReply, ClipboardError> {
-        self.0
-            .worker
-            .submit(operation)
-            .map_err(native)?
-            .await
-            .map_err(native)
+    async fn op(&self, op: X11SelectionOperation) -> Result<X11SelectionReply, ClipboardError> {
+        self.0.worker.submit(op).map_err(native)?.await.map_err(native)
     }
 
-    // clipboard_get_timestamp: the current event time, else the server time; never older than
-    // the last time used for the selection, accounting for wraparound.
     async fn time(&self, selection: X11Atom) -> Result<u32, ClipboardError> {
-        let mut time = match (self.0.timestamp)() {
-            crate::gdk_desktop::GDK_CURRENT_TIME => self.server_time().await?,
-            time => time,
+        let mut t = match (self.0.timestamp)() {
+            crate::gdk_desktop::GDK_CURRENT_TIME => match self.op(X11SelectionOperation::ServerTime).await? {
+                X11SelectionReply::ServerTime(t) => t,
+                _ => return Err(unavail()),
+            },
+            t => t,
         };
         let mut last_times = self.0.last_times.borrow_mut();
-        match last_times.iter_mut().find(|(known, _)| *known == selection) {
+        match last_times.iter_mut().find(|(k, _)| *k == selection) {
             Some((_, last)) => {
-                let behind = last.wrapping_sub(time);
-                if behind != 0 && behind < CLIPBOARD_TIME_HALF_RANGE {
-                    time = *last;
-                }
-                *last = time;
+                let behind = last.wrapping_sub(t);
+                if behind != 0 && behind < (1 << (u32::BITS - 1)) { t = *last; }
+                *last = t;
             }
-            None => last_times.push((selection, time)),
+            None => last_times.push((selection, t)),
         }
-        Ok(time)
+        Ok(t)
     }
 
-    async fn server_time(&self) -> Result<u32, ClipboardError> {
-        match self.operation(X11SelectionOperation::ServerTime).await? {
-            X11SelectionReply::ServerTime(time) => Ok(time),
-            _ => Err(ClipboardError::Unavailable),
-        }
-    }
-
-    async fn atom(&self, target: &SelectionTarget) -> Result<X11Atom, ClipboardError> {
-        let name = X11AtomName::new(target.name().as_bytes().to_vec()).map_err(native)?;
-        match self
-            .operation(X11SelectionOperation::InternAtom(name))
-            .await?
-        {
-            X11SelectionReply::Atom(atom) => Ok(atom),
-            _ => Err(ClipboardError::Unavailable),
+    async fn atom(&self, tgt: &SelectionTarget) -> Result<X11Atom, ClipboardError> {
+        let name = X11AtomName::new(tgt.name().as_bytes().to_vec()).map_err(native)?;
+        match self.op(X11SelectionOperation::InternAtom(name)).await? {
+            X11SelectionReply::Atom(a) => Ok(a),
+            _ => Err(unavail()),
         }
     }
 
     async fn atoms(&self, targets: &[SelectionTarget]) -> Result<Vec<X11Atom>, ClipboardError> {
-        let mut atoms = Vec::with_capacity(targets.len());
-        for target in targets {
-            atoms.push(self.atom(target).await?);
-        }
-        Ok(atoms)
+        let mut out = Vec::with_capacity(targets.len());
+        for t in targets { out.push(self.atom(t).await?); }
+        Ok(out)
     }
 
-    async fn name(
-        &self,
-        operation: X11SelectionOperation,
-    ) -> Result<SelectionTarget, ClipboardError> {
-        match self.operation(operation).await? {
-            X11SelectionReply::AtomName(name) => target(
-                std::str::from_utf8(name.as_bytes()).map_err(|_| ClipboardError::InvalidValue)?,
-            ),
-            _ => Err(ClipboardError::Unavailable),
+    async fn name(&self, op: X11SelectionOperation) -> Result<SelectionTarget, ClipboardError> {
+        match self.op(op).await? {
+            X11SelectionReply::AtomName(n) => target(std::str::from_utf8(n.as_bytes()).map_err(|_| invalid())?),
+            _ => Err(unavail()),
         }
     }
 
     fn start_serving(&self) -> Result<(), ClipboardError> {
-        if self.0.serving.get() {
-            return Ok(());
-        }
-        let context = live_context(&self.0.context)?;
+        if self.0.serving.get() { return Ok(()); }
+        let ctx = live_context(&self.0.context)?;
         self.0.serving.set(true);
-        let notices = self.0.worker.notices();
-        let backend = Rc::downgrade(&self.0);
-        context.spawn_local(async move {
+        let (notices, weak) = (self.0.worker.notices(), Rc::downgrade(&self.0));
+        ctx.spawn_local(async move {
             while let Some(notice) = notices.next().await {
-                let Some(state) = backend.upgrade() else {
-                    return;
-                };
-                let backend = X11ClipboardBackend(state);
+                let Some(state) = weak.upgrade() else { return };
+                let b = X11ClipboardBackend(state);
                 match notice {
-                    X11SelectionNotice::Request(request) => backend.answer(request).await,
-                    X11SelectionNotice::Cleared { selection, offer } => {
-                        backend.lost(selection, &offer)
-                    }
+                    X11SelectionNotice::Request(req) => b.answer(req).await,
+                    X11SelectionNotice::Cleared { selection, offer } => b.lost(selection, &offer),
                 }
             }
         });
         Ok(())
     }
 
-    // Runs the provider for each deferred target, like a GTK selection-get; a failed or empty
-    // conversion is left out, which the worker reports as a refusal.
-    async fn answer(&self, request: X11SelectionDeferredRequest) {
-        let claim = self
-            .0
-            .claims
-            .borrow()
-            .iter()
-            .find(|claim| Arc::ptr_eq(&claim.offer, &request.offer))
-            .map(|claim| (claim.targets.clone(), claim.server.clone()));
+    async fn answer(&self, req: X11SelectionDeferredRequest) {
+        let claim = self.0.claims.borrow().iter()
+            .find(|c| Arc::ptr_eq(&c.offer, &req.offer))
+            .map(|c| (c.targets.clone(), c.server.clone()));
         let mut values = Vec::new();
         if let Some((targets, server)) = claim {
-            for atom in &request.targets {
-                let Some((_, name)) = targets.iter().find(|(known, _)| known == atom) else {
-                    continue;
-                };
-                let Ok(data) = (server.get)(name) else {
-                    continue;
-                };
-                if let Ok(value) = self.large_target(*atom, &data).await {
-                    values.push(value);
-                }
+            for atom in &req.targets {
+                let Some((_, name)) = targets.iter().find(|(k, _)| k == atom) else { continue };
+                let Ok(data) = (server.get)(name) else { continue };
+                if let Ok(v) = self.large_target(*atom, &data).await { values.push(v); }
             }
         }
-        let serial = request.serial;
-        let _ = self
-            .operation(X11SelectionOperation::Answer { serial, values })
-            .await;
+        let _ = self.op(X11SelectionOperation::Answer { serial: req.serial, values }).await;
     }
 
-    async fn large_target(
-        &self,
-        target: X11Atom,
-        data: &SelectionData,
-    ) -> Result<X11SelectionLargeTarget, ClipboardError> {
-        let (Some(datatype), Some(format), Some(payload)) =
-            (data.data_type(), data.format(), data.data())
-        else {
-            return Err(ClipboardError::Unavailable);
+    async fn large_target(&self, target: X11Atom, data: &SelectionData) -> Result<X11SelectionLargeTarget, ClipboardError> {
+        let (Some(dt), Some(fmt), Some(bytes)) = (data.data_type(), data.format(), data.data()) else {
+            return Err(unavail());
         };
-        if data.get_length() < 0 {
-            return Err(ClipboardError::Unavailable);
-        }
-        let payload = X11SelectionPayload::new(format, payload).map_err(native)?;
+        if data.get_length() < 0 { return Err(unavail()); }
         Ok(X11SelectionLargeTarget {
-            target,
-            property_type: self.atom(datatype).await?,
-            data: payload,
+            target, property_type: self.atom(dt).await?,
+            data: X11SelectionPayload::new(fmt, bytes).map_err(native)?,
         })
     }
 
     fn lost(&self, selection: X11Atom, offer: &Arc<X11SelectionOffer>) {
         let lost = {
             let mut claims = self.0.claims.borrow_mut();
-            let index = claims
-                .iter()
-                .position(|claim| claim.selection == selection && Arc::ptr_eq(&claim.offer, offer));
-            index.map(|index| claims.remove(index))
+            claims.iter().position(|c| c.selection == selection && Arc::ptr_eq(&c.offer, offer))
+                .map(|i| claims.remove(i))
         };
-        if let Some(claim) = lost {
-            (claim.server.lost)();
-        }
+        if let Some(c) = lost { (c.server.lost)(); }
     }
 }
 
 impl ClipboardBackend for X11ClipboardBackend {
     fn owns(&self, selection: SelectionTarget) -> ClipboardFuture<bool> {
-        let backend = self.clone();
+        let b = self.clone();
         Box::pin(async move {
-            let atom = backend.atom(&selection).await?;
-            match backend.operation(X11SelectionOperation::Owns(atom)).await? {
-                X11SelectionReply::Owns(owned) => Ok(owned),
-                _ => Err(ClipboardError::Unavailable),
+            let a = b.atom(&selection).await?;
+            match b.op(X11SelectionOperation::Owns(a)).await? {
+                X11SelectionReply::Owns(v) => Ok(v),
+                _ => Err(unavail()),
             }
         })
     }
 
     fn claim(&self, selection: SelectionTarget, server: ClipboardServer) -> ClipboardFuture<bool> {
-        let backend = self.clone();
+        let b = self.clone();
         Box::pin(async move {
-            let selection = backend.atom(&selection).await?;
-            let atoms = backend.atoms(&server.targets).await?;
+            let sel = b.atom(&selection).await?;
+            let atoms = b.atoms(&server.targets).await?;
             let offer = Arc::new(X11SelectionOffer::new_deferred(atoms.clone()).map_err(native)?);
-            backend.start_serving()?;
-            let time_ms = backend.time(selection).await?;
-            let pending = backend
-                .0
-                .worker
-                .submit(X11SelectionOperation::Claim {
-                    selection,
-                    offer: offer.clone(),
-                    time_ms,
-                })
-                .map_err(native)?;
-            // A refused acquisition (an older time than the current one) is FALSE, as in GTK.
+            b.start_serving()?;
+            let time_ms = b.time(sel).await?;
+            let pending = b.0.worker.submit(X11SelectionOperation::Claim {
+                selection: sel, offer: offer.clone(), time_ms,
+            }).map_err(native)?;
             let reply = match pending.await {
-                Err(crate::x11_selection::X11SelectionError::Invalid(_)) => return Ok(false),
-                reply => reply.map_err(native)?,
+                Err(ref e) if e.has_tag("x11 selection: invalid") => return Ok(false),
+                r => r.map_err(native)?,
             };
-            let X11SelectionReply::Claimed(report) = reply else {
-                return Err(ClipboardError::Unavailable);
-            };
-            if report.confirmed {
+            let X11SelectionReply::Claimed(rep) = reply else { return Err(unavail()) };
+            if rep.confirmed {
                 let targets = atoms.into_iter().zip(server.targets.clone()).collect();
-                let mut claims = backend.0.claims.borrow_mut();
-                claims.retain(|claim| claim.selection != selection);
-                claims.push(ServedClaim {
-                    selection,
-                    offer,
-                    targets,
-                    server,
-                });
+                let mut claims = b.0.claims.borrow_mut();
+                claims.retain(|c| c.selection != sel);
+                claims.push(ServedClaim { selection: sel, offer, targets, server });
             }
-            Ok(report.confirmed)
+            Ok(rep.confirmed)
         })
     }
 
     fn release(&self, selection: SelectionTarget) -> ClipboardFuture<()> {
-        let backend = self.clone();
+        let b = self.clone();
         Box::pin(async move {
-            let selection = backend.atom(&selection).await?;
-            match backend
-                .operation(X11SelectionOperation::ReleaseOwned(selection))
-                .await?
-            {
+            let sel = b.atom(&selection).await?;
+            match b.op(X11SelectionOperation::ReleaseOwned(sel)).await? {
                 X11SelectionReply::ReleasedOwned(_) => {
-                    let mut claims = backend.0.claims.borrow_mut();
-                    claims.retain(|claim| claim.selection != selection);
+                    b.0.claims.borrow_mut().retain(|c| c.selection != sel);
                     Ok(())
                 }
-                _ => Err(ClipboardError::Unavailable),
+                _ => Err(unavail()),
             }
         })
     }
 
-    fn set_store_targets(
-        &self,
-        selection: SelectionTarget,
-        targets: Option<Vec<SelectionTarget>>,
-    ) -> ClipboardFuture<()> {
-        let backend = self.clone();
+    fn set_store_targets(&self, selection: SelectionTarget, targets: Option<Vec<SelectionTarget>>) -> ClipboardFuture<()> {
+        let b = self.clone();
         Box::pin(async move {
-            let selection = backend.atom(&selection).await?;
+            let sel = b.atom(&selection).await?;
             let targets = match targets {
-                Some(targets) => Some(store_policy(backend.atoms(&targets).await?)),
+                Some(t) => Some(store_policy(b.atoms(&t).await?)),
                 None => None,
             };
-            match backend
-                .operation(X11SelectionOperation::SetStoreTargets { selection, targets })
-                .await?
-            {
+            match b.op(X11SelectionOperation::SetStoreTargets { selection: sel, targets }).await? {
                 X11SelectionReply::StoreTargetsSet(_) => Ok(()),
-                _ => Err(ClipboardError::Unavailable),
+                _ => Err(unavail()),
             }
         })
     }
 
-    fn request(
-        &self,
-        selection: SelectionTarget,
-        target: SelectionTarget,
-    ) -> ClipboardFuture<SelectionData> {
-        let backend = self.clone();
+    fn request(&self, selection: SelectionTarget, tgt: SelectionTarget) -> ClipboardFuture<SelectionData> {
+        let b = self.clone();
         Box::pin(async move {
-            let selection_atom = backend.atom(&selection).await?;
-            let target_atom = backend.atom(&target).await?;
-            let pending = backend
-                .0
-                .worker
-                .submit(X11SelectionOperation::Read {
-                    selection: selection_atom,
-                    target: target_atom,
-                    time_ms: backend.time(selection_atom).await?,
-                    timeout: CLIPBOARD_TIMEOUT,
-                })
-                .map_err(native)?;
-            let value = match pending.await.map_err(clipboard_read_error)? {
-                X11SelectionReply::Value(value) => value,
-                _ => return Err(ClipboardError::Unavailable),
+            let (sel_a, tgt_a) = (b.atom(&selection).await?, b.atom(&tgt).await?);
+            let pending = b.0.worker.submit(X11SelectionOperation::Read {
+                selection: sel_a, target: tgt_a, time_ms: b.time(sel_a).await?, timeout: CLIPBOARD_TIMEOUT,
+            }).map_err(native)?;
+            let X11SelectionReply::Value(val) = pending.await.map_err(clipboard_read_error)? else {
+                return Err(unavail());
             };
-            let datatype = backend
-                .name(X11SelectionOperation::AtomName(value.property_type))
-                .await?;
-            let format = match value.format {
-                8 => SelectionFormat::Bits8,
-                16 => SelectionFormat::Bits16,
-                32 => SelectionFormat::Bits32,
-                _ => return Err(ClipboardError::InvalidValue),
+            let dt = b.name(X11SelectionOperation::AtomName(val.property_type)).await?;
+            let fmt = match val.format {
+                8 => SelectionFormat::Bits8, 16 => SelectionFormat::Bits16, 32 => SelectionFormat::Bits32,
+                _ => return Err(invalid()),
             };
-            let mut data = SelectionData::new(selection, target);
-            data.set(datatype, format, &value.bytes);
+            let mut data = SelectionData::new(selection, tgt);
+            data.set(dt, fmt, &val.bytes);
             Ok(data)
         })
     }
 
     fn targets(&self, selection: SelectionTarget) -> ClipboardFuture<Vec<SelectionTarget>> {
-        let backend = self.clone();
+        let b = self.clone();
         Box::pin(async move {
-            let data = backend.request(selection, target("TARGETS")?).await?;
-            let ids = data.targets(SelectionByteOrder::Little).map_err(codec)?;
-            let mut result = Vec::new();
-            for id in ids {
-                result.push(backend.name(X11SelectionOperation::AtomNameId(id)).await?);
+            let data = b.request(selection, target("TARGETS")?).await?;
+            let mut out = Vec::new();
+            for id in data.targets(SelectionByteOrder::Little).map_err(codec)? {
+                out.push(b.name(X11SelectionOperation::AtomNameId(id)).await?);
             }
-            Ok(result)
+            Ok(out)
         })
     }
 
     fn store(&self, targets: Vec<SelectionTarget>) -> ClipboardFuture<()> {
-        let backend = self.clone();
+        let b = self.clone();
         Box::pin(async move {
-            let targets = store_policy(backend.atoms(&targets).await?);
-            let clipboard = backend.atom(&target(CLIPBOARD_SELECTION_NAME)?).await?;
-            match backend
-                .operation(X11SelectionOperation::Store {
-                    time_ms: backend.time(clipboard).await?,
-                    timeout: CLIPBOARD_STORE_TIMEOUT,
-                    targets,
-                })
-                .await?
-            {
-                // Like GTK, a missing manager or a lost selection leaves nothing to store.
-                X11SelectionReply::Stored(report)
-                    if matches!(
-                        report.outcome,
-                        X11SelectionStoreOutcome::Acknowledged
-                            | X11SelectionStoreOutcome::ManagerAbsent
-                            | X11SelectionStoreOutcome::OwnerChanged
-                    ) =>
-                {
-                    Ok(())
-                }
-                X11SelectionReply::Stored(report) => Err(ClipboardError::Native(format!(
-                    "clipboard manager: {:?}",
-                    report.outcome
-                ))),
-                _ => Err(ClipboardError::Unavailable),
+            let targets = store_policy(b.atoms(&targets).await?);
+            let clip = b.atom(&target(CLIPBOARD_SELECTION_NAME)?).await?;
+            match b.op(X11SelectionOperation::Store {
+                time_ms: b.time(clip).await?, timeout: CLIPBOARD_STORE_TIMEOUT, targets,
+            }).await? {
+                X11SelectionReply::Stored(r) if matches!(
+                    r.outcome,
+                    X11SelectionStoreOutcome::Acknowledged
+                        | X11SelectionStoreOutcome::ManagerAbsent
+                        | X11SelectionStoreOutcome::OwnerChanged
+                ) => Ok(()),
+                X11SelectionReply::Stored(r) => Err(ToolkitError::message(
+                    ErrorDomain::Native, ErrorKind::Native,
+                    format!("clipboard: native: {:?}", format!("clipboard manager: {:?}", r.outcome)),
+                )),
+                _ => Err(unavail()),
             }
+        })
+    }
+
+    fn open_read_stream(
+        &self,
+        selection: SelectionTarget,
+        tgt: SelectionTarget,
+    ) -> ClipboardFuture<AsyncPipeStream> {
+        let b = self.clone();
+        Box::pin(async move {
+            let (sel_a, tgt_a) = (b.atom(&selection).await?, b.atom(&tgt).await?);
+            let time_ms = b.time(sel_a).await?;
+            let (reader, writer) = AsyncPipeStream::pipe_pair()?;
+            let pending = b
+                .0
+                .worker
+                .submit(X11SelectionOperation::ReadStream {
+                    selection: sel_a,
+                    target: tgt_a,
+                    time_ms,
+                    timeout: CLIPBOARD_TIMEOUT,
+                    writer,
+                })
+                .map_err(native)?;
+            if let Ok(ctx) = live_context(&b.0.context) {
+                ctx.spawn_local(async move {
+                    let _ = pending.await;
+                });
+            }
+            Ok(reader)
+        })
+    }
+
+    fn write_stream(
+        &self,
+        selection: SelectionTarget,
+        tgt: SelectionTarget,
+    ) -> ClipboardFuture<AsyncPipeStream> {
+        let b = self.clone();
+        Box::pin(async move {
+            let (reader, writer) = AsyncPipeStream::pipe_pair()?;
+            let shared_reader = Arc::new(Mutex::new(Some(reader)));
+            let sel_clone = selection.clone();
+            let tgt_clone = tgt.clone();
+            let reader_for_get = shared_reader.clone();
+            let get: Rc<dyn Fn(&SelectionTarget) -> Result<SelectionData, ClipboardError>> =
+                Rc::new(move |req| {
+                    let mut stream = reader_for_get
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take())
+                        .ok_or_else(unavail)?;
+                    let bytes = stream.read_to_vec_bounded(STREAM_DRAIN_LIMIT_BYTES, CLIPBOARD_TIMEOUT)?;
+                    let mut data = SelectionData::new(sel_clone.clone(), req.clone());
+                    data.set(tgt_clone.clone(), SelectionFormat::Bits8, &bytes);
+                    Ok(data)
+                });
+            let stream_open: ClipboardStreamOpen = Arc::new(move |_| {
+                let stream = shared_reader
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .ok_or_else(unavail)?;
+                Ok(Box::new(stream) as Box<dyn Read + Send>)
+            });
+            let server = ClipboardServer {
+                targets: vec![tgt],
+                get,
+                lost: Rc::new(|| {}),
+                stream_open: Some(stream_open),
+            };
+            if !b.claim(selection, server).await? {
+                return Err(unavail());
+            }
+            Ok(writer)
         })
     }
 }
 
-// GDK writes the SAVE_TARGETS parameter only for a nonempty list.
 fn store_policy(targets: Vec<X11Atom>) -> X11SelectionStoreTargets {
-    if targets.is_empty() {
-        X11SelectionStoreTargets::All
-    } else {
-        X11SelectionStoreTargets::Selected(targets)
-    }
+    if targets.is_empty() { X11SelectionStoreTargets::All } else { X11SelectionStoreTargets::Selected(targets) }
 }
 
-// backend serves every display, else each native display gets a timestamped X11 backend on
-// first use. Queued clipboard tasks reach these services: the runtime holds the context.
 struct RuntimeServices {
     context: WeakMainContext,
     backend: Option<Rc<dyn ClipboardBackend>>,
     timestamp: Rc<dyn Fn() -> u32>,
     native: RefCell<Vec<(GdkDisplay, Rc<dyn ClipboardBackend>)>>,
+    #[allow(dead_code)]
     uris: SelectionUriService,
+    #[allow(dead_code)]
     locale: SelectionTextLocale,
 }
 
@@ -563,8 +968,9 @@ pub struct ClipboardRuntime(Rc<RuntimeInner>);
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub(crate) struct WaylandClipboardBackend {
-    // Selecting text must never replace the wl_data_device clipboard.
+    context: WeakMainContext,
     primary: Rc<RefCell<Option<ClipboardServer>>>,
+    local_claim: Rc<RefCell<Option<(u64, ClipboardServer)>>>,
     worker: crate::x11_worker::X11Worker,
     bridge: crate::wayland::WaylandClipboardBridge,
 }
@@ -572,177 +978,323 @@ pub(crate) struct WaylandClipboardBackend {
 #[cfg(target_os = "linux")]
 impl WaylandClipboardBackend {
     fn new(
+        context: WeakMainContext,
         worker: crate::x11_worker::X11Worker,
         bridge: crate::wayland::WaylandClipboardBridge,
     ) -> Self {
-        Self { worker, bridge, primary: Rc::default() }
+        Self {
+            context,
+            worker,
+            bridge,
+            primary: Rc::default(),
+            local_claim: Rc::default(),
+        }
     }
 
     async fn sync_worker(&self) {
-        if let Ok(fut) = self.worker.submit(crate::x11_worker::X11Operation::Synchronize) {
-            let _ = fut.await;
-        }
+        if let Ok(fut) = self.worker.submit(crate::x11_worker::X11Operation::Synchronize) { let _ = fut.await; }
     }
 
     fn target_to_wayland_mimes(name: &str) -> Vec<String> {
         match name {
-            "UTF8_STRING" | "COMPOUND_TEXT" | "TEXT" | "STRING" => vec![
-                "text/plain;charset=utf-8".to_owned(),
-                "text/plain".to_owned(),
-                name.to_owned(),
-            ],
-            "text/plain;charset=utf-8" => vec![
-                "text/plain;charset=utf-8".to_owned(),
-                "text/plain".to_owned(),
-                "UTF8_STRING".to_owned(),
-            ],
-            other => vec![other.to_owned()],
+            "UTF8_STRING" | "COMPOUND_TEXT" | "TEXT" | "STRING" => {
+                vec!["text/plain;charset=utf-8".into(), "text/plain".into(), name.into()]
+            }
+            "text/plain;charset=utf-8" => {
+                vec!["text/plain;charset=utf-8".into(), "text/plain".into(), "UTF8_STRING".into()]
+            }
+            other => vec![other.into()],
         }
     }
 
-    fn resolve_offer_mime(&self, requested: &str) -> String {
-        let mimes = self.bridge.available_mimes();
-        for candidate in Self::target_to_wayland_mimes(requested) {
-            if mimes.iter().any(|m| m.eq_ignore_ascii_case(&candidate)) {
-                return mimes
-                    .into_iter()
-                    .find(|m| m.eq_ignore_ascii_case(&candidate))
-                    .unwrap_or(candidate);
-            }
+    fn match_local_target(targets: &[SelectionTarget], mime: &str) -> Option<SelectionTarget> {
+        if let Some(exact) = targets.iter().find(|t| t.name().eq_ignore_ascii_case(mime)) {
+            return Some(exact.clone());
         }
-        Self::target_to_wayland_mimes(requested)
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| requested.to_owned())
+        targets
+            .iter()
+            .find(|t| {
+                Self::target_to_wayland_mimes(t.name())
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(mime))
+            })
+            .cloned()
+    }
+
+    fn resolve_offer_mime(&self, req: &str) -> String {
+        let mimes = self.bridge.available_mimes();
+        let candidates = Self::target_to_wayland_mimes(req);
+        for c in &candidates {
+            if let Some(m) = mimes.iter().find(|m| m.eq_ignore_ascii_case(c)) { return m.clone(); }
+        }
+        candidates.into_iter().next().unwrap_or_else(|| req.to_owned())
     }
 }
 
 #[cfg(target_os = "linux")]
 impl ClipboardBackend for WaylandClipboardBackend {
-    fn owns(&self, selection: SelectionTarget) -> ClipboardFuture<bool> {
-        if selection.name() == "PRIMARY" {
-            let owned = self.primary.borrow().is_some();
-            return Box::pin(async move { Ok(owned) });
-        }
-        let owned = self.bridge.owns_selection();
+    fn owns(&self, sel: SelectionTarget) -> ClipboardFuture<bool> {
+        let owned = if sel.name() == "PRIMARY" { self.primary.borrow().is_some() } else { self.bridge.owns_selection() };
         Box::pin(async move { Ok(owned) })
     }
 
-    fn claim(&self, selection: SelectionTarget, server: ClipboardServer) -> ClipboardFuture<bool> {
-        if selection.name() == "PRIMARY" {
+    fn claim(&self, sel: SelectionTarget, server: ClipboardServer) -> ClipboardFuture<bool> {
+        if sel.name() == "PRIMARY" {
             self.primary.replace(Some(server));
             return Box::pin(async { Ok(true) });
         }
-        let backend = self.clone();
+        let b = self.clone();
         Box::pin(async move {
-            let mut entries = std::collections::HashMap::new();
+            let mut mimes = Vec::new();
             for tgt in &server.targets {
-                if let Ok(data) = (server.get)(tgt) {
-                    let Some(raw) = data.data() else {
-                        continue;
-                    };
-                    let bytes = raw.to_vec();
-                    let name = tgt.name();
-                    for mime in Self::target_to_wayland_mimes(name) {
-                        entries.entry(mime).or_insert_with(|| bytes.clone());
+                for mime in Self::target_to_wayland_mimes(tgt.name()) {
+                    if !mimes.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&mime)) {
+                        mimes.push(mime);
                     }
                 }
             }
-            backend.bridge.set_local_selection(entries);
-            backend.sync_worker().await;
+            let stream_open = server.stream_open.clone().map(|open| {
+                let targets = server.targets.clone();
+                Arc::new(move |mime: &str| {
+                    let matched = WaylandClipboardBackend::match_local_target(&targets, mime)
+                        .ok_or_else(unavail)?;
+                    open(&matched)
+                }) as crate::wayland::WaylandStreamOpen
+            });
+
+            let loop_handle = live_context(&b.context)
+                .ok()
+                .and_then(|c| c.default_main_loop())
+                .map(|m| m.handle());
+            let ui_claim = b.local_claim.clone();
+            let send_queue: Arc<Mutex<(VecDeque<(u64, String, AsyncPipeStream)>, Option<Waker>, bool)>> =
+                Arc::new(Mutex::new((VecDeque::new(), None, false)));
+            let send_queue_tx = send_queue.clone();
+            let send_handler: crate::wayland::WaylandSendHandler =
+                Arc::new(move |generation, mime, stream| {
+                    let waker = if let Ok(mut q) = send_queue_tx.lock() {
+                        q.0.push_back((generation, mime, stream));
+                        q.1.take()
+                    } else {
+                        None
+                    };
+                    if let Some(w) = waker {
+                        w.wake();
+                    }
+                    if let Some(handle) = &loop_handle {
+                        let _ = handle.post(|| {});
+                    }
+                });
+
+            let generation = b
+                .bridge
+                .set_local_offer(mimes, stream_open, Some(send_handler));
+            ui_claim.replace(Some((generation, server)));
+
+            if let Ok(ctx) = live_context(&b.context) {
+                let claim_ref = b.local_claim.clone();
+                let bridge_ref = b.bridge.clone();
+                ctx.spawn_local(async move {
+                    loop {
+                        let next_item = std::future::poll_fn(|cx| {
+                            let Ok(mut q) = send_queue.lock() else {
+                                return Poll::Ready(None);
+                            };
+                            if let Some(item) = q.0.pop_front() {
+                                return Poll::Ready(Some(item));
+                            }
+                            if q.2 || !bridge_ref.owns_generation(generation) {
+                                return Poll::Ready(None);
+                            }
+                            q.1 = Some(cx.waker().clone());
+                            Poll::Pending
+                        })
+                        .await;
+                        let Some((req_gen, mime, writer)) = next_item else {
+                            break;
+                        };
+                        let active = claim_ref.borrow().clone();
+                        let Some((cur_gen, srv)) = active else { continue };
+                        if cur_gen != req_gen {
+                            continue;
+                        }
+                        if let Some(matched) =
+                            WaylandClipboardBackend::match_local_target(&srv.targets, &mime)
+                            && let Ok(data) = (srv.get)(&matched)
+                            && let Some(bytes) = data.data()
+                        {
+                            writer
+                                .pump_from_reader_background(Box::new(std::io::Cursor::new(
+                                    bytes.to_vec(),
+                                )))
+                                .detach();
+                        }
+                    }
+                });
+            }
+            b.sync_worker().await;
             Ok(true)
         })
     }
 
-    fn release(&self, selection: SelectionTarget) -> ClipboardFuture<()> {
-        if selection.name() == "PRIMARY" {
-            self.primary.take();
-            return Box::pin(async { Ok(()) });
-        }
-        let backend = self.clone();
+    fn release(&self, sel: SelectionTarget) -> ClipboardFuture<()> {
+        if sel.name() == "PRIMARY" { self.primary.take(); return Box::pin(async { Ok(()) }); }
+        let b = self.clone();
         Box::pin(async move {
-            backend.bridge.release_local_selection();
-            backend.sync_worker().await;
+            b.local_claim.take();
+            b.bridge.release_local_selection();
+            b.sync_worker().await;
             Ok(())
         })
     }
 
-    fn set_store_targets(
-        &self,
-        _selection: SelectionTarget,
-        _targets: Option<Vec<SelectionTarget>>,
-    ) -> ClipboardFuture<()> {
+    fn set_store_targets(&self, _: SelectionTarget, _: Option<Vec<SelectionTarget>>) -> ClipboardFuture<()> {
         Box::pin(async { Ok(()) })
     }
 
-    fn request(
+    fn open_read_stream(
         &self,
-        selection: SelectionTarget,
-        target_sel: SelectionTarget,
-    ) -> ClipboardFuture<SelectionData> {
-        if selection.name() == "PRIMARY" {
-            let primary = self.primary.borrow().clone();
-            return Box::pin(async move { (primary.ok_or(ClipboardError::Unavailable)?.get)(&target_sel) });
-        }
-        let backend = self.clone();
-        Box::pin(async move {
-            backend.sync_worker().await;
-            let mime = backend.resolve_offer_mime(target_sel.name());
-            let bytes = match backend.bridge.request_read(mime) {
-                Ok(local) => local,
-                Err(rx) => {
-                    backend.sync_worker().await;
-                    rx.recv_timeout(CLIPBOARD_TIMEOUT)
-                        .ok()
-                        .flatten()
-                        .ok_or(ClipboardError::Unavailable)?
+        sel: SelectionTarget,
+        tgt: SelectionTarget,
+    ) -> ClipboardFuture<AsyncPipeStream> {
+        if sel.name() == "PRIMARY" {
+            let p = self.primary.borrow().clone();
+            return Box::pin(async move {
+                let srv = p.ok_or_else(unavail)?;
+                let (reader, writer) = AsyncPipeStream::pipe_pair()?;
+                if let Some(open) = &srv.stream_open {
+                    let src = open(&tgt)?;
+                    writer.pump_from_reader_background(src).detach();
+                } else {
+                    let data = (srv.get)(&tgt)?;
+                    let bytes = data.data().ok_or_else(unavail)?.to_vec();
+                    writer
+                        .pump_from_reader_background(Box::new(std::io::Cursor::new(bytes)))
+                        .detach();
                 }
+                Ok(reader)
+            });
+        }
+        let b = self.clone();
+        Box::pin(async move {
+            if b.bridge.owns_selection()
+                && let Some((_, srv)) = b.local_claim.borrow().clone()
+                && let Some(matched) = Self::match_local_target(&srv.targets, tgt.name())
+            {
+                let (reader, writer) = AsyncPipeStream::pipe_pair()?;
+                if let Some(open) = &srv.stream_open {
+                    let src = open(&matched)?;
+                    writer.pump_from_reader_background(src).detach();
+                } else {
+                    let data = (srv.get)(&matched)?;
+                    let bytes = data.data().ok_or_else(unavail)?.to_vec();
+                    writer
+                        .pump_from_reader_background(Box::new(std::io::Cursor::new(bytes)))
+                        .detach();
+                }
+                return Ok(reader);
+            }
+            b.sync_worker().await;
+            let mime = b.resolve_offer_mime(tgt.name());
+            let rx = b.bridge.request_read_stream(mime);
+            b.sync_worker().await;
+            crate::concurrency::offload_io(move || rx.recv_timeout(CLIPBOARD_TIMEOUT))
+                .await
+                .map_err(|_| unavail())?
+                .map_err(|_| unavail())?
+        })
+    }
+
+    fn write_stream(
+        &self,
+        sel: SelectionTarget,
+        tgt: SelectionTarget,
+    ) -> ClipboardFuture<AsyncPipeStream> {
+        let b = self.clone();
+        Box::pin(async move {
+            let (reader, writer) = AsyncPipeStream::pipe_pair()?;
+            let shared_reader = Arc::new(Mutex::new(Some(reader)));
+            let sel_clone = sel.clone();
+            let tgt_clone = tgt.clone();
+            let reader_for_get = shared_reader.clone();
+            let get: Rc<dyn Fn(&SelectionTarget) -> Result<SelectionData, ClipboardError>> =
+                Rc::new(move |req| {
+                    let mut stream = reader_for_get
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take())
+                        .ok_or_else(unavail)?;
+                    let bytes = stream.read_to_vec_bounded(STREAM_DRAIN_LIMIT_BYTES, CLIPBOARD_TIMEOUT)?;
+                    let mut data = SelectionData::new(sel_clone.clone(), req.clone());
+                    data.set(tgt_clone.clone(), SelectionFormat::Bits8, &bytes);
+                    Ok(data)
+                });
+            let stream_open: ClipboardStreamOpen = Arc::new(move |_| {
+                let stream = shared_reader
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .ok_or_else(unavail)?;
+                Ok(Box::new(stream) as Box<dyn Read + Send>)
+            });
+            let server = ClipboardServer {
+                targets: vec![tgt],
+                get,
+                lost: Rc::new(|| {}),
+                stream_open: Some(stream_open),
             };
-            let mut data = SelectionData::new(selection, target_sel.clone());
-            data.set(target_sel, SelectionFormat::Bits8, &bytes);
+            if !b.claim(sel, server).await? {
+                return Err(unavail());
+            }
+            Ok(writer)
+        })
+    }
+
+    fn request(&self, sel: SelectionTarget, tgt: SelectionTarget) -> ClipboardFuture<SelectionData> {
+        if sel.name() == "PRIMARY" {
+            let p = self.primary.borrow().clone();
+            return Box::pin(async move { (p.ok_or_else(unavail)?.get)(&tgt) });
+        }
+        let b = self.clone();
+        Box::pin(async move {
+            let mut stream = b.open_read_stream(sel.clone(), tgt.clone()).await?;
+            let bytes = crate::concurrency::offload_io(move || {
+                stream.read_to_vec_bounded(STREAM_DRAIN_LIMIT_BYTES, CLIPBOARD_TIMEOUT)
+            })
+            .await
+            .map_err(|_| unavail())??;
+            let mut data = SelectionData::new(sel, tgt.clone());
+            data.set(tgt, SelectionFormat::Bits8, &bytes);
             Ok(data)
         })
     }
 
-    fn targets(&self, selection: SelectionTarget) -> ClipboardFuture<Vec<SelectionTarget>> {
-        if selection.name() == "PRIMARY" {
-            let targets = self.primary.borrow().as_ref().map(|s| s.targets.clone()).unwrap_or_default();
-            return Box::pin(async move { Ok(targets) });
+    fn targets(&self, sel: SelectionTarget) -> ClipboardFuture<Vec<SelectionTarget>> {
+        if sel.name() == "PRIMARY" {
+            let t = self.primary.borrow().as_ref().map(|s| s.targets.clone()).unwrap_or_default();
+            return Box::pin(async move { Ok(t) });
         }
-        let backend = self.clone();
+        let b = self.clone();
         Box::pin(async move {
-            backend.sync_worker().await;
-            let mimes = backend.bridge.available_mimes();
+            b.sync_worker().await;
             let mut out = Vec::new();
-            let mut has_utf8_text = false;
-            for mime in &mimes {
-                if mime.eq_ignore_ascii_case("text/plain;charset=utf-8")
-                    || mime.eq_ignore_ascii_case("text/plain")
-                {
-                    has_utf8_text = true;
+            let mut has_utf8 = false;
+            for m in b.bridge.available_mimes() {
+                if m.eq_ignore_ascii_case("text/plain;charset=utf-8") || m.eq_ignore_ascii_case("text/plain") {
+                    has_utf8 = true;
                 }
-                if let Ok(sel) = SelectionTarget::new(mime) {
-                    if !out.contains(&sel) {
-                        out.push(sel);
-                    }
-                }
+                if let Ok(s) = SelectionTarget::new(&m) { if !out.contains(&s) { out.push(s); } }
             }
-            if has_utf8_text {
-                for alias in ["UTF8_STRING", "text/plain;charset=utf-8", "STRING"] {
-                    if let Ok(sel) = SelectionTarget::new(alias) {
-                        if !out.contains(&sel) {
-                            out.push(sel);
-                        }
-                    }
+            if has_utf8 {
+                for a in ["UTF8_STRING", "text/plain;charset=utf-8", "STRING"] {
+                    if let Ok(s) = SelectionTarget::new(a) { if !out.contains(&s) { out.push(s); } }
                 }
             }
             Ok(out)
         })
     }
 
-    fn store(&self, _targets: Vec<SelectionTarget>) -> ClipboardFuture<()> {
-        Box::pin(async { Ok(()) })
-    }
+    fn store(&self, _: Vec<SelectionTarget>) -> ClipboardFuture<()> { Box::pin(async { Ok(()) }) }
 }
 
 impl ClipboardRuntime {
@@ -750,17 +1302,10 @@ impl ClipboardRuntime {
         Self::with_text_locale(context, backend, SelectionTextLocale::default())
     }
 
-    pub fn with_text_locale(
-        context: MainContext,
-        backend: Rc<dyn ClipboardBackend>,
-        locale: SelectionTextLocale,
-    ) -> Self {
-        let timestamp: Rc<dyn Fn() -> u32> = Rc::new(|| crate::gdk_desktop::GDK_CURRENT_TIME);
-        Self::with_services(context, Some(backend), timestamp, locale)
+    pub(crate) fn with_text_locale(context: MainContext, backend: Rc<dyn ClipboardBackend>, locale: SelectionTextLocale) -> Self {
+        Self::with_services(context, Some(backend), Rc::new(|| crate::gdk_desktop::GDK_CURRENT_TIME), locale)
     }
 
-    /// gtk_clipboard_get_for_display's backing: clipboards of an open native display talk to its
-    /// X server; timestamp gives the current event time (GDK_CURRENT_TIME asks the server).
     pub fn native(context: MainContext, timestamp: Rc<dyn Fn() -> u32>) -> Self {
         Self::with_services(context, None, timestamp, SelectionTextLocale::default())
     }
@@ -773,165 +1318,87 @@ impl ClipboardRuntime {
     ) -> Self {
         Self(Rc::new(RuntimeInner {
             services: Rc::new(RuntimeServices {
-                context: context.downgrade(),
-                backend,
-                timestamp,
-                native: RefCell::new(Vec::new()),
-                uris: SelectionUriService::new(),
-                locale,
+                context: context.downgrade(), backend, timestamp,
+                native: RefCell::new(Vec::new()), uris: SelectionUriService::new(), locale,
             }),
             context,
             clipboards: RefCell::new(Vec::new()),
         }))
     }
 
-    // One X11 backend per native display serves all its clipboards.
-    fn display_backend(
-        &self,
-        display: &GdkDisplay,
-    ) -> Result<Rc<dyn ClipboardBackend>, ClipboardError> {
-        let services = &self.0.services;
-        if let Some(backend) = &services.backend {
-            return Ok(backend.clone());
-        }
-        let known = services
-            .native
-            .borrow()
-            .iter()
-            .find(|(known, _)| known == display)
-            .map(|(_, backend)| backend.clone());
-        if let Some(backend) = known {
-            return Ok(backend);
+    fn display_backend(&self, display: &GdkDisplay) -> Result<Rc<dyn ClipboardBackend>, ClipboardError> {
+        let svc = &self.0.services;
+        if let Some(b) = &svc.backend { return Ok(b.clone()); }
+        if let Some(b) = svc.native.borrow().iter().find(|(k, _)| k == display).map(|(_, b)| b.clone()) {
+            return Ok(b);
         }
         #[cfg(target_os = "linux")]
-        let wayland_backend: Option<Rc<dyn ClipboardBackend>> = display
-            .native_display()
-            .and_then(|native| {
-                let worker = native.worker();
-                worker
-                    .wayland_clipboard()
-                    .map(|bridge| Rc::new(WaylandClipboardBackend::new(worker, bridge)) as Rc<dyn ClipboardBackend>)
-            });
-        #[cfg(not(target_os = "linux"))]
-        let wayland_backend: Option<Rc<dyn ClipboardBackend>> = None;
-        let backend: Rc<dyn ClipboardBackend> = match wayland_backend {
-            Some(backend) => backend,
-            None => Rc::new(X11ClipboardBackend::connect(
-                self.0.context.clone(),
-                display,
-                services.timestamp.clone(),
-            )?),
-        };
-        services
-            .native
-            .borrow_mut()
-            .push((display.clone(), backend.clone()));
-        Ok(backend)
-    }
-
-    pub fn text_locale(&self) -> SelectionTextLocale {
-        self.0.services.locale.clone()
-    }
-
-    pub fn context(&self) -> MainContext {
-        self.0.context.clone()
-    }
-
-    /// Dispatches an owner-change event to the known clipboard for its display and selection.
-    pub fn handle_owner_change(
-        &self,
-        event: &crate::gdk_event::GdkEvent,
-    ) -> Result<(), ClipboardError> {
-        let window = event.get_window().ok_or(ClipboardError::InvalidValue)?;
-        let selection = owner_change_selection(event)?;
-        window
-            .display()
-            .ensure_open()
-            .map_err(|_| ClipboardError::Closed)?;
-        let known = self
-            .0
-            .clipboards
-            .borrow()
-            .iter()
-            .find(|clipboard| {
-                &clipboard.display == window.display() && clipboard.selection.name() == selection
+        let wl: Option<Rc<dyn ClipboardBackend>> = display.native_display().and_then(|n| {
+            let w = n.worker();
+            w.wayland_clipboard().map(|br| {
+                Rc::new(WaylandClipboardBackend::new(svc.context.clone(), w, br))
+                    as Rc<dyn ClipboardBackend>
             })
-            .cloned();
-        match known {
-            Some(clipboard) => Clipboard(clipboard).emit_owner_change(event),
-            None => Ok(()),
-        }
+        });
+        #[cfg(not(target_os = "linux"))]
+        let wl: Option<Rc<dyn ClipboardBackend>> = None;
+        let b: Rc<dyn ClipboardBackend> = match wl {
+            Some(b) => b,
+            None => Rc::new(X11ClipboardBackend::connect(self.0.context.clone(), display, svc.timestamp.clone())?),
+        };
+        svc.native.borrow_mut().push((display.clone(), b.clone()));
+        Ok(b)
     }
 
-    pub fn get_for_display(
-        &self,
-        display: &GdkDisplay,
-        selection: SelectionTarget,
-    ) -> Result<Clipboard, ClipboardError> {
-        display.ensure_open().map_err(|_| ClipboardError::Closed)?;
-        let known = self
-            .0
-            .clipboards
-            .borrow()
-            .iter()
-            .find(|owner| owner.display == *display && owner.selection == selection)
-            .cloned();
-        if let Some(owner) = known {
-            return Ok(Clipboard(owner));
+    pub fn context(&self) -> MainContext { self.0.context.clone() }
+
+    pub(crate) fn handle_owner_change(&self, event: &crate::gdk_event::GdkEvent) -> Result<(), ClipboardError> {
+        let win = event.get_window().ok_or_else(invalid)?;
+        let sel = owner_change_selection(event)?;
+        win.display().ensure_open().map_err(|_| closed())?;
+        let known = self.0.clipboards.borrow().iter()
+            .find(|c| &c.display == win.display() && c.selection.name() == sel).cloned();
+        match known { Some(c) => Clipboard(c).emit_owner_change(event), None => Ok(()) }
+    }
+
+    pub(crate) fn get_for_display(&self, display: &GdkDisplay, selection: SelectionTarget) -> Result<Clipboard, ClipboardError> {
+        display.ensure_open().map_err(|_| closed())?;
+        if let Some(c) = self.0.clipboards.borrow().iter()
+            .find(|o| o.display == *display && o.selection == selection).cloned()
+        {
+            return Ok(Clipboard(c));
         }
         let backend = self.display_backend(display)?;
-        let clipboard = Clipboard(Rc::new(ClipboardInner {
-            services: self.0.services.clone(),
-            backend,
-            display: display.clone(),
-            selection,
-            provider: RefCell::new(None),
-            busy: Cell::new(false),
-            busy_waiters: RefCell::new(Vec::new()),
-            provider_changed: Signal::new(),
-            owner_changed: Signal::new(),
-            owner_changed_after: Signal::new(),
-            owner_change_stops: RefCell::new(Vec::new()),
-            cached_targets: RefCell::new(None),
-            class: RefCell::new(Some(Rc::new(DefaultClipboardClass))),
-            storable: RefCell::new(None),
+        let clip = Clipboard(Rc::new(ClipboardInner {
+            services: self.0.services.clone(), backend, display: display.clone(), selection,
+            provider: RefCell::new(None), busy: Cell::new(false), busy_waiters: RefCell::new(Vec::new()),
+            provider_changed: Signal::new(), owner_changed: Signal::new(), owner_changed_after: Signal::new(),
+            owner_change_stops: RefCell::new(Vec::new()), cached_targets: RefCell::new(None), storable: RefCell::new(None),
         }));
-        self.0.clipboards.borrow_mut().push(clipboard.0.clone());
-        // clipboard_display_closed: closing the display unsets the clipboard (clear runs).
+        self.0.clipboards.borrow_mut().push(clip.0.clone());
         if let Some(native) = display.native_display() {
-            let weak = clipboard.downgrade();
-            native.connect_closed(move |_| {
-                if let Some(clipboard) = weak.upgrade() {
-                    clipboard.display_closed();
-                }
-            });
+            let weak = clip.downgrade();
+            native.connect_closed(move |_| { if let Some(c) = weak.upgrade() { c.display_closed(); } });
         }
-        Ok(clipboard)
+        Ok(clip)
     }
 
     pub fn get_default(&self, display: &GdkDisplay) -> Result<Clipboard, ClipboardError> {
         self.get_for_display(display, target(CLIPBOARD_SELECTION_NAME)?)
     }
 
-    pub fn get(
-        &self,
-        display: &GdkDisplay,
-        selection: SelectionTarget,
-    ) -> Result<Clipboard, ClipboardError> {
+    pub fn get(&self, display: &GdkDisplay, selection: SelectionTarget) -> Result<Clipboard, ClipboardError> {
         self.get_for_display(display, selection)
     }
 }
 
-// Owner-change events name their selection; a missing name means CLIPBOARD.
 fn owner_change_selection(event: &crate::gdk_event::GdkEvent) -> Result<&str, ClipboardError> {
-    if event.get_event_type() != crate::gdk_event::GdkEventType::OwnerChange {
-        return Err(ClipboardError::InvalidValue);
-    }
+    if event.get_event_type() != crate::gdk_event::GdkEventType::OwnerChange { return Err(invalid()); }
     match event.payload() {
-        crate::gdk_event::GdkEventPayload::OwnerChange { selection, .. } => Ok(selection
-            .as_ref()
-            .map_or(CLIPBOARD_SELECTION_NAME, |selection| selection.as_str())),
-        _ => Err(ClipboardError::InvalidValue),
+        crate::gdk_event::GdkEventPayload::OwnerChange { selection, .. } => {
+            Ok(selection.as_ref().map_or(CLIPBOARD_SELECTION_NAME, |s| s.as_str()))
+        }
+        _ => Err(invalid()),
     }
 }
 
@@ -940,37 +1407,23 @@ struct OwnerInner {
     clipboards: RefCell<Vec<Weak<ClipboardInner>>>,
 }
 
-// clipboard_owner_destroyed: dropping the last owner handle detaches its providers at once (no
-// more conversions, no clear callback), then releases each selection once pending work ends.
 impl Drop for OwnerInner {
     fn drop(&mut self) {
-        let identity = self as *const OwnerInner;
+        let id = self as *const OwnerInner;
         for weak in self.clipboards.get_mut().drain(..) {
-            let Some(inner) = weak.upgrade() else {
-                continue;
-            };
-            let clipboard = Clipboard(inner);
-            let Some(provider) = clipboard.provider() else {
-                continue;
-            };
-            if !provider
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner.as_ptr() == identity)
-            {
-                continue;
+            let Some(inner) = weak.upgrade() else { continue };
+            let clip = Clipboard(inner);
+            let Some(p) = clip.provider() else { continue };
+            if !p.owner.as_ref().is_some_and(|o| o.as_ptr() == id) { continue; }
+            p.orphaned.set(true);
+            clip.owner_change_default();
+            let expected = Rc::downgrade(&p);
+            if let Ok(ctx) = live_context(&clip.0.services.context) {
+                ctx.spawn_local(async move {
+                    clip.wait_available().await;
+                    let _ = clip.clear_provider(Some(expected)).await;
+                });
             }
-            provider.orphaned.set(true);
-            clipboard.owner_change_default();
-            let expected = Rc::downgrade(&provider);
-            // Without a context nothing runs the release; the backend closes with the clipboard.
-            let Ok(context) = live_context(&clipboard.0.services.context) else {
-                continue;
-            };
-            context.spawn_local(async move {
-                clipboard.wait_available().await;
-                let _ = clipboard.clear_provider(Some(expected)).await;
-            });
         }
     }
 }
@@ -980,83 +1433,44 @@ pub struct ClipboardOwner(Rc<OwnerInner>);
 
 impl ClipboardOwner {
     pub fn new(payload: impl Any) -> Self {
-        Self(Rc::new(OwnerInner {
-            payload: Box::new(payload),
-            clipboards: RefCell::new(Vec::new()),
-        }))
+        Self(Rc::new(OwnerInner { payload: Box::new(payload), clipboards: RefCell::new(Vec::new()) }))
     }
-
-    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
-        self.0.payload.downcast_ref()
-    }
+    pub fn downcast_ref<T: Any>(&self) -> Option<&T> { self.0.payload.downcast_ref() }
 }
 
-// orphaned marks a provider whose owner died: GTK nulls its get and clear functions.
 struct Provider {
     targets: Vec<SelectionTargetEntry>,
     get: ClipboardGet,
+    stream_open: Option<ClipboardStreamOpen>,
     clear: Option<ClipboardClear>,
     owner: Option<Weak<OwnerInner>>,
     orphaned: Cell<bool>,
 }
 
 impl Provider {
-    fn target_names(&self) -> Vec<SelectionTarget> {
-        self.targets
-            .iter()
-            .map(|entry| entry.target.clone())
-            .collect()
-    }
-
-    fn offers(&self, target: &SelectionTarget) -> bool {
-        self.targets.iter().any(|entry| &entry.target == target)
-    }
-
-    // The get function with the info of the first entry for target.
-    fn convert(
-        &self,
-        clipboard: &Clipboard,
-        target: &SelectionTarget,
-    ) -> Result<SelectionData, ClipboardError> {
-        let entry = self
-            .targets
-            .iter()
-            .find(|entry| &entry.target == target)
-            .filter(|_| !self.orphaned.get())
-            .ok_or(ClipboardError::Unavailable)?;
-        (self.get)(clipboard, target, entry.info)
+    fn target_names(&self) -> Vec<SelectionTarget> { self.targets.iter().map(|e| e.target.clone()).collect() }
+    fn offers(&self, t: &SelectionTarget) -> bool { self.targets.iter().any(|e| &e.target == t) }
+    fn convert(&self, clip: &Clipboard, t: &SelectionTarget) -> Result<SelectionData, ClipboardError> {
+        let e = self.targets.iter().find(|e| &e.target == t).filter(|_| !self.orphaned.get()).ok_or_else(unavail)?;
+        (self.get)(clip, t, e.info)
     }
 }
 
-/// The event retains native owner/reason/timestamps.
 #[derive(Clone)]
-pub struct ClipboardOwnerChange {
+pub(crate) struct ClipboardOwnerChange {
     pub clipboard: Clipboard,
+    #[allow(dead_code)]
     pub event: crate::gdk_event::GdkEvent,
 }
 
 impl std::fmt::Debug for ClipboardOwnerChange {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ClipboardOwnerChange")
-            .field("selection", &self.clipboard.0.selection)
-            .finish_non_exhaustive()
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipboardOwnerChange").field("selection", &self.clipboard.0.selection).finish_non_exhaustive()
     }
 }
 
-pub trait ClipboardClass {
-    fn owner_change(&self, change: &ClipboardOwnerChange) {
-        change.clipboard.owner_change_default();
-    }
-}
-
-struct DefaultClipboardClass;
-
-impl ClipboardClass for DefaultClipboardClass {}
-
-// provider_changed tells whether this clipboard owns its selection; owner_change_stops stacks
-// emission stop flags. storable is None until set_can_store after an owner change.
-struct ClipboardInner {
+#[doc(hidden)]
+pub struct ClipboardInner {
     services: Rc<RuntimeServices>,
     backend: Rc<dyn ClipboardBackend>,
     display: GdkDisplay,
@@ -1069,370 +1483,217 @@ struct ClipboardInner {
     owner_changed_after: Signal<ClipboardOwnerChange>,
     owner_change_stops: RefCell<Vec<Rc<Cell<bool>>>>,
     cached_targets: RefCell<Option<Vec<SelectionTarget>>>,
-    class: RefCell<Option<Rc<dyn ClipboardClass>>>,
     storable: RefCell<Option<Vec<SelectionTarget>>>,
 }
 
 #[derive(Clone)]
 pub struct Clipboard(Rc<ClipboardInner>);
 
-#[derive(Clone)]
-pub struct WeakClipboard(Weak<ClipboardInner>);
+crate::impl_rc_handle!(Clipboard => ClipboardInner);
+pub(crate) type WeakClipboard = crate::handle::WeakHandle<Clipboard>;
 
-impl WeakClipboard {
-    pub fn upgrade(&self) -> Option<Clipboard> {
-        self.0.upgrade().map(Clipboard)
-    }
-}
-
-// Exclusive claim/clear/store section; release wakes every waiter.
 struct Busy(Clipboard);
-
 impl Drop for Busy {
     fn drop(&mut self) {
         self.0.0.busy.set(false);
-        let waiters = std::mem::take(&mut *self.0.0.busy_waiters.borrow_mut());
-        for waker in waiters {
-            waker.wake();
-        }
+        for w in std::mem::take(&mut *self.0.0.busy_waiters.borrow_mut()) { w.wake(); }
     }
 }
 
 struct OwnerChangeStop<'a>(&'a RefCell<Vec<Rc<Cell<bool>>>>);
-
-impl Drop for OwnerChangeStop<'_> {
-    fn drop(&mut self) {
-        self.0.borrow_mut().pop();
-    }
-}
+impl Drop for OwnerChangeStop<'_> { fn drop(&mut self) { self.0.borrow_mut().pop(); } }
 
 impl Clipboard {
-    pub fn downgrade(&self) -> WeakClipboard {
-        WeakClipboard(Rc::downgrade(&self.0))
-    }
+    pub fn downgrade(&self) -> WeakClipboard { crate::handle::RcHandle::downgrade(self) }
+    pub fn owner_change_default(&self) { drop(self.0.cached_targets.borrow_mut().take()); }
+    pub(crate) fn main_context(&self) -> MainContext { self.0.services.context.upgrade().unwrap_or_default() }
+    pub(crate) fn shares_identity(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
+    pub fn get_display(&self) -> GdkDisplay { self.0.display.clone() }
+    pub fn get_selection(&self) -> SelectionTarget { self.0.selection.clone() }
+    fn ensure_open(&self) -> Result<(), ClipboardError> { self.0.display.ensure_open().map_err(|_| closed()) }
+    fn provider(&self) -> Option<Rc<Provider>> { self.0.provider.borrow().clone() }
+    fn current_owner(&self) -> Option<ClipboardOwner> { Some(ClipboardOwner(self.provider()?.owner.as_ref()?.upgrade()?)) }
 
-    /// None disables the run-first class handler, including target-cache invalidation.
-    pub fn set_class(&self, class: Option<Rc<dyn ClipboardClass>>) {
-        let retired = self.0.class.replace(class);
-        drop(retired);
-    }
-
-    pub fn owner_change_default(&self) {
-        let retired = self.0.cached_targets.borrow_mut().take();
-        drop(retired);
-    }
-
-    /// Runs the class handler, then normal and after handlers connected before emission,
-    /// until stop_owner_change is called.
-    pub fn emit_owner_change(
-        &self,
-        event: &crate::gdk_event::GdkEvent,
-    ) -> Result<(), ClipboardError> {
+    pub(crate) fn emit_owner_change(&self, event: &crate::gdk_event::GdkEvent) -> Result<(), ClipboardError> {
         self.ensure_open()?;
-        if event
-            .get_window()
-            .is_none_or(|window| window.display() != &self.0.display)
+        if event.get_window().is_none_or(|w| w.display() != &self.0.display)
             || owner_change_selection(event)? != self.0.selection.name()
         {
-            return Err(ClipboardError::InvalidValue);
+            return Err(invalid());
         }
         let stopped = Rc::new(Cell::new(false));
         self.0.owner_change_stops.borrow_mut().push(stopped.clone());
         let _stop = OwnerChangeStop(&self.0.owner_change_stops);
-        let normal_ids = self.0.owner_changed.snapshot_ids();
-        let after_ids = self.0.owner_changed_after.snapshot_ids();
-        let change = ClipboardOwnerChange {
-            clipboard: self.clone(),
-            event: event.clone(),
-        };
-        let class = self.0.class.borrow().clone();
-        if let Some(class) = class {
-            class.owner_change(&change);
-        }
-        for (signal, ids) in [
-            (&self.0.owner_changed, normal_ids),
-            (&self.0.owner_changed_after, after_ids),
-        ] {
-            if stopped.get() {
-                break;
-            }
-            signal.emit_in(&change, &ids, |_, ()| false, || stopped.get());
+        let (n_ids, a_ids) = (self.0.owner_changed.snapshot_ids(), self.0.owner_changed_after.snapshot_ids());
+        let change = ClipboardOwnerChange { clipboard: self.clone(), event: event.clone() };
+        self.owner_change_default();
+        for (sig, ids) in [(&self.0.owner_changed, n_ids), (&self.0.owner_changed_after, a_ids)] {
+            if stopped.get() { break; }
+            sig.emit_in(&change, &ids, |_, ()| false, || stopped.get());
         }
         Ok(())
     }
 
-    pub fn stop_owner_change(&self) -> bool {
-        let active = self.0.owner_change_stops.borrow().last().cloned();
-        active.map(|stopped| stopped.set(true)).is_some()
-    }
-
-    fn ensure_open(&self) -> Result<(), ClipboardError> {
-        self.0
-            .display
-            .ensure_open()
-            .map_err(|_| ClipboardError::Closed)
-    }
-
-    fn provider(&self) -> Option<Rc<Provider>> {
-        self.0.provider.borrow().clone()
-    }
-
-    fn target_cache_supported(&self) -> Result<bool, ClipboardError> {
-        self.ensure_open()?;
-        Ok(self
-            .0
-            .backend
-            .supports_owner_change_notifications(&self.0.display))
-    }
-
     async fn wait_available(&self) {
         std::future::poll_fn(|cx| {
-            if !self.0.busy.get() {
-                return Poll::Ready(());
-            }
+            if !self.0.busy.get() { return Poll::Ready(()); }
             self.0.busy_waiters.borrow_mut().push(cx.waker().clone());
             Poll::Pending
-        })
-        .await
+        }).await
     }
 
-    /// The runtime's context; once it is dropped, a detached one whose tasks never run.
-    pub(crate) fn main_context(&self) -> MainContext {
-        self.0.services.context.upgrade().unwrap_or_default()
-    }
-
-    pub(crate) fn shares_identity(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
-    }
-
-    pub fn get_display(&self) -> GdkDisplay {
-        self.0.display.clone()
-    }
-
-    pub fn get_selection(&self) -> SelectionTarget {
-        self.0.selection.clone()
-    }
-
-    /// Synchronously reconciles ownership; failures report no owner, like GTK.
-    pub fn get_owner(&self) -> Option<ClipboardOwner> {
-        let clipboard = self.clone();
-        let owned = self.wait(Box::pin(
-            async move { clipboard.reconcile_provider().await },
-        ));
-        if owned != Ok(true) {
-            return None;
+    async fn exclusive(&self) -> Busy {
+        loop {
+            self.wait_available().await;
+            if !self.0.busy.replace(true) { return Busy(self.clone()); }
         }
+    }
+
+    pub(crate) fn get_owner(&self) -> Option<ClipboardOwner> {
+        let c = self.clone();
+        if self.wait(Box::pin(async move { c.reconcile_provider().await })) != Ok(true) { return None; }
         self.current_owner()
     }
 
     pub fn request_owner(&self) -> ClipboardFuture<Option<ClipboardOwner>> {
-        let clipboard = self.clone();
-        Box::pin(async move {
-            if !clipboard.reconcile_provider().await? {
-                return Ok(None);
-            }
-            Ok(clipboard.current_owner())
-        })
+        let c = self.clone();
+        Box::pin(async move { Ok(if c.reconcile_provider().await? { c.current_owner() } else { None }) })
     }
 
-    fn current_owner(&self) -> Option<ClipboardOwner> {
-        let owner = self.provider()?.owner.as_ref()?.upgrade()?;
-        Some(ClipboardOwner(owner))
+    fn retire_current(&self) {
+        let retired = self.0.provider.borrow_mut().take();
+        self.owner_change_default();
+        self.retire(retired);
+        self.0.provider_changed.emit(&false);
     }
 
-    // After any in-flight set or clear (GTK sets synchronously), confirms the provider still owns
-    // the selection; a lost one or dropped owner retires it; Stale means it changed meanwhile.
     async fn reconcile_provider(&self) -> Result<bool, ClipboardError> {
         self.wait_available().await;
         self.ensure_open()?;
-        let Some(source) = self.provider() else {
-            return Ok(false);
-        };
+        let Some(src) = self.provider() else { return Ok(false) };
         let owned = self.0.backend.owns(self.0.selection.clone()).await?;
-        if !self
-            .provider()
-            .is_some_and(|current| Rc::ptr_eq(&current, &source))
-        {
-            return Err(ClipboardError::Stale);
-        }
-        if owned
-            && source
-                .owner
-                .as_ref()
-                .is_none_or(|owner| owner.strong_count() != 0)
-        {
-            return Ok(true);
-        }
+        if !self.provider().is_some_and(|c| Rc::ptr_eq(&c, &src)) { return Err(stale()); }
+        if owned && src.owner.as_ref().is_none_or(|o| o.strong_count() != 0) { return Ok(true); }
         if owned {
-            self.clear_provider(Some(Rc::downgrade(&source))).await?;
-            return Ok(false);
+            self.clear_provider(Some(Rc::downgrade(&src))).await?;
+        } else {
+            self.retire_current();
         }
-        let retired = self.0.provider.borrow_mut().take();
-        self.owner_change_default();
-        self.retire(retired);
-        self.0.provider_changed.emit(&false);
         Ok(false)
     }
 
-    // The native selection went to another client: retire the provider that held it, as
-    // GTK's selection-clear handler does, unless a later provider already replaced it.
     fn provider_lost(&self, lost: &Weak<Provider>) {
-        if !self
-            .provider()
-            .is_some_and(|current| std::ptr::eq(Rc::as_ptr(&current), lost.as_ptr()))
-        {
-            return;
-        }
-        let retired = self.0.provider.borrow_mut().take();
-        self.owner_change_default();
-        self.retire(retired);
-        self.0.provider_changed.emit(&false);
-    }
-
-    // Claims, clears and stores run one at a time: later calls wait for earlier ones, so the
-    // last set replaces the earlier providers as GTK's synchronous calls do.
-    async fn exclusive(&self) -> Busy {
-        loop {
-            self.wait_available().await;
-            if !self.0.busy.replace(true) {
-                return Busy(self.clone());
-            }
+        if self.provider().is_some_and(|c| std::ptr::eq(Rc::as_ptr(&c), lost.as_ptr())) {
+            self.retire_current();
         }
     }
 
-    /// gtk_clipboard_set_with_data: targets are table entries (a plain target has info 0) and
-    /// get receives the info of the requested entry.
     pub fn set_with_data<T: Into<SelectionTargetEntry>>(
+        &self, targets: impl IntoIterator<Item = T>, get: ClipboardGet, clear: Option<ClipboardClear>,
+    ) -> ClipboardFuture<bool> {
+        self.set_provider(targets.into_iter().map(Into::into).collect(), get, None, clear, None)
+    }
+
+    pub fn set_with_stream<T: Into<SelectionTargetEntry>>(
         &self,
         targets: impl IntoIterator<Item = T>,
-        get: ClipboardGet,
+        stream_open: ClipboardStreamOpen,
         clear: Option<ClipboardClear>,
     ) -> ClipboardFuture<bool> {
+        let sel = self.0.selection.clone();
+        let fallback_open = stream_open.clone();
+        let get: ClipboardGet = Rc::new(move |_, t, _| {
+            let mut reader = fallback_open(t)?;
+            let mut out = Vec::new();
+            let mut buf = [0u8; PIPE_CHUNK_BYTES];
+            loop {
+                let n = reader.read(&mut buf).map_err(|e| {
+                    ToolkitError::message(ErrorDomain::Io, ErrorKind::Io, format!("clipboard: stream: {e}"))
+                })?;
+                if n == 0 {
+                    break;
+                }
+                if out.len().saturating_add(n) > STREAM_DRAIN_LIMIT_BYTES {
+                    return Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::Overflow, "clipboard: payload exceeds limit"));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            let mut data = SelectionData::new(sel.clone(), t.clone());
+            data.set(t.clone(), SelectionFormat::Bits8, &out);
+            Ok(data)
+        });
         self.set_provider(
             targets.into_iter().map(Into::into).collect(),
             get,
+            Some(stream_open),
             clear,
             None,
         )
     }
 
     pub fn set_with_owner<T: Into<SelectionTargetEntry>>(
-        &self,
-        targets: impl IntoIterator<Item = T>,
-        get: ClipboardGet,
-        clear: Option<ClipboardClear>,
-        owner: &ClipboardOwner,
+        &self, targets: impl IntoIterator<Item = T>, get: ClipboardGet, clear: Option<ClipboardClear>, owner: &ClipboardOwner,
     ) -> ClipboardFuture<bool> {
-        let targets = targets.into_iter().map(Into::into).collect();
-        self.set_provider(targets, get, clear, Some(Rc::downgrade(&owner.0)))
+        self.set_provider(targets.into_iter().map(Into::into).collect(), get, None, clear, Some(Rc::downgrade(&owner.0)))
     }
 
-    // The native claim stays lazy (get runs per request); like gtk_clipboard_set_contents, a
-    // provider with the same owner skips the clear callback and keeps the storable targets.
     fn set_provider(
         &self,
         targets: Vec<SelectionTargetEntry>,
         get: ClipboardGet,
+        stream_open: Option<ClipboardStreamOpen>,
         clear: Option<ClipboardClear>,
         owner: Option<Weak<OwnerInner>>,
     ) -> ClipboardFuture<bool> {
-        let clipboard = self.clone();
-        let provider = Rc::new(Provider {
-            targets,
-            get,
-            clear,
-            owner,
-            orphaned: Cell::new(false),
-        });
+        let c = self.clone();
+        let p = Rc::new(Provider { targets, get, stream_open, clear, owner, orphaned: Cell::new(false) });
         Box::pin(async move {
-            if provider.targets.is_empty() {
-                return Err(ClipboardError::InvalidValue);
-            }
-            let busy = clipboard.exclusive().await;
-            let owner = provider
-                .owner
-                .as_ref()
-                .map(|owner| owner.upgrade().ok_or(ClipboardError::Closed))
-                .transpose()?;
-            clipboard.ensure_open()?;
-            let server = clipboard.server(&provider);
-            let accepted = clipboard
-                .0
-                .backend
-                .claim(clipboard.0.selection.clone(), server)
-                .await?;
-            if !accepted {
-                return Ok(false);
-            }
-            let retired = clipboard.0.provider.replace(Some(provider.clone()));
-            clipboard.owner_change_default();
+            if p.targets.is_empty() { return Err(invalid()); }
+            let busy = c.exclusive().await;
+            let owner = p.owner.as_ref().map(|o| o.upgrade().ok_or_else(closed)).transpose()?;
+            c.ensure_open()?;
+            let srv = c.server(&p);
+            if !c.0.backend.claim(c.0.selection.clone(), srv).await? { return Ok(false); }
+            let retired = c.0.provider.replace(Some(p.clone()));
+            c.owner_change_default();
             drop(busy);
-            if let Some(owner) = &owner {
-                let this = Rc::downgrade(&clipboard.0);
-                let mut bindings = owner.clipboards.borrow_mut();
-                bindings.retain(|weak| weak.strong_count() != 0);
-                if !bindings.iter().any(|weak| weak.ptr_eq(&this)) {
-                    bindings.push(this);
-                }
+            if let Some(o) = &owner {
+                let this = Rc::downgrade(&c.0);
+                let mut bs = o.clipboards.borrow_mut();
+                bs.retain(|w| w.strong_count() != 0);
+                if !bs.iter().any(|w| w.ptr_eq(&this)) { bs.push(this); }
             }
-            let same_owner =
-                retired
-                    .as_ref()
-                    .is_some_and(|old| match (&old.owner, &provider.owner) {
-                        (Some(old), Some(new)) => old.ptr_eq(new),
-                        _ => false,
-                    });
-            if !same_owner {
-                clipboard.0.storable.replace(None);
-                clipboard.retire(retired);
-            }
-            clipboard.0.provider_changed.emit(&true);
+            let same_owner = retired.as_ref().is_some_and(|old| matches!((&old.owner, &p.owner), (Some(a), Some(b)) if a.ptr_eq(b)));
+            if !same_owner { c.0.storable.replace(None); c.retire(retired); }
+            c.0.provider_changed.emit(&true);
             Ok(true)
         })
     }
 
-    // The server holds the clipboard and provider weakly; a replaced provider answers nothing.
-    fn server(&self, provider: &Rc<Provider>) -> ClipboardServer {
-        let clipboard = Rc::downgrade(&self.0);
-        let source = Rc::downgrade(provider);
-        let get = Rc::new(move |target: &SelectionTarget| {
-            let clipboard = clipboard
-                .upgrade()
-                .map(Clipboard)
-                .ok_or(ClipboardError::Closed)?;
-            let provider = source.upgrade().ok_or(ClipboardError::Stale)?;
-            clipboard.ensure_open()?;
-            let data = provider.convert(&clipboard, target)?;
-            clipboard.validate_data(data, target)
+    fn server(&self, p: &Rc<Provider>) -> ClipboardServer {
+        let (cw, pw) = (Rc::downgrade(&self.0), Rc::downgrade(p));
+        let get = Rc::new(move |t: &SelectionTarget| {
+            let c = cw.upgrade().map(Clipboard).ok_or_else(closed)?;
+            let p = pw.upgrade().ok_or_else(stale)?;
+            c.ensure_open()?;
+            c.validate_data(p.convert(&c, t)?, t)
         });
-        let clipboard = Rc::downgrade(&self.0);
-        let source = Rc::downgrade(provider);
+        let (cw, pw) = (Rc::downgrade(&self.0), Rc::downgrade(p));
         let lost = Rc::new(move || {
-            if let Some(clipboard) = clipboard.upgrade().map(Clipboard) {
-                clipboard.0.storable.replace(None);
-                clipboard.provider_lost(&source);
+            if let Some(c) = cw.upgrade().map(Clipboard) {
+                c.0.storable.replace(None);
+                c.provider_lost(&pw);
             }
         });
-        ClipboardServer {
-            targets: provider.target_names(),
-            get,
-            lost,
-        }
+        ClipboardServer { targets: p.target_names(), get, lost, stream_open: p.stream_open.clone() }
     }
 
-    fn retire(&self, provider: Option<Rc<Provider>>) {
-        let provider = provider.filter(|provider| !provider.orphaned.get());
-        if let Some(clear) = provider.and_then(|provider| provider.clear.clone()) {
-            clear(self);
-        }
+    fn retire(&self, p: Option<Rc<Provider>>) {
+        if let Some(clear) = p.filter(|p| !p.orphaned.get()).and_then(|p| p.clear.clone()) { clear(self); }
     }
 
-    pub fn clear(&self) -> ClipboardFuture<()> {
-        self.clear_provider(None)
-    }
+    pub fn clear(&self) -> ClipboardFuture<()> { self.clear_provider(None) }
 
-    // The display closed: the provider retires at once (clear runs) and, as GTK's selection dies
-    // with its connection, the worker (on a connection of its own) releases the selection.
     fn display_closed(&self) {
         let retired = self.0.provider.borrow_mut().take();
         self.owner_change_default();
@@ -1440,174 +1701,143 @@ impl Clipboard {
         let owned = retired.is_some();
         self.retire(retired);
         if owned {
-            let released = self.0.backend.release(self.0.selection.clone());
-            if let Ok(context) = live_context(&self.0.services.context) {
-                context.spawn_local(async move {
-                    let _ = released.await;
-                });
+            let rel = self.0.backend.release(self.0.selection.clone());
+            if let Ok(ctx) = live_context(&self.0.services.context) {
+                ctx.spawn_local(async move { let _ = rel.await; });
             }
             self.0.provider_changed.emit(&false);
         }
-        // GTK frees the clipboard with its display: no handler runs afterwards.
         self.0.owner_changed.disconnect_all();
         self.0.owner_changed_after.disconnect_all();
         self.0.provider_changed.disconnect_all();
     }
 
-    // With an expected provider, clearing is skipped once a different provider replaced it.
     fn clear_provider(&self, expected: Option<Weak<Provider>>) -> ClipboardFuture<()> {
-        let clipboard = self.clone();
+        let c = self.clone();
         Box::pin(async move {
-            let busy = clipboard.exclusive().await;
-            let current = clipboard.provider();
-            // Like GTK, only a clipboard that holds the selection through a provider releases it.
-            let Some(current) = current else {
-                return Ok(());
-            };
-            if expected
-                .is_some_and(|expected| !std::ptr::eq(Rc::as_ptr(&current), expected.as_ptr()))
-            {
-                return Ok(());
-            }
-            clipboard
-                .0
-                .backend
-                .release(clipboard.0.selection.clone())
-                .await?;
-            let retired = clipboard.0.provider.borrow_mut().take();
-            clipboard.owner_change_default();
-            clipboard.0.storable.replace(None);
+            let busy = c.exclusive().await;
+            let Some(cur) = c.provider() else { return Ok(()) };
+            if expected.is_some_and(|e| !std::ptr::eq(Rc::as_ptr(&cur), e.as_ptr())) { return Ok(()); }
+            c.0.backend.release(c.0.selection.clone()).await?;
+            let retired = c.0.provider.borrow_mut().take();
+            c.owner_change_default();
+            c.0.storable.replace(None);
             drop(busy);
-            clipboard.retire(retired);
-            clipboard.ensure_open()?;
-            clipboard.0.provider_changed.emit(&false);
+            c.retire(retired);
+            c.ensure_open()?;
+            c.0.provider_changed.emit(&false);
             Ok(())
         })
     }
 
     pub fn set_text(&self, text: &str) -> ClipboardFuture<bool> {
         let text = text.split('\0').next().unwrap_or_default().to_owned();
-        let selection = self.0.selection.clone();
-        let get: ClipboardGet = Rc::new(move |_, target, _| {
-            let mut data = SelectionData::new(selection.clone(), target.clone());
+        let sel = self.0.selection.clone();
+        let get: ClipboardGet = Rc::new(move |_, t, _| {
+            let mut data = SelectionData::new(sel.clone(), t.clone());
             data.set_text(&text).map_err(codec)?;
             Ok(data)
         });
-        let targets = crate::selection_data::TEXT_ENCODING_TARGETS
-            .iter()
-            .map(|name| target(name))
-            .collect::<Result<Vec<_>, _>>();
-        match targets {
+        match crate::selection_data::TEXT_ENCODING_TARGETS.iter().map(|n| target(n)).collect::<Result<Vec<_>, _>>() {
             Ok(targets) => self.set_storable(targets, get),
-            Err(error) => Box::pin(async move { Err(error) }),
+            Err(e) => Box::pin(async move { Err(e) }),
         }
     }
 
-    // set_text and set_image install their provider, then mark every target storable.
-    fn set_storable(
-        &self,
-        targets: Vec<SelectionTarget>,
-        get: ClipboardGet,
-    ) -> ClipboardFuture<bool> {
-        let clipboard = self.clone();
-        let installed = self.set_with_data(targets, get, None);
+    fn set_storable(&self, targets: Vec<SelectionTarget>, get: ClipboardGet) -> ClipboardFuture<bool> {
+        let (c, inst) = (self.clone(), self.set_with_data(targets, get, None));
         Box::pin(async move {
-            let accepted = installed.await?;
-            if accepted {
-                clipboard.set_can_store(None)?;
-            }
-            Ok(accepted)
+            let ok = inst.await?;
+            if ok { c.set_can_store(None)?; }
+            Ok(ok)
         })
     }
 
     pub fn set_image(&self, pixels: Arc<ImagePixels>) -> ClipboardFuture<bool> {
-        let selection = self.0.selection.clone();
-        let get: ClipboardGet = Rc::new(move |_, target, _| {
-            let mut data = SelectionData::new(selection.clone(), target.clone());
-            data.set_image_rgba(
-                pixels.surface().dimensions(),
-                pixels.surface().pixels(),
-                pixels.profile(),
-            )
-            .map_err(codec)?;
+        let sel = self.0.selection.clone();
+        let get: ClipboardGet = Rc::new(move |_, t, _| {
+            let mut data = SelectionData::new(sel.clone(), t.clone());
+            data.set_image_rgba(pixels.surface().dimensions(), pixels.surface().pixels(), pixels.profile()).map_err(codec)?;
             Ok(data)
         });
         match target(SELECTION_PNG) {
-            Ok(target) => self.set_storable(vec![target], get),
-            Err(error) => Box::pin(async move { Err(error) }),
+            Ok(t) => self.set_storable(vec![t], get),
+            Err(e) => Box::pin(async move { Err(e) }),
         }
     }
 
-    /// Serves a locally owned target from the provider, otherwise asks the backend.
-    pub fn request_contents(&self, target: SelectionTarget) -> ClipboardFuture<SelectionData> {
-        let clipboard = self.clone();
+    pub fn request_contents(&self, tgt: SelectionTarget) -> ClipboardFuture<SelectionData> {
+        let c = self.clone();
         Box::pin(async move {
-            if clipboard.reconcile_provider().await? {
-                if let Some(provider) = clipboard.provider() {
-                    if provider.offers(&target) {
-                        clipboard.ensure_open()?;
-                        let data = provider.convert(&clipboard, &target)?;
-                        return clipboard.validate_data(data, &target);
-                    }
+            if c.reconcile_provider().await? {
+                if let Some(p) = c.provider().filter(|p| p.offers(&tgt)) {
+                    c.ensure_open()?;
+                    return c.validate_data(p.convert(&c, &tgt)?, &tgt);
                 }
             }
-            let data = clipboard
-                .0
-                .backend
-                .request(clipboard.0.selection.clone(), target.clone())
-                .await?;
-            clipboard.validate_data(data, &target)
+            let data = c.0.backend.request(c.0.selection.clone(), tgt.clone()).await?;
+            c.validate_data(data, &tgt)
         })
     }
 
-    fn validate_data(
-        &self,
-        data: SelectionData,
-        target: &SelectionTarget,
-    ) -> Result<SelectionData, ClipboardError> {
-        if data.selection() == &self.0.selection && data.target() == target {
-            Ok(data)
-        } else {
-            Err(ClipboardError::InvalidValue)
-        }
+    pub fn open_read_stream(&self, tgt: SelectionTarget) -> ClipboardFuture<AsyncPipeStream> {
+        let c = self.clone();
+        Box::pin(async move {
+            if c.reconcile_provider().await?
+                && let Some(p) = c.provider().filter(|p| p.offers(&tgt))
+            {
+                c.ensure_open()?;
+                let (reader, writer) = AsyncPipeStream::pipe_pair()?;
+                if let Some(open) = &p.stream_open {
+                    let src = open(&tgt)?;
+                    writer.pump_from_reader_background(src).detach();
+                } else {
+                    let data = c.validate_data(p.convert(&c, &tgt)?, &tgt)?;
+                    let bytes = data.data().ok_or_else(unavail)?.to_vec();
+                    writer
+                        .pump_from_reader_background(Box::new(std::io::Cursor::new(bytes)))
+                        .detach();
+                }
+                return Ok(reader);
+            }
+            c.0.backend.open_read_stream(c.0.selection.clone(), tgt).await
+        })
+    }
+
+    pub fn write_stream(&self, tgt: SelectionTarget) -> ClipboardFuture<AsyncPipeStream> {
+        let c = self.clone();
+        Box::pin(async move {
+            c.ensure_open()?;
+            c.0.backend.write_stream(c.0.selection.clone(), tgt).await
+        })
+    }
+
+    fn validate_data(&self, data: SelectionData, t: &SelectionTarget) -> Result<SelectionData, ClipboardError> {
+        if data.selection() == &self.0.selection && data.target() == t { Ok(data) } else { Err(invalid()) }
     }
 
     pub fn request_targets(&self) -> ClipboardFuture<Vec<SelectionTarget>> {
-        let clipboard = self.clone();
+        let c = self.clone();
         Box::pin(async move {
-            if clipboard.target_cache_supported()? {
-                let cached = clipboard.0.cached_targets.borrow().clone();
-                if let Some(cached) = cached {
-                    return Ok(cached);
-                }
+            c.ensure_open()?;
+            if c.0.backend.supports_owner_change_notifications(&c.0.display) {
+                if let Some(cached) = c.0.cached_targets.borrow().clone() { return Ok(cached); }
             }
-            clipboard.reconcile_provider().await?;
-            clipboard.ensure_open()?;
-            let targets = clipboard
-                .0
-                .backend
-                .targets(clipboard.0.selection.clone())
-                .await?;
-            clipboard.ensure_open()?;
+            c.reconcile_provider().await?;
+            c.ensure_open()?;
+            let targets = c.0.backend.targets(c.0.selection.clone()).await?;
+            c.ensure_open()?;
             Ok(targets)
         })
     }
 
-    // Tries each text target in GTK order: any failed or undecodable request advances, as an
-    // empty GTK reply does; a closed display or failed main context stops.
     pub fn request_text(&self) -> ClipboardFuture<Option<String>> {
-        let clipboard = self.clone();
+        let c = self.clone();
         Box::pin(async move {
             for name in CLIPBOARD_TEXT_REQUEST_TARGETS {
-                match clipboard.request_contents(target(name)?).await {
-                    Ok(data) => {
-                        if let Ok(text) = data.text() {
-                            return Ok(Some(text));
-                        }
-                    }
-                    Err(error @ (ClipboardError::Closed | ClipboardError::Context(_))) => {
-                        return Err(error);
-                    }
+                match c.request_contents(target(name)?).await {
+                    Ok(data) => if let Ok(text) = data.text() { return Ok(Some(text)); },
+                    Err(e) if is_fatal(&e) => return Err(e),
                     Err(_) => {}
                 }
             }
@@ -1615,260 +1845,64 @@ impl Clipboard {
         })
     }
 
-    pub fn request_uris(&self) -> ClipboardFuture<Option<Vec<String>>> {
-        let clipboard = self.clone();
+    pub(crate) fn request_rich_text(&self, formats: Vec<SelectionTarget>) -> ClipboardFuture<Option<(SelectionTarget, Vec<u8>)>> {
+        let c = self.clone();
         Box::pin(async move {
-            let target = target("text/uri-list")?;
-            let data = match clipboard.request_contents(target).await {
-                Ok(data) => data,
-                Err(ClipboardError::Unavailable) => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            let result = match clipboard.0.services.uris.request(data) {
-                Ok(future) => future.await,
-                Err(error) => Err(error),
-            };
-            clipboard.ensure_open()?;
-            match result {
-                Ok(uris) => Ok(Some(uris)),
-                Err(SelectionUriError::Data(
-                    crate::selection_data::SelectionDataError::Unavailable
-                    | crate::selection_data::SelectionDataError::UnsupportedConversion
-                    | crate::selection_data::SelectionDataError::InvalidUtf8,
-                )) => Ok(None),
-                Err(error) => Err(codec(error)),
-            }
-        })
-    }
-
-    /// Requests image targets in GTK order; a failed request or undecodable payload advances,
-    /// a closed display or failed main context stops.
-    pub fn request_image(&self) -> ClipboardFuture<Option<Arc<ImagePixels>>> {
-        let clipboard = self.clone();
-        Box::pin(async move {
-            for name in CLIPBOARD_IMAGE_REQUEST_TARGETS {
-                let data = match clipboard.request_contents(target(name)?).await {
-                    Ok(data) => data,
-                    Err(error @ (ClipboardError::Closed | ClipboardError::Context(_))) => {
-                        return Err(error);
-                    }
+            for fmt in formats {
+                let data = match c.request_contents(fmt.clone()).await {
+                    Ok(d) => d,
+                    Err(e) if is_fatal(&e) => return Err(e),
                     Err(_) => continue,
                 };
-                let Ok(decoded) = data.get_image_rgba(Some(crate::color::RgbProfile::Srgb)) else {
-                    continue;
-                };
-                let dimensions = decoded.dimensions();
-                let profile = decoded.profile();
-                let surface =
-                    crate::surface::CpuSurface::from_pixels(dimensions, decoded.into_pixels())
-                        .map_err(codec)?;
-                return Ok(Some(Arc::new(ImagePixels::new(surface, profile))));
-            }
-            Ok(None)
-        })
-    }
-
-    /// Formats are the buffer's deserialize formats in order; the first with a nonempty
-    /// payload wins, as in GTK. Failed requests advance; a closed display or context stops.
-    pub fn request_rich_text(
-        &self,
-        formats: Vec<SelectionTarget>,
-    ) -> ClipboardFuture<Option<(SelectionTarget, Vec<u8>)>> {
-        let clipboard = self.clone();
-        Box::pin(async move {
-            for format in formats {
-                let data = match clipboard.request_contents(format.clone()).await {
-                    Ok(data) => data,
-                    Err(error @ (ClipboardError::Closed | ClipboardError::Context(_))) => {
-                        return Err(error);
-                    }
-                    Err(_) => continue,
-                };
-                if let Some(bytes) = data.data().filter(|bytes| !bytes.is_empty()) {
-                    return Ok(Some((format, bytes.to_vec())));
+                if let Some(bytes) = data.data().filter(|b| !b.is_empty()) {
+                    return Ok(Some((fmt, bytes.to_vec())));
                 }
             }
             Ok(None)
         })
     }
 
-    /// gtk_clipboard_set_can_store on CLIPBOARD (None or empty stores all targets); the first hint
-    /// after an owner change advertises SAVE_TARGETS at once while this clipboard holds it.
-    pub fn set_can_store(
-        &self,
-        targets: Option<Vec<SelectionTarget>>,
-    ) -> Result<(), ClipboardError> {
-        if self.0.selection.name() != CLIPBOARD_SELECTION_NAME {
-            return Ok(());
-        }
+    pub(crate) fn set_can_store(&self, targets: Option<Vec<SelectionTarget>>) -> Result<(), ClipboardError> {
+        if self.0.selection.name() != CLIPBOARD_SELECTION_NAME { return Ok(()); }
         let targets = targets.unwrap_or_default();
-        let first = self.0.storable.replace(Some(targets.clone())).is_none();
-        if first && self.provider().is_some() {
-            let advertised = self
-                .0
-                .backend
-                .set_store_targets(self.0.selection.clone(), Some(targets));
-            if let Ok(context) = live_context(&self.0.services.context) {
-                context.spawn_local(async move {
-                    let _ = advertised.await;
-                });
+        if self.0.storable.replace(Some(targets.clone())).is_none() && self.provider().is_some() {
+            let adv = self.0.backend.set_store_targets(self.0.selection.clone(), Some(targets));
+            if let Ok(ctx) = live_context(&self.0.services.context) {
+                ctx.spawn_local(async move { let _ = adv.await; });
             }
         }
         Ok(())
     }
 
-    /// gtk_clipboard_store: without a storable hint, or once another client owns the
-    /// selection, there is nothing to store and the future completes at once.
     pub fn store(&self) -> ClipboardFuture<()> {
-        let clipboard = self.clone();
+        let c = self.clone();
         Box::pin(async move {
-            let Some(targets) = clipboard.0.storable.borrow().clone() else {
-                return Ok(());
-            };
-            if !clipboard.reconcile_provider().await? {
-                return Ok(());
-            }
-            let _busy = clipboard.exclusive().await;
-            clipboard.0.backend.store(targets).await
+            let Some(targets) = c.0.storable.borrow().clone() else { return Ok(()) };
+            if !c.reconcile_provider().await? { return Ok(()); }
+            let _busy = c.exclusive().await;
+            c.0.backend.store(targets).await
         })
     }
 
-    pub fn wait_for_contents(
-        &self,
-        target: SelectionTarget,
-    ) -> Result<SelectionData, ClipboardError> {
-        self.wait(self.request_contents(target))
-    }
-
-    pub fn wait_for_targets(&self) -> Result<Vec<SelectionTarget>, ClipboardError> {
-        let targets = self.wait(self.request_targets())?;
-        if self.target_cache_supported()? {
-            self.0.cached_targets.replace(Some(targets.clone()));
-        }
-        Ok(targets)
-    }
-
-    pub fn wait_for_text(&self) -> Result<Option<String>, ClipboardError> {
-        self.wait(self.request_text())
-    }
-
-    pub fn wait_for_uris(&self) -> Result<Option<Vec<String>>, ClipboardError> {
-        self.wait(self.request_uris())
-    }
-
-    pub fn wait_for_image(&self) -> Result<Option<Arc<ImagePixels>>, ClipboardError> {
-        self.wait(self.request_image())
-    }
-
-    pub fn wait_for_rich_text(
-        &self,
-        formats: Vec<SelectionTarget>,
-    ) -> Result<Option<(SelectionTarget, Vec<u8>)>, ClipboardError> {
-        self.wait(self.request_rich_text(formats))
-    }
-
-    pub fn wait_is_target_available(
-        &self,
-        target: &SelectionTarget,
-    ) -> Result<bool, ClipboardError> {
-        Ok(self.wait_for_advertised_targets()?.contains(target))
-    }
-
-    pub fn wait_is_text_available(&self) -> Result<bool, ClipboardError> {
-        let targets = self.wait_for_advertised_targets()?;
-        crate::selection_data::targets_include_text_for_locale(&targets, &self.0.services.locale)
-            .map_err(codec)
-    }
-
-    pub fn wait_is_uris_available(&self) -> Result<bool, ClipboardError> {
-        Ok(crate::selection_data::targets_include_uri(
-            &self.wait_for_advertised_targets()?,
-        ))
-    }
-
-    pub fn wait_is_image_available(&self) -> Result<bool, ClipboardError> {
-        Ok(crate::selection_data::targets_include_image(
-            &self.wait_for_advertised_targets()?,
-            false,
-        ))
-    }
-
-    pub fn wait_is_rich_text_available(
-        &self,
-        formats: &[SelectionTarget],
-    ) -> Result<bool, ClipboardError> {
-        let targets = self.wait_for_advertised_targets()?;
-        Ok(formats.iter().any(|format| targets.contains(format)))
-    }
-
-    pub fn wait_is_buffer_rich_text_available(
-        &self,
-        buffer: &crate::text_buffer::TextBuffer,
-    ) -> Result<bool, ClipboardError> {
-        Ok(crate::selection_data::targets_include_rich_text(
-            &self.wait_for_advertised_targets()?,
-            buffer,
-        ))
-    }
-
-    // Missing/refused TARGETS is an unavailable advertisement, not successful
-    // decoding. Transport and stale ownership errors stay errors.
-    fn wait_for_advertised_targets(&self) -> Result<Vec<SelectionTarget>, ClipboardError> {
-        match self.wait_for_targets() {
-            Ok(targets) => Ok(targets),
-            Err(ClipboardError::Unavailable) => Ok(Vec::new()),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Drives the future while iterating the main context, failing after CLIPBOARD_TIMEOUT or
-    /// once the display closes.
     pub fn wait<T>(&self, mut future: ClipboardFuture<T>) -> Result<T, ClipboardError> {
-        let gate = Arc::new(ClipboardWake {
-            notified: Mutex::new(false),
-            ready: Condvar::new(),
-        });
+        let gate = Arc::new(ClipboardWake { notified: Mutex::new(false), ready: Condvar::new() });
         let waker = Waker::from(gate.clone());
-        let mut context = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(&waker);
         let start = Instant::now();
         loop {
             self.ensure_open()?;
-            if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
+            if let Poll::Ready(r) = future.as_mut().poll(&mut cx) {
                 self.ensure_open()?;
-                return result;
+                return r;
             }
             if start.elapsed() >= CLIPBOARD_TIMEOUT {
-                return Err(ClipboardError::Timeout);
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "clipboard: timeout"));
             }
-            live_context(&self.0.services.context)?
-                .nested_iteration()
-                .map_err(context_error)?;
-            let notified = gate.notified.lock().map_err(|_| ClipboardError::Closed)?;
-            let (mut notified, _) = gate
-                .ready
-                .wait_timeout_while(notified, CLIPBOARD_WAIT_QUANTUM, |notified| !*notified)
-                .map_err(|_| ClipboardError::Closed)?;
-            *notified = false;
+            live_context(&self.0.services.context)?.nested_iteration().map_err(context_error)?;
+            let n = gate.notified.lock().map_err(|_| closed())?;
+            let (mut n, _) = gate.ready.wait_timeout_while(n, Duration::from_millis(1), |n| !*n).map_err(|_| closed())?;
+            *n = false;
         }
-    }
-
-    /// The callback receives whether this clipboard now owns its selection.
-    pub fn connect_provider_change(&self, callback: impl Fn(&bool) + 'static) -> HandlerId {
-        self.0.provider_changed.connect(callback)
-    }
-
-    pub fn connect_owner_change(
-        &self,
-        callback: impl Fn(&ClipboardOwnerChange) + 'static,
-    ) -> HandlerId {
-        self.0.owner_changed.connect(callback)
-    }
-
-    pub fn connect_owner_change_after(
-        &self,
-        callback: impl Fn(&ClipboardOwnerChange) + 'static,
-    ) -> HandlerId {
-        self.0.owner_changed_after.connect(callback)
     }
 
     pub fn disconnect(&self, id: HandlerId) -> bool {
@@ -1878,55 +1912,33 @@ impl Clipboard {
     }
 }
 
-struct ClipboardWake {
-    notified: Mutex<bool>,
-    ready: Condvar,
-}
-
+struct ClipboardWake { notified: Mutex<bool>, ready: Condvar }
 impl Wake for ClipboardWake {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
+    fn wake(self: Arc<Self>) { self.wake_by_ref(); }
     fn wake_by_ref(self: &Arc<Self>) {
-        if let Ok(mut notified) = self.notified.lock() {
-            *notified = true;
-            self.ready.notify_one();
-        }
+        if let Ok(mut n) = self.notified.lock() { *n = true; self.ready.notify_one(); }
     }
 }
 
-fn clipboard_read_error(error: crate::x11_selection::X11SelectionError) -> ClipboardError {
-    use crate::x11_selection::X11SelectionError;
-    let mut cause = &error;
-    loop {
-        match cause {
-            X11SelectionError::Refused => return ClipboardError::Unavailable,
-            X11SelectionError::TransferFailed { cause: nested, .. } => cause = nested,
-            _ => return native(&error),
-        }
-    }
+fn clipboard_read_error(error: ToolkitError) -> ClipboardError {
+    let t = format!("{error:?}");
+    if t.contains("Refused") || t.contains("refused") { unavail() } else { native(&error) }
 }
 
-// A dropped main context fails like a closed one.
-fn live_context(context: &WeakMainContext) -> Result<MainContext, ClipboardError> {
-    context
-        .upgrade()
-        .ok_or_else(|| context_error(ContextError::Closed))
+fn live_context(ctx: &WeakMainContext) -> Result<MainContext, ClipboardError> {
+    ctx.upgrade().ok_or_else(|| context_error(ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::Unavailable, "context: closed")))
 }
 
-fn context_error(error: ContextError) -> ClipboardError {
-    ClipboardError::Context(format!("{error:?}"))
+fn context_error(e: ToolkitError) -> ClipboardError {
+    ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidText, format!("clipboard: context: {:?}", format!("{e:?}")))
 }
 
-fn target(name: &str) -> Result<SelectionTarget, ClipboardError> {
-    SelectionTarget::new(name).map_err(codec)
+fn target(name: &str) -> Result<SelectionTarget, ClipboardError> { SelectionTarget::new(name).map_err(codec) }
+
+fn codec(e: impl std::fmt::Debug) -> ClipboardError {
+    ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("clipboard: codec: {:?}", format!("{e:?}")))
 }
 
-fn codec(error: impl std::fmt::Debug) -> ClipboardError {
-    ClipboardError::Codec(format!("{error:?}"))
-}
-
-fn native(error: impl std::fmt::Debug) -> ClipboardError {
-    ClipboardError::Native(format!("{error:?}"))
+fn native(e: impl std::fmt::Debug) -> ClipboardError {
+    ToolkitError::message(ErrorDomain::Native, ErrorKind::Native, format!("clipboard: native: {:?}", format!("{e:?}")))
 }

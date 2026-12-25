@@ -1,0 +1,42 @@
+# Module: hextk_vm_view.package
+# Purpose: Hypervisor-agnostic DMABUF scanout surface, input capture, and SCM_RIGHTS IPC crate.
+# Created: 2026-12-25
+# Architecture: Optional sibling crate depending only on hex-toolkit, enabling crash-isolated
+# zero-copy GPU scanout and native surface DnD for any out-of-process display producer.
+[package]
+name = "hextk-vm-view"
+version = "0.8.0"
+edition = "2024"
+rust-version = "1.88"
+license = "LGPL-2.0-or-later"
+autotests = false
+autobins = false
+autoexamples = false
+autobenches = false
+description = "Hypervisor-agnostic DMABUF scanout surface, explicit sync, and SCM_RIGHTS display IPC for HexTk"
+
+[lib]
+name = "hextk_vm_view"
+path = "src/lib.rs"
+test = true
+doctest = false
+
+[[test]]
+name = "vm07_scanout_ipc"
+path = "tests/vm07_scanout_ipc.rs"
+
+[[test]]
+name = "vm08_remote_surface_view"
+path = "tests/vm08_remote_surface_view.rs"
+
+[[test]]
+name = "vm09_native_dnd"
+path = "tests/vm09_native_dnd.rs"
+
+[[test]]
+name = "reconnect_stress"
+path = "tests/reconnect_stress.rs"
+
+[dependencies]
+hex-toolkit = { path = ".." }
+hextk-transfer = { path = "../hextk-transfer" }

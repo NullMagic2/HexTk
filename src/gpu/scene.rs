@@ -5,7 +5,7 @@
 
 use crate::geometry::PixelRect;
 use crate::surface::RgbaPixel;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Physical-pixel 2D primitive executed by the hardware GPU widget renderer.
 #[derive(Clone, Debug)]
@@ -33,7 +33,7 @@ pub enum GpuDrawOp {
         color: RgbaPixel,
         mask_w: u32,
         mask_h: u32,
-        coverage: Rc<[u8]>,
+        coverage: Arc<[u8]>,
     },
     /// General RGBA image quad (icons, TextView raster rows, or complex vector fallbacks).
     ImageQuad {
@@ -41,8 +41,48 @@ pub enum GpuDrawOp {
         clip: PixelRect,
         src_w: u32,
         src_h: u32,
-        pixels: Vec<RgbaPixel>,
+        pixels: QuadPixels,
     },
+    /// Zero-copy Linux DMA-BUF scanout quad imported directly into an `EGLImageKHR` or `VkImage`.
+    DmabufQuad {
+        rect: PixelRect,
+        clip: PixelRect,
+        /// Corner radii in physical pixels: `[top_left, top_right, bottom_right, bottom_left]`.
+        radii: [f32; 4],
+        frame: crate::dmabuf::DmabufFrame,
+        linear_filter: bool,
+    },
+}
+
+/// Pixels of an image quad.
+#[derive(Clone, Debug)]
+pub enum QuadPixels {
+    Owned(Vec<RgbaPixel>),
+    /// A part of an unchanged image, from `x`, `y`. The renderer may keep the image.
+    Shared { image: std::sync::Arc<crate::image::ImagePixels>, x: u32, y: u32 },
+}
+
+impl QuadPixels {
+    pub(crate) fn rows(&self, width: u32, height: u32) -> impl Iterator<Item = &[RgbaPixel]> {
+        let (pixels, stride, first) = match self {
+            Self::Owned(pixels) => (pixels.as_slice(), width as usize, 0),
+            Self::Shared { image, x, y } => {
+                let stride = image.dimensions().width() as usize;
+                (image.surface().pixels(), stride, *y as usize * stride + *x as usize)
+            }
+        };
+        (0..height as usize).map(move |row| &pixels[first + row * stride..][..width as usize])
+    }
+
+    pub(crate) fn covers(&self, width: u32, height: u32) -> bool {
+        match self {
+            Self::Owned(pixels) => pixels.len() >= width as usize * height as usize,
+            Self::Shared { image, x, y } => {
+                let d = image.dimensions();
+                x + width <= d.width() && y + height <= d.height()
+            }
+        }
+    }
 }
 
 /// Per-frame GPU 2D command list for a single native window paint pass.
@@ -56,6 +96,12 @@ pub struct GpuDrawList {
     pub(crate) scrolls: Vec<(PixelRect, i32)>,
     pub ops: Vec<GpuDrawOp>,
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<GpuDrawOp>();
+    assert_send_sync::<GpuDrawList>();
+};
 
 // Both damage rectangles are clipped to the same u32-sized framebuffer.
 pub(crate) fn damage_bounds(a: PixelRect, b: PixelRect) -> PixelRect {
@@ -117,7 +163,8 @@ impl GpuDrawList {
                 GpuDrawOp::FillRect { rect, .. } => (rect, None),
                 GpuDrawOp::RoundedBox { rect, clip, .. }
                 | GpuDrawOp::GlyphQuad { rect, clip, .. }
-                | GpuDrawOp::ImageQuad { rect, clip, .. } => (rect, Some(clip)),
+                | GpuDrawOp::ImageQuad { rect, clip, .. }
+                | GpuDrawOp::DmabufQuad { rect, clip, .. } => (rect, Some(clip)),
             };
             let Ok(position) = rect.translated(x, y) else { return false };
             if let Some(clip) = scissor {
@@ -167,6 +214,7 @@ mod tests {
         RadioButton, WidgetBox, Window,
     };
     use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
     #[test]
     fn virtual_pane_scissors_preserve_glyph_origin_and_crop_fills() {
@@ -742,7 +790,7 @@ mod tests {
         native.set_accept_label(Some("Select folder"));
         native.set_cancel_label(Some("Cancel"));
         let window = native.fallback_dialog().window();
-        window.set_default_size(880, 570).unwrap();
+        window.set_default_size(880, 570);
         let dialog = native.fallback_dialog().dialog();
         dialog
             .get_vbox()
@@ -752,8 +800,7 @@ mod tests {
                 right: 10,
                 top: 10,
                 bottom: 10,
-            })
-            .unwrap();
+            });
         // Simulate navigating to a deep 9-segment path.
         let deep = std::path::PathBuf::from(
             "/media/x/Novo_volume/Work/Programming/Rust/Archbuilder/src",
@@ -832,7 +879,7 @@ mod tests {
 
         let panel = WidgetBox::new(BoxOrientation::Vertical, 6);
         let image_status = Label::new("");
-        image_status.set_xalign(0.0).unwrap();
+        image_status.set_xalign(0.0);
         image_status.widget().set_name(Some("images")).unwrap();
         image_status.widget().get_style_context().unwrap().add_provider(sheet.clone());
         panel.pack_start(OwnedWidget::new(image_status.clone()), false, true, 0).unwrap();
@@ -869,8 +916,8 @@ mod tests {
             let w = b.widget();
             w.set_name(Some(name)).unwrap();
             w.get_style_context().unwrap().add_provider(sheet.clone());
-            w.set_alignment(crate::widget_layout::WidgetLayoutAxis::Vertical, crate::widget_layout::WidgetAlignment::Center).unwrap();
-            w.set_size_request(width, 26).unwrap();
+            w.set_alignment(crate::widget_layout::WidgetLayoutAxis::Vertical, crate::widget_layout::WidgetAlignment::Center);
+            w.set_size_request(width, 26);
             w.connect_draw(|draw| {
                 let a = draw.widget.allocation();
                 if let Ok(rect) = PixelRect::new(a.x.into(), a.y.into(), a.width as u32, a.height as u32) {
@@ -888,7 +935,7 @@ mod tests {
                 if name == "icon" {
                     b.set_label_option(None).unwrap();
                 } else {
-                    b.set_image_spacing(5).unwrap();
+                    b.set_image_spacing(5);
                 }
                 b.set_always_show_image(true).unwrap();
                 b.set_image(Some(&Image::new_from_pixels(Arc::new(pixels)))).unwrap();
@@ -924,7 +971,7 @@ mod tests {
                     *src_w <= 16 && *src_h <= 16,
                     "icon buttons must draw directly on GPU (16x16 icon only, not {src_w}x{src_h} CPU fallback)"
                 );
-                assert!(pixels.iter().any(|p| p.alpha > 0));
+                assert!(pixels.rows(*src_w, *src_h).flatten().any(|p| p.alpha > 0));
             }
         }
         // image_status (~43 glyphs) + "Send" (4 glyphs) + "Cancel" (6 glyphs) = >= 50 GPU glyphs

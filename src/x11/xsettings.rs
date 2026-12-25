@@ -1,44 +1,20 @@
-//! Module: hex_toolkit.x11.xsettings
-//! Purpose: Observe native desktop settings with exact selection ownership.
-//! Created: 2026-10-28
-//! Architecture: The owning X11 worker shares token-preserving property helpers with
-//! output discovery. Complete immutable settings snapshots feed output scaling and
-//! caller-thread native Settings hydration; this module installs no event masks.
-//! Protocol: freedesktop XSettings0.5; GTK3.24.52 X11 settings translation metadata.
+//! Native XSettings 0.5 selection observation and binary parser.
 
-use super::{
-    PROPERTY_FORMAT_BYTES, WORD_BYTES, X11Connection, X11Error, X11PeerWindow, X11Request, padding,
-};
+use super::{PROPERTY_FORMAT_BYTES, WORD_BYTES, X11Connection, X11Error, X11PeerWindow, X11Request, padding};
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::scaling::ScaleFactor;
 use std::sync::Arc;
 
-pub const MAX_XSETTINGS_BYTES: usize = super::MAX_X11_SERVER_PAYLOAD_BYTES;
-const XSETTINGS_HEADER_BYTES: usize = 12;
-const XSETTINGS_INTEGER: u8 = 0;
-const XSETTINGS_STRING: u8 = 1;
-const XSETTINGS_COLOR: u8 = 2;
-const XSETTINGS_LITTLE_ENDIAN: u8 = 0;
-const XSETTINGS_BIG_ENDIAN: u8 = 1;
-const HALFWORD_BYTES: usize = 2;
-const XSETTINGS_NAME: &[u8] = b"_XSETTINGS_SETTINGS";
-const XSETTINGS_SCALE_NAME: &str = "Gdk/WindowScalingFactor";
+pub(crate) const MAX_XSETTINGS_BYTES: usize = super::MAX_X11_SERVER_PAYLOAD_BYTES;
+
+fn invalid(msg: &str) -> X11Error { ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11: invalid: {msg}")) }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum X11SettingValue {
-    Integer(i32),
-    String(Arc<[u8]>),
-    Color([u16; 4]),
-}
+pub enum X11SettingValue { Integer(i32), String(Arc<[u8]>), Color([u16; 4]) }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct X11Setting {
-    pub name: String,
-    pub last_change_serial: u32,
-    pub value: X11SettingValue,
-}
+pub struct X11Setting { pub name: String, pub last_change_serial: u32, pub value: X11SettingValue }
 
-/// Native desktop defaults are observations, not overrides; the property is parsed fully
-/// before publication. The factor is a global integer window scale, never per-monitor DPI.
 #[derive(Debug)]
 pub struct X11DesktopSettings {
     pub selection: Option<u32>,
@@ -56,210 +32,95 @@ pub struct X11DesktopSettings {
 
 impl X11DesktopSettings {
     pub fn effective_scale(&self) -> Option<ScaleFactor> {
-        if self.stable_owner && self.error.is_none() {
-            self.window_scale
-        } else {
-            None
-        }
+        (self.stable_owner && self.error.is_none()).then_some(self.window_scale).flatten()
     }
 }
 
 impl X11Connection {
     pub fn desktop_settings(&mut self, screen: usize) -> X11DesktopSettings {
-        let mut requests = Vec::new();
-        let mut report = self.desktop_settings_into_requests(screen, &mut requests);
-        report.requests = requests;
-        report
+        let mut reqs = Vec::new();
+        let mut r = self.desktop_settings_into_requests(screen, &mut reqs);
+        r.requests = reqs;
+        r
     }
 
-    pub(super) fn desktop_settings_into_requests(
-        &mut self,
-        screen: usize,
-        requests: &mut Vec<X11Request>,
-    ) -> X11DesktopSettings {
-        let mut report = X11DesktopSettings {
-            selection: None,
-            property: None,
-            manager: None,
-            final_manager: None,
-            serial: None,
-            window_scale: None,
-            stable_owner: false,
-            bytes: Arc::from([]),
-            error: None,
-            requests: Vec::new(),
-            entries: Vec::new(),
+    pub(super) fn desktop_settings_into_requests(&mut self, screen: usize, reqs: &mut Vec<X11Request>) -> X11DesktopSettings {
+        let mut r = X11DesktopSettings {
+            selection: None, property: None, manager: None, final_manager: None, serial: None,
+            window_scale: None, stable_owner: false, bytes: Arc::from([]), error: None, requests: Vec::new(), entries: Vec::new(),
         };
-        let outcome = (|| {
-            if screen >= self.setup.screens.len() {
-                return Err(X11Error::Invalid("desktop settings screen"));
-            }
-            let selection = format!("_XSETTINGS_S{}", screen);
-            report.selection = self.output_atom(selection.as_bytes(), requests)?;
-            let Some(selection) = report.selection else {
-                report.stable_owner = true;
-                return Ok(());
-            };
-            report.manager = self.output_selection_owner(selection, requests)?;
-            let Some(manager) = report.manager else {
-                report.stable_owner = true;
-                return Ok(());
-            };
-            report.property = self.output_atom(XSETTINGS_NAME, requests)?;
-            if let Some(property) = report.property {
-                let (kind, format, after, bytes) = self.output_property_bytes(
-                    0,
-                    0,
-                    property,
-                    Some(manager.id),
-                    MAX_XSETTINGS_BYTES,
-                    requests,
-                )?;
-                report.bytes = bytes.into();
+        r.error = (|| -> Result<(), X11Error> {
+            if screen >= self.setup.screens.len() { return Err(invalid("desktop settings screen")); }
+            r.selection = self.output_atom(format!("_XSETTINGS_S{screen}").as_bytes(), reqs)?;
+            let Some(sel) = r.selection else { r.stable_owner = true; return Ok(()); };
+            r.manager = self.output_selection_owner(sel, reqs)?;
+            let Some(mgr) = r.manager else { r.stable_owner = true; return Ok(()); };
+            r.property = self.output_atom(b"_XSETTINGS_SETTINGS", reqs)?;
+            if let Some(prop) = r.property {
+                let (kind, fmt, after, bytes) = self.output_property_bytes(0, 0, prop, Some(mgr.id), MAX_XSETTINGS_BYTES, reqs)?;
+                r.bytes = bytes.into();
                 if kind != 0 {
-                    if kind != property || format != PROPERTY_FORMAT_BYTES || after != 0 {
-                        return Err(X11Error::Invalid(
-                            "desktop settings property representation",
-                        ));
-                    }
-                    let (serial, entries) = parse_settings(&report.bytes)?;
-                    report.serial = Some(serial);
-                    report.window_scale = entries
-                        .iter()
-                        .find(|entry| entry.name == XSETTINGS_SCALE_NAME)
-                        .and_then(|entry| match &entry.value {
-                            X11SettingValue::Integer(value) if *value > 0 => {
-                                ScaleFactor::new(*value as u32, 1).ok()
-                            }
-                            _ => None,
-                        });
-                    report.entries = entries;
+                    if kind != prop || fmt != PROPERTY_FORMAT_BYTES || after != 0 { return Err(invalid("desktop settings property representation")); }
+                    let (serial, entries) = parse_settings(&r.bytes)?;
+                    r.serial = Some(serial);
+                    r.window_scale = entries.iter().find(|e| e.name == "Gdk/WindowScalingFactor").and_then(|e| match &e.value {
+                        X11SettingValue::Integer(v) if *v > 0 => ScaleFactor::new(*v as u32, 1).ok(),
+                        _ => None,
+                    });
+                    r.entries = entries;
                 }
             }
-            report.final_manager = self.output_selection_owner(selection, requests)?;
-            report.stable_owner = report.manager == report.final_manager;
-            if !report.stable_owner {
-                return Err(X11Error::Invalid("desktop settings manager changed"));
-            }
+            r.final_manager = self.output_selection_owner(sel, reqs)?;
+            r.stable_owner = r.manager == r.final_manager;
+            if !r.stable_owner { return Err(invalid("desktop settings manager changed")); }
             Ok(())
-        })();
-        report.error = outcome.err().map(Box::new);
-        report
+        })().err().map(Box::new);
+        r
     }
 }
 
 pub fn parse_settings(bytes: &[u8]) -> Result<(u32, Vec<X11Setting>), X11Error> {
-    if bytes.len() < XSETTINGS_HEADER_BYTES || bytes.len() > MAX_XSETTINGS_BYTES {
-        return Err(X11Error::Invalid("desktop settings length"));
-    }
-    let big_endian = match bytes[0] {
-        XSETTINGS_LITTLE_ENDIAN => false,
-        XSETTINGS_BIG_ENDIAN => true,
-        _ => return Err(X11Error::Invalid("desktop settings byte order")),
-    };
-    let mut cursor = DesktopCursor {
-        bytes,
-        offset: WORD_BYTES,
-        big_endian,
-    };
-    let serial = cursor.word()?;
-    let count = cursor.word()?;
-    let mut names = Vec::new();
-    let mut entries = Vec::new();
+    if !(12..=MAX_XSETTINGS_BYTES).contains(&bytes.len()) { return Err(invalid("desktop settings length")); }
+    let big_endian = match bytes[0] { 0 => false, 1 => true, _ => return Err(invalid("desktop settings byte order")) };
+    let mut c = DesktopCursor { bytes, offset: WORD_BYTES, big_endian };
+    let (serial, count) = (c.word()?, c.word()?);
+    let (mut names, mut entries) = (Vec::new(), Vec::new());
     for _ in 0..count {
-        let kind = cursor.take(1)?[0];
-        cursor.take(1)?;
-        let name_length = cursor.short()? as usize;
-        let name = cursor.take(name_length)?;
-        if !desktop_name(name) || names.contains(&name) {
-            return Err(X11Error::Invalid("desktop setting name"));
-        }
+        let kind = c.take(1)?[0];
+        c.take(1)?;
+        let nlen = c.short()? as usize;
+        let name = c.take(nlen)?;
+        let valid_name = !name.is_empty() && name.split(|b| *b == b'/').all(|p| !p.is_empty() && !p[0].is_ascii_digit() && p.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_'));
+        if !valid_name || names.contains(&name) { return Err(invalid("desktop setting name")); }
         names.push(name);
-        cursor.take(padding(name_length))?;
-        let last_change_serial = cursor.word()?;
+        c.take(padding(nlen))?;
+        let last_change_serial = c.word()?;
         let value = match kind {
-            XSETTINGS_INTEGER => X11SettingValue::Integer(cursor.word()? as i32),
-            XSETTINGS_STRING => {
-                let length = cursor.word()? as usize;
-                let bytes = cursor.take(length)?;
-                let value = X11SettingValue::String(Arc::from(bytes));
-                cursor.take(padding(length))?;
-                value
-            }
-            XSETTINGS_COLOR => X11SettingValue::Color([
-                cursor.short()?,
-                cursor.short()?,
-                cursor.short()?,
-                cursor.short()?,
-            ]),
-            _ => return Err(X11Error::Unsupported("desktop settings record type")),
+            0 => X11SettingValue::Integer(c.word()? as i32),
+            1 => { let len = c.word()? as usize; let v = X11SettingValue::String(Arc::from(c.take(len)?)); c.take(padding(len))?; v }
+            2 => X11SettingValue::Color([c.short()?, c.short()?, c.short()?, c.short()?]),
+            _ => return Err(ToolkitError::message(ErrorDomain::Native, ErrorKind::Unsupported, "x11: unsupported: desktop settings record type")),
         };
-        entries.push(X11Setting {
-            name: std::str::from_utf8(name)
-                .map_err(|_| X11Error::Invalid("desktop setting name encoding"))?
-                .to_owned(),
-            last_change_serial,
-            value,
-        });
+        entries.push(X11Setting { name: std::str::from_utf8(name).map_err(|_| invalid("desktop setting name encoding"))?.to_owned(), last_change_serial, value });
     }
-    if cursor.offset != bytes.len() {
-        return Err(X11Error::Invalid("desktop settings trailing bytes"));
-    }
+    if c.offset != bytes.len() { return Err(invalid("desktop settings trailing bytes")); }
     Ok((serial, entries))
 }
 
-fn desktop_name(name: &[u8]) -> bool {
-    !name.is_empty()
-        && name.split(|byte| *byte == b'/').all(|part| {
-            !part.is_empty()
-                && !part[0].is_ascii_digit()
-                && part
-                    .iter()
-                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-        })
-}
-
-struct DesktopCursor<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-    big_endian: bool,
-}
-
+struct DesktopCursor<'a> { bytes: &'a [u8], offset: usize, big_endian: bool }
 impl<'a> DesktopCursor<'a> {
-    fn take(&mut self, length: usize) -> Result<&'a [u8], X11Error> {
-        let end = self
-            .offset
-            .checked_add(length)
-            .ok_or(X11Error::Invalid("desktop field extent"))?;
-        let result = self
-            .bytes
-            .get(self.offset..end)
-            .ok_or(X11Error::Invalid("short desktop field"))?;
+    fn take(&mut self, len: usize) -> Result<&'a [u8], X11Error> {
+        let end = self.offset.checked_add(len).ok_or_else(|| invalid("desktop field extent"))?;
+        let res = self.bytes.get(self.offset..end).ok_or_else(|| invalid("short desktop field"))?;
         self.offset = end;
-        Ok(result)
+        Ok(res)
     }
-
     fn word(&mut self) -> Result<u32, X11Error> {
-        let bytes = self
-            .take(WORD_BYTES)?
-            .try_into()
-            .map_err(|_| X11Error::Invalid("desktop word"))?;
-        Ok(if self.big_endian {
-            u32::from_be_bytes(bytes)
-        } else {
-            u32::from_le_bytes(bytes)
-        })
+        let b: [u8; 4] = self.take(4)?.try_into().unwrap();
+        Ok(if self.big_endian { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
     }
-
     fn short(&mut self) -> Result<u16, X11Error> {
-        let bytes = self
-            .take(HALFWORD_BYTES)?
-            .try_into()
-            .map_err(|_| X11Error::Invalid("desktop halfword"))?;
-        Ok(if self.big_endian {
-            u16::from_be_bytes(bytes)
-        } else {
-            u16::from_le_bytes(bytes)
-        })
+        let b: [u8; 2] = self.take(2)?.try_into().unwrap();
+        Ok(if self.big_endian { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) })
     }
 }

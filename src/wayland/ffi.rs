@@ -4,13 +4,51 @@
 
 #![allow(unsafe_code, dead_code, non_camel_case_types)]
 
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError, ToolkitResult};
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::ptr;
 
 pub(super) const WL_MARSHAL_FLAG_DESTROY: u32 = 1;
 pub(super) const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 pub(super) const WL_SHM_FORMAT_XRGB8888: u32 = 1;
+
+pub(super) const WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE: u32 = 0;
+pub(super) const WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE: u32 = 1;
+pub(super) const WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE: u32 = 0;
+pub(super) const WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY: u32 = 1;
+pub(super) const WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE: u32 = 2;
+pub(super) const WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK: u32 = 4;
+
+pub(super) const WL_DATA_DEVICE_START_DRAG: u32 = 0;
+pub(super) const WL_DATA_DEVICE_SET_SELECTION: u32 = 1;
+pub(super) const WL_DATA_DEVICE_RELEASE: u32 = 2;
+pub(super) const WL_DATA_DEVICE_EVENT_DATA_OFFER: u32 = 0;
+pub(super) const WL_DATA_DEVICE_EVENT_ENTER: u32 = 1;
+pub(super) const WL_DATA_DEVICE_EVENT_LEAVE: u32 = 2;
+pub(super) const WL_DATA_DEVICE_EVENT_MOTION: u32 = 3;
+pub(super) const WL_DATA_DEVICE_EVENT_DROP: u32 = 4;
+pub(super) const WL_DATA_DEVICE_EVENT_SELECTION: u32 = 5;
+
+pub(super) const WL_DATA_OFFER_ACCEPT: u32 = 0;
+pub(super) const WL_DATA_OFFER_RECEIVE: u32 = 1;
+pub(super) const WL_DATA_OFFER_DESTROY: u32 = 2;
+pub(super) const WL_DATA_OFFER_FINISH: u32 = 3;
+pub(super) const WL_DATA_OFFER_SET_ACTIONS: u32 = 4;
+pub(super) const WL_DATA_OFFER_EVENT_OFFER: u32 = 0;
+pub(super) const WL_DATA_OFFER_EVENT_SOURCE_ACTIONS: u32 = 1;
+pub(super) const WL_DATA_OFFER_EVENT_ACTION: u32 = 2;
+
+pub(super) const WL_DATA_SOURCE_OFFER: u32 = 0;
+pub(super) const WL_DATA_SOURCE_DESTROY: u32 = 1;
+pub(super) const WL_DATA_SOURCE_SET_ACTIONS: u32 = 2;
+pub(super) const WL_DATA_SOURCE_EVENT_TARGET: u32 = 0;
+pub(super) const WL_DATA_SOURCE_EVENT_SEND: u32 = 1;
+pub(super) const WL_DATA_SOURCE_EVENT_CANCELLED: u32 = 2;
+pub(super) const WL_DATA_SOURCE_EVENT_DND_DROP_PERFORMED: u32 = 3;
+pub(super) const WL_DATA_SOURCE_EVENT_DND_FINISHED: u32 = 4;
+pub(super) const WL_DATA_SOURCE_EVENT_ACTION: u32 = 5;
 
 pub(super) const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
 pub(super) const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
@@ -145,6 +183,10 @@ pub(super) struct WlCursorTheme {
 pub(super) use crate::linux_poll::{PollFd, poll};
 
 pub(super) const POLLIN: i16 = 0x0001;
+pub(super) const POLLOUT: i16 = 0x0004;
+pub(super) const POLLERR: i16 = 0x0008;
+pub(super) const POLLHUP: i16 = 0x0010;
+pub(super) const POLLNVAL: i16 = 0x0020;
 pub(super) const MFD_CLOEXEC: c_uint = 0x0001;
 pub(super) const PROT_READ: c_int = 0x1;
 pub(super) const PROT_WRITE: c_int = 0x2;
@@ -173,6 +215,102 @@ unsafe extern "C" {
     pub(super) fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     pub(super) fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     pub(super) fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PipePollState {
+    Ready,
+    Timeout,
+    Closed,
+}
+
+pub(crate) fn create_nonblocking_pipe() -> ToolkitResult<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as c_int; 2];
+    if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) } != 0 {
+        return Err(ToolkitError::new(
+            ErrorDomain::Io,
+            ErrorKind::Io,
+            "pipe: pipe2 failed",
+        ));
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((read_fd, write_fd))
+}
+
+pub(crate) fn set_fd_nonblocking(fd: BorrowedFd<'_>) -> ToolkitResult<()> {
+    let raw = fd.as_raw_fd();
+    let flags = unsafe { fcntl(raw, F_GETFL, 0) };
+    if flags < 0 {
+        return Err(ToolkitError::new(
+            ErrorDomain::Io,
+            ErrorKind::Io,
+            "pipe: fcntl F_GETFL failed",
+        ));
+    }
+    if flags & O_NONBLOCK == 0 && unsafe { fcntl(raw, F_SETFL, flags | O_NONBLOCK) } < 0 {
+        return Err(ToolkitError::new(
+            ErrorDomain::Io,
+            ErrorKind::Io,
+            "pipe: fcntl F_SETFL O_NONBLOCK failed",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn adopt_nonblocking_fd(raw_fd: c_int) -> ToolkitResult<OwnedFd> {
+    if raw_fd < 0 {
+        return Err(ToolkitError::new(
+            ErrorDomain::Io,
+            ErrorKind::InvalidArgument,
+            "pipe: negative file descriptor",
+        ));
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    set_fd_nonblocking(owned.as_fd())?;
+    Ok(owned)
+}
+
+pub(crate) fn poll_fd_ready(
+    fd: BorrowedFd<'_>,
+    writable: bool,
+    timeout_ms: i32,
+) -> ToolkitResult<PipePollState> {
+    let want = if writable { POLLOUT } else { POLLIN };
+    let mut pfd = PollFd {
+        fd: fd.as_raw_fd(),
+        events: want,
+        revents: 0,
+    };
+    let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(PipePollState::Timeout);
+        }
+        return Err(ToolkitError::new(
+            ErrorDomain::Io,
+            ErrorKind::Io,
+            "pipe: poll failed",
+        ));
+    }
+    if rc == 0 {
+        return Ok(PipePollState::Timeout);
+    }
+    if (pfd.revents & POLLNVAL) != 0 {
+        return Err(ToolkitError::new(
+            ErrorDomain::Io,
+            ErrorKind::InvalidArgument,
+            "pipe: invalid file descriptor",
+        ));
+    }
+    if (pfd.revents & want) != 0 {
+        return Ok(PipePollState::Ready);
+    }
+    if (pfd.revents & (POLLERR | POLLHUP)) != 0 {
+        return Ok(PipePollState::Closed);
+    }
+    Ok(PipePollState::Timeout)
 }
 
 pub(super) fn wl_fixed_to_f64(fixed: i32) -> f64 {
@@ -598,6 +736,9 @@ pub(super) struct WaylandClientLib {
     pub wl_shm_pool_interface: *const WlInterface,
     pub wl_buffer_interface: *const WlInterface,
     pub wl_surface_interface: *const WlInterface,
+    pub wl_region_interface: *const WlInterface,
+    pub wl_subcompositor_interface: *const WlInterface,
+    pub wl_subsurface_interface: *const WlInterface,
     pub wl_seat_interface: *const WlInterface,
     pub wl_pointer_interface: *const WlInterface,
     pub wl_keyboard_interface: *const WlInterface,
@@ -681,6 +822,9 @@ impl WaylandClientLib {
             let wl_shm_pool_interface = iface(b"wl_shm_pool_interface\0")?;
             let wl_buffer_interface = iface(b"wl_buffer_interface\0")?;
             let wl_surface_interface = iface(b"wl_surface_interface\0")?;
+            let wl_region_interface = iface(b"wl_region_interface\0")?;
+            let wl_subcompositor_interface = iface(b"wl_subcompositor_interface\0")?;
+            let wl_subsurface_interface = iface(b"wl_subsurface_interface\0")?;
             let wl_seat_interface = iface(b"wl_seat_interface\0")?;
             let wl_pointer_interface = iface(b"wl_pointer_interface\0")?;
             let wl_keyboard_interface = iface(b"wl_keyboard_interface\0")?;
@@ -713,6 +857,9 @@ impl WaylandClientLib {
                 wl_shm_pool_interface,
                 wl_buffer_interface,
                 wl_surface_interface,
+                wl_region_interface,
+                wl_subcompositor_interface,
+                wl_subsurface_interface,
                 wl_seat_interface,
                 wl_pointer_interface,
                 wl_keyboard_interface,
@@ -723,6 +870,13 @@ impl WaylandClientLib {
                 wl_data_offer_interface,
             })
         }
+    }
+
+    pub unsafe fn proxy_version(&self, proxy: *mut WlProxy) -> u32 {
+        if proxy.is_null() {
+            return 0;
+        }
+        unsafe { (self.proxy_get_version)(proxy) }
     }
 
     pub unsafe fn call(&self, proxy: *mut WlProxy, opcode: u32, args: &mut [WlArgument]) {
@@ -951,4 +1105,44 @@ pub(super) static ZWLR_LAYER_SURFACE_V1_INTERFACE: WlInterface = WlInterface {
     methods: ZWLR_LAYER_SURFACE_REQUESTS.as_ptr(),
     event_count: 2,
     events: ZWLR_LAYER_SURFACE_EVENTS.as_ptr(),
+};
+
+// ---------------------------------------------------------------------------
+// xdg-output-unstable-v1: place and size of an output in the logical desktop
+// ---------------------------------------------------------------------------
+
+static ZXDG_OUTPUT_GET_TYPES: TypeList<2> = TypeList([&ZXDG_OUTPUT_V1_INTERFACE, ptr::null()]);
+
+static ZXDG_OUTPUT_MANAGER_REQUESTS: [WlMessage; 2] = [
+    WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+    WlMessage { name: c"get_xdg_output".as_ptr(), signature: c"no".as_ptr(), types: ZXDG_OUTPUT_GET_TYPES.0.as_ptr() },
+];
+
+pub(super) static ZXDG_OUTPUT_MANAGER_V1_INTERFACE: WlInterface = WlInterface {
+    name: c"zxdg_output_manager_v1".as_ptr(),
+    version: 3,
+    method_count: 2,
+    methods: ZXDG_OUTPUT_MANAGER_REQUESTS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+
+static ZXDG_OUTPUT_REQUESTS: [WlMessage; 1] =
+    [WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: NULL_TYPES.0.as_ptr() }];
+
+static ZXDG_OUTPUT_EVENTS: [WlMessage; 5] = [
+    WlMessage { name: c"logical_position".as_ptr(), signature: c"ii".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+    WlMessage { name: c"logical_size".as_ptr(), signature: c"ii".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+    WlMessage { name: c"done".as_ptr(), signature: c"".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+    WlMessage { name: c"name".as_ptr(), signature: c"2s".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+    WlMessage { name: c"description".as_ptr(), signature: c"2s".as_ptr(), types: NULL_TYPES.0.as_ptr() },
+];
+
+pub(super) static ZXDG_OUTPUT_V1_INTERFACE: WlInterface = WlInterface {
+    name: c"zxdg_output_v1".as_ptr(),
+    version: 3,
+    method_count: 1,
+    methods: ZXDG_OUTPUT_REQUESTS.as_ptr(),
+    event_count: 5,
+    events: ZXDG_OUTPUT_EVENTS.as_ptr(),
 };

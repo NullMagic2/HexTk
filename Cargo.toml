@@ -11,7 +11,7 @@ autoexamples = false
 autotests = false
 autobenches = false
 build = false
-version = "0.6.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.88"
 license = "LGPL-2.0-or-later"
@@ -22,6 +22,62 @@ name = "hex_toolkit"
 path = "src/lib.rs"
 test = true
 doctest = false
+
+[[test]]
+name = "concurrency"
+path = "tests/concurrency.rs"
+
+[[test]]
+name = "observable"
+path = "tests/observable.rs"
+
+[[test]]
+name = "render_thread"
+path = "tests/render_thread.rs"
+
+[[test]]
+name = "compositor"
+path = "tests/compositor.rs"
+
+[[test]]
+name = "parallel_layout"
+path = "tests/parallel_layout.rs"
+
+[[test]]
+name = "data_models"
+path = "tests/data_models.rs"
+
+[[test]]
+name = "ui_islands"
+path = "tests/ui_islands.rs"
+
+[[test]]
+name = "regression_fixes"
+path = "tests/regression_fixes.rs"
+
+[[test]]
+name = "stress_mt08"
+path = "tests/stress_mt08.rs"
+
+[[test]]
+name = "vm01_transfer_core"
+path = "tests/vm01_transfer_core.rs"
+
+[[example]]
+name = "audio_gpu_visualizer"
+path = "examples/audio_gpu_visualizer.rs"
+
+[[example]]
+name = "async_search_debounce"
+path = "examples/async_search_debounce.rs"
+
+[[example]]
+name = "streaming_100k_table"
+path = "examples/streaming_100k_table.rs"
+
+[[example]]
+name = "multi_island_windows"
+path = "examples/multi_island_windows.rs"
 
 [features]
 # Conservative spacing fallback for unpositioned Latin pairs in proportional text.

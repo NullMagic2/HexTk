@@ -1,126 +1,49 @@
 //! Module: hex_toolkit.system_fonts
 //! Purpose: Index installed font files and serve the default font map and text services.
-//! Created: 2026-11-17
-//! Architecture: The fallback WidgetState uses when no FontMap or text services are bound, as
-//! GTK falls back to pango_cairo_font_map_get_default. Directories are scanned once through
-//! FontFaceProbe reads; faces load on first use. A fontconfig configuration supplies folders,
-//! rejections and substitutions for generic families and the per-character fallback order
-//! (strong families, language, weak families, as FcFontSort); emoji sort with und-zsye. Without
-//! one the built-in 60-latin.conf lists apply. Explicit bindings win; nothing binds services.
 
 use crate::font::{
     FONT_NAME_ID_FAMILY, FONT_NAME_ID_SUBFAMILY, FONT_NAME_ID_TYPOGRAPHIC_FAMILY,
-    FONT_NAME_ID_TYPOGRAPHIC_SUBFAMILY, Font, FontCoverage, FontFaceProbe, FontNameLanguage,
-    FontNameRecord,
+    FONT_NAME_ID_TYPOGRAPHIC_SUBFAMILY, Font, FontCoverage, FontFaceProbe, FontNameLanguage, FontNameRecord,
 };
 use crate::font_chooser::{FontFace, FontMap, style_distance};
-use crate::fontconfig::{FontBinding, FontConfig, FontPattern, LanguageSample, comparable_family};
+use crate::fontconfig::{
+    EMOJI_LANGUAGE, FontBinding, FontConfig, FontPattern, LanguageSample, comparable_family,
+    default_language, derived_language, language_sample,
+};
 use crate::text_attributes::{TextFontDescription, TextFontStretch, TextFontStyle};
-use crate::text_run::{TextFallbackSource, TextFontFallback};
+use crate::text_run::{MissingGlyphPolicy, TextFallbackSource, TextFontFallback, TextShapingConfig};
 use crate::widget::LabelRenderServices;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-/// The family every unknown or unavailable request falls back to, as fontconfig appends
-/// sans-serif to each pattern.
-pub const DEFAULT_SANS_FAMILY: &str = "sans-serif";
-/// Script of the default text services: Pango's default language is English.
-pub const DEFAULT_TEXT_SCRIPT: [u8; 4] = *b"Latn";
+pub(crate) const DEFAULT_SANS_FAMILY: &str = "sans-serif";
 const FONT_FILE_EXTENSIONS: [&str; 4] = ["ttf", "otf", "ttc", "otc"];
 const MAX_FONT_DIRECTORY_DEPTH: usize = 8;
 const MAX_INDEXED_FONT_FILES: usize = 16_384;
-const XDG_DEFAULT_DATA_DIRS: &str = "/usr/local/share:/usr/share";
-const FONTS_SUBDIRECTORY: &str = "fonts";
-const LEGACY_HOME_FONTS: &str = ".fonts";
-const LOCAL_DATA_HOME: &str = ".local/share";
-const WINDOWS_NAME_PLATFORM: u16 = 3;
-const WINDOWS_ENGLISH_US: u16 = 0x0409;
-const MACINTOSH_NAME_PLATFORM: u16 = 1;
-const MACINTOSH_ENGLISH: u16 = 0;
-const OS2_SELECTION_ITALIC: u16 = 1;
-const OS2_SELECTION_OBLIQUE: u16 = 1 << 9;
-const MIN_FONT_WEIGHT: u16 = 1;
-const MAX_FONT_WEIGHT: u16 = 1000;
-const NORMAL_FONT_WEIGHT: u16 = 400;
-const REGULAR_FACE_NAME: &str = "Regular";
-/// Primary fonts whose fallback order stays cached; the oldest is dropped beyond this.
 const MAX_FALLBACK_ORDERS: usize = 64;
-/// GENERIC_FAMILIES positions, and the name parts that class other families as fontconfig's
-/// generic rules (45-generic.conf, 49-sansserif.conf) treat monospace and serif names.
-const SANS_GENERIC: usize = 0;
-const SERIF_GENERIC: usize = 1;
-const MONOSPACE_GENERIC: usize = 2;
-const MONOSPACE_NAME_PART: &str = "mono";
-const SERIF_NAME_PART: &str = "serif";
-const SANS_NAME_PART: &str = "sans";
 
-/// One generic family: the names that request it and fontconfig's preferred installed families.
-struct GenericFamily {
-    aliases: &'static [&'static str],
-    preferred: &'static [&'static str],
-}
+struct GenericFamily { aliases: &'static [&'static str], preferred: &'static [&'static str] }
 
-// Sans first: it is the default every unmatched request substitutes.
 const GENERIC_FAMILIES: [GenericFamily; 3] = [
     GenericFamily {
         aliases: &[DEFAULT_SANS_FAMILY, "sans", "system-ui"],
-        preferred: &[
-            "DejaVu Sans",
-            "Bitstream Vera Sans",
-            "Verdana",
-            "Arial",
-            "Albany AMT",
-            "Luxi Sans",
-            "Nimbus Sans L",
-            "Nimbus Sans",
-            "Helvetica",
-            "Lucida Sans Unicode",
-            "Noto Sans",
-            "Liberation Sans",
-            "FreeSans",
-        ],
+        preferred: &["DejaVu Sans", "Bitstream Vera Sans", "Verdana", "Arial", "Albany AMT", "Luxi Sans",
+            "Nimbus Sans L", "Nimbus Sans", "Helvetica", "Lucida Sans Unicode", "Noto Sans", "Liberation Sans", "FreeSans"],
     },
     GenericFamily {
         aliases: &["serif"],
-        preferred: &[
-            "DejaVu Serif",
-            "Bitstream Vera Serif",
-            "Times New Roman",
-            "Thorndale AMT",
-            "Luxi Serif",
-            "Nimbus Roman No9 L",
-            "Nimbus Roman",
-            "Times",
-            "Noto Serif",
-            "Liberation Serif",
-            "FreeSerif",
-        ],
+        preferred: &["DejaVu Serif", "Bitstream Vera Serif", "Times New Roman", "Thorndale AMT", "Luxi Serif",
+            "Nimbus Roman No9 L", "Nimbus Roman", "Times", "Noto Serif", "Liberation Serif", "FreeSerif"],
     },
     GenericFamily {
         aliases: &["monospace", "mono"],
-        preferred: &[
-            "DejaVu Sans Mono",
-            "Bitstream Vera Sans Mono",
-            "Inconsolata",
-            "Andale Mono",
-            "Courier New",
-            "Cumberland AMT",
-            "Luxi Mono",
-            "Nimbus Mono L",
-            "Nimbus Mono",
-            "Nimbus Mono PS",
-            "Courier",
-            "Noto Sans Mono",
-            "Liberation Mono",
-            "FreeMono",
-        ],
+        preferred: &["DejaVu Sans Mono", "Bitstream Vera Sans Mono", "Inconsolata", "Andale Mono", "Courier New",
+            "Cumberland AMT", "Luxi Mono", "Nimbus Mono L", "Nimbus Mono", "Nimbus Mono PS", "Courier",
+            "Noto Sans Mono", "Liberation Mono", "FreeMono"],
     },
 ];
 
-/// One installed static face: every family name it declares, its English description and face
-/// name, and the face itself, loaded on first use (None when the file no longer admits).
 struct InstalledFace {
     path: PathBuf,
     index: u32,
@@ -133,69 +56,25 @@ struct InstalledFace {
 }
 
 impl InstalledFace {
-    // The face's cmap coverage, read once from its file without loading outlines.
     fn coverage(&self) -> Option<&FontCoverage> {
-        self.coverage
-            .get_or_init(|| {
-                let mut file = std::fs::File::open(&self.path).ok()?;
-                FontFaceProbe::read_coverage(&mut file, self.index).ok()
-            })
-            .as_ref()
+        self.coverage.get_or_init(|| FontFaceProbe::read_coverage(&mut std::fs::File::open(&self.path).ok()?, self.index).ok()).as_ref()
     }
-
-    fn covers(&self, character: char) -> bool {
-        self.coverage()
-            .is_some_and(|coverage| coverage.contains(character))
-            && self.face().is_some()
-    }
-
-    // fontconfig lists a language in the face's langset when its charset covers the language's
-    // orthography; the sample characters approximate it.
+    fn covers(&self, ch: char) -> bool { self.coverage().is_some_and(|c| c.contains(ch)) && self.face().is_some() }
     fn supports(&self, sample: &LanguageSample) -> bool {
-        (!sample.color || self.color)
-            && self.coverage().is_some_and(|coverage| {
-                sample
-                    .characters
-                    .iter()
-                    .all(|character| coverage.contains(*character))
-            })
+        (!sample.color || self.color) && self.coverage().is_some_and(|c| sample.characters.iter().all(|&ch| c.contains(ch)))
     }
-
     fn face(&self) -> Option<&FontFace> {
-        self.loaded
-            .get_or_init(|| {
-                let bytes = std::fs::read(&self.path).ok()?;
-                let font = Font::from_bytes_at_index(bytes.into(), self.index).ok()?;
-                FontFace::new(Arc::new(font), self.description.clone(), &self.name).ok()
-            })
-            .as_ref()
+        self.loaded.get_or_init(|| {
+            let font = Font::from_bytes_at_index(std::fs::read(&self.path).ok()?.into(), self.index).ok()?;
+            FontFace::new(Arc::new(font), self.description.clone(), &self.name).ok()
+        }).as_ref()
     }
 }
 
-/// One installed family: its English name and its faces in directory order.
-struct InstalledFamily {
-    name: String,
-    faces: Vec<usize>,
-}
+struct InstalledFamily { name: String, faces: Vec<usize> }
+struct SortedFaces { faces: Vec<usize>, strong: usize }
+struct FallbackOrder { primary: Arc<Font>, language: String, sorted: SortedFaces, decisions: HashMap<char, Option<usize>> }
 
-/// Faces in FcFontSort order (each family's nearest in style); the first strong ones belong to
-/// families the pattern binds strongly, so the language ranks only the rest.
-struct SortedFaces {
-    faces: Vec<usize>,
-    strong: usize,
-}
-
-/// A primary font's fallback faces for one language and its decisions; retaining the primary
-/// keeps its address a unique key while the order is cached.
-struct FallbackOrder {
-    primary: Arc<Font>,
-    language: String,
-    sorted: SortedFaces,
-    decisions: HashMap<char, Option<usize>>,
-}
-
-/// The installed static faces in directory order; generic family choices are fixed at scan time.
-/// Shared process-wide; later only load-once caches and the locked fallback decisions change.
 pub struct SystemFontIndex {
     faces: Vec<InstalledFace>,
     by_family: HashMap<String, Vec<usize>>,
@@ -207,62 +86,35 @@ pub struct SystemFontIndex {
 }
 
 impl SystemFontIndex {
-    /// The process-wide index, scanned on first use.
     pub fn installed() -> &'static Self {
         static INDEX: OnceLock<SystemFontIndex> = OnceLock::new();
-        INDEX.get_or_init(Self::scan)
+        INDEX.get_or_init(|| Self::scan_with(FontConfig::system()))
     }
 
-    fn scan() -> Self {
-        Self::scan_with(FontConfig::system())
-    }
-
-    /// An index of the fonts a configuration names (its directories and selections, the built-in
-    /// directories when it lists none); None keeps the built-in directories and families.
-    pub fn scan_with(config: Option<&'static FontConfig>) -> Self {
+    fn scan_with(config: Option<&'static FontConfig>) -> Self {
         let directories = match config.map(FontConfig::directories) {
-            Some(directories) if !directories.is_empty() => directories.to_vec(),
+            Some(dirs) if !dirs.is_empty() => dirs.to_vec(),
             _ => font_directories(),
         };
         let mut files = Vec::new();
-        for directory in directories {
-            collect_font_files(&directory, 0, &mut files);
-        }
+        for dir in directories { collect_font_files(&dir, 0, &mut files); }
         let mut faces = Vec::new();
         for path in files {
-            let Ok(mut file) = std::fs::File::open(&path) else {
-                continue;
-            };
-            let Ok(probes) = FontFaceProbe::read_all(&mut file) else {
-                continue;
-            };
-            faces.extend(
-                probes
-                    .into_iter()
-                    .filter_map(|probe| installed_face(&path, probe))
-                    .filter(|face| {
-                        config.is_none_or(|config| !config.rejects(&path, &face.families))
-                    }),
-            );
+            let Ok(mut file) = std::fs::File::open(&path) else { continue };
+            let Ok(probes) = FontFaceProbe::read_all(&mut file) else { continue };
+            faces.extend(probes.into_iter().filter_map(|p| installed_face(&path, p))
+                .filter(|f| config.is_none_or(|cfg| !cfg.rejects(&path, &f.families))));
         }
-        // Index every localized family name once. Preserve directory order for style ties.
         let mut by_family: HashMap<String, Vec<usize>> = HashMap::new();
-        for (index, face) in faces.iter().enumerate() {
+        for (idx, face) in faces.iter().enumerate() {
             for name in &face.families {
-                let matches = by_family.entry(comparable_family(name)).or_default();
-                if matches.last() != Some(&index) {
-                    matches.push(index);
-                }
+                let m = by_family.entry(comparable_family(name)).or_default();
+                if m.last() != Some(&idx) { m.push(idx); }
             }
         }
         let mut index = Self {
-            faces,
-            by_family,
-            config,
-            language: crate::fontconfig::default_language(),
-            generic: Vec::new(),
-            families: OnceLock::new(),
-            fallback: Mutex::new(Vec::new()),
+            faces, by_family, config, language: default_language(),
+            generic: Vec::new(), families: OnceLock::new(), fallback: Mutex::new(Vec::new()),
         };
         for generic in &GENERIC_FAMILIES {
             let chosen = index.choose_generic(generic);
@@ -272,591 +124,283 @@ impl SystemFontIndex {
     }
 
     fn family_faces(&self, name: &str) -> impl Iterator<Item = &FontFace> {
-        self.by_family
-            .get(&comparable_family(name))
-            .into_iter()
-            .flatten()
-            .filter_map(|&index| self.faces[index].face())
+        self.by_family.get(&comparable_family(name)).into_iter().flatten().filter_map(|&i| self.faces[i].face())
     }
 
-    // FcFontMatch for the generic under the configuration, else its first loadable preferred
-    // family; sans falls back to the first loadable family and the other generics to sans.
+    fn pick_face(&self, order: &SortedFaces, language: &str, pred: impl Fn(&InstalledFace) -> bool) -> Option<usize> {
+        let sample = language_sample(language);
+        let (strong, rest) = order.faces.split_at(order.strong);
+        strong.iter().find(|&&i| pred(&self.faces[i]))
+            .or_else(|| sample.and_then(|s| rest.iter().find(|&&i| pred(&self.faces[i]) && self.faces[i].supports(s))))
+            .or_else(|| rest.iter().find(|&&i| pred(&self.faces[i])))
+            .copied()
+    }
+
     fn choose_generic(&self, generic: &GenericFamily) -> Option<String> {
         if let Some(config) = self.config {
             let order = self.configured_order(config, generic.aliases[0], &self.language, None);
-            let sample = crate::fontconfig::language_sample(&self.language);
-            let loadable = |face: &usize| self.faces[*face].face().is_some();
-            let (strong, rest) = order.faces.split_at(order.strong);
-            let chosen = strong
-                .iter()
-                .find(|face| loadable(face))
-                .or_else(|| {
-                    sample.and_then(|sample| {
-                        rest.iter()
-                            .find(|face| loadable(face) && self.faces[**face].supports(sample))
-                    })
-                })
-                .or_else(|| rest.iter().find(|face| loadable(face)));
-            if let Some(face) = chosen {
-                return self.faces[*face].description.family.clone();
+            if let Some(face) = self.pick_face(&order, &self.language, |f| f.face().is_some()) {
+                return self.faces[face].description.family.clone();
             }
         }
-        let loadable = |family: &str| self.family_faces(family).next().is_some();
-        if let Some(family) = generic.preferred.iter().find(|family| loadable(family)) {
-            return Some((*family).to_owned());
+        if let Some(&family) = generic.preferred.iter().find(|&&f| self.family_faces(f).next().is_some()) {
+            return Some(family.to_owned());
         }
-        if !std::ptr::eq(generic, &GENERIC_FAMILIES[SANS_GENERIC]) {
-            return self.generic.first().cloned().flatten();
-        }
-        self.faces
-            .iter()
-            .find(|face| face.face().is_some())
-            .and_then(|face| face.description.family.clone())
+        if !std::ptr::eq(generic, &GENERIC_FAMILIES[0]) { return self.generic.first().cloned().flatten(); }
+        self.faces.iter().find(|f| f.face().is_some()).and_then(|f| f.description.family.clone())
     }
 
-    /// The installed family a generic name (sans-serif, serif, monospace and their aliases)
-    /// selects; None for other names.
     pub(crate) fn generic_family(&self, requested: &str) -> Option<String> {
-        GENERIC_FAMILIES
-            .iter()
-            .zip(&self.generic)
-            .find(|(generic, _)| {
-                generic
-                    .aliases
-                    .iter()
-                    .any(|alias| alias.eq_ignore_ascii_case(requested))
-            })
+        GENERIC_FAMILIES.iter().zip(&self.generic)
+            .find(|(g, _)| g.aliases.iter().any(|a| a.eq_ignore_ascii_case(requested)))
             .and_then(|(_, chosen)| chosen.clone())
     }
 
-    /// The installed face's font, loaded on first use; None when its file no longer admits.
-    pub(crate) fn face_font(&self, face: usize) -> Option<Arc<Font>> {
-        Some(self.faces.get(face)?.face()?.font())
-    }
+    pub(crate) fn face_font(&self, face: usize) -> Option<Arc<Font>> { Some(self.faces.get(face)?.face()?.font()) }
 
-    // Families grouped by English name, case-insensitively, in directory order.
     fn families(&self) -> &[InstalledFamily] {
         self.families.get_or_init(|| {
-            let mut families: Vec<InstalledFamily> = Vec::new();
-            let mut positions: HashMap<String, usize> = HashMap::new();
-            for (index, face) in self.faces.iter().enumerate() {
-                let Some(name) = face.description.family.as_deref() else {
-                    continue;
-                };
-                let position = *positions
-                    .entry(name.to_ascii_lowercase())
-                    .or_insert_with(|| {
-                        families.push(InstalledFamily {
-                            name: name.to_owned(),
-                            faces: Vec::new(),
-                        });
-                        families.len() - 1
-                    });
-                families[position].faces.push(index);
+            let (mut families, mut positions): (Vec<InstalledFamily>, HashMap<String, usize>) = (Vec::new(), HashMap::new());
+            for (idx, face) in self.faces.iter().enumerate() {
+                let Some(name) = face.description.family.as_deref() else { continue };
+                let pos = *positions.entry(name.to_ascii_lowercase()).or_insert_with(|| {
+                    families.push(InstalledFamily { name: name.to_owned(), faces: Vec::new() });
+                    families.len() - 1
+                });
+                families[pos].faces.push(idx);
             }
             families
         })
     }
 
-    /// The font drawing a character the primary lacks: the first covering face of the primary's
-    /// fontset sorted for the character's derived language, cached per primary and language.
-    pub fn covering_font(&self, primary: &Arc<Font>, character: char) -> Option<Arc<Font>> {
-        let language = match self.config {
-            Some(_) => {
-                let script =
-                    crate::text_layout::text_script_runs(character.encode_utf8(&mut [0; 4]))
-                        .first()
-                        .map_or(*b"Zyyy", |run| run.script);
-                crate::fontconfig::derived_language(&self.language, script)
-            }
-            None => String::new(),
-        };
-        let face = self.decide(primary, &language, character)?;
-        self.face_font(face)
+    pub fn covering_font(&self, primary: &Arc<Font>, ch: char) -> Option<Arc<Font>> {
+        let language = if self.config.is_some() {
+            let script = crate::text_layout::text_script_runs(ch.encode_utf8(&mut [0; 4])).first().map_or(*b"Zyyy", |r| r.script);
+            derived_language(&self.language, script)
+        } else { String::new() };
+        self.face_font(self.decide(primary, &language, ch)?)
     }
 
-    /// The first covering face sorted for und-zsye, as Pango's fontset picks it for an emoji; None
-    /// without a configuration or when that is the primary itself.
-    pub fn emoji_font(&self, primary: &Arc<Font>, character: char) -> Option<Arc<Font>> {
+    pub(crate) fn emoji_font(&self, primary: &Arc<Font>, ch: char) -> Option<Arc<Font>> {
         self.config?;
-        let face = self.decide(primary, crate::fontconfig::EMOJI_LANGUAGE, character)?;
-        let font = self.face_font(face)?;
+        let font = self.face_font(self.decide(primary, EMOJI_LANGUAGE, ch)?)?;
         (!Arc::ptr_eq(&font, primary)).then_some(font)
     }
 
-    fn decide(&self, primary: &Arc<Font>, language: &str, character: char) -> Option<usize> {
+    fn decide(&self, primary: &Arc<Font>, language: &str, ch: char) -> Option<usize> {
         let mut orders = self.fallback.lock().unwrap_or_else(PoisonError::into_inner);
-        let position = match orders
-            .iter()
-            .position(|order| Arc::ptr_eq(&order.primary, primary) && order.language == language)
-        {
-            Some(position) => position,
+        let pos = match orders.iter().position(|o| Arc::ptr_eq(&o.primary, primary) && o.language == language) {
+            Some(pos) => pos,
             None => {
-                if orders.len() >= MAX_FALLBACK_ORDERS {
-                    orders.remove(0);
-                }
-                let description = self.primary_description(primary);
+                if orders.len() >= MAX_FALLBACK_ORDERS { orders.remove(0); }
+                let desc = self.primary_description(primary);
                 let sorted = match self.config {
-                    Some(config) => {
-                        let family = description.family.as_deref().unwrap_or(DEFAULT_SANS_FAMILY);
-                        self.configured_order(config, family, language, Some(&description))
-                    }
-                    None => {
-                        let faces = self.fallback_order(&description);
-                        SortedFaces {
-                            strong: faces.len(),
-                            faces,
-                        }
-                    }
+                    Some(cfg) => self.configured_order(cfg, desc.family.as_deref().unwrap_or(DEFAULT_SANS_FAMILY), language, Some(&desc)),
+                    None => { let faces = self.fallback_order(&desc); SortedFaces { strong: faces.len(), faces } }
                 };
-                orders.push(FallbackOrder {
-                    primary: primary.clone(),
-                    language: language.to_owned(),
-                    sorted,
-                    decisions: HashMap::new(),
-                });
+                orders.push(FallbackOrder { primary: primary.clone(), language: language.to_owned(), sorted, decisions: HashMap::new() });
                 orders.len() - 1
             }
         };
-        let order = &mut orders[position];
-        let sample = crate::fontconfig::language_sample(language);
-        let (strong, rest) = order.sorted.faces.split_at(order.sorted.strong);
-        *order.decisions.entry(character).or_insert_with(|| {
-            let covers = |face: &&usize| self.faces[**face].covers(character);
-            strong
-                .iter()
-                .find(covers)
-                .or_else(|| {
-                    sample.and_then(|sample| {
-                        rest.iter()
-                            .find(|face| covers(face) && self.faces[**face].supports(sample))
-                    })
-                })
-                .or_else(|| rest.iter().find(covers))
-                .copied()
-        })
+        let order = &mut orders[pos];
+        *order.decisions.entry(ch).or_insert_with(|| self.pick_face(&order.sorted, language, |f| f.covers(ch)))
     }
 
-    // FcFontSort families: strong pattern families first, then by weak position and folder order
-    // (the language ranks the rest at lookup); each gives its face nearest in style.
-    fn configured_order(
-        &self,
-        config: &FontConfig,
-        family: &str,
-        language: &str,
-        description: Option<&TextFontDescription>,
-    ) -> SortedFaces {
+    fn configured_order(&self, config: &FontConfig, family: &str, language: &str, description: Option<&TextFontDescription>) -> SortedFaces {
         let pattern = config.substitute(FontPattern::new(&[family], language));
-        // First strong and weak positions of each pattern family, by comparable name.
         let mut positions: HashMap<String, [usize; 2]> = HashMap::new();
-        for (position, value) in pattern.families.iter().enumerate() {
-            let slot = usize::from(value.binding == FontBinding::Weak);
-            let entry = positions
-                .entry(comparable_family(&value.name))
-                .or_insert([usize::MAX; 2]);
-            entry[slot] = entry[slot].min(position);
+        for (pos, val) in pattern.families.iter().enumerate() {
+            let slot = usize::from(val.binding == FontBinding::Weak);
+            let entry = positions.entry(comparable_family(&val.name)).or_insert([usize::MAX; 2]);
+            entry[slot] = entry[slot].min(pos);
         }
         let families = self.families();
-        let mut ranked: Vec<(usize, usize, usize)> = families
-            .iter()
-            .enumerate()
-            .map(|(index, installed)| {
-                let mut best = [usize::MAX; 2];
-                for face in &installed.faces {
-                    for name in &self.faces[*face].families {
-                        if let Some(found) = positions.get(&comparable_family(name)) {
-                            best = [best[0].min(found[0]), best[1].min(found[1])];
-                        }
+        let mut ranked: Vec<(usize, usize, usize)> = families.iter().enumerate().map(|(idx, fam)| {
+            let mut best = [usize::MAX; 2];
+            for &face in &fam.faces {
+                for name in &self.faces[face].families {
+                    if let Some(found) = positions.get(&comparable_family(name)) {
+                        best = [best[0].min(found[0]), best[1].min(found[1])];
                     }
                 }
-                (best[0], best[1], index)
-            })
-            .collect();
+            }
+            (best[0], best[1], idx)
+        }).collect();
         ranked.sort_unstable();
         let default = TextFontDescription::default();
-        let description = description.unwrap_or(&default);
-        let mut faces = Vec::with_capacity(ranked.len());
-        let mut strong = 0;
-        for (strong_position, _, index) in ranked {
-            let nearest = families[index].faces.iter().copied().min_by_key(|face| {
-                (
-                    style_distance(&self.faces[*face].description, description),
-                    *face,
-                )
-            });
-            if let Some(face) = nearest {
+        let desc = description.unwrap_or(&default);
+        let (mut faces, mut strong) = (Vec::with_capacity(ranked.len()), 0);
+        for (strong_pos, _, idx) in ranked {
+            if let Some(face) = families[idx].faces.iter().copied().min_by_key(|&f| (style_distance(&self.faces[f].description, desc), f)) {
                 faces.push(face);
-                strong += usize::from(strong_position != usize::MAX);
+                strong += usize::from(strong_pos != usize::MAX);
             }
         }
         SortedFaces { faces, strong }
     }
 
-    // An installed primary keeps its scanned description; another font is described by its own
-    // English family name with the default style.
     fn primary_description(&self, primary: &Arc<Font>) -> TextFontDescription {
-        let installed = self.faces.iter().find(|face| {
-            face.loaded
-                .get()
-                .and_then(Option::as_ref)
-                .is_some_and(|loaded| Arc::ptr_eq(&loaded.font(), primary))
-        });
-        if let Some(face) = installed {
+        if let Some(face) = self.faces.iter().find(|f| f.loaded.get().and_then(Option::as_ref).is_some_and(|l| Arc::ptr_eq(&l.font(), primary))) {
             return face.description.clone();
         }
         let records = primary.name_records().unwrap_or_default();
         TextFontDescription {
-            family: english_name(&records, FONT_NAME_ID_TYPOGRAPHIC_FAMILY)
-                .or_else(|| english_name(&records, FONT_NAME_ID_FAMILY)),
+            family: english_name(&records, FONT_NAME_ID_TYPOGRAPHIC_FAMILY).or_else(|| english_name(&records, FONT_NAME_ID_FAMILY)),
             ..TextFontDescription::default()
         }
     }
 
-    // As fontconfig sorts: the generic's 60-latin.conf preferences, other families of that class,
-    // then the rest in directory order; each non-primary family gives its face nearest in style.
-    fn fallback_order(&self, description: &TextFontDescription) -> Vec<usize> {
+    fn fallback_order(&self, desc: &TextFontDescription) -> Vec<usize> {
         let families = self.families();
-        let primary = description.family.as_deref().unwrap_or(DEFAULT_SANS_FAMILY);
+        let primary = desc.family.as_deref().unwrap_or(DEFAULT_SANS_FAMILY);
         let class = generic_class(primary);
-        let preferred = GENERIC_FAMILIES[class].preferred.iter().filter_map(|name| {
-            families
-                .iter()
-                .position(|family| family.name.eq_ignore_ascii_case(name))
-        });
-        let same_class =
-            (0..families.len()).filter(|index| generic_class(&families[*index].name) == class);
-        let mut seen = vec![false; families.len()];
-        let mut order = Vec::with_capacity(families.len());
-        for index in preferred.chain(same_class).chain(0..families.len()) {
-            let family = &families[index];
-            if std::mem::replace(&mut seen[index], true)
-                || family.name.eq_ignore_ascii_case(primary)
-            {
-                continue;
-            }
-            let nearest = family.faces.iter().copied().min_by_key(|face| {
-                (
-                    style_distance(&self.faces[*face].description, description),
-                    *face,
-                )
-            });
-            order.extend(nearest);
+        let preferred = GENERIC_FAMILIES[class].preferred.iter().filter_map(|n| families.iter().position(|f| f.name.eq_ignore_ascii_case(n)));
+        let same_class = (0..families.len()).filter(|&i| generic_class(&families[i].name) == class);
+        let (mut seen, mut order) = (vec![false; families.len()], Vec::with_capacity(families.len()));
+        for idx in preferred.chain(same_class).chain(0..families.len()) {
+            let fam = &families[idx];
+            if std::mem::replace(&mut seen[idx], true) || fam.name.eq_ignore_ascii_case(primary) { continue; }
+            order.extend(fam.faces.iter().copied().min_by_key(|&f| (style_distance(&self.faces[f].description, desc), f)));
         }
         order
     }
 
-    /// The installed family a requested name selects: a generic alias maps to its chosen family.
-    fn family_for<'a>(&'a self, requested: &'a str) -> Option<&'a str> {
-        for (generic, chosen) in GENERIC_FAMILIES.iter().zip(&self.generic) {
-            if generic
-                .aliases
-                .iter()
-                .any(|alias| alias.eq_ignore_ascii_case(requested))
-            {
-                return chosen.as_deref();
-            }
-        }
-        Some(requested)
-    }
-
-    /// The installed face of the first requested family that exists, nearest in style as
-    /// FontMap ranks faces; None when no requested family is installed.
     pub fn resolve(&self, description: &TextFontDescription) -> Option<FontFace> {
         FontMap::validate_map_description(description).ok()?;
-        let families = description.family.as_deref()?;
-        for requested in families.split(',') {
-            let requested = requested.trim_matches(|character: char| {
-                character.is_ascii_whitespace() || character == '\u{b}'
-            });
-            let Some(family) = self.family_for(requested) else {
-                continue;
-            };
-            if let Some(face) = self
-                .family_faces(family)
-                .min_by_key(|face| face.style_distance(description))
-            {
+        for requested in description.family.as_deref()?.split(',') {
+            let requested = requested.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
+            let resolved = GENERIC_FAMILIES.iter().zip(&self.generic)
+                .find(|(g, _)| g.aliases.iter().any(|a| a.eq_ignore_ascii_case(requested)))
+                .map(|(_, chosen)| chosen.as_deref())
+                .unwrap_or(Some(requested));
+            let Some(family) = resolved else { continue };
+            if let Some(face) = self.family_faces(family).min_by_key(|f| f.style_distance(description)) {
                 return Some(face.clone());
             }
         }
         None
     }
 
-    // The chosen sans family under its own name and every sans alias (no lookup for the CSS
-    // initial family), then every other installed face by family name, loaded on first use.
     fn default_faces(&'static self) -> Vec<FontFace> {
-        let Some(Some(family)) = self.generic.first() else {
-            return Vec::new();
-        };
+        let Some(Some(family)) = self.generic.first() else { return Vec::new() };
         let loaded: Vec<_> = self.family_faces(family).cloned().collect();
         let mut faces = loaded.clone();
-        for alias in GENERIC_FAMILIES[SANS_GENERIC].aliases {
+        for &alias in GENERIC_FAMILIES[0].aliases {
             for face in &loaded {
-                let description = TextFontDescription {
-                    family: Some((*alias).to_owned()),
-                    ..face.description()
-                };
-                if let Ok(alias) = FontFace::new(face.font(), description, face.name()) {
-                    faces.push(alias);
-                }
+                let desc = TextFontDescription { family: Some(alias.to_owned()), ..face.description() };
+                faces.extend(FontFace::new(face.font(), desc, face.name()).ok());
             }
         }
-        let Some(substitute) = loaded.first().map(FontFace::font) else {
-            return faces;
-        };
-        let mut others: Vec<&InstalledFamily> = self
-            .families()
-            .iter()
-            .filter(|other| !other.name.eq_ignore_ascii_case(family))
-            .collect();
-        others.sort_by_cached_key(|other| other.name.to_lowercase());
+        let Some(substitute) = loaded.first().map(FontFace::font) else { return faces };
+        let mut others: Vec<&InstalledFamily> = self.families().iter().filter(|o| !o.name.eq_ignore_ascii_case(family)).collect();
+        others.sort_by_cached_key(|o| o.name.to_lowercase());
         for other in others {
-            for &index in &other.faces {
-                let installed = &self.faces[index];
-                let description = installed.description.clone();
-                let face = FontFace::installed(
-                    self,
-                    index,
-                    substitute.clone(),
-                    description,
-                    &installed.name,
-                );
-                faces.extend(face.ok());
+            for &idx in &other.faces {
+                let inst = &self.faces[idx];
+                faces.extend(FontFace::installed(self, idx, substitute.clone(), inst.description.clone(), &inst.name).ok());
             }
         }
         faces
     }
 }
 
-/// The process-wide default font map: installed fonts, built on first use and shared. An
-/// installation without usable fonts yields an empty map, whose lookups refuse with NoFont.
 pub fn default_font_map() -> FontMap {
     static MAP: OnceLock<FontMap> = OnceLock::new();
-    MAP.get_or_init(|| {
-        let index = SystemFontIndex::installed();
-        FontMap::with_installed(index.default_faces(), index)
-    })
-    .clone()
+    MAP.get_or_init(|| { let idx = SystemFontIndex::installed(); FontMap::with_installed(idx.default_faces(), idx) }).clone()
 }
 
-thread_local! {
-    // Rc services cannot cross threads; Pango's default font map is per thread as well.
-    static DEFAULT_TEXT_SERVICES: Rc<LabelRenderServices> = Rc::new(LabelRenderServices {
-        missing_glyphs: crate::text_run::MissingGlyphPolicy::Notdef,
-        ..LabelRenderServices::new(crate::text_run::TextShapingConfig {
-            fallback: Some(installed_fallback()),
-            ..crate::text_run::TextShapingConfig::new(DEFAULT_TEXT_SCRIPT)
-        })
-    });
+pub(crate) fn default_text_services() -> Arc<LabelRenderServices> {
+    static SERVICES: OnceLock<Arc<LabelRenderServices>> = OnceLock::new();
+    SERVICES.get_or_init(|| Arc::new(LabelRenderServices {
+        missing_glyphs: MissingGlyphPolicy::Notdef,
+        ..LabelRenderServices::new(TextShapingConfig { fallback: Some(installed_fallback()), ..TextShapingConfig::new(*b"Latn") })
+    })).clone()
 }
 
-/// This thread's default text services: Latin shaping, font-derived width metrics, installed-font
-/// fallback per character, and notdef for uncovered ones, as Pango never refuses text.
-pub fn default_text_services() -> Rc<LabelRenderServices> {
-    DEFAULT_TEXT_SERVICES.with(Rc::clone)
-}
-
-// fontconfig's default configuration: XDG data directories, then the legacy home directory.
 fn font_directories() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut directories = Vec::new();
-    match std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        Some(data) => directories.push(PathBuf::from(data).join(FONTS_SUBDIRECTORY)),
-        None => directories.extend(
-            home.iter()
-                .map(|home| home.join(LOCAL_DATA_HOME).join(FONTS_SUBDIRECTORY)),
-        ),
+    let mut dirs = Vec::new();
+    match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        Some(data) => dirs.push(PathBuf::from(data).join("fonts")),
+        None => dirs.extend(home.iter().map(|h| h.join(".local/share/fonts"))),
     }
-    let system = std::env::var("XDG_DATA_DIRS")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| XDG_DEFAULT_DATA_DIRS.to_owned());
-    directories.extend(
-        system
-            .split(':')
-            .filter(|entry| !entry.is_empty())
-            .map(|entry| Path::new(entry).join(FONTS_SUBDIRECTORY)),
-    );
-    directories.extend(home.map(|home| home.join(LEGACY_HOME_FONTS)));
-    let mut unique = Vec::with_capacity(directories.len());
-    for directory in directories {
-        if !unique.contains(&directory) {
-            unique.push(directory);
-        }
-    }
+    let system = std::env::var("XDG_DATA_DIRS").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
+    dirs.extend(system.split(':').filter(|e| !e.is_empty()).map(|e| Path::new(e).join("fonts")));
+    dirs.extend(home.map(|h| h.join(".fonts")));
+    let mut unique = Vec::with_capacity(dirs.len());
+    for dir in dirs { if !unique.contains(&dir) { unique.push(dir); } }
     unique
 }
 
-// Sorted, bounded recursive walk; unreadable entries are skipped as fontconfig skips them.
-fn collect_font_files(directory: &Path, depth: usize, files: &mut Vec<PathBuf>) {
-    if depth > MAX_FONT_DIRECTORY_DEPTH || files.len() >= MAX_INDEXED_FONT_FILES {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .collect();
+fn collect_font_files(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
+    if depth > MAX_FONT_DIRECTORY_DEPTH || files.len() >= MAX_INDEXED_FONT_FILES { return; }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
     paths.sort();
     for path in paths {
-        if files.len() >= MAX_INDEXED_FONT_FILES {
-            return;
-        }
-        if path.is_dir() {
-            collect_font_files(&path, depth + 1, files);
-        } else if path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                FONT_FILE_EXTENSIONS
-                    .iter()
-                    .any(|known| known.eq_ignore_ascii_case(extension))
-            })
-        {
+        if files.len() >= MAX_INDEXED_FONT_FILES { return; }
+        if path.is_dir() { collect_font_files(&path, depth + 1, files); }
+        else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| FONT_FILE_EXTENSIONS.iter().any(|k| k.eq_ignore_ascii_case(e))) {
             files.push(path);
         }
     }
 }
 
-// A probed static face with a family name; OS2 weight, width and selection give its style.
 fn installed_face(path: &Path, probe: FontFaceProbe) -> Option<InstalledFace> {
-    if probe.variable {
-        return None;
-    }
-    let family = english_name(&probe.names, FONT_NAME_ID_TYPOGRAPHIC_FAMILY)
-        .or_else(|| english_name(&probe.names, FONT_NAME_ID_FAMILY))?;
+    if probe.variable { return None; }
+    let family = english_name(&probe.names, FONT_NAME_ID_TYPOGRAPHIC_FAMILY).or_else(|| english_name(&probe.names, FONT_NAME_ID_FAMILY))?;
     let name = english_name(&probe.names, FONT_NAME_ID_TYPOGRAPHIC_SUBFAMILY)
-        .or_else(|| english_name(&probe.names, FONT_NAME_ID_SUBFAMILY))
-        .unwrap_or_else(|| REGULAR_FACE_NAME.to_owned());
+        .or_else(|| english_name(&probe.names, FONT_NAME_ID_SUBFAMILY)).unwrap_or_else(|| "Regular".to_owned());
     let mut families = vec![family.clone()];
-    for record in &probe.names {
-        let Some(text) = record.text.as_deref().filter(|text| !text.is_empty()) else {
-            continue;
-        };
-        let family_id = matches!(
-            record.name_id,
-            FONT_NAME_ID_FAMILY | FONT_NAME_ID_TYPOGRAPHIC_FAMILY
-        );
-        if family_id
-            && !families
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(text))
-        {
-            families.push(text.to_owned());
+    for rec in &probe.names {
+        if matches!(rec.name_id, FONT_NAME_ID_FAMILY | FONT_NAME_ID_TYPOGRAPHIC_FAMILY) {
+            if let Some(text) = rec.text.as_deref().filter(|t| !t.is_empty() && !families.iter().any(|k| k.eq_ignore_ascii_case(t))) {
+                families.push(text.to_owned());
+            }
         }
     }
-    let selection = probe.selection.unwrap_or(0);
-    let style = if selection & OS2_SELECTION_ITALIC != 0 {
-        TextFontStyle::Italic
-    } else if selection & OS2_SELECTION_OBLIQUE != 0 {
-        TextFontStyle::Oblique
-    } else {
-        TextFontStyle::Normal
-    };
-    let weight = probe
-        .weight_class
-        .filter(|weight| (MIN_FONT_WEIGHT..=MAX_FONT_WEIGHT).contains(weight))
-        .unwrap_or(NORMAL_FONT_WEIGHT);
+    let sel = probe.selection.unwrap_or(0);
+    let style = if sel & 1 != 0 { TextFontStyle::Italic } else if sel & (1 << 9) != 0 { TextFontStyle::Oblique } else { TextFontStyle::Normal };
+    let weight = probe.weight_class.filter(|w| (1..=1000).contains(w)).unwrap_or(400);
     Some(InstalledFace {
-        path: path.to_owned(),
-        index: probe.index,
-        color: probe.color,
-        families,
+        path: path.to_owned(), index: probe.index, color: probe.color, families, name,
         description: TextFontDescription {
-            family: Some(family),
-            style,
-            weight: i32::from(weight),
-            stretch: width_stretch(probe.width_class),
-            ..TextFontDescription::default()
+            family: Some(family), style, weight: i32::from(weight),
+            stretch: width_stretch(probe.width_class), ..TextFontDescription::default()
         },
-        name,
-        loaded: OnceLock::new(),
-        coverage: OnceLock::new(),
+        loaded: OnceLock::new(), coverage: OnceLock::new(),
     })
 }
 
-// The generic class of a family: its generic's preference lists, else its name parts.
 fn generic_class(family: &str) -> usize {
-    let listed = GENERIC_FAMILIES.iter().position(|generic| {
-        generic
-            .aliases
-            .iter()
-            .chain(generic.preferred)
-            .any(|name| name.eq_ignore_ascii_case(family))
-    });
-    if let Some(class) = listed {
+    if let Some(class) = GENERIC_FAMILIES.iter().position(|g| g.aliases.iter().chain(g.preferred).any(|n| n.eq_ignore_ascii_case(family))) {
         return class;
     }
     let lower = family.to_ascii_lowercase();
-    if lower.contains(MONOSPACE_NAME_PART) {
-        MONOSPACE_GENERIC
-    } else if lower.contains(SERIF_NAME_PART) && !lower.contains(SANS_NAME_PART) {
-        SERIF_GENERIC
-    } else {
-        SANS_GENERIC
-    }
+    if lower.contains("mono") { 2 } else if lower.contains("serif") && !lower.contains("sans") { 1 } else { 0 }
 }
 
-/// The installed fonts as a shaping fallback source, shared process-wide.
-pub fn installed_fallback() -> TextFontFallback {
+pub(crate) fn installed_fallback() -> TextFontFallback {
     static FALLBACK: OnceLock<TextFontFallback> = OnceLock::new();
-    FALLBACK
-        .get_or_init(|| TextFontFallback(Arc::new(InstalledFallback)))
-        .clone()
+    FALLBACK.get_or_init(|| TextFontFallback(Arc::new(InstalledFallback))).clone()
 }
 
 struct InstalledFallback;
-
 impl TextFallbackSource for InstalledFallback {
-    fn covering_font(&self, primary: &Arc<Font>, character: char) -> Option<Arc<Font>> {
-        SystemFontIndex::installed().covering_font(primary, character)
-    }
-
-    fn emoji_font(&self, primary: &Arc<Font>, character: char) -> Option<Arc<Font>> {
-        SystemFontIndex::installed().emoji_font(primary, character)
-    }
+    fn covering_font(&self, primary: &Arc<Font>, ch: char) -> Option<Arc<Font>> { SystemFontIndex::installed().covering_font(primary, ch) }
+    fn emoji_font(&self, primary: &Arc<Font>, ch: char) -> Option<Arc<Font>> { SystemFontIndex::installed().emoji_font(primary, ch) }
 }
 
-// OS2 usWidthClass 1 to 9, ultra-condensed to ultra-expanded; other values are normal.
 fn width_stretch(width_class: Option<u16>) -> TextFontStretch {
     use TextFontStretch::*;
-    const STRETCHES: [TextFontStretch; 9] = [
-        UltraCondensed,
-        ExtraCondensed,
-        Condensed,
-        SemiCondensed,
-        Normal,
-        SemiExpanded,
-        Expanded,
-        ExtraExpanded,
-        UltraExpanded,
-    ];
-    width_class
-        .and_then(|class| STRETCHES.get(usize::from(class).checked_sub(1)?))
-        .copied()
-        .unwrap_or(Normal)
+    const STRETCHES: [TextFontStretch; 9] = [UltraCondensed, ExtraCondensed, Condensed, SemiCondensed, Normal, SemiExpanded, Expanded, ExtraExpanded, UltraExpanded];
+    width_class.and_then(|c| STRETCHES.get(usize::from(c).checked_sub(1)?)).copied().unwrap_or(Normal)
 }
 
-// US English Windows or Macintosh names first, then any decoded name with that ID.
 fn english_name(records: &[FontNameRecord], name_id: u16) -> Option<String> {
-    let english = |record: &&FontNameRecord| {
-        matches!(
-            (record.platform, &record.language),
-            (
-                WINDOWS_NAME_PLATFORM,
-                FontNameLanguage::Platform(WINDOWS_ENGLISH_US)
-            ) | (
-                MACINTOSH_NAME_PLATFORM,
-                FontNameLanguage::Platform(MACINTOSH_ENGLISH)
-            )
-        )
-    };
-    let named = records.iter().filter(|record| {
-        record.name_id == name_id && record.text.as_deref().is_some_and(|text| !text.is_empty())
-    });
-    named
-        .clone()
-        .find(english)
+    let named = records.iter().filter(|r| r.name_id == name_id && r.text.as_deref().is_some_and(|t| !t.is_empty()));
+    named.clone()
+        .find(|r| matches!((r.platform, &r.language), (3, FontNameLanguage::Platform(0x0409)) | (1, FontNameLanguage::Platform(0))))
         .or_else(|| named.clone().next())
-        .and_then(|record| record.text.clone())
+        .and_then(|r| r.text.clone())
 }

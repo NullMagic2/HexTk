@@ -1,36 +1,52 @@
-//! Module: hex_toolkit.widget_box
-//! Purpose: Own ordered GTK-derived box packing and committed local allocations.
-//! Created: 2026-10-05
-//! Architecture: The box owns ordered child admissions and commits every edit as a new
-//! WidgetBoxSnapshot revision before notifying observers. Signed slot planning adds
-//! Start/Center/End, RTL and baseline policy; widget_box_measure owns contextual measurement.
-//! Native map/unmap, drawing and awaitable packing use the widget container lifecycle.
-//! Provenance: GTK3.24.52 gtkbox.c, GTK team, LGPL-2.0-or-later; independently translated
-//! Rust ownership/packing, without retained C source.
+//! Ordered GTK3 box container (`GtkBox`/`GtkHBox`/`GtkVBox`) with Start/Center/End packing,
+//! homogeneous/expand distribution, baseline alignment, RTL mirroring, and CSS sibling order.
 
 #![deny(unsafe_code)]
 
-use crate::box_layout::{BOX_PADDING_EDGES, BoxChild, BoxLayout, BoxLayoutError, BoxOrientation};
-use crate::geometry::{GdkRectangle, GeometryError, PixelRect};
+use crate::box_layout::{BOX_PADDING_EDGES, BoxChild, BoxLayout, BoxMeasurement, BoxOrientation};
+use crate::container::{
+    adjust_container_baseline_allocation, adjust_container_baseline_request,
+    adjust_container_size_allocation, adjust_container_size_request, bordered_content_axis,
+    bordered_content_height_and_baseline, draw_container_children,
+};
+use crate::css::{CssNode, CssSiblingPosition};
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
+use crate::geometry::{GdkRectangle, PixelRect};
 use crate::identity::OwnerId;
-use crate::layout::{LayoutError, MAX_PIXEL_COUNT, RequestedSize, distribute_natural_allocation};
+use crate::layout::{MAX_PIXEL_COUNT, RequestedSize, distribute_natural_allocation};
 use crate::signal::{HandlerId, Signal};
-use crate::widget::{WidgetChange, WidgetClass, WidgetClassError, WidgetError, WidgetState};
+use crate::widget::{
+    WidgetChange, WidgetClass, WidgetDraw, WidgetError, WidgetNativeClassFuture,
+    WidgetOrientationStyle, WidgetState, WidgetStyleClass,
+};
 use crate::widget_box_measure::{
     WidgetBoxAxisMeasurement, WidgetBoxChildMeasureSpec, WidgetBoxChildMeasurement,
-    WidgetBoxMeasureContext, WidgetBoxMeasureError, WidgetBoxMeasureQuery,
+    WidgetBoxMeasureContext, WidgetBoxMeasureQuery,
 };
 use crate::widget_layout::{
-    NO_WIDGET_BASELINE, WidgetAlignment, WidgetAxisSize, WidgetBaselines, WidgetLayoutAxis,
-    WidgetLayoutDirection, WidgetLayoutProperties, WidgetRequestMode,
+    NO_WIDGET_BASELINE, WidgetAlignment, WidgetAxisAllocation, WidgetAxisSize, WidgetBaselines,
+    WidgetLayoutAxis, WidgetLayoutDirection, WidgetLayoutProperties, WidgetRequestMode,
 };
-use crate::widget_object::{OwnedWidget, WidgetObject};
+use crate::widget_object::{OwnedWidget, WidgetObject, collect_show_all_children};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::fmt;
 use std::rc::{Rc, Weak};
 
-/// Shared Top/Center/Bottom baseline vocabulary, without a duplicated protocol.
+const MIN_CONTENT_EXTENT: u32 = 1;
+
+fn box_err(kind: ErrorKind, msg: &'static str) -> ToolkitError {
+    ToolkitError::new(ErrorDomain::Layout, kind, msg)
+}
+fn overflow_err() -> ToolkitError { box_err(ErrorKind::Overflow, "widget box: arithmetic overflow") }
+fn missing_child() -> ToolkitError { box_err(ErrorKind::NotFound, "widget box: missing child") }
+fn missing_req() -> ToolkitError { box_err(ErrorKind::NotFound, "widget box: missing request") }
+fn below_min() -> ToolkitError { box_err(ErrorKind::InvalidArgument, "box layout: below minimum") }
+fn box_class_error(error: ToolkitError) -> ToolkitError {
+    ToolkitError::message(ErrorDomain::Layout, ErrorKind::InvalidArgument, format!("widget box measure: callback rejected: {:?}", error.to_string()))
+}
+fn shown(widget: &WidgetState) -> bool { widget.is_visible() && !widget.is_destroyed() }
+fn replace_changed<T: Copy + PartialEq>(slot: &mut T, value: T) -> bool { std::mem::replace(slot, value) != value }
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum WidgetBoxBaselinePosition {
     Top,
@@ -38,73 +54,41 @@ pub enum WidgetBoxBaselinePosition {
     Center,
     Bottom,
 }
-const MIN_WIDGET_BOX_CONTENT_EXTENT: u32 = 1;
-const WIDGET_BOX_NOTIFY_DETAILS: [&str; 4] =
-    ["spacing", "homogeneous", "baseline-position", "orientation"];
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum WidgetBoxProperty {
-    Orientation,
-    Spacing,
-    Homogeneous,
-    BaselinePosition,
+crate::define_property_enum! {
+    pub enum WidgetBoxProperty {
+        Orientation => "orientation",
+        Spacing => "spacing",
+        Homogeneous => "homogeneous",
+        BaselinePosition => "baseline-position",
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WidgetBoxPropertyValue {
+enum PropVal {
     Orientation(BoxOrientation),
     Spacing(i32),
     Homogeneous(bool),
     BaselinePosition(WidgetBoxBaselinePosition),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WidgetBoxPropertyNotification {
-    pub property: WidgetBoxProperty,
-    pub value: WidgetBoxPropertyValue,
-    pub revision: u64,
-}
-
 impl WidgetBoxProperty {
-    const ALL: [Self; 4] = [
-        Self::Orientation,
-        Self::Spacing,
-        Self::Homogeneous,
-        Self::BaselinePosition,
-    ];
-
-    pub const fn name(self) -> &'static str {
+    fn value_in(self, s: &WidgetBoxSnapshot) -> PropVal {
         match self {
-            Self::Orientation => "orientation",
-            Self::Spacing => "spacing",
-            Self::Homogeneous => "homogeneous",
-            Self::BaselinePosition => "baseline-position",
-        }
-    }
-
-    fn value_in(self, snapshot: &WidgetBoxSnapshot) -> WidgetBoxPropertyValue {
-        match self {
-            Self::Orientation => WidgetBoxPropertyValue::Orientation(snapshot.orientation),
-            Self::Spacing => WidgetBoxPropertyValue::Spacing(i32::from(snapshot.spacing)),
-            Self::Homogeneous => WidgetBoxPropertyValue::Homogeneous(snapshot.homogeneous),
-            Self::BaselinePosition => {
-                WidgetBoxPropertyValue::BaselinePosition(snapshot.baseline_position)
-            }
+            Self::Orientation => PropVal::Orientation(s.orientation),
+            Self::Spacing => PropVal::Spacing(i32::from(s.spacing)),
+            Self::Homogeneous => PropVal::Homogeneous(s.homogeneous),
+            Self::BaselinePosition => PropVal::BaselinePosition(s.baseline_position),
         }
     }
 }
 
-/// Packing edge independent of original append/reorder list position.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WidgetBoxPack {
-    /// Left/top edge before optional horizontal RTL mirroring.
     Start,
-    /// Right/bottom edge before optional horizontal RTL mirroring.
     End,
 }
 
-/// Literal child packing properties. Expand OR caller computed expansion shares
-/// residual space; fill controls main-axis content within the padded slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WidgetBoxPacking {
     pub expand: bool,
@@ -115,23 +99,16 @@ pub struct WidgetBoxPacking {
 
 impl Default for WidgetBoxPacking {
     fn default() -> Self {
-        Self {
-            expand: false,
-            fill: true,
-            padding: 0,
-            pack: WidgetBoxPack::Start,
-        }
+        Self { expand: false, fill: true, padding: 0, pack: WidgetBoxPack::Start }
     }
 }
 
-/// Nonreused admission identity of one box; changing order/packing preserves it.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct WidgetBoxChildId {
     owner: OwnerId,
     sequence: u64,
 }
 
-/// One admission in original order with its child's base properties at the last commit.
 #[derive(Clone)]
 pub struct WidgetBoxChildSnapshot {
     pub id: WidgetBoxChildId,
@@ -143,8 +120,6 @@ pub struct WidgetBoxChildSnapshot {
     pub layout: WidgetLayoutProperties,
 }
 
-/// Committed box state: children in original order, exact signed spacing (negative spacing
-/// geometry errors) and the last local allocation, cleared by any layout-affecting edit.
 #[derive(Clone)]
 pub struct WidgetBoxSnapshot {
     pub revision: u64,
@@ -154,36 +129,27 @@ pub struct WidgetBoxSnapshot {
     pub spacing: i16,
     pub homogeneous: bool,
     pub baseline_position: WidgetBoxBaselinePosition,
-    /// Explicit caller direction for horizontal RTL mirroring.
     pub direction: WidgetLayoutDirection,
     pub allocation: Option<WidgetBoxAllocation>,
 }
 
-/// Explicit caller measurement for one admission; requests already include margins, overrides
-/// and size-group effects. Allocation needs main requests valid for the cross extent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WidgetBoxChildRequest {
     pub id: WidgetBoxChildId,
     pub horizontal: RequestedSize,
     pub vertical: RequestedSize,
-    /// Already computed main-axis expansion, including base override/subtree policy.
     pub computed_expand: bool,
     pub baselines: Option<WidgetBaselines>,
 }
 
-/// Aggregate requests including the symmetric outer inset. GTK intermediate vertical
-/// aggregates may have natural below minimum, which is preserved rather than normalized.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WidgetBoxMeasurement {
     pub horizontal: RequestedSize,
     pub vertical_minimum: u32,
     pub vertical_natural: u32,
-    /// Horizontal-box vertical baseline pair, including the outer inset.
     pub baselines: Option<WidgetBaselines>,
 }
 
-/// One visible child's padded slot and filled content. A horizontal box baseline is relative
-/// to the cross interior; a vertical box forwards the parent baseline after the outer inset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WidgetBoxChildAllocation {
     pub id: WidgetBoxChildId,
@@ -192,12 +158,10 @@ pub struct WidgetBoxChildAllocation {
     pub baseline: Option<i32>,
 }
 
-/// Local geometry for the visible children in original list order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WidgetBoxAllocation {
     pub parent: PixelRect,
     pub children: Vec<WidgetBoxChildAllocation>,
-    /// Unassigned main-axis space after side groups and any visible center.
     pub unused_main: u32,
     pub baseline: Option<i32>,
 }
@@ -210,14 +174,12 @@ pub enum WidgetBoxChangeKind {
     Packing(WidgetBoxChildId),
     Reordered(WidgetBoxChildId),
     ChildProperties(WidgetBoxChildId),
-    /// Orientation, spacing, homogeneous, baseline or direction changed.
     Policy,
     Invalidated,
     Allocated,
     Destroyed,
 }
 
-/// Committed before/after states delivered to changed observers.
 #[derive(Clone)]
 pub struct WidgetBoxChange {
     pub kind: WidgetBoxChangeKind,
@@ -225,83 +187,11 @@ pub struct WidgetBoxChange {
     pub after: WidgetBoxSnapshot,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WidgetBoxError {
-    Widget(WidgetError),
-    Style,
-    ForeignChild,
-    MissingChild,
-    DuplicateRequest,
-    MissingRequest,
-    NegativeSpacingUnsupported,
-    /// Baseline pair is negative, outside its matching heights or inconsistent.
-    InvalidBaseline,
-    /// A layout capture outlived the box revision it was taken from.
-    ObsoleteSnapshot,
-    /// Checked signed coordinate or pixel-domain arithmetic failed.
-    ArithmeticOverflow,
-    Layout(BoxLayoutError),
-    Request(LayoutError),
-    Geometry(GeometryError),
-    /// Native realization, mapping or unrealization during a parent change failed.
-    Native,
-    WrongProperty,
-}
-
-impl From<crate::widget::WidgetParentError> for WidgetBoxError {
-    fn from(error: crate::widget::WidgetParentError) -> Self {
-        match error {
-            crate::widget::WidgetParentError::Widget(error) => Self::Widget(error),
-            _ => Self::Native,
-        }
-    }
-}
-
-impl From<WidgetError> for WidgetBoxError {
-    fn from(error: WidgetError) -> Self {
-        Self::Widget(error)
-    }
-}
-
-impl From<BoxLayoutError> for WidgetBoxError {
-    fn from(error: BoxLayoutError) -> Self {
-        Self::Layout(error)
-    }
-}
-
-impl From<GeometryError> for WidgetBoxError {
-    fn from(error: GeometryError) -> Self {
-        Self::Geometry(error)
-    }
-}
-
-impl From<LayoutError> for WidgetBoxError {
-    fn from(error: LayoutError) -> Self {
-        Self::Request(error)
-    }
-}
-
-impl fmt::Display for WidgetBoxError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "owning box error: {self:?}")
-    }
-}
-
-impl std::error::Error for WidgetBoxError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Widget(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-/// CSS sibling nodes of the visible children in CSS order, plus the target's position.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct WidgetBoxCssObservation {
     pub target: Option<WidgetBoxChildId>,
-    pub position: Option<crate::css::CssSiblingPosition>,
-    pub nodes: Vec<crate::css::CssNode>,
+    pub position: Option<CssSiblingPosition>,
+    pub nodes: Vec<CssNode>,
 }
 
 struct State {
@@ -313,477 +203,198 @@ struct State {
     css_direction: WidgetLayoutDirection,
 }
 
-struct Inner {
+#[doc(hidden)]
+pub struct Inner {
     widget: WidgetState,
     child_properties: bool,
-    orientation_style: crate::widget::WidgetOrientationStyle,
-    style_error: RefCell<Option<crate::widget::WidgetStyleError>>,
+    orientation_style: WidgetOrientationStyle,
+    style_error: RefCell<Option<ToolkitError>>,
     default_expand: Cell<bool>,
     state: RefCell<State>,
     changed: Signal<WidgetBoxChange>,
     base_handler: Cell<Option<HandlerId>>,
-    layout_error: RefCell<Option<WidgetBoxMeasureError>>,
+    layout_error: RefCell<Option<ToolkitError>>,
 }
 
-/// One level of a child's child-notify freeze; dropping it thaws the queued notifications.
-struct ChildNotifyFreeze(WidgetState);
-
-impl ChildNotifyFreeze {
-    fn new(widget: &WidgetState) -> Self {
-        widget.freeze_child_notify();
-        Self(widget.clone())
-    }
-}
-
-impl Drop for ChildNotifyFreeze {
+impl Drop for Inner {
     fn drop(&mut self) {
-        let _ = self.0.thaw_child_notify();
+        if let Some(h) = self.base_handler.take() { self.widget.disconnect_changed(h); }
+        let st = self.state.get_mut();
+        for c in &st.snapshot.children {
+            if let Some(h) = st.handlers.remove(&c.id) { c.widget.disconnect_changed(h); }
+            c.widget.release_container_parent(st.owner);
+        }
     }
 }
 
-/// A committed admission whose child notifications are still frozen.
-struct PendingPack {
-    id: WidgetBoxChildId,
-    widget: WidgetState,
-    change: Option<WidgetBoxChange>,
-    published: Result<bool, crate::widget::WidgetParentError>,
-    freeze: ChildNotifyFreeze,
-    notifications: Vec<&'static str>,
+struct ChildNotifyFreeze(WidgetState);
+impl ChildNotifyFreeze {
+    fn new(w: &WidgetState) -> Self { w.freeze_child_notify(); Self(w.clone()) }
+}
+impl Drop for ChildNotifyFreeze {
+    fn drop(&mut self) { let _ = self.0.thaw_child_notify(); }
 }
 
 struct BoxWidgetClass(RefCell<Weak<Inner>>);
-
 impl BoxWidgetClass {
-    fn owner(&self) -> Option<WidgetBox> {
-        self.0.borrow().upgrade().map(|inner| WidgetBox { inner })
-    }
-
-    fn measure(
-        &self,
-        axis: WidgetLayoutAxis,
-        constraint: i32,
-    ) -> (WidgetAxisSize, WidgetBaselines) {
-        let unset = WidgetBaselines {
-            minimum: NO_WIDGET_BASELINE,
-            natural: NO_WIDGET_BASELINE,
-        };
-        let fallback = WidgetAxisSize {
-            minimum: -1,
-            natural: -1,
-        };
-        let Some(owner) = self.owner() else {
-            return (fallback, unset);
-        };
-        match owner.measure_widgets(axis, constraint) {
-            Ok(measured) => (measured.size, measured.baselines.unwrap_or(unset)),
-            Err(error) => {
-                owner.inner.layout_error.replace(Some(error));
-                (fallback, unset)
-            }
+    fn owner(&self) -> Option<WidgetBox> { self.0.borrow().upgrade().map(|inner| WidgetBox { inner }) }
+    fn measure(&self, axis: WidgetLayoutAxis, constraint: i32) -> (WidgetAxisSize, WidgetBaselines) {
+        let unset = WidgetBaselines { minimum: NO_WIDGET_BASELINE, natural: NO_WIDGET_BASELINE };
+        let fallback = WidgetAxisSize { minimum: -1, natural: -1 };
+        let Some(o) = self.owner() else { return (fallback, unset) };
+        match o.measure_widgets(axis, constraint) {
+            Ok(m) => (m.size, m.baselines.unwrap_or(unset)),
+            Err(e) => { o.inner.layout_error.replace(Some(e)); (fallback, unset) }
         }
     }
 }
 
 impl WidgetClass for BoxWidgetClass {
-    fn can_draw_directly(&self) -> bool {
-        true
+    fn can_draw_directly(&self) -> bool { true }
+    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> { draw_container_children(draw) }
+    fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(w.map_container_default()) }
+    fn unmap<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(w.unmap_container_default()) }
+    fn adjust_size_request(&self, w: &WidgetState, axis: WidgetLayoutAxis, req: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError> {
+        adjust_container_size_request(w, axis, req)
     }
-
-    fn draw_checked(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, WidgetClassError> {
-        crate::container::draw_container_children(draw)
+    fn adjust_size_allocation(&self, w: &WidgetState, axis: WidgetLayoutAxis, alloc: WidgetAxisAllocation) -> Result<WidgetAxisAllocation, ToolkitError> {
+        adjust_container_size_allocation(w, axis, alloc)
     }
-
-    fn map<'a>(&'a self, widget: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> {
-        Box::pin(widget.map_container_default())
+    fn adjust_baseline_request(&self, w: &WidgetState, b: WidgetBaselines) -> Result<WidgetBaselines, ToolkitError> {
+        adjust_container_baseline_request(w, b)
     }
-
-    fn unmap<'a>(&'a self, widget: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> {
-        Box::pin(widget.unmap_container_default())
+    fn adjust_baseline_allocation(&self, w: &WidgetState, b: i32) -> Result<i32, ToolkitError> {
+        adjust_container_baseline_allocation(w, b)
     }
-
-    fn adjust_size_request(
-        &self,
-        widget: &WidgetState,
-        axis: WidgetLayoutAxis,
-        request: WidgetAxisSize,
-    ) -> Result<WidgetAxisSize, crate::widget_layout::WidgetLayoutError> {
-        crate::container::adjust_container_size_request(widget, axis, request)
+    fn direction_changed(&self, w: &WidgetState, _: WidgetLayoutDirection) {
+        if let Some(o) = self.owner().filter(|o| o.widget().shares_state_with(w)) { o.reverse_css_children(w.direction()); }
     }
-
-    fn adjust_size_allocation(
-        &self,
-        widget: &WidgetState,
-        axis: WidgetLayoutAxis,
-        allocation: crate::widget_layout::WidgetAxisAllocation,
-    ) -> Result<crate::widget_layout::WidgetAxisAllocation, crate::widget_layout::WidgetLayoutError>
-    {
-        crate::container::adjust_container_size_allocation(widget, axis, allocation)
+    fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode {
+        let Some(o) = self.owner() else { return WidgetRequestMode::ConstantSize };
+        o.request_mode_widgets().unwrap_or_else(|e| { o.inner.layout_error.replace(Some(e)); WidgetRequestMode::ConstantSize })
     }
-
-    fn adjust_baseline_request(
-        &self,
-        widget: &WidgetState,
-        baselines: WidgetBaselines,
-    ) -> Result<WidgetBaselines, crate::widget_layout::WidgetLayoutError> {
-        crate::container::adjust_container_baseline_request(widget, baselines)
-    }
-
-    fn adjust_baseline_allocation(
-        &self,
-        widget: &WidgetState,
-        baseline: i32,
-    ) -> Result<i32, crate::widget_layout::WidgetLayoutError> {
-        crate::container::adjust_container_baseline_allocation(widget, baseline)
-    }
-
-    fn direction_changed(&self, widget: &WidgetState, _previous: WidgetLayoutDirection) {
-        if let Some(owner) = self
-            .owner()
-            .filter(|owner| owner.widget().shares_state_with(widget))
-        {
-            owner.reverse_css_children(widget.direction());
-        }
-    }
-
-    fn get_request_mode(&self, _widget: &WidgetState) -> WidgetRequestMode {
-        let Some(owner) = self.owner() else {
-            return WidgetRequestMode::ConstantSize;
-        };
-        owner.request_mode_widgets().unwrap_or_else(|error| {
-            owner.inner.layout_error.replace(Some(error));
-            WidgetRequestMode::ConstantSize
+    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1).0 }
+    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1).0 }
+    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h).0 }
+    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w).0 }
+    fn has_baseline_support(&self, _: &WidgetState) -> bool { true }
+    fn get_preferred_height_and_baseline_for_width(&self, _: &WidgetState, w: i32) -> (WidgetAxisSize, WidgetBaselines) { self.measure(WidgetLayoutAxis::Vertical, w) }
+    fn size_allocate(&self, w: &WidgetState, alloc: GdkRectangle, baseline: i32) -> Result<(), ToolkitError> {
+        w.set_allocation(alloc)?;
+        let o = self.owner().ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget class: invalid request"))?;
+        o.allocate_widgets(alloc, baseline).map_err(|e| {
+            o.inner.layout_error.replace(Some(e));
+            ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget class: invalid request")
         })
     }
-
-    fn get_preferred_width(&self, _widget: &WidgetState) -> WidgetAxisSize {
-        self.measure(WidgetLayoutAxis::Horizontal, -1).0
-    }
-
-    fn get_preferred_height(&self, _widget: &WidgetState) -> WidgetAxisSize {
-        self.measure(WidgetLayoutAxis::Vertical, -1).0
-    }
-
-    fn get_preferred_width_for_height(&self, _widget: &WidgetState, height: i32) -> WidgetAxisSize {
-        self.measure(WidgetLayoutAxis::Horizontal, height).0
-    }
-
-    fn get_preferred_height_for_width(&self, _widget: &WidgetState, width: i32) -> WidgetAxisSize {
-        self.measure(WidgetLayoutAxis::Vertical, width).0
-    }
-
-    fn has_baseline_support(&self, _widget: &WidgetState) -> bool {
-        true
-    }
-
-    fn get_preferred_height_and_baseline_for_width(
-        &self,
-        _widget: &WidgetState,
-        width: i32,
-    ) -> (WidgetAxisSize, WidgetBaselines) {
-        self.measure(WidgetLayoutAxis::Vertical, width)
-    }
-
-    fn size_allocate(
-        &self,
-        widget: &WidgetState,
-        allocation: GdkRectangle,
-        baseline: i32,
-    ) -> Result<(), WidgetClassError> {
-        widget.set_allocation(allocation)?;
-        let owner = self.owner().ok_or(WidgetClassError::InvalidRequest)?;
-        owner
-            .allocate_widgets(allocation, baseline)
-            .map_err(|error| {
-                owner.inner.layout_error.replace(Some(error));
-                WidgetClassError::InvalidRequest
-            })
-    }
 }
 
-fn box_class_error(error: WidgetClassError) -> WidgetBoxMeasureError {
-    WidgetBoxMeasureError::CallbackRejected(error.to_string())
-}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        if let Some(handler) = self.base_handler.take() {
-            self.widget.disconnect_changed(handler);
-        }
-        let state = self.state.get_mut();
-        for child in &state.snapshot.children {
-            if let Some(handler) = state.handlers.remove(&child.id) {
-                child.widget.disconnect_changed(handler);
-            }
-            child.widget.release_container_parent(state.owner);
-        }
-    }
-}
-
-/// Concrete local owning box. Last-owner drop releases claims without destroying children;
-/// explicit base destruction destroys admitted states. No auto-show or child flag forcing.
 #[derive(Clone)]
 pub struct WidgetBox {
     inner: Rc<Inner>,
 }
 
-#[derive(Clone)]
-pub struct WeakWidgetBox {
-    inner: Weak<Inner>,
-}
+crate::impl_rc_handle!(WidgetBox => Inner, inner);
+pub type WeakWidgetBox = crate::handle::WeakHandle<WidgetBox>;
 
-impl WeakWidgetBox {
-    pub fn upgrade(&self) -> Option<WidgetBox> {
-        self.inner.upgrade().map(|inner| WidgetBox { inner })
-    }
+impl Default for WidgetBox {
+    fn default() -> Self { Self::new(BoxOrientation::Horizontal, 0) }
 }
 
 impl WidgetObject for WidgetBox {
-    fn widget_state(&self) -> WidgetState {
-        self.widget()
+    fn widget_state(&self) -> WidgetState { self.widget() }
+    fn add_child(&self, child: &OwnedWidget) -> Result<(), ToolkitError> {
+        self.add(child.clone()).map(|_| ()).map_err(ToolkitError::class)
     }
-
-    fn add_child(
-        &self,
-        child: &OwnedWidget,
-    ) -> Result<(), crate::widget_object::WidgetChildAdditionError> {
-        self.add(child.clone())
-            .map(|_| ())
-            .map_err(crate::widget_object::WidgetChildAdditionError::class)
+    fn remove_child(&self, child: &OwnedWidget) -> Result<(), ToolkitError> {
+        let id = self.child_id_of(&child.widget_state())
+            .ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::ForeignChild, "widget child removal: not child"))?;
+        self.remove(id).map_err(ToolkitError::class)
     }
-
-    fn remove_child(
-        &self,
-        child: &OwnedWidget,
-    ) -> Result<(), crate::widget_object::WidgetChildRemovalError> {
-        use crate::widget_object::WidgetChildRemovalError;
-        let id = self
-            .child_id_of(&child.widget_state())
-            .ok_or(WidgetChildRemovalError::NotChild)?;
-        self.remove(id).map_err(WidgetChildRemovalError::class)
-    }
-
     fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
-        let state = self.inner.state.borrow();
-        let snapshot = &state.snapshot;
-        let side = move |pack: WidgetBoxPack| {
-            snapshot.children.iter().filter(move |child| {
-                Some(child.id) != snapshot.center && child.packing.pack == pack
-            })
-        };
-        let center = snapshot
-            .children
-            .iter()
-            .filter(|child| Some(child.id) == snapshot.center);
-        crate::widget_object::collect_show_all_children(
-            side(WidgetBoxPack::Start)
-                .chain(center)
-                .chain(side(WidgetBoxPack::End).rev())
-                .map(|child| &child.object),
-        )
+        let st = self.inner.state.borrow();
+        let s = &st.snapshot;
+        let side = |pack| s.children.iter().filter(move |c| Some(c.id) != s.center && c.packing.pack == pack);
+        let center = s.children.iter().filter(|c| Some(c.id) == s.center);
+        collect_show_all_children(side(WidgetBoxPack::Start).chain(center).chain(side(WidgetBoxPack::End).rev()).map(|c| &c.object))
     }
 }
 
-impl Default for WidgetBox {
-    fn default() -> Self {
-        Self::new(BoxOrientation::Horizontal, 0)
+fn capture_properties(s: &mut WidgetBoxSnapshot) {
+    for c in &mut s.children {
+        c.visible = shown(&c.widget);
+        c.child_visible = c.widget.is_child_visible();
+        c.layout = c.widget.layout_properties();
     }
 }
 
-fn shown(widget: &WidgetState) -> bool {
-    widget.is_visible() && !widget.is_destroyed()
-}
-
-fn capture_properties(snapshot: &mut WidgetBoxSnapshot) {
-    for child in &mut snapshot.children {
-        child.visible = shown(&child.widget);
-        child.child_visible = child.widget.is_child_visible();
-        child.layout = child.widget.layout_properties();
-    }
-}
-
-/// Compares everything that affects layout; revision and allocation are excluded.
-fn same_layout(left: &WidgetBoxSnapshot, right: &WidgetBoxSnapshot) -> bool {
-    left.center == right.center
-        && left.orientation == right.orientation
-        && left.spacing == right.spacing
-        && left.homogeneous == right.homogeneous
-        && left.baseline_position == right.baseline_position
-        && left.direction == right.direction
-        && left.children.len() == right.children.len()
-        && left
-            .children
-            .iter()
-            .zip(&right.children)
-            .all(|(left, right)| {
-                left.id == right.id
-                    && left.packing == right.packing
-                    && left.visible == right.visible
-                    && left.child_visible == right.child_visible
-                    && left.layout == right.layout
-            })
-}
-
-fn replace_changed<T: Copy + PartialEq>(slot: &mut T, value: T) -> bool {
-    let changed = *slot != value;
-    *slot = value;
-    changed
+fn same_layout(a: &WidgetBoxSnapshot, b: &WidgetBoxSnapshot) -> bool {
+    a.center == b.center
+        && a.orientation == b.orientation
+        && a.spacing == b.spacing
+        && a.homogeneous == b.homogeneous
+        && a.baseline_position == b.baseline_position
+        && a.direction == b.direction
+        && a.children.len() == b.children.len()
+        && a.children.iter().zip(&b.children).all(|(x, y)| {
+            x.id == y.id && x.packing == y.packing && x.visible == y.visible
+                && x.child_visible == y.child_visible && x.layout == y.layout
+        })
 }
 
 impl WidgetBox {
-    /// Create hidden/sensitive empty owning state, nonhomogeneous and Center baseline.
-    pub fn new(orientation: BoxOrientation, spacing: i16) -> Self {
-        Self::with_class_wrapper(orientation, spacing, |class| class)
-    }
-
-    /// GTK validates the spacing property before its signed-16-bit storage conversion.
-    pub fn new_with_spacing(
-        orientation: BoxOrientation,
-        spacing: i32,
-    ) -> Result<Self, crate::widget::WidgetStyleError> {
+    pub fn new(orientation: BoxOrientation, spacing: i16) -> Self { Self::with_class_wrapper(orientation, spacing, |c| c) }
+    pub fn new_with_spacing(orientation: BoxOrientation, spacing: i32) -> Result<Self, ToolkitError> {
         Self::construct_named(orientation, spacing, false, "GtkBox", false)
     }
-
-    pub fn horizontal(
-        homogeneous: bool,
-        spacing: i32,
-    ) -> Result<Self, crate::widget::WidgetStyleError> {
-        Self::construct_named(
-            BoxOrientation::Horizontal,
-            spacing,
-            homogeneous,
-            "GtkHBox",
-            true,
-        )
+    pub fn horizontal(homogeneous: bool, spacing: i32) -> Result<Self, ToolkitError> {
+        Self::construct_named(BoxOrientation::Horizontal, spacing, homogeneous, "GtkHBox", true)
+    }
+    pub fn vertical(homogeneous: bool, spacing: i32) -> Result<Self, ToolkitError> {
+        Self::construct_named(BoxOrientation::Vertical, spacing, homogeneous, "GtkVBox", true)
     }
 
-    pub fn vertical(
-        homogeneous: bool,
-        spacing: i32,
-    ) -> Result<Self, crate::widget::WidgetStyleError> {
-        Self::construct_named(
-            BoxOrientation::Vertical,
-            spacing,
-            homogeneous,
-            "GtkVBox",
-            true,
-        )
+    fn construct_named(orientation: BoxOrientation, spacing: i32, homogeneous: bool, nominal: &'static str, default_expand: bool) -> Result<Self, ToolkitError> {
+        let o = Self::with_class(|c| WidgetState::with_builtin_class(c, nominal, "box"), orientation, spacing.max(0) as i16, true);
+        o.inner.default_expand.set(default_expand);
+        o.inner.state.borrow_mut().snapshot.homogeneous = homogeneous;
+        o.sync_orientation_style()?;
+        Ok(o)
     }
 
-    /// HBox/VBox bodies default add() to expanding children.
-    fn construct_named(
-        orientation: BoxOrientation,
-        spacing: i32,
-        homogeneous: bool,
-        nominal: &'static str,
-        default_expand: bool,
-    ) -> Result<Self, crate::widget::WidgetStyleError> {
-        let owner = Self::with_class(
-            |class| WidgetState::with_builtin_class(class, nominal, "box"),
-            orientation,
-            spacing.max(0) as i16,
-            true,
-        );
-        owner.inner.default_expand.set(default_expand);
-        owner.inner.state.borrow_mut().snapshot.homogeneous = homogeneous;
-        owner.synchronize_orientation_style()?;
-        Ok(owner)
+    pub(crate) fn with_class_wrapper(o: BoxOrientation, s: i16, wrap: impl FnOnce(Rc<dyn WidgetClass>) -> Rc<dyn WidgetClass>) -> Self {
+        Self::with_wrapped_class(o, s, true, wrap)
     }
-
-    pub(crate) fn with_class_wrapper(
-        orientation: BoxOrientation,
-        spacing: i16,
-        wrap: impl FnOnce(Rc<dyn WidgetClass>) -> Rc<dyn WidgetClass>,
-    ) -> Self {
-        Self::with_wrapped_class(orientation, spacing, true, wrap)
+    pub(crate) fn with_internal_class_wrapper(o: BoxOrientation, s: i16, wrap: impl FnOnce(Rc<dyn WidgetClass>) -> Rc<dyn WidgetClass>) -> Self {
+        Self::with_wrapped_class(o, s, false, wrap)
     }
-
-    pub(crate) fn with_internal_class_wrapper(
-        orientation: BoxOrientation,
-        spacing: i16,
-        wrap: impl FnOnce(Rc<dyn WidgetClass>) -> Rc<dyn WidgetClass>,
-    ) -> Self {
-        Self::with_wrapped_class(orientation, spacing, false, wrap)
-    }
-
-    fn with_wrapped_class(
-        orientation: BoxOrientation,
-        spacing: i16,
-        child_properties: bool,
-        wrap: impl FnOnce(Rc<dyn WidgetClass>) -> Rc<dyn WidgetClass>,
-    ) -> Self {
-        let owner = Self::with_class(
-            |class| WidgetState::with_builtin_class(wrap(class), "GtkBox", "box"),
-            orientation,
-            spacing,
-            child_properties,
-        );
+    fn with_wrapped_class(o: BoxOrientation, s: i16, child_props: bool, wrap: impl FnOnce(Rc<dyn WidgetClass>) -> Rc<dyn WidgetClass>) -> Self {
+        let owner = Self::with_class(|c| WidgetState::with_builtin_class(wrap(c), "GtkBox", "box"), o, s, child_props);
         owner.retain_orientation_style();
         owner
     }
-
-    pub fn with_style_class(
-        orientation: BoxOrientation,
-        spacing: i16,
-        metadata: crate::widget::WidgetStyleClass,
-    ) -> Self {
-        let owner = Self::with_class(
-            |class| WidgetState::with_style_class(class, metadata),
-            orientation,
-            spacing,
-            true,
-        );
+    pub fn with_style_class(o: BoxOrientation, s: i16, meta: WidgetStyleClass) -> Self {
+        let owner = Self::with_class(|c| WidgetState::with_style_class(c, meta), o, s, true);
         owner.retain_orientation_style();
         owner
     }
-
-    /// Builds the base widget around this box's class and binds both back to the box.
-    fn with_class(
-        widget: impl FnOnce(Rc<dyn WidgetClass>) -> WidgetState,
-        orientation: BoxOrientation,
-        spacing: i16,
-        child_properties: bool,
-    ) -> Self {
-        let class = Rc::new(BoxWidgetClass(RefCell::new(Weak::new())));
-        let owner = Self::with_widget_policy(
-            widget(class.clone()),
-            orientation,
-            spacing,
-            child_properties,
-        );
-        *class.0.borrow_mut() = Rc::downgrade(&owner.inner);
+    fn with_class(widget: impl FnOnce(Rc<dyn WidgetClass>) -> WidgetState, o: BoxOrientation, s: i16, child_props: bool) -> Self {
+        let cls = Rc::new(BoxWidgetClass(RefCell::new(Weak::new())));
+        let owner = Self::with_widget_policy(widget(cls.clone()), o, s, child_props);
+        *cls.0.borrow_mut() = Rc::downgrade(&owner.inner);
         owner.widget().bind_box_style_owner(owner.downgrade());
         owner
     }
+    pub(crate) fn with_widget(w: WidgetState, o: BoxOrientation, s: i16) -> Self { Self::with_widget_policy(w, o, s, true) }
+    pub(crate) fn with_internal_widget(w: WidgetState, o: BoxOrientation, s: i16) -> Self { Self::with_widget_policy(w, o, s, false) }
 
-    pub(crate) fn with_widget(
-        widget: WidgetState,
-        orientation: BoxOrientation,
-        spacing: i16,
-    ) -> Self {
-        Self::with_widget_policy(widget, orientation, spacing, true)
-    }
-
-    // Composite layout retains parent services without GtkBox child-property notices.
-    pub(crate) fn with_internal_widget(
-        widget: WidgetState,
-        orientation: BoxOrientation,
-        spacing: i16,
-    ) -> Self {
-        Self::with_widget_policy(widget, orientation, spacing, false)
-    }
-
-    fn with_widget_policy(
-        widget: WidgetState,
-        orientation: BoxOrientation,
-        spacing: i16,
-        child_properties: bool,
-    ) -> Self {
+    fn with_widget_policy(widget: WidgetState, orientation: BoxOrientation, spacing: i16, child_properties: bool) -> Self {
         let css_direction = widget.direction();
-        let widget_box = Self {
+        let wb = Self {
             inner: Rc::new(Inner {
                 widget,
                 child_properties,
-                orientation_style: crate::widget::WidgetOrientationStyle::new(),
+                orientation_style: WidgetOrientationStyle::new(),
                 style_error: RefCell::new(None),
                 default_expand: Cell::new(false),
                 state: RefCell::new(State {
@@ -809,1243 +420,474 @@ impl WidgetBox {
                 layout_error: RefCell::new(None),
             }),
         };
-        let body_source = widget_box.downgrade();
-        widget_box
-            .widget()
-            .set_owned_body_capture(move || body_source.upgrade().map(OwnedWidget::new))
-            .expect("fresh concrete body capture");
-        let weak = widget_box.downgrade();
-        let handler = widget_box
-            .widget()
-            .connect_changed(move |change| {
-                if matches!(change, WidgetChange::Destroyed) {
-                    if let Some(widget_box) = weak.upgrade() {
-                        widget_box.destroy_children();
-                    }
-                }
-            })
-            .expect("new owning box state is live");
-        widget_box.inner.base_handler.set(Some(handler));
-        widget_box
+        let body = wb.downgrade();
+        wb.widget().set_owned_body_capture(move || body.upgrade().map(OwnedWidget::new)).expect("live");
+        let weak = wb.downgrade();
+        let h = wb.widget().connect_changed(move |c| {
+            if matches!(c, WidgetChange::Destroyed) && let Some(b) = weak.upgrade() { b.destroy_children(); }
+        }).expect("live");
+        wb.inner.base_handler.set(Some(h));
+        wb
     }
 
-    pub fn widget(&self) -> WidgetState {
-        self.inner.widget.clone()
+    pub fn widget(&self) -> WidgetState { self.inner.widget.clone() }
+    pub fn border_width(&self) -> u16 { self.widget().container_border_width() }
+    pub fn set_border_width(&self, width: u16) { self.widget().set_container_border_width(width); }
+    pub fn downgrade(&self) -> WeakWidgetBox { crate::handle::RcHandle::downgrade(self) }
+    pub fn disconnect_property_notify(&self, h: HandlerId) -> bool { self.widget().disconnect_notify(h) }
+    pub fn set_property_handler_blocked(&self, h: HandlerId, b: bool) -> bool { self.widget().set_notify_handler_blocked(h, b) }
+    pub fn current_revision(&self) -> u64 { self.inner.state.borrow().snapshot.revision }
+    pub fn orientation(&self) -> BoxOrientation { self.inner.state.borrow().snapshot.orientation }
+    pub fn spacing(&self) -> i16 { self.inner.state.borrow().snapshot.spacing }
+    pub fn homogeneous(&self) -> bool { self.inner.state.borrow().snapshot.homogeneous }
+    pub fn baseline_position(&self) -> WidgetBoxBaselinePosition { self.inner.state.borrow().snapshot.baseline_position }
+    pub fn center_child_id(&self) -> Option<WidgetBoxChildId> { self.inner.state.borrow().snapshot.center }
+    pub fn center_widget(&self) -> Option<OwnedWidget> {
+        let st = self.inner.state.borrow();
+        st.snapshot.children.iter().find(|c| Some(c.id) == st.snapshot.center).map(|c| c.object.clone())
     }
 
-    /// GtkContainer border-width: empty space the automatic size adjustment keeps around the
-    /// children; changes notify border-width and queue a resize once realized.
-    pub fn border_width(&self) -> u16 {
-        self.widget().container_border_width()
-    }
-
-    pub fn set_border_width(&self, width: u16) -> Result<(), crate::widget::WidgetError> {
-        self.widget().set_container_border_width(width)
-    }
-
-    pub fn downgrade(&self) -> WeakWidgetBox {
-        WeakWidgetBox {
-            inner: Rc::downgrade(&self.inner),
-        }
+    pub fn snapshot(&self) -> WidgetBoxSnapshot {
+        let mut s = self.inner.state.borrow().snapshot.clone();
+        let before = s.clone();
+        capture_properties(&mut s);
+        if !same_layout(&before, &s) { s.allocation = None; }
+        s
     }
 
     pub(crate) fn reverse_css_children(&self, direction: WidgetLayoutDirection) {
-        let mut state = self.inner.state.borrow_mut();
-        if state.snapshot.orientation == BoxOrientation::Horizontal {
-            state.css_order.reverse();
-        }
-        state.css_direction = direction;
+        let mut st = self.inner.state.borrow_mut();
+        if st.snapshot.orientation == BoxOrientation::Horizontal { st.css_order.reverse(); }
+        st.css_direction = direction;
     }
 
-    pub(crate) fn css_child_observation(
-        &self,
-        child: &WidgetState,
-    ) -> Result<WidgetBoxCssObservation, WidgetBoxError> {
-        let id = self
-            .child_id_of(child)
-            .ok_or(WidgetBoxError::MissingChild)?;
-        self.css_observation(Some(id))
-    }
-
-    /// Zero-allocation sibling position for positional pseudo-classes (`:first-child`,
-    /// `:last-child`, `:nth-child`, `:only-child`) when no `+`/`~` sibling combinators exist.
-    pub(crate) fn css_child_position(
-        &self,
-        child: &WidgetState,
-    ) -> Result<crate::css::CssSiblingPosition, WidgetBoxError> {
-        let state = self.inner.state.borrow();
-        let children = &state.snapshot.children;
-        let target = children
-            .iter()
-            .find(|entry| entry.widget.shares_state_with(child))
-            .map(|entry| entry.id)
-            .ok_or(WidgetBoxError::MissingChild)?;
+    fn walk_css_order<'a>(st: &'a State, target: WidgetBoxChildId, mut on_visible: impl FnMut(&'a WidgetBoxChildSnapshot, bool) -> Result<(), ToolkitError>) -> Result<(u32, u32), ToolkitError> {
+        let children = &st.snapshot.children;
         let mut by_id: Option<BTreeMap<WidgetBoxChildId, usize>> = None;
-        let mut index = None;
-        let mut count: u32 = 0;
-        for (pos, id) in state.css_order.iter().enumerate() {
-            let entry = if let Some(direct) = children.get(pos).filter(|c| c.id == *id) {
-                direct
+        let (mut index, mut count) = (None, 0u32);
+        for (pos, id) in st.css_order.iter().enumerate() {
+            let entry = if let Some(d) = children.get(pos).filter(|c| c.id == *id) {
+                d
             } else {
-                let map = by_id.get_or_insert_with(|| {
-                    children
-                        .iter()
-                        .enumerate()
-                        .map(|(i, c)| (c.id, i))
-                        .collect()
-                });
-                let child_idx = *map.get(id).ok_or(WidgetBoxError::MissingChild)?;
-                &children[child_idx]
+                let map = by_id.get_or_insert_with(|| children.iter().enumerate().map(|(i, c)| (c.id, i)).collect());
+                &children[*map.get(id).ok_or_else(missing_child)?]
             };
-            if *id == target {
-                index = Some(count);
-                count += 1;
-            } else if shown(&entry.widget) {
+            let is_target = *id == target;
+            if is_target || shown(&entry.widget) {
+                if is_target { index = Some(count); }
+                on_visible(entry, is_target)?;
                 count += 1;
             }
         }
-        let index = index.ok_or(WidgetBoxError::MissingChild)?;
-        crate::css::CssSiblingPosition::new(index, count).map_err(|_| WidgetBoxError::Style)
+        Ok((index.ok_or_else(missing_child)?, count))
     }
 
-    /// A target is positioned among the visible siblings in CSS order, counting itself.
-    pub(crate) fn css_observation(
-        &self,
-        target: Option<WidgetBoxChildId>,
-    ) -> Result<WidgetBoxCssObservation, WidgetBoxError> {
-        let state = self.inner.state.borrow();
-        let mut nodes = Vec::new();
-        let mut position = None;
+    pub(crate) fn css_child_position(&self, child: &WidgetState) -> Result<CssSiblingPosition, ToolkitError> {
+        let st = self.inner.state.borrow();
+        let target = st.snapshot.children.iter().find(|c| c.widget.shares_state_with(child)).map(|c| c.id).ok_or_else(missing_child)?;
+        let (idx, count) = Self::walk_css_order(&st, target, |_, _| Ok(()))?;
+        CssSiblingPosition::new(idx, count).map_err(|_| box_err(ErrorKind::Style, "widget box: style"))
+    }
+
+    pub(crate) fn css_child_observation(&self, child: &WidgetState) -> Result<WidgetBoxCssObservation, ToolkitError> {
+        self.css_observation(Some(self.child_id_of(child).ok_or_else(missing_child)?))
+    }
+
+    pub(crate) fn css_observation(&self, target: Option<WidgetBoxChildId>) -> Result<WidgetBoxCssObservation, ToolkitError> {
+        let st = self.inner.state.borrow();
+        let (mut nodes, mut position) = (Vec::new(), None);
         if let Some(target) = target {
-            Self::child_index(&state, target)?;
-            let children = &state.snapshot.children;
-            let mut by_id: Option<BTreeMap<WidgetBoxChildId, usize>> = None;
-            let mut index = None;
-            for (pos, id) in state.css_order.iter().enumerate() {
-                let child = if let Some(direct) = children.get(pos).filter(|c| c.id == *id) {
-                    direct
-                } else {
-                    let map = by_id.get_or_insert_with(|| {
-                        children
-                            .iter()
-                            .enumerate()
-                            .map(|(i, c)| (c.id, i))
-                            .collect()
-                    });
-                    let child_idx = *map.get(id).ok_or(WidgetBoxError::MissingChild)?;
-                    &children[child_idx]
-                };
-                if *id == target {
-                    index = Some(nodes.len() as u32);
-                } else if !shown(&child.widget) {
-                    continue;
-                }
-                nodes.push(child.widget.css_sibling_node()?);
-            }
-            let index = index.ok_or(WidgetBoxError::MissingChild)?;
-            position = Some(
-                crate::css::CssSiblingPosition::new(index, nodes.len() as u32)
-                    .map_err(|_| WidgetBoxError::Style)?,
-            );
+            Self::child_index(&st, target)?;
+            let (idx, count) = Self::walk_css_order(&st, target, |c, _| { nodes.push(c.widget.css_sibling_node()?); Ok(()) })?;
+            position = Some(CssSiblingPosition::new(idx, count).map_err(|_| box_err(ErrorKind::Style, "widget box: style"))?);
         }
-        Ok(WidgetBoxCssObservation {
-            target,
-            position,
-            nodes,
-        })
+        Ok(WidgetBoxCssObservation { target, position, nodes })
     }
 
-    pub fn take_style_error(&self) -> Option<crate::widget::WidgetStyleError> {
-        self.inner.style_error.borrow_mut().take()
+    fn sync_orientation_style(&self) -> Result<(), ToolkitError> {
+        let o = self.orientation();
+        self.inner.orientation_style.synchronize(&self.widget(), o, || self.orientation() == o)
     }
-
-    fn synchronize_orientation_style(&self) -> Result<(), crate::widget::WidgetStyleError> {
-        let orientation = self.orientation();
-        self.inner
-            .orientation_style
-            .synchronize(&self.widget(), orientation, || {
-                self.orientation() == orientation
-            })
-    }
-
     fn retain_orientation_style(&self) -> bool {
-        match self.synchronize_orientation_style() {
+        match self.sync_orientation_style() {
             Ok(()) => true,
-            Err(error) => {
-                self.inner.style_error.replace(Some(error));
-                false
-            }
+            Err(e) => { self.inner.style_error.replace(Some(e)); false }
         }
     }
 
-    fn widget_measure_context(&self) -> Result<WidgetBoxMeasureContext, WidgetBoxMeasureError> {
-        let snapshot = self.snapshot();
-        let mut specs = Vec::with_capacity(snapshot.children.len());
-        for child in &snapshot.children {
-            let widget = &child.widget;
-            specs.push(WidgetBoxChildMeasureSpec {
-                id: child.id,
-                mode: widget.request_mode().map_err(box_class_error)?,
-                direction: widget.direction(),
-                horizontal_expand: widget
-                    .compute_expand(WidgetLayoutAxis::Horizontal)
-                    .map_err(box_class_error)?,
-                vertical_expand: widget
-                    .compute_expand(WidgetLayoutAxis::Vertical)
-                    .map_err(box_class_error)?,
-            });
-        }
-        let mut context = WidgetBoxMeasureContext::new(self, &specs)?;
-        context.set_native_direction(self.widget().direction());
-        Ok(context)
+    fn widget_measure_context(&self) -> Result<WidgetBoxMeasureContext, ToolkitError> {
+        let s = self.snapshot();
+        let specs = s.children.iter().map(|c| Ok(WidgetBoxChildMeasureSpec {
+            id: c.id,
+            mode: c.widget.request_mode().map_err(box_class_error)?,
+            direction: c.widget.direction(),
+            horizontal_expand: c.widget.compute_expand(WidgetLayoutAxis::Horizontal).map_err(box_class_error)?,
+            vertical_expand: c.widget.compute_expand(WidgetLayoutAxis::Vertical).map_err(box_class_error)?,
+        })).collect::<Result<Vec<_>, ToolkitError>>()?;
+        let mut ctx = WidgetBoxMeasureContext::new(self, &specs)?;
+        ctx.set_native_direction(self.widget().direction());
+        Ok(ctx)
     }
 
-    fn measure_widget_child(
-        context: &WidgetBoxMeasureContext,
-        query: &WidgetBoxMeasureQuery,
-    ) -> Result<WidgetBoxChildMeasurement, WidgetBoxMeasureError> {
-        let child = context
-            .snapshot()
-            .children
-            .iter()
-            .find(|child| child.id == query.id)
-            .ok_or(WidgetBoxMeasureError::MissingChild)?;
-        let constraint = query.for_size.map_or(-1, |value| value as i32);
-        let (size, baselines) = match query.axis {
-            WidgetLayoutAxis::Horizontal => (
-                crate::container::bordered_content_axis(&child.widget, query.axis, constraint)
-                    .map_err(box_class_error)?,
-                None,
-            ),
+    fn measure_widget_child(ctx: &WidgetBoxMeasureContext, q: &WidgetBoxMeasureQuery) -> Result<WidgetBoxChildMeasurement, ToolkitError> {
+        let c = ctx.snapshot().children.iter().find(|c| c.id == q.id).ok_or_else(missing_child)?;
+        let constraint = q.for_size.map_or(-1, |v| v as i32);
+        let (size, baselines) = match q.axis {
+            WidgetLayoutAxis::Horizontal => (bordered_content_axis(&c.widget, q.axis, constraint).map_err(box_class_error)?, None),
             WidgetLayoutAxis::Vertical => {
-                let (size, baselines) = crate::container::bordered_content_height_and_baseline(
-                    &child.widget,
-                    constraint,
-                )
-                .map_err(box_class_error)?;
-                let baselines = match (baselines.minimum, baselines.natural) {
+                let (sz, bl) = bordered_content_height_and_baseline(&c.widget, constraint).map_err(box_class_error)?;
+                let bl = match (bl.minimum, bl.natural) {
                     (NO_WIDGET_BASELINE, NO_WIDGET_BASELINE) => None,
-                    (minimum, natural) if minimum >= 0 && natural >= 0 => Some(baselines),
-                    _ => return Err(WidgetBoxMeasureError::UnsupportedBaseline),
+                    (m, n) if m >= 0 && n >= 0 => Some(bl),
+                    _ => return Err(box_err(ErrorKind::Unsupported, "widget box measure: unsupported baseline")),
                 };
-                (size, baselines)
+                (sz, bl)
             }
         };
-        Ok(WidgetBoxChildMeasurement {
-            size: RequestedSize::new(size.minimum as u32, size.natural as u32)?,
-            baselines,
-        })
+        Ok(WidgetBoxChildMeasurement { size: RequestedSize::new(size.minimum as u32, size.natural as u32)?, baselines })
     }
 
-    pub(crate) fn request_mode_widgets(&self) -> Result<WidgetRequestMode, WidgetBoxMeasureError> {
+    pub(crate) fn request_mode_widgets(&self) -> Result<WidgetRequestMode, ToolkitError> {
         Ok(self.widget_measure_context()?.request_mode())
     }
 
-    pub fn measure_widgets(
-        &self,
-        axis: WidgetLayoutAxis,
-        for_size: i32,
-    ) -> Result<WidgetBoxAxisMeasurement, WidgetBoxMeasureError> {
-        if for_size < -1 {
-            return Err(WidgetBoxMeasureError::ArithmeticOverflow);
-        }
-        let context = self.widget_measure_context()?;
-        context.measure_axis(axis, u32::try_from(for_size).ok(), 0, &mut |query| {
-            Self::measure_widget_child(&context, query)
-        })
+    pub fn measure_widgets(&self, axis: WidgetLayoutAxis, for_size: i32) -> Result<WidgetBoxAxisMeasurement, ToolkitError> {
+        if for_size < -1 { return Err(overflow_err()); }
+        let ctx = self.widget_measure_context()?;
+        ctx.measure_axis(axis, u32::try_from(for_size).ok(), 0, &mut |q| Self::measure_widget_child(&ctx, q))
     }
 
-    /// Commits the local allocation, then size-allocates Start children, End children and the
-    /// visible center (GTK order). Children removed by a child callback are skipped.
-    pub fn allocate_widgets(
-        &self,
-        bounds: GdkRectangle,
-        baseline: i32,
-    ) -> Result<(), WidgetBoxMeasureError> {
-        if bounds.width < 0 || bounds.height < 0 || baseline < NO_WIDGET_BASELINE {
-            return Err(WidgetBoxMeasureError::ArithmeticOverflow);
+    pub fn allocate_widgets(&self, bounds: GdkRectangle, baseline: i32) -> Result<(), ToolkitError> {
+        if bounds.width < 0 || bounds.height < 0 || baseline < NO_WIDGET_BASELINE { return Err(overflow_err()); }
+        let rect = PixelRect::new(i64::from(bounds.x), i64::from(bounds.y), bounds.width as u32, bounds.height as u32).map_err(|_| overflow_err())?;
+        let ctx = self.widget_measure_context()?;
+        let alloc = ctx.allocate(rect, 0, (baseline >= 0).then_some(baseline), &mut |q| Self::measure_widget_child(&ctx, q))?;
+        let rev = self.current_revision();
+        let snap = ctx.snapshot();
+        let mut delivery = Vec::with_capacity(alloc.children.len());
+        for ca in &alloc.children {
+            let c = snap.children.iter().find(|c| c.id == ca.id).ok_or_else(missing_child)?;
+            let rank = if Some(c.id) == snap.center { 2 } else { usize::from(c.packing.pack == WidgetBoxPack::End) };
+            delivery.push((rank, c, ca));
         }
-        let bounds = PixelRect::new(
-            i64::from(bounds.x),
-            i64::from(bounds.y),
-            bounds.width as u32,
-            bounds.height as u32,
-        )
-        .map_err(|_| WidgetBoxMeasureError::ArithmeticOverflow)?;
-        let context = self.widget_measure_context()?;
-        let allocation = context.allocate(
-            bounds,
-            0,
-            (baseline >= 0).then_some(baseline),
-            &mut |query| Self::measure_widget_child(&context, query),
-        )?;
-        let revision = self.current_revision();
-        let snapshot = context.snapshot();
-        let mut delivery = Vec::with_capacity(allocation.children.len());
-        for child_allocation in &allocation.children {
-            let child = snapshot
-                .children
-                .iter()
-                .find(|child| child.id == child_allocation.id)
-                .ok_or(WidgetBoxMeasureError::MissingChild)?;
-            let rank = if Some(child.id) == snapshot.center {
-                2
-            } else {
-                usize::from(child.packing.pack == WidgetBoxPack::End)
+        delivery.sort_by_key(|(r, _, _)| *r);
+        for (_, c, ca) in delivery {
+            if self.current_revision() != rev && Self::child_index(&self.inner.state.borrow(), c.id).is_err() { continue; }
+            let ct = ca.content;
+            let r = GdkRectangle {
+                x: i32::try_from(ct.x()).map_err(|_| overflow_err())?,
+                y: i32::try_from(ct.y()).map_err(|_| overflow_err())?,
+                width: ct.width() as i32,
+                height: ct.height() as i32,
             };
-            delivery.push((rank, child, child_allocation));
-        }
-        delivery.sort_by_key(|(rank, _, _)| *rank);
-        // As gtk_box_size_allocate walks its live list, a child removed by an earlier child's
-        // callback is skipped and the rest keep this plan; the edit queued the next layout.
-        for (_, child, child_allocation) in delivery {
-            if self.current_revision() != revision
-                && Self::child_index(&self.inner.state.borrow(), child.id).is_err()
-            {
-                continue;
-            }
-            let content = child_allocation.content;
-            let rectangle = GdkRectangle {
-                x: i32::try_from(content.x())
-                    .map_err(|_| WidgetBoxMeasureError::ArithmeticOverflow)?,
-                y: i32::try_from(content.y())
-                    .map_err(|_| WidgetBoxMeasureError::ArithmeticOverflow)?,
-                width: content.width() as i32,
-                height: content.height() as i32,
-            };
-            child
-                .widget
-                .size_allocate_with_baseline(
-                    rectangle,
-                    child_allocation.baseline.unwrap_or(NO_WIDGET_BASELINE),
-                )
-                .map_err(box_class_error)?;
+            c.widget.size_allocate_with_baseline(r, ca.baseline.unwrap_or(NO_WIDGET_BASELINE)).map_err(box_class_error)?;
         }
         Ok(())
     }
 
-    pub fn take_layout_error(&self) -> Option<WidgetBoxMeasureError> {
-        self.inner.layout_error.borrow_mut().take()
-    }
-
-    pub fn property(&self, property: WidgetBoxProperty) -> WidgetBoxPropertyValue {
-        property.value_in(&self.inner.state.borrow().snapshot)
-    }
-
-    /// Dispatches to the typed setter while the owner's property notifications are frozen.
-    pub fn set_property(
-        &self,
-        property: WidgetBoxProperty,
-        value: WidgetBoxPropertyValue,
-    ) -> Result<(), WidgetBoxError> {
-        let _freeze = self.widget().freeze_property_notify();
-        match (property, value) {
-            (WidgetBoxProperty::Orientation, WidgetBoxPropertyValue::Orientation(value)) => {
-                self.set_orientation(value)
-            }
-            (WidgetBoxProperty::Spacing, WidgetBoxPropertyValue::Spacing(value)) => {
-                self.set_spacing_raw(value.max(0))
-            }
-            (WidgetBoxProperty::Homogeneous, WidgetBoxPropertyValue::Homogeneous(value)) => {
-                self.set_homogeneous(value)
-            }
-            (
-                WidgetBoxProperty::BaselinePosition,
-                WidgetBoxPropertyValue::BaselinePosition(value),
-            ) => self.set_baseline_position(value),
-            _ => Err(WidgetBoxError::WrongProperty),
-        }
-    }
-
-    pub fn connect_property_notify(
-        &self,
-        callback: impl Fn(&WidgetBoxPropertyNotification) + 'static,
-    ) -> HandlerId {
-        let weak = self.downgrade();
-        self.widget()
-            .connect_notify_details(&WIDGET_BOX_NOTIFY_DETAILS, move |event| {
-                let property = WidgetBoxProperty::ALL
-                    .into_iter()
-                    .find(|property| property.name() == event.name);
-                let (Some(property), Some(owner)) = (property, weak.upgrade()) else {
-                    return;
-                };
-                let notification = {
-                    let state = owner.inner.state.borrow();
-                    WidgetBoxPropertyNotification {
-                        property,
-                        value: property.value_in(&state.snapshot),
-                        revision: state.snapshot.revision,
-                    }
-                };
-                callback(&notification);
-            })
-    }
-
-    pub fn disconnect_property_notify(&self, handler: HandlerId) -> bool {
-        self.widget().disconnect_notify(handler)
-    }
-
-    pub fn set_property_handler_blocked(&self, handler: HandlerId, blocked: bool) -> bool {
-        self.widget().set_notify_handler_blocked(handler, blocked)
-    }
-
-    /// Owned record with current base properties; a changed child property drops the allocation.
-    pub fn snapshot(&self) -> WidgetBoxSnapshot {
-        let mut snapshot = self.inner.state.borrow().snapshot.clone();
-        let before = snapshot.clone();
-        capture_properties(&mut snapshot);
-        if !same_layout(&before, &snapshot) {
-            snapshot.allocation = None;
-        }
-        snapshot
-    }
-
-    pub fn current_revision(&self) -> u64 {
-        self.inner.state.borrow().snapshot.revision
-    }
-
-    pub fn center_widget(&self) -> Option<OwnedWidget> {
-        let state = self.inner.state.borrow();
-        state
-            .snapshot
-            .children
-            .iter()
-            .find(|child| Some(child.id) == state.snapshot.center)
-            .map(|child| child.object.clone())
-    }
-
-    pub fn center_child_id(&self) -> Option<WidgetBoxChildId> {
-        self.inner.state.borrow().snapshot.center
-    }
-
-    fn designate_center(&self, id: WidgetBoxChildId) -> Result<(), WidgetBoxError> {
-        let mut state = self.inner.state.borrow_mut();
-        Self::child_index(&state, id)?;
-        state.snapshot.center = Some(id);
-        state.snapshot.allocation = None;
-        state.snapshot.revision += 1;
-        Ok(())
-    }
-
-    /// Replacement removes before packing (even the same body); callbacks see the new admission
-    /// as a Start child until packing returns. Native teardown and mapping finish before return.
-    pub fn set_center_widget(
-        &self,
-        object: Option<&OwnedWidget>,
-    ) -> Result<Option<WidgetBoxChildId>, WidgetBoxError> {
-        if let Some(id) = self.center_child_id() {
-            self.remove(id)?;
-        }
-        let Some(object) = object else {
-            return Ok(None);
-        };
+    pub fn set_center_widget(&self, object: Option<&OwnedWidget>) -> Result<Option<WidgetBoxChildId>, ToolkitError> {
+        if let Some(id) = self.center_child_id() { self.remove(id)?; }
+        let Some(object) = object else { return Ok(None) };
         let id = self.pack_now(object.clone(), WidgetBoxPacking::default(), false)?;
-        self.designate_center(id)?;
+        let mut st = self.inner.state.borrow_mut();
+        Self::child_index(&st, id)?;
+        st.snapshot.center = Some(id);
+        st.snapshot.allocation = None;
+        st.snapshot.revision += 1;
         Ok(Some(id))
     }
 
-    pub async fn set_center_widget_async(
-        &self,
-        object: Option<&OwnedWidget>,
-    ) -> Result<Option<WidgetBoxChildId>, WidgetBoxError> {
-        if let Some(id) = self.center_child_id() {
-            self.remove_async(id).await?;
-        }
-        let Some(object) = object else {
-            return Ok(None);
-        };
-        let id = self
-            .pack_native(object.clone(), WidgetBoxPacking::default(), false)
-            .await?;
-        self.designate_center(id)?;
-        Ok(Some(id))
+    fn live(&self) -> Result<(), ToolkitError> {
+        if self.inner.widget.is_destroyed() { Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Destroyed, "widget: destroyed")) } else { Ok(()) }
+    }
+    fn child_index(st: &State, id: WidgetBoxChildId) -> Result<usize, ToolkitError> {
+        if id.owner != st.owner { return Err(box_err(ErrorKind::ForeignChild, "widget box: foreign child")); }
+        st.snapshot.children.iter().position(|c| c.id == id).ok_or_else(missing_child)
+    }
+    pub(crate) fn child_id_of(&self, w: &WidgetState) -> Option<WidgetBoxChildId> {
+        self.inner.state.borrow().snapshot.children.iter().find(|c| c.widget.shares_state_with(w)).map(|c| c.id)
     }
 
-    pub fn orientation(&self) -> BoxOrientation {
-        self.inner.state.borrow().snapshot.orientation
-    }
-
-    /// Read stored signed spacing exactly, including unsupported negative geometry.
-    pub fn spacing(&self) -> i16 {
-        self.inner.state.borrow().snapshot.spacing
-    }
-
-    pub fn homogeneous(&self) -> bool {
-        self.inner.state.borrow().snapshot.homogeneous
-    }
-
-    pub fn baseline_position(&self) -> WidgetBoxBaselinePosition {
-        self.inner.state.borrow().snapshot.baseline_position
-    }
-
-    fn live(&self) -> Result<(), WidgetBoxError> {
-        if self.inner.widget.is_destroyed() {
-            Err(WidgetError::Destroyed.into())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn child_index(state: &State, id: WidgetBoxChildId) -> Result<usize, WidgetBoxError> {
-        if id.owner != state.owner {
-            return Err(WidgetBoxError::ForeignChild);
-        }
-        state
-            .snapshot
-            .children
-            .iter()
-            .position(|child| child.id == id)
-            .ok_or(WidgetBoxError::MissingChild)
-    }
-
-    pub(crate) fn child_id_of(&self, widget: &WidgetState) -> Option<WidgetBoxChildId> {
-        let state = self.inner.state.borrow();
-        let mut children = state.snapshot.children.iter();
-        children
-            .find(|child| child.widget.shares_state_with(widget))
-            .map(|child| child.id)
-    }
-
-    fn child_widget(&self, id: WidgetBoxChildId) -> Result<WidgetState, WidgetBoxError> {
-        let state = self.inner.state.borrow();
-        Ok(state.snapshot.children[Self::child_index(&state, id)?]
-            .widget
-            .clone())
-    }
-
-    /// Keeps CSS sibling order: an added, reordered or repacked child goes after the previous
-    /// same-edge sibling, mirrored for End packing and for horizontal RTL.
-    fn update_css_order(
-        state: &mut State,
-        before: &WidgetBoxSnapshot,
-        after: &WidgetBoxSnapshot,
-        kind: WidgetBoxChangeKind,
-    ) {
+    fn update_css_order(st: &mut State, before: &WidgetBoxSnapshot, after: &WidgetBoxSnapshot, kind: WidgetBoxChangeKind) {
         let reposition = match kind {
             WidgetBoxChangeKind::Added(id) | WidgetBoxChangeKind::Reordered(id) => Some(id),
-            WidgetBoxChangeKind::Packing(id) => {
-                let old = before.children.iter().find(|child| child.id == id);
-                let new = after.children.iter().find(|child| child.id == id);
-                old.zip(new)
-                    .filter(|(old, new)| old.packing.pack != new.packing.pack)
-                    .map(|_| id)
-            }
-            WidgetBoxChangeKind::Removed(id) => {
-                state.css_order.retain(|child| *child != id);
-                None
-            }
-            WidgetBoxChangeKind::Destroyed => {
-                state.css_order.clear();
-                None
-            }
+            WidgetBoxChangeKind::Packing(id) => before.children.iter().find(|c| c.id == id)
+                .zip(after.children.iter().find(|c| c.id == id))
+                .filter(|(a, b)| a.packing.pack != b.packing.pack)
+                .map(|_| id),
+            WidgetBoxChangeKind::Removed(id) => { st.css_order.retain(|c| *c != id); None }
+            WidgetBoxChangeKind::Destroyed => { st.css_order.clear(); None }
             _ => None,
         };
-        let Some(id) = reposition else {
-            return;
-        };
-        let Some(index) = after.children.iter().position(|child| child.id == id) else {
-            return;
-        };
-        let pack = after.children[index].packing.pack;
-        let previous = after.children[..index]
-            .iter()
-            .rev()
-            .find(|child| child.packing.pack == pack)
-            .map(|child| child.id);
-        state.css_order.retain(|child| *child != id);
-        let reverse = (pack == WidgetBoxPack::End)
-            ^ (after.orientation == BoxOrientation::Horizontal
-                && state.css_direction == WidgetLayoutDirection::RightToLeft);
-        let index = previous.and_then(|id| state.css_order.iter().position(|child| *child == id));
-        let insertion = match (reverse, index) {
-            (true, Some(index)) => index,
-            (false, Some(index)) => index + 1,
-            (true, None) => state.css_order.len(),
+        let Some(id) = reposition else { return };
+        let Some(idx) = after.children.iter().position(|c| c.id == id) else { return };
+        let pack = after.children[idx].packing.pack;
+        let prev = after.children[..idx].iter().rev().find(|c| c.packing.pack == pack).map(|c| c.id);
+        st.css_order.retain(|c| *c != id);
+        let rev = (pack == WidgetBoxPack::End) ^ (after.orientation == BoxOrientation::Horizontal && st.css_direction == WidgetLayoutDirection::RightToLeft);
+        let ins = match (rev, prev.and_then(|p| st.css_order.iter().position(|c| *c == p))) {
+            (true, Some(i)) => i,
+            (false, Some(i)) => i + 1,
+            (true, None) => st.css_order.len(),
             (false, None) => 0,
         };
-        state.css_order.insert(insertion, id);
+        st.css_order.insert(ins, id);
     }
 
-    /// Applies edit to a copy with refreshed child properties and commits the next revision.
-    /// Layout edits drop the stale allocation; unchanged results commit only for forced kinds.
-    fn commit_locked(
-        state: &mut State,
-        kind: WidgetBoxChangeKind,
-        edit: impl FnOnce(&mut WidgetBoxSnapshot),
-    ) -> Option<WidgetBoxChange> {
-        let before = state.snapshot.clone();
+    fn commit_locked(st: &mut State, kind: WidgetBoxChangeKind, edit: impl FnOnce(&mut WidgetBoxSnapshot)) -> Option<WidgetBoxChange> {
+        let before = st.snapshot.clone();
         let mut after = before.clone();
         capture_properties(&mut after);
         edit(&mut after);
         let same = same_layout(&before, &after);
-        if !same && kind != WidgetBoxChangeKind::Allocated {
-            after.allocation = None;
-        }
-        let forced = matches!(
-            kind,
-            WidgetBoxChangeKind::Invalidated
-                | WidgetBoxChangeKind::Destroyed
-                | WidgetBoxChangeKind::PropertyNotified(_)
-        );
-        Self::update_css_order(state, &before, &after, kind);
-        if !forced && same && before.allocation == after.allocation {
-            return None;
-        }
+        if !same && kind != WidgetBoxChangeKind::Allocated { after.allocation = None; }
+        let forced = matches!(kind, WidgetBoxChangeKind::Invalidated | WidgetBoxChangeKind::Destroyed | WidgetBoxChangeKind::PropertyNotified(_));
+        Self::update_css_order(st, &before, &after, kind);
+        if !forced && same && before.allocation == after.allocation { return None; }
         after.revision = before.revision + 1;
-        state.snapshot = after.clone();
-        Some(WidgetBoxChange {
-            kind,
-            before,
-            after,
-        })
+        st.snapshot = after.clone();
+        Some(WidgetBoxChange { kind, before, after })
     }
 
-    /// Notifies changed box properties, queues an owner resize and then emits the change.
-    fn deliver(&self, change: Option<WidgetBoxChange>, resize: bool) -> Result<(), WidgetBoxError> {
-        if let Some(change) = &change {
-            for property in WidgetBoxProperty::ALL {
-                if property.value_in(&change.before) != property.value_in(&change.after)
-                    || change.kind == WidgetBoxChangeKind::PropertyNotified(property)
-                {
-                    self.widget().notify_property(property.name());
+    fn deliver(&self, change: Option<WidgetBoxChange>, resize: bool) -> Result<(), ToolkitError> {
+        if let Some(c) = &change {
+            for &p in WidgetBoxProperty::ALL {
+                if p.value_in(&c.before) != p.value_in(&c.after) || c.kind == WidgetBoxChangeKind::PropertyNotified(p) {
+                    self.widget().notify_property(p.name());
                 }
             }
         }
-        let resized = if resize {
-            self.widget().queue_resize()
-        } else {
-            Ok(())
-        };
-        if let Some(change) = &change {
-            self.inner.changed.emit(change);
-        }
-        Ok(resized?)
+        let resized = if resize { self.widget().queue_resize() } else { Ok(()) };
+        if let Some(c) = &change { self.inner.changed.emit(c); }
+        resized
     }
 
-    /// The edit returns whether the owner should queue a resize.
-    fn commit(
-        &self,
-        kind: WidgetBoxChangeKind,
-        edit: impl FnOnce(&mut WidgetBoxSnapshot) -> bool,
-    ) -> Result<(), WidgetBoxError> {
-        // Terminal destroy: a destroyed box keeps its last policy and notifies nothing.
+    fn commit(&self, kind: WidgetBoxChangeKind, edit: impl FnOnce(&mut WidgetBoxSnapshot) -> bool) -> Result<(), ToolkitError> {
         self.live()?;
         let mut resize = false;
-        let change = Self::commit_locked(&mut self.inner.state.borrow_mut(), kind, |snapshot| {
-            resize = edit(snapshot);
-        });
+        let change = Self::commit_locked(&mut self.inner.state.borrow_mut(), kind, |s| resize = edit(s));
         self.deliver(change, resize)
     }
 
-    /// Emits child-property notifications and an optional visible child resize, thaws the
-    /// child's notify freeze, then emits the committed change.
-    fn finish_child_change(
-        &self,
-        change: Option<WidgetBoxChange>,
-        widget: &WidgetState,
-        notifications: &[&'static str],
-        freeze: Option<ChildNotifyFreeze>,
-        resize: bool,
-    ) -> Result<(), WidgetBoxError> {
+    fn finish_child_change(&self, change: Option<WidgetBoxChange>, w: &WidgetState, notices: &[&'static str], freeze: Option<ChildNotifyFreeze>, resize: bool) -> Result<(), ToolkitError> {
         if self.inner.child_properties {
-            for name in notifications {
-                widget.child_notify(name)?;
-            }
+            for n in notices { w.child_notify(n)?; }
         }
-        if resize && widget.is_visible() && self.widget().is_visible() {
-            widget.queue_resize()?;
-        }
+        if resize && w.is_visible() && self.widget().is_visible() { w.queue_resize()?; }
         drop(freeze);
-        if let Some(change) = &change {
-            self.inner.changed.emit(change);
-        }
+        if let Some(c) = &change { self.inner.changed.emit(c); }
         Ok(())
     }
 
-    /// Synchronous packing publishes ownership and, under a realized or mapped Box, realizes
-    /// and maps the child before returning, as gtk_widget_set_parent does.
-    pub fn add(&self, object: OwnedWidget) -> Result<WidgetBoxChildId, WidgetBoxError> {
-        self.pack_now(object, self.default_packing(), false)
+    pub fn add(&self, object: OwnedWidget) -> Result<WidgetBoxChildId, ToolkitError> {
+        let p = WidgetBoxPacking { expand: self.inner.default_expand.get(), ..WidgetBoxPacking::default() };
+        self.pack_now(object, p, false)
+    }
+    pub fn pack_start(&self, object: OwnedWidget, expand: bool, fill: bool, padding: u16) -> Result<WidgetBoxChildId, ToolkitError> {
+        self.pack_now(object, WidgetBoxPacking { expand, fill, padding, pack: WidgetBoxPack::Start }, padding != 0)
+    }
+    pub fn pack_end(&self, object: OwnedWidget, expand: bool, fill: bool, padding: u16) -> Result<WidgetBoxChildId, ToolkitError> {
+        self.pack_now(object, WidgetBoxPacking { expand, fill, padding, pack: WidgetBoxPack::End }, padding != 0)
     }
 
-    pub fn pack_start(
-        &self,
-        object: OwnedWidget,
-        expand: bool,
-        fill: bool,
-        padding: u16,
-    ) -> Result<WidgetBoxChildId, WidgetBoxError> {
-        self.pack_start_raw(object, expand, fill, u32::from(padding))
-    }
-
-    pub fn pack_end(
-        &self,
-        object: OwnedWidget,
-        expand: bool,
-        fill: bool,
-        padding: u16,
-    ) -> Result<WidgetBoxChildId, WidgetBoxError> {
-        self.pack_end_raw(object, expand, fill, u32::from(padding))
-    }
-
-    /// Source guint padding narrows into its stored sixteen-bit slot. Admission
-    /// notification uses the original input, including a nonzero input that wraps.
-    pub fn pack_start_raw(
-        &self,
-        object: OwnedWidget,
-        expand: bool,
-        fill: bool,
-        padding: u32,
-    ) -> Result<WidgetBoxChildId, WidgetBoxError> {
-        let packing = raw_packing(expand, fill, padding, WidgetBoxPack::Start);
-        self.pack_now(object, packing, padding != 0)
-    }
-
-    pub fn pack_end_raw(
-        &self,
-        object: OwnedWidget,
-        expand: bool,
-        fill: bool,
-        padding: u32,
-    ) -> Result<WidgetBoxChildId, WidgetBoxError> {
-        let packing = raw_packing(expand, fill, padding, WidgetBoxPack::End);
-        self.pack_now(object, packing, padding != 0)
-    }
-
-    pub async fn add_async(&self, object: OwnedWidget) -> Result<WidgetBoxChildId, WidgetBoxError> {
-        self.pack_native(object, self.default_packing(), false)
-            .await
-    }
-
-    pub async fn pack_start_async(
-        &self,
-        object: OwnedWidget,
-        expand: bool,
-        fill: bool,
-        padding: u32,
-    ) -> Result<WidgetBoxChildId, WidgetBoxError> {
-        let packing = raw_packing(expand, fill, padding, WidgetBoxPack::Start);
-        self.pack_native(object, packing, padding != 0).await
-    }
-
-    pub async fn pack_end_async(
-        &self,
-        object: OwnedWidget,
-        expand: bool,
-        fill: bool,
-        padding: u32,
-    ) -> Result<WidgetBoxChildId, WidgetBoxError> {
-        let packing = raw_packing(expand, fill, padding, WidgetBoxPack::End);
-        self.pack_native(object, packing, padding != 0).await
-    }
-
-    fn default_packing(&self) -> WidgetBoxPacking {
-        WidgetBoxPacking {
-            expand: self.inner.default_expand.get(),
-            ..WidgetBoxPacking::default()
-        }
-    }
-
-    /// Claims the child, commits its admission and publishes the parent change while the
-    /// child's notifications stay frozen until finish_pack.
-    fn begin_pack(
-        &self,
-        object: OwnedWidget,
-        packing: WidgetBoxPacking,
-        padding_notify: bool,
-    ) -> Result<PendingPack, WidgetBoxError> {
+    fn pack_now(&self, object: OwnedWidget, packing: WidgetBoxPacking, pad_notify: bool) -> Result<WidgetBoxChildId, ToolkitError> {
         self.live()?;
-        let widget = object.widget_state();
-        let transition = widget.prepare_parent_transition(Some(&self.widget()))?;
-        let freeze = ChildNotifyFreeze::new(&widget);
+        let w = object.widget_state();
+        let tr = w.prepare_parent_transition(Some(&self.widget()))?;
+        let freeze = ChildNotifyFreeze::new(&w);
         let (id, change) = {
-            let mut state = self.inner.state.borrow_mut();
-            state.next_child += 1;
-            let id = WidgetBoxChildId {
-                owner: state.owner,
-                sequence: state.next_child,
-            };
-            widget.claim_container_parent(state.owner, &self.inner.widget)?;
-            let handler = match widget.connect_changed(self.child_handler(id)) {
-                Ok(handler) => handler,
-                Err(error) => {
-                    widget.release_container_parent(state.owner);
-                    return Err(error.into());
+            let mut st = self.inner.state.borrow_mut();
+            st.next_child += 1;
+            let id = WidgetBoxChildId { owner: st.owner, sequence: st.next_child };
+            w.claim_container_parent(st.owner, &self.inner.widget)?;
+            let weak = self.downgrade();
+            let handler = match w.connect_changed(move |c| {
+                let Some(b) = weak.upgrade() else { return };
+                match c {
+                    WidgetChange::Destroyed => { let _ = b.remove(id); }
+                    WidgetChange::Visible(_) | WidgetChange::ChildVisible(_) | WidgetChange::Layout(_) => { let _ = b.child_properties_changed(id); }
+                    _ => {}
                 }
+            }) {
+                Ok(h) => h,
+                Err(e) => { w.release_container_parent(st.owner); return Err(e); }
             };
-            state.handlers.insert(id, handler);
-            let record = WidgetBoxChildSnapshot {
-                id,
-                object,
-                widget: widget.clone(),
-                packing,
-                visible: widget.is_visible(),
-                child_visible: widget.is_child_visible(),
-                layout: widget.layout_properties(),
+            st.handlers.insert(id, handler);
+            let rec = WidgetBoxChildSnapshot {
+                id, object, widget: w.clone(), packing,
+                visible: w.is_visible(), child_visible: w.is_child_visible(), layout: w.layout_properties(),
             };
-            let change = Self::commit_locked(&mut state, WidgetBoxChangeKind::Added(id), |after| {
-                after.children.push(record);
-            });
-            (id, change)
+            (id, Self::commit_locked(&mut st, WidgetBoxChangeKind::Added(id), |a| a.children.push(rec)))
         };
-        let published = transition.publish();
-        let notifications = [
-            (packing.expand, "expand"),
-            (!packing.fill, "fill"),
-            (padding_notify, "padding"),
-            (packing.pack != WidgetBoxPack::Start, "pack-type"),
-            (true, "position"),
-        ]
-        .into_iter()
-        .filter_map(|(notify, name)| notify.then_some(name))
-        .collect();
-        Ok(PendingPack {
-            id,
-            widget,
-            change,
-            published,
-            freeze,
-            notifications,
-        })
-    }
-
-    fn finish_pack(&self, pending: PendingPack) -> Result<WidgetBoxChildId, WidgetBoxError> {
-        let PendingPack {
-            id,
-            widget,
-            change,
-            freeze,
-            notifications,
-            published,
-        } = pending;
-        self.finish_child_change(change, &widget, &notifications, Some(freeze), false)?;
+        let published = tr.publish();
+        let native = if matches!(published, Ok(true)) { w.finish_parent_native() } else { Ok(()) };
+        let notices: Vec<_> = [
+            (packing.expand, "expand"), (!packing.fill, "fill"), (pad_notify, "padding"),
+            (packing.pack != WidgetBoxPack::Start, "pack-type"), (true, "position"),
+        ].into_iter().filter_map(|(n, name)| n.then_some(name)).collect();
+        self.finish_child_change(change, &w, &notices, Some(freeze), false)?;
         published?;
-        Ok(id)
-    }
-
-    // The synchronous pack_native: the native phase is driven on this thread before the child
-    // notifications thaw; its failure is returned after the admission is committed.
-    fn pack_now(
-        &self,
-        object: OwnedWidget,
-        packing: WidgetBoxPacking,
-        padding_notify: bool,
-    ) -> Result<WidgetBoxChildId, WidgetBoxError> {
-        let pending = self.begin_pack(object, packing, padding_notify)?;
-        let native = if matches!(pending.published, Ok(true)) {
-            pending.widget.finish_parent_native()
-        } else {
-            Ok(())
-        };
-        let id = self.finish_pack(pending)?;
         native?;
         Ok(id)
     }
 
-    // Child notifications stay frozen through realization/mapping; cancellation thaws them
-    // and keeps the committed admission.
-    async fn pack_native(
-        &self,
-        object: OwnedWidget,
-        packing: WidgetBoxPacking,
-        padding_notify: bool,
-    ) -> Result<WidgetBoxChildId, WidgetBoxError> {
-        let pending = self.begin_pack(object, packing, padding_notify)?;
-        if matches!(pending.published, Ok(true)) {
-            pending.widget.complete_parent_native().await?;
-        }
-        self.finish_pack(pending)
-    }
-
-    fn child_handler(&self, id: WidgetBoxChildId) -> impl Fn(&WidgetChange) + 'static {
-        let weak = self.downgrade();
-        move |change| {
-            let Some(widget_box) = weak.upgrade() else {
-                return;
-            };
-            match change {
-                WidgetChange::Destroyed => {
-                    let _ = widget_box.remove(id);
-                }
-                WidgetChange::Visible(_)
-                | WidgetChange::ChildVisible(_)
-                | WidgetChange::Layout(_) => {
-                    let _ = widget_box.child_properties_changed(id);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Detach an exact admission without destroying it.
-    pub fn remove(&self, id: WidgetBoxChildId) -> Result<(), WidgetBoxError> {
-        let widget = self.child_widget(id)?;
-        let transition = if widget.is_destroyed() {
-            None
-        } else {
-            Some(widget.prepare_parent_transition(None)?)
+    pub fn remove(&self, id: WidgetBoxChildId) -> Result<(), ToolkitError> {
+        let w = {
+            let st = self.inner.state.borrow();
+            st.snapshot.children[Self::child_index(&st, id)?].widget.clone()
         };
-        self.detach(id, transition)
-    }
-
-    /// Prepares native unparenting with the child's property and child notifications frozen,
-    /// then detaches; cancelled native preparation keeps the admission.
-    pub async fn remove_async(&self, id: WidgetBoxChildId) -> Result<(), WidgetBoxError> {
-        let widget = self.child_widget(id)?;
-        let _child_notify = ChildNotifyFreeze::new(&widget);
-        let _notify = widget.freeze_notify();
-        let mut transition = widget.prepare_parent_transition(None)?;
-        transition.prepare_native_unparent().await?;
-        self.detach(id, Some(transition))
-    }
-
-    fn detach(
-        &self,
-        id: WidgetBoxChildId,
-        transition: Option<crate::widget::WidgetParentTransition>,
-    ) -> Result<(), WidgetBoxError> {
-        let (change, widget, handler) = {
-            let mut state = self.inner.state.borrow_mut();
-            let index = Self::child_index(&state, id)?;
-            let widget = state.snapshot.children[index].widget.clone();
-            widget.release_container_parent(state.owner);
-            let handler = state.handlers.remove(&id);
-            let change =
-                Self::commit_locked(&mut state, WidgetBoxChangeKind::Removed(id), |after| {
-                    after.children.remove(index);
-                    if after.center == Some(id) {
-                        after.center = None;
-                    }
-                });
-            (change, widget, handler)
+        let tr = (!w.is_destroyed()).then(|| w.prepare_parent_transition(None)).transpose()?;
+        let (change, handler) = {
+            let mut st = self.inner.state.borrow_mut();
+            let idx = Self::child_index(&st, id)?;
+            w.release_container_parent(st.owner);
+            let h = st.handlers.remove(&id);
+            let c = Self::commit_locked(&mut st, WidgetBoxChangeKind::Removed(id), |a| {
+                a.children.remove(idx);
+                if a.center == Some(id) { a.center = None; }
+            });
+            (c, h)
         };
-        let resize = widget.is_visible();
-        if let Some(handler) = handler {
-            widget.disconnect_changed(handler);
-        }
-        let published = transition.map(|transition| transition.publish());
+        let resize = w.is_visible();
+        if let Some(h) = handler { w.disconnect_changed(h); }
+        let published = tr.map(crate::widget::WidgetParentTransition::publish);
         self.deliver(change, resize)?;
-        if let Some(published) = published {
-            published?;
-        }
+        if let Some(p) = published { p?; }
         Ok(())
     }
 
-    fn child_properties_changed(&self, id: WidgetBoxChildId) -> Result<(), WidgetBoxError> {
+    fn child_properties_changed(&self, id: WidgetBoxChildId) -> Result<(), ToolkitError> {
         Self::child_index(&self.inner.state.borrow(), id)?;
-        self.commit(WidgetBoxChangeKind::ChildProperties(id), |snapshot| {
-            snapshot.allocation = None;
-            false
-        })
+        self.commit(WidgetBoxChangeKind::ChildProperties(id), |s| { s.allocation = None; false })
     }
 
-    pub fn query_child_packing(
-        &self,
-        id: WidgetBoxChildId,
-    ) -> Result<WidgetBoxPacking, WidgetBoxError> {
-        let state = self.inner.state.borrow();
-        Ok(state.snapshot.children[Self::child_index(&state, id)?].packing)
+    pub fn query_child_packing(&self, id: WidgetBoxChildId) -> Result<WidgetBoxPacking, ToolkitError> {
+        let st = self.inner.state.borrow();
+        Ok(st.snapshot.children[Self::child_index(&st, id)?].packing)
     }
 
-    /// Changed packing fields freeze together and thaw in source order (pack-type, padding,
-    /// fill, expand). Visible equal setters still queue a child resize.
-    pub fn set_child_packing(
-        &self,
-        id: WidgetBoxChildId,
-        packing: WidgetBoxPacking,
-    ) -> Result<(), WidgetBoxError> {
-        self.set_child_packing_raw(
-            id,
-            packing.expand,
-            packing.fill,
-            u32::from(packing.padding),
-            packing.pack,
-        )
-    }
-
-    pub fn set_child_packing_raw(
-        &self,
-        id: WidgetBoxChildId,
-        expand: bool,
-        fill: bool,
-        padding: u32,
-        pack: WidgetBoxPack,
-    ) -> Result<(), WidgetBoxError> {
-        let packing = raw_packing(expand, fill, padding, pack);
-        let (widget, change, notifications) = {
-            let mut state = self.inner.state.borrow_mut();
-            let index = Self::child_index(&state, id)?;
-            let child = &state.snapshot.children[index];
-            let old = child.packing;
-            let widget = child.widget.clone();
-            let notifications: Vec<_> = [
-                (old.expand != packing.expand, "expand"),
-                (old.fill != packing.fill, "fill"),
-                (u32::from(old.padding) != padding, "padding"),
-                (old.pack != packing.pack, "pack-type"),
-            ]
-            .into_iter()
-            .filter_map(|(changed, name)| changed.then_some(name))
-            .collect();
-            let change =
-                Self::commit_locked(&mut state, WidgetBoxChangeKind::Packing(id), |after| {
-                    after.children[index].packing = packing;
-                });
-            (widget, change, notifications)
+    pub fn set_child_packing(&self, id: WidgetBoxChildId, packing: WidgetBoxPacking) -> Result<(), ToolkitError> {
+        let (w, change, notices) = {
+            let mut st = self.inner.state.borrow_mut();
+            let idx = Self::child_index(&st, id)?;
+            let old = st.snapshot.children[idx].packing;
+            let w = st.snapshot.children[idx].widget.clone();
+            let notices: Vec<_> = [
+                (old.expand != packing.expand, "expand"), (old.fill != packing.fill, "fill"),
+                (old.padding != packing.padding, "padding"), (old.pack != packing.pack, "pack-type"),
+            ].into_iter().filter_map(|(ch, n)| ch.then_some(n)).collect();
+            let c = Self::commit_locked(&mut st, WidgetBoxChangeKind::Packing(id), |a| a.children[idx].packing = packing);
+            (w, c, notices)
         };
-        let freeze = ChildNotifyFreeze::new(&widget);
-        self.finish_child_change(change, &widget, &notifications, Some(freeze), true)
+        let freeze = ChildNotifyFreeze::new(&w);
+        self.finish_child_change(change, &w, &notices, Some(freeze), true)
     }
 
-    /// Indices resolve after removal; negative and out-of-range positions append. Only a literal
-    /// current index is a no-op; an already-last append still emits position and queues a resize.
-    pub fn reorder_child(&self, id: WidgetBoxChildId, position: i32) -> Result<(), WidgetBoxError> {
-        let (widget, change) = {
-            let mut state = self.inner.state.borrow_mut();
-            let old = Self::child_index(&state, id)?;
-            if position == old as i32 {
-                return Ok(());
-            }
-            let widget = state.snapshot.children[old].widget.clone();
-            let change =
-                Self::commit_locked(&mut state, WidgetBoxChangeKind::Reordered(id), |after| {
-                    let last = after.children.len() - 1;
-                    let target = usize::try_from(position)
-                        .ok()
-                        .filter(|position| *position <= last)
-                        .unwrap_or(last);
-                    let child = after.children.remove(old);
-                    after.children.insert(target, child);
-                });
-            (widget, change)
+    pub fn reorder_child(&self, id: WidgetBoxChildId, position: i32) -> Result<(), ToolkitError> {
+        let (w, change) = {
+            let mut st = self.inner.state.borrow_mut();
+            let old = Self::child_index(&st, id)?;
+            if position == old as i32 { return Ok(()); }
+            let w = st.snapshot.children[old].widget.clone();
+            let c = Self::commit_locked(&mut st, WidgetBoxChangeKind::Reordered(id), |a| {
+                let last = a.children.len() - 1;
+                let target = usize::try_from(position).ok().filter(|p| *p <= last).unwrap_or(last);
+                let child = a.children.remove(old);
+                a.children.insert(target, child);
+            });
+            (w, c)
         };
-        self.finish_child_change(change, &widget, &["position"], None, true)
+        self.finish_child_change(change, &w, &["position"], None, true)
     }
 
-    /// Commit orientation, then synchronize the Orientable CSS classes.
-    pub fn set_orientation(&self, orientation: BoxOrientation) -> Result<(), WidgetBoxError> {
-        self.commit(WidgetBoxChangeKind::Policy, |snapshot| {
-            replace_changed(&mut snapshot.orientation, orientation)
-        })?;
+    pub fn set_orientation(&self, orientation: BoxOrientation) -> Result<(), ToolkitError> {
+        self.commit(WidgetBoxChangeKind::Policy, |s| replace_changed(&mut s.orientation, orientation))?;
         if self.orientation() == orientation && !self.retain_orientation_style() {
-            return Err(WidgetBoxError::Style);
+            return Err(box_err(ErrorKind::Style, "widget box: style"));
         }
         Ok(())
     }
-
-    /// Store exact signed spacing; negative overlapping layout remains an explicit error.
-    pub fn set_spacing(&self, spacing: i16) -> Result<(), WidgetBoxError> {
-        self.set_spacing_raw(i32::from(spacing))
+    pub fn set_spacing(&self, spacing: i16) { self.set_spacing_raw(i32::from(spacing)); }
+    pub(crate) fn set_spacing_raw(&self, spacing: i32) {
+        let clamped = spacing.clamp(0, i32::from(i16::MAX)) as i16;
+        if self.spacing() == clamped { return; }
+        let _ = self.commit(WidgetBoxChangeKind::PropertyNotified(WidgetBoxProperty::Spacing), |s| {
+            s.spacing = clamped; s.allocation = None; true
+        });
     }
+    pub fn set_homogeneous(&self, v: bool) -> Result<(), ToolkitError> { self.commit(WidgetBoxChangeKind::Policy, |s| replace_changed(&mut s.homogeneous, v)) }
+    pub fn set_baseline_position(&self, p: WidgetBoxBaselinePosition) -> Result<(), ToolkitError> { self.commit(WidgetBoxChangeKind::Policy, |s| replace_changed(&mut s.baseline_position, p)) }
+    pub fn set_direction(&self, d: WidgetLayoutDirection) -> Result<(), ToolkitError> { self.commit(WidgetBoxChangeKind::Policy, |s| replace_changed(&mut s.direction, d)) }
+    pub fn invalidate_layout(&self) -> Result<(), ToolkitError> { self.commit(WidgetBoxChangeKind::Invalidated, |s| { s.allocation = None; true }) }
 
-    /// Compare the source gint input before signed-sixteen-bit storage narrowing.
-    /// Wrapped equal storage still emits the source notification and resize request.
-    pub fn set_spacing_raw(&self, spacing: i32) -> Result<(), WidgetBoxError> {
-        if i32::from(self.spacing()) == spacing {
-            return Ok(());
-        }
-        let kind = WidgetBoxChangeKind::PropertyNotified(WidgetBoxProperty::Spacing);
-        self.commit(kind, |snapshot| {
-            snapshot.spacing = spacing as i16;
-            snapshot.allocation = None;
-            true
-        })
-    }
-
-    pub fn set_homogeneous(&self, homogeneous: bool) -> Result<(), WidgetBoxError> {
-        self.commit(WidgetBoxChangeKind::Policy, |snapshot| {
-            replace_changed(&mut snapshot.homogeneous, homogeneous)
-        })
-    }
-
-    pub fn set_baseline_position(
-        &self,
-        position: WidgetBoxBaselinePosition,
-    ) -> Result<(), WidgetBoxError> {
-        self.commit(WidgetBoxChangeKind::Policy, |snapshot| {
-            replace_changed(&mut snapshot.baseline_position, position)
-        })
-    }
-
-    /// Explicit caller horizontal RTL policy, without inherited native direction.
-    pub fn set_direction(&self, direction: WidgetLayoutDirection) -> Result<(), WidgetBoxError> {
-        self.commit(WidgetBoxChangeKind::Policy, |snapshot| {
-            replace_changed(&mut snapshot.direction, direction)
-        })
-    }
-
-    /// Force invalidation for external text/font/style/provider changes which do not emit
-    /// WidgetChange. This always commits a change and queues a resize.
-    pub fn invalidate_layout(&self) -> Result<(), WidgetBoxError> {
-        self.commit(WidgetBoxChangeKind::Invalidated, |snapshot| {
-            snapshot.allocation = None;
-            true
-        })
-    }
-
-    pub fn capture_layout(&self) -> Result<WidgetBoxLayoutCapture, WidgetBoxError> {
+    pub fn capture_layout(&self) -> Result<WidgetBoxLayoutCapture, ToolkitError> {
         self.live()?;
-        Ok(WidgetBoxLayoutCapture {
-            owner: self.downgrade(),
-            snapshot: self.snapshot(),
-        })
+        Ok(WidgetBoxLayoutCapture { owner: self.downgrade(), snapshot: self.snapshot() })
     }
 
-    /// Observe committed changes. Capture WeakWidgetBox to avoid cycles.
-    pub fn connect_changed(&self, callback: impl Fn(&WidgetBoxChange) + 'static) -> HandlerId {
-        self.inner.changed.connect(callback)
+    crate::signal_methods! {
+        pub connect connect_changed(&WidgetBoxChange) => [inner.changed];
+        pub disconnect disconnect_changed => [inner.changed];
     }
 
-    pub fn disconnect_changed(&self, handler: HandlerId) -> bool {
-        self.inner.changed.disconnect(handler)
-    }
-
-    /// Base destruction releases and destroys every admitted child.
     fn destroy_children(&self) {
         let (change, handlers) = {
-            let mut state = self.inner.state.borrow_mut();
-            for child in &state.snapshot.children {
-                child.widget.release_container_parent(state.owner);
-            }
-            let handlers = std::mem::take(&mut state.handlers);
-            let change = Self::commit_locked(&mut state, WidgetBoxChangeKind::Destroyed, |after| {
-                after.children.clear();
-                after.center = None;
-                after.allocation = None;
-            });
-            (change, handlers)
+            let mut st = self.inner.state.borrow_mut();
+            for c in &st.snapshot.children { c.widget.release_container_parent(st.owner); }
+            let handlers = std::mem::take(&mut st.handlers);
+            let c = Self::commit_locked(&mut st, WidgetBoxChangeKind::Destroyed, |a| { a.children.clear(); a.center = None; a.allocation = None; });
+            (c, handlers)
         };
-        if let Some(change) = &change {
-            for child in &change.before.children {
-                if let Some(handler) = handlers.get(&child.id) {
-                    child.widget.disconnect_changed(*handler);
-                }
-                child.widget.destroy();
+        if let Some(c) = &change {
+            for ch in &c.before.children {
+                if let Some(&h) = handlers.get(&ch.id) { ch.widget.disconnect_changed(h); }
+                ch.widget.destroy();
             }
         }
         let _ = self.deliver(change, false);
     }
 }
 
-fn raw_packing(expand: bool, fill: bool, padding: u32, pack: WidgetBoxPack) -> WidgetBoxPacking {
-    WidgetBoxPacking {
-        expand,
-        fill,
-        padding: padding as u16,
-        pack,
-    }
-}
-
-/// Owned snapshot for external measurement; it is obsolete once the box commits another
-/// revision. External text/font changes that do not emit WidgetChange need invalidate_layout.
 pub struct WidgetBoxLayoutCapture {
     owner: WeakWidgetBox,
     snapshot: WidgetBoxSnapshot,
 }
 
 impl WidgetBoxLayoutCapture {
-    pub fn snapshot(&self) -> &WidgetBoxSnapshot {
-        &self.snapshot
+    pub fn snapshot(&self) -> &WidgetBoxSnapshot { &self.snapshot }
+    fn owner(&self) -> Result<WidgetBox, ToolkitError> {
+        self.owner.upgrade()
+            .filter(|o| !o.widget().is_destroyed() && o.current_revision() == self.snapshot.revision)
+            .ok_or_else(|| box_err(ErrorKind::InvalidArgument, "widget box: obsolete snapshot"))
     }
-
-    fn owner(&self) -> Result<WidgetBox, WidgetBoxError> {
-        self.owner
-            .upgrade()
-            .filter(|owner| {
-                !owner.widget().is_destroyed() && owner.current_revision() == self.snapshot.revision
-            })
-            .ok_or(WidgetBoxError::ObsoleteSnapshot)
+    pub fn check_current(&self) -> Result<(), ToolkitError> { self.owner().map(|_| ()) }
+    pub(crate) fn set_native_direction(&mut self, direction: WidgetLayoutDirection) { self.snapshot.direction = direction; }
+    pub(crate) fn main_plan(&self, reqs: &[WidgetBoxChildRequest], extent: u32, pad: u32) -> Result<WidgetBoxMainPlan, ToolkitError> {
+        plan_main_axis(&self.snapshot, &requests_by_id(&self.snapshot, reqs)?, extent, pad)
     }
-
-    pub fn check_current(&self) -> Result<(), WidgetBoxError> {
-        self.owner().map(|_| ())
+    pub(crate) fn allocation_plan(&self, reqs: &[WidgetBoxChildRequest], extent: u32, pad: u32) -> Result<WidgetBoxMainPlan, ToolkitError> {
+        plan_allocation_axis(&self.snapshot, &requests_by_id(&self.snapshot, reqs)?, extent, pad)
     }
-
-    pub(crate) fn set_native_direction(&mut self, direction: WidgetLayoutDirection) {
-        self.snapshot.direction = direction;
+    pub(crate) fn measure_ordinary(&self, reqs: &[WidgetBoxChildRequest], pad: u32) -> Result<WidgetBoxMeasurement, ToolkitError> {
+        let mut s = self.snapshot.clone();
+        s.center = None;
+        measure_box(&s, reqs, pad)
     }
-
-    pub(crate) fn main_plan(
-        &self,
-        requests: &[WidgetBoxChildRequest],
-        extent: u32,
-        outer_padding: u32,
-    ) -> Result<WidgetBoxMainPlan, WidgetBoxError> {
-        let indexed = requests_by_id(&self.snapshot, requests)?;
-        plan_main_axis(&self.snapshot, &indexed, extent, outer_padding)
-    }
-
-    pub(crate) fn allocation_plan(
-        &self,
-        requests: &[WidgetBoxChildRequest],
-        extent: u32,
-        outer_padding: u32,
-    ) -> Result<WidgetBoxMainPlan, WidgetBoxError> {
-        let indexed = requests_by_id(&self.snapshot, requests)?;
-        plan_allocation_axis(&self.snapshot, &indexed, extent, outer_padding)
-    }
-
-    /// Measures with any center treated as an ordinary child, as GTK constrained queries do.
-    pub(crate) fn measure_ordinary(
-        &self,
-        requests: &[WidgetBoxChildRequest],
-        outer_padding: u32,
-    ) -> Result<WidgetBoxMeasurement, WidgetBoxError> {
-        let mut snapshot = self.snapshot.clone();
-        snapshot.center = None;
-        measure_box(&snapshot, requests, outer_padding)
-    }
-
-    pub(crate) fn preview_allocation(
-        &self,
-        requests: &[WidgetBoxChildRequest],
-        rectangle: PixelRect,
-        outer_padding: u32,
-        baseline: Option<i32>,
-    ) -> Result<WidgetBoxAllocation, WidgetBoxError> {
-        allocate_box(&self.snapshot, requests, rectangle, outer_padding, baseline)
-    }
-
-    pub fn measure(
-        &self,
-        requests: &[WidgetBoxChildRequest],
-        outer_padding: u32,
-    ) -> Result<WidgetBoxMeasurement, WidgetBoxError> {
+    pub fn measure(&self, reqs: &[WidgetBoxChildRequest], pad: u32) -> Result<WidgetBoxMeasurement, ToolkitError> {
         self.check_current()?;
-        measure_box(&self.snapshot, requests, outer_padding)
+        measure_box(&self.snapshot, reqs, pad)
     }
-
-    /// Compute and commit local geometry. Parent baseline is relative to allocation top;
-    /// undersized or outside-domain input errors (GTK overlap unsupported).
-    pub fn allocate(
-        &self,
-        requests: &[WidgetBoxChildRequest],
-        rectangle: PixelRect,
-        outer_padding: u32,
-        parent_baseline: Option<i32>,
-    ) -> Result<WidgetBoxAllocation, WidgetBoxError> {
+    pub fn allocate(&self, reqs: &[WidgetBoxChildRequest], rect: PixelRect, pad: u32, baseline: Option<i32>) -> Result<WidgetBoxAllocation, ToolkitError> {
         let owner = self.owner()?;
-        let allocation = allocate_box(
-            &self.snapshot,
-            requests,
-            rectangle,
-            outer_padding,
-            parent_baseline,
-        )?;
-        let committed = allocation.clone();
-        owner.commit(WidgetBoxChangeKind::Allocated, |snapshot| {
-            snapshot.allocation = Some(committed);
-            false
-        })?;
-        Ok(allocation)
+        let alloc = allocate_box(&self.snapshot, reqs, rect, pad, baseline)?;
+        let committed = alloc.clone();
+        owner.commit(WidgetBoxChangeKind::Allocated, |s| { s.allocation = Some(committed); false })?;
+        Ok(alloc)
     }
 }
 
 pub(crate) struct WidgetBoxMainSlot {
     pub(crate) id: WidgetBoxChildId,
-    // Contextual queries may be narrower than minimum; GTK keeps the signed slot
-    // while a fill provider still receives at least one logical pixel.
     pub(crate) slot_extent: i64,
     pub(crate) content_extent: u32,
 }
@@ -2055,771 +897,296 @@ pub(crate) struct WidgetBoxMainPlan {
     pub(crate) unused_main: u32,
 }
 
-fn main_request(orientation: BoxOrientation, request: &WidgetBoxChildRequest) -> RequestedSize {
-    match orientation {
-        BoxOrientation::Horizontal => request.horizontal,
-        BoxOrientation::Vertical => request.vertical,
-    }
+fn main_req(o: BoxOrientation, r: &WidgetBoxChildRequest) -> RequestedSize {
+    match o { BoxOrientation::Horizontal => r.horizontal, BoxOrientation::Vertical => r.vertical }
 }
-
-fn unsigned_spacing(snapshot: &WidgetBoxSnapshot) -> Result<u32, WidgetBoxError> {
-    u32::try_from(snapshot.spacing).map_err(|_| WidgetBoxError::NegativeSpacingUnsupported)
+fn unsigned_spacing(s: &WidgetBoxSnapshot) -> Result<u32, ToolkitError> {
+    u32::try_from(s.spacing).map_err(|_| box_err(ErrorKind::Unsupported, "widget box: negative spacing unsupported"))
 }
+fn visible_center(s: &WidgetBoxSnapshot) -> Option<&WidgetBoxChildSnapshot> {
+    s.children.iter().find(|c| Some(c.id) == s.center && c.visible)
+}
+fn signed_gint(v: i64) -> Result<i64, ToolkitError> { i32::try_from(v).map_err(|_| overflow_err())?; Ok(v) }
+fn checked_size(v: u64) -> Result<u32, ToolkitError> { if v > u64::from(MAX_PIXEL_COUNT) { Err(overflow_err()) } else { Ok(v as u32) } }
 
-fn plan_main_axis(
-    snapshot: &WidgetBoxSnapshot,
-    requests: &BTreeMap<WidgetBoxChildId, WidgetBoxChildRequest>,
-    extent: u32,
-    outer_padding: u32,
-) -> Result<WidgetBoxMainPlan, WidgetBoxError> {
-    if extent > MAX_PIXEL_COUNT || outer_padding > MAX_PIXEL_COUNT {
-        return Err(WidgetBoxError::ArithmeticOverflow);
-    }
-    checked_size(u64::from(outer_padding) * u64::from(BOX_PADDING_EDGES))?;
-    let spacing = unsigned_spacing(snapshot)?;
-    let visible: Vec<_> = snapshot
-        .children
-        .iter()
-        .filter(|child| child.visible)
-        .map(|child| {
-            Ok((
-                child,
-                requests
-                    .get(&child.id)
-                    .ok_or(WidgetBoxError::MissingRequest)?,
-            ))
-        })
-        .collect::<Result<_, WidgetBoxError>>()?;
+fn plan_main_axis(s: &WidgetBoxSnapshot, reqs: &BTreeMap<WidgetBoxChildId, WidgetBoxChildRequest>, extent: u32, pad: u32) -> Result<WidgetBoxMainPlan, ToolkitError> {
+    if extent > MAX_PIXEL_COUNT || pad > MAX_PIXEL_COUNT { return Err(overflow_err()); }
+    checked_size(u64::from(pad) * u64::from(BOX_PADDING_EDGES))?;
+    let spacing = unsigned_spacing(s)?;
+    let visible: Vec<_> = s.children.iter().filter(|c| c.visible).map(|c| Ok((c, reqs.get(&c.id).ok_or_else(missing_req)?))).collect::<Result<_, ToolkitError>>()?;
     let count = visible.len();
-    let mut sizes = Vec::with_capacity(count);
-    let mut minimum = 0_u64;
-    let mut expands = 0_usize;
-    for (child, request) in &visible {
-        let size = main_request(snapshot.orientation, request);
-        minimum = minimum
-            .checked_add(
-                u64::from(size.minimum())
-                    + u64::from(child.packing.padding) * u64::from(BOX_PADDING_EDGES),
-            )
-            .ok_or(WidgetBoxError::ArithmeticOverflow)?;
-        sizes.push(size);
-        expands += usize::from(child.packing.expand || request.computed_expand);
+    let (mut sizes, mut min, mut expands) = (Vec::with_capacity(count), 0u64, 0usize);
+    for (c, r) in &visible {
+        let sz = main_req(s.orientation, r);
+        min = min.checked_add(u64::from(sz.minimum()) + u64::from(c.packing.padding) * u64::from(BOX_PADDING_EDGES)).ok_or_else(overflow_err)?;
+        sizes.push(sz);
+        expands += usize::from(c.packing.expand || r.computed_expand);
     }
-    checked_size(minimum)?;
-    let available = i64::from(extent)
-        - i64::from(outer_padding) * i64::from(BOX_PADDING_EDGES)
-        - i64::from(spacing) * count.saturating_sub(1) as i64;
-    // Source gint intermediates are checked even when the later homogeneous
-    // branch discards the subtraction or MAX(0, size) would hide overflow.
-    signed_gint(available)?;
-    signed_gint(available - minimum as i64)?;
-    let remainder_space = if snapshot.homogeneous || count == 0 {
-        0
-    } else {
-        distribute_natural_allocation(
-            checked_size((available - minimum as i64).max(0) as u64)?,
-            &mut sizes,
-        )?
-    };
-    let (share, mut remainder) = if snapshot.homogeneous && count > 0 {
-        (available / count as i64, available % count as i64)
-    } else if expands > 0 {
-        (
-            i64::from(remainder_space) / expands as i64,
-            i64::from(remainder_space) % expands as i64,
-        )
-    } else {
-        (0, 0)
-    };
-    // Start children take the remainder pixels before End children; slots keep list order.
+    checked_size(min)?;
+    let avail = i64::from(extent) - i64::from(pad) * i64::from(BOX_PADDING_EDGES) - i64::from(spacing) * count.saturating_sub(1) as i64;
+    signed_gint(avail)?;
+    signed_gint(avail - min as i64)?;
+    let rem_space = if s.homogeneous || count == 0 { 0 } else { distribute_natural_allocation(checked_size((avail - min as i64).max(0) as u64)?, &mut sizes)? };
+    let (share, mut rem) = if s.homogeneous && count > 0 { (avail / count as i64, avail % count as i64) }
+        else if expands > 0 { (i64::from(rem_space) / expands as i64, i64::from(rem_space) % expands as i64) }
+        else { (0, 0) };
     let mut slots: Vec<Option<WidgetBoxMainSlot>> = (0..count).map(|_| None).collect();
     for pack in [WidgetBoxPack::Start, WidgetBoxPack::End] {
-        for (index, (child, request)) in visible.iter().enumerate() {
-            if child.packing.pack != pack {
-                continue;
-            }
-            let expanding = child.packing.expand || request.computed_expand;
-            let padding = i64::from(child.packing.padding) * i64::from(BOX_PADDING_EDGES);
-            let mut slot = if snapshot.homogeneous {
-                share
-            } else {
-                i64::from(sizes[index].minimum()) + padding + if expanding { share } else { 0 }
-            };
-            if (snapshot.homogeneous || expanding) && remainder > 0 {
-                slot += 1;
-                remainder -= 1;
-            }
+        for (i, (c, r)) in visible.iter().enumerate() {
+            if c.packing.pack != pack { continue; }
+            let exp = c.packing.expand || r.computed_expand;
+            let p = i64::from(c.packing.padding) * i64::from(BOX_PADDING_EDGES);
+            let mut slot = if s.homogeneous { share } else { i64::from(sizes[i].minimum()) + p + if exp { share } else { 0 } };
+            if (s.homogeneous || exp) && rem > 0 { slot += 1; rem -= 1; }
             signed_gint(slot)?;
-            signed_gint(slot - padding)?;
-            let content = if child.packing.fill {
-                (slot - padding).max(i64::from(MIN_WIDGET_BOX_CONTENT_EXTENT))
-            } else {
-                i64::from(sizes[index].minimum())
-            };
-            slots[index] = Some(WidgetBoxMainSlot {
-                id: child.id,
-                slot_extent: slot,
-                content_extent: checked_size(content as u64)?,
-            });
+            signed_gint(slot - p)?;
+            let content = if c.packing.fill { (slot - p).max(i64::from(MIN_CONTENT_EXTENT)) } else { i64::from(sizes[i].minimum()) };
+            slots[i] = Some(WidgetBoxMainSlot { id: c.id, slot_extent: slot, content_extent: checked_size(content as u64)? });
         }
     }
-    let unused_main = if count == 0 {
-        checked_size(available.max(0) as u64)?
-    } else if snapshot.homogeneous || expands > 0 {
-        0
+    let unused_main = if count == 0 { checked_size(avail.max(0) as u64)? } else if s.homogeneous || expands > 0 { 0 } else { rem_space };
+    Ok(WidgetBoxMainPlan { slots: slots.into_iter().flatten().collect(), unused_main })
+}
+
+fn plan_allocation_axis(s: &WidgetBoxSnapshot, reqs: &BTreeMap<WidgetBoxChildId, WidgetBoxChildRequest>, extent: u32, pad: u32) -> Result<WidgetBoxMainPlan, ToolkitError> {
+    let Some(center) = visible_center(s) else { return plan_main_axis(s, reqs, extent, pad) };
+    if extent > MAX_PIXEL_COUNT || pad > MAX_PIXEL_COUNT { return Err(overflow_err()); }
+    let spacing = i64::from(unsigned_spacing(s)?);
+    let main = signed_gint(i64::from(extent) - i64::from(pad) * i64::from(BOX_PADDING_EDGES))?;
+    let csz = main_req(s.orientation, reqs.get(&center.id).ok_or_else(missing_req)?);
+    let (mut sizes, mut sides) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
+    let (mut min, mut nat, mut expands) = ([0i64; 2], [0i64; 2], [0usize; 2]);
+    for (side, pack) in [WidgetBoxPack::Start, WidgetBoxPack::End].into_iter().enumerate() {
+        for c in s.children.iter().filter(|c| c.visible && c.id != center.id && c.packing.pack == pack) {
+            let r = reqs.get(&c.id).ok_or_else(missing_req)?;
+            sizes[side].push(main_req(s.orientation, r));
+            sides[side].push((c, r));
+        }
+        min[side] = signed_gint(sides[side].len() as i64 * spacing)?;
+        nat[side] = min[side];
+        for (i, (c, r)) in sides[side].iter().enumerate() {
+            let p = i64::from(c.packing.padding) * i64::from(BOX_PADDING_EDGES);
+            min[side] = signed_gint(min[side] + i64::from(sizes[side][i].minimum()) + p)?;
+            nat[side] = signed_gint(nat[side] + i64::from(sizes[side][i].natural()) + p)?;
+            expands[side] += usize::from(c.packing.expand || r.computed_expand);
+        }
+    }
+    let centered = signed_gint(if center.packing.expand {
+        signed_gint(main - signed_gint(2 * nat[0].max(nat[1]))?)?.max(i64::from(csz.minimum()))
     } else {
-        remainder_space
-    };
-    Ok(WidgetBoxMainPlan {
-        slots: slots.into_iter().flatten().collect(),
-        unused_main,
-    })
-}
-
-fn visible_center(snapshot: &WidgetBoxSnapshot) -> Option<&WidgetBoxChildSnapshot> {
-    snapshot
-        .children
-        .iter()
-        .find(|child| Some(child.id) == snapshot.center && child.visible)
-}
-
-fn signed_gint(value: i64) -> Result<i64, WidgetBoxError> {
-    i32::try_from(value).map_err(|_| WidgetBoxError::ArithmeticOverflow)?;
-    Ok(value)
-}
-
-fn plan_allocation_axis(
-    snapshot: &WidgetBoxSnapshot,
-    requests: &BTreeMap<WidgetBoxChildId, WidgetBoxChildRequest>,
-    extent: u32,
-    outer_padding: u32,
-) -> Result<WidgetBoxMainPlan, WidgetBoxError> {
-    let Some(center) = visible_center(snapshot) else {
-        return plan_main_axis(snapshot, requests, extent, outer_padding);
-    };
-    if extent > MAX_PIXEL_COUNT || outer_padding > MAX_PIXEL_COUNT {
-        return Err(WidgetBoxError::ArithmeticOverflow);
-    }
-    let spacing = i64::from(unsigned_spacing(snapshot)?);
-    let main =
-        signed_gint(i64::from(extent) - i64::from(outer_padding) * i64::from(BOX_PADDING_EDGES))?;
-    let request_of = |id| requests.get(id).ok_or(WidgetBoxError::MissingRequest);
-    let center_size = main_request(snapshot.orientation, request_of(&center.id)?);
-    let mut sizes = [Vec::new(), Vec::new()];
-    let mut sides = [Vec::new(), Vec::new()];
-    let mut minimum = [0_i64; 2];
-    let mut natural = [0_i64; 2];
-    let mut expands = [0_usize; 2];
-    for (side, pack) in [WidgetBoxPack::Start, WidgetBoxPack::End]
-        .into_iter()
-        .enumerate()
-    {
-        for child in snapshot
-            .children
-            .iter()
-            .filter(|child| child.visible && child.id != center.id && child.packing.pack == pack)
-        {
-            let request = request_of(&child.id)?;
-            sizes[side].push(main_request(snapshot.orientation, request));
-            sides[side].push((child, request));
-        }
-        minimum[side] = signed_gint(sides[side].len() as i64 * spacing)?;
-        natural[side] = minimum[side];
-        for (index, (child, request)) in sides[side].iter().enumerate() {
-            let size = sizes[side][index];
-            let padding = i64::from(child.packing.padding) * i64::from(BOX_PADDING_EDGES);
-            minimum[side] = signed_gint(minimum[side] + i64::from(size.minimum()) + padding)?;
-            natural[side] = signed_gint(natural[side] + i64::from(size.natural()) + padding)?;
-            expands[side] += usize::from(child.packing.expand || request.computed_expand);
-        }
-    }
-    let centered = if center.packing.expand {
-        signed_gint(main - signed_gint(2 * natural[0].max(natural[1]))?)?
-            .max(i64::from(center_size.minimum()))
-    } else {
-        i64::from(center_size.natural())
-            .min(signed_gint(main - minimum[0] - minimum[1])?)
-            .max(i64::from(center_size.minimum()))
-    };
-    let centered = signed_gint(centered)?;
-    let mut share = [0_i64; 2];
-    let mut remainder = [0_i64; 2];
-    if snapshot.homogeneous {
+        i64::from(csz.natural()).min(signed_gint(main - min[0] - min[1])?).max(i64::from(csz.minimum()))
+    })?;
+    let (mut share, mut rem) = ([0i64; 2], [0i64; 2]);
+    if s.homogeneous {
         for side in 0..2 {
-            let count = sides[side].len() as i64;
-            share[side] = if count == 0 {
-                0
-            } else {
-                signed_gint((main - centered) / 2 - count * spacing)? / count
-            };
+            let cnt = sides[side].len() as i64;
+            share[side] = if cnt == 0 { 0 } else { signed_gint((main - centered) / 2 - cnt * spacing)? / cnt };
         }
         share[0] = share[0].min(share[1]);
         share[1] = share[0];
     } else {
         for side in 0..2 {
-            let available = signed_gint((main - centered) / 2 - minimum[side])?
-                .min(signed_gint(main - centered - minimum[0] - minimum[1])?);
-            let left = distribute_natural_allocation(
-                checked_size(available.max(0) as u64)?,
-                &mut sizes[side],
-            )?;
-            if expands[side] > 0 {
-                share[side] = i64::from(left) / expands[side] as i64;
-                remainder[side] = i64::from(left) % expands[side] as i64;
-            }
+            let av = signed_gint((main - centered) / 2 - min[side])?.min(signed_gint(main - centered - min[0] - min[1])?);
+            let left = distribute_natural_allocation(checked_size(av.max(0) as u64)?, &mut sizes[side])?;
+            if expands[side] > 0 { share[side] = i64::from(left) / expands[side] as i64; rem[side] = i64::from(left) % expands[side] as i64; }
         }
     }
     let mut slots = Vec::with_capacity(sides[0].len() + sides[1].len() + 1);
     let mut used = centered;
     for side in 0..2 {
-        for (index, (child, request)) in sides[side].iter().enumerate() {
-            let expanding = child.packing.expand || request.computed_expand;
-            let padding = i64::from(child.packing.padding) * i64::from(BOX_PADDING_EDGES);
-            let mut slot = if snapshot.homogeneous {
-                share[side]
-            } else {
-                i64::from(sizes[side][index].minimum())
-                    + padding
-                    + if expanding { share[side] } else { 0 }
-            };
-            if !snapshot.homogeneous && expanding && remainder[side] > 0 {
-                slot += 1;
-                remainder[side] -= 1;
-            }
+        for (i, (c, r)) in sides[side].iter().enumerate() {
+            let exp = c.packing.expand || r.computed_expand;
+            let p = i64::from(c.packing.padding) * i64::from(BOX_PADDING_EDGES);
+            let mut slot = if s.homogeneous { share[side] } else { i64::from(sizes[side][i].minimum()) + p + if exp { share[side] } else { 0 } };
+            if !s.homogeneous && exp && rem[side] > 0 { slot += 1; rem[side] -= 1; }
             slot = signed_gint(slot)?;
-            let content = if child.packing.fill {
-                signed_gint(slot - padding)?.max(i64::from(MIN_WIDGET_BOX_CONTENT_EXTENT))
-            } else {
-                i64::from(sizes[side][index].minimum())
-            };
-            slots.push(WidgetBoxMainSlot {
-                id: child.id,
-                slot_extent: slot,
-                content_extent: checked_size(content as u64)?,
-            });
+            let content = if c.packing.fill { signed_gint(slot - p)?.max(i64::from(MIN_CONTENT_EXTENT)) } else { i64::from(sizes[side][i].minimum()) };
+            slots.push(WidgetBoxMainSlot { id: c.id, slot_extent: slot, content_extent: checked_size(content as u64)? });
             used = signed_gint(used + slot + spacing)?;
         }
     }
-    slots.push(WidgetBoxMainSlot {
-        id: center.id,
-        slot_extent: centered,
-        content_extent: checked_size(centered as u64)?,
-    });
-    Ok(WidgetBoxMainPlan {
-        slots,
-        unused_main: checked_size((main - used).max(0) as u64)?,
-    })
+    slots.push(WidgetBoxMainSlot { id: center.id, slot_extent: centered, content_extent: checked_size(centered as u64)? });
+    Ok(WidgetBoxMainPlan { slots, unused_main: checked_size((main - used).max(0) as u64)? })
 }
 
-/// Indexes one request per admission; every visible child needs one with consistent baselines.
-fn requests_by_id(
-    snapshot: &WidgetBoxSnapshot,
-    requests: &[WidgetBoxChildRequest],
-) -> Result<BTreeMap<WidgetBoxChildId, WidgetBoxChildRequest>, WidgetBoxError> {
-    let mut indexed = BTreeMap::new();
-    for request in requests {
-        let child = snapshot
-            .children
-            .iter()
-            .find(|child| child.id == request.id)
-            .ok_or(WidgetBoxError::MissingChild)?;
-        let invalid_baseline = request.baselines.is_some_and(|baselines| {
-            baselines.minimum < 0
-                || baselines.natural < 0
-                || baselines.minimum as u32 > request.vertical.minimum()
-                || baselines.natural as u32 > request.vertical.natural()
-        });
-        if child.visible && invalid_baseline {
-            return Err(WidgetBoxError::InvalidBaseline);
-        }
-        if indexed.insert(request.id, *request).is_some() {
-            return Err(WidgetBoxError::DuplicateRequest);
-        }
+fn requests_by_id(s: &WidgetBoxSnapshot, reqs: &[WidgetBoxChildRequest]) -> Result<BTreeMap<WidgetBoxChildId, WidgetBoxChildRequest>, ToolkitError> {
+    let mut idx = BTreeMap::new();
+    for r in reqs {
+        let c = s.children.iter().find(|c| c.id == r.id).ok_or_else(missing_child)?;
+        let bad_bl = r.baselines.is_some_and(|b| b.minimum < 0 || b.natural < 0 || b.minimum as u32 > r.vertical.minimum() || b.natural as u32 > r.vertical.natural());
+        if c.visible && bad_bl { return Err(box_err(ErrorKind::InvalidArgument, "widget box: invalid baseline")); }
+        if idx.insert(r.id, *r).is_some() { return Err(box_err(ErrorKind::AlreadyAttached, "widget box: duplicate request")); }
     }
-    if snapshot
-        .children
-        .iter()
-        .any(|child| child.visible && !indexed.contains_key(&child.id))
-    {
-        return Err(WidgetBoxError::MissingRequest);
-    }
-    Ok(indexed)
+    if s.children.iter().any(|c| c.visible && !idx.contains_key(&c.id)) { return Err(missing_req()); }
+    Ok(idx)
 }
 
-fn layout_children(
-    snapshot: &WidgetBoxSnapshot,
-    requests: &BTreeMap<WidgetBoxChildId, WidgetBoxChildRequest>,
-) -> Result<Vec<BoxChild>, WidgetBoxError> {
-    let zero = RequestedSize::new(0, 0)?;
-    snapshot
-        .children
-        .iter()
-        .map(|child| {
-            let (horizontal, vertical) = requests.get(&child.id).map_or((zero, zero), |request| {
-                (request.horizontal, request.vertical)
-            });
-            Ok(BoxChild::new(
-                horizontal,
-                vertical,
-                u32::from(child.packing.padding),
-                child.visible,
-                false,
-                true,
-            )?)
-        })
-        .collect()
-}
-
-fn checked_size(value: u64) -> Result<u32, WidgetBoxError> {
-    if value > u64::from(MAX_PIXEL_COUNT) {
-        Err(WidgetBoxError::ArithmeticOverflow)
-    } else {
-        Ok(value as u32)
-    }
-}
-
-fn baseline_at(
-    position: WidgetBoxBaselinePosition,
-    above: i64,
-    below: i64,
-    height: i64,
-) -> Result<i32, WidgetBoxError> {
-    let baseline = match position {
+fn baseline_at(pos: WidgetBoxBaselinePosition, above: i64, below: i64, height: i64) -> Result<i32, ToolkitError> {
+    let b = match pos {
         WidgetBoxBaselinePosition::Top => above,
-        WidgetBoxBaselinePosition::Center => {
-            above + (height - above - below) / i64::from(BOX_PADDING_EDGES)
-        }
+        WidgetBoxBaselinePosition::Center => above + (height - above - below) / i64::from(BOX_PADDING_EDGES),
         WidgetBoxBaselinePosition::Bottom => height - below,
     };
-    i32::try_from(baseline).map_err(|_| WidgetBoxError::ArithmeticOverflow)
+    i32::try_from(b).map_err(|_| overflow_err())
 }
 
-/// Largest minimum/natural extents above and below the baseline of horizontal-box children,
-/// or None when no child reports baselines. Allocation skips the center and non-baseline rows.
-fn baseline_extents(
-    snapshot: &WidgetBoxSnapshot,
-    requests: &BTreeMap<WidgetBoxChildId, WidgetBoxChildRequest>,
-    allocation: bool,
-) -> Option<[i64; 4]> {
-    if snapshot.orientation != BoxOrientation::Horizontal {
-        return None;
+fn baseline_extents(s: &WidgetBoxSnapshot, reqs: &BTreeMap<WidgetBoxChildId, WidgetBoxChildRequest>, alloc: bool) -> Option<[i64; 4]> {
+    if s.orientation != BoxOrientation::Horizontal { return None; }
+    let mut ext: Option<[i64; 4]> = None;
+    for c in s.children.iter().filter(|c| c.visible && (!alloc || (Some(c.id) != s.center && c.layout.vertical_alignment_with_baseline() == WidgetAlignment::Baseline))) {
+        let Some(r) = reqs.get(&c.id) else { continue };
+        let Some(b) = r.baselines else { continue };
+        let [ma, mb, na, nb] = ext.get_or_insert([0; 4]);
+        *ma = (*ma).max(i64::from(b.minimum));
+        *na = (*na).max(i64::from(b.natural));
+        *mb = (*mb).max(i64::from(r.vertical.minimum()) - i64::from(b.minimum));
+        *nb = (*nb).max(i64::from(r.vertical.natural()) - i64::from(b.natural));
     }
-    let mut extents: Option<[i64; 4]> = None;
-    for child in snapshot.children.iter().filter(|child| {
-        child.visible
-            && (!allocation
-                || (Some(child.id) != snapshot.center
-                    && child.layout.vertical_alignment_with_baseline()
-                        == WidgetAlignment::Baseline))
-    }) {
-        let Some(request) = requests.get(&child.id) else {
-            continue;
-        };
-        let Some(baselines) = request.baselines else {
-            continue;
-        };
-        let [min_above, min_below, nat_above, nat_below] = extents.get_or_insert([0; 4]);
-        *min_above = (*min_above).max(i64::from(baselines.minimum));
-        *nat_above = (*nat_above).max(i64::from(baselines.natural));
-        *min_below =
-            (*min_below).max(i64::from(request.vertical.minimum()) - i64::from(baselines.minimum));
-        *nat_below =
-            (*nat_below).max(i64::from(request.vertical.natural()) - i64::from(baselines.natural));
-    }
-    extents
+    ext
 }
 
-fn measure_box(
-    snapshot: &WidgetBoxSnapshot,
-    requests: &[WidgetBoxChildRequest],
-    outer_padding: u32,
-) -> Result<WidgetBoxMeasurement, WidgetBoxError> {
-    let indexed = requests_by_id(snapshot, requests)?;
-    let edges = u64::from(outer_padding) * u64::from(BOX_PADDING_EDGES);
-    let center = visible_center(snapshot).filter(|_| snapshot.homogeneous);
+fn measure_box(s: &WidgetBoxSnapshot, reqs: &[WidgetBoxChildRequest], pad: u32) -> Result<WidgetBoxMeasurement, ToolkitError> {
+    let idx = requests_by_id(s, reqs)?;
+    let edges = u64::from(pad) * u64::from(BOX_PADDING_EDGES);
+    let center = visible_center(s).filter(|_| s.homogeneous);
     let mut size = if center.is_some() {
-        // Do not first multiply the center with ordinary homogeneous slots:
-        // that discarded intermediate can overflow a valid center request.
-        let mut cross = [0_u32; 2];
-        for child in snapshot.children.iter().filter(|child| child.visible) {
-            let request = indexed
-                .get(&child.id)
-                .ok_or(WidgetBoxError::MissingRequest)?;
-            let size = match snapshot.orientation {
-                BoxOrientation::Horizontal => request.vertical,
-                BoxOrientation::Vertical => request.horizontal,
-            };
-            cross[0] = cross[0].max(size.minimum());
-            cross[1] = cross[1].max(size.natural());
+        let mut cross = [0u32; 2];
+        for c in s.children.iter().filter(|c| c.visible) {
+            let r = idx.get(&c.id).ok_or_else(missing_req)?;
+            let sz = match s.orientation { BoxOrientation::Horizontal => r.vertical, BoxOrientation::Vertical => r.horizontal };
+            cross[0] = cross[0].max(sz.minimum());
+            cross[1] = cross[1].max(sz.natural());
         }
-        let cross = RequestedSize::new(
-            checked_size(u64::from(cross[0]) + edges)?,
-            checked_size(u64::from(cross[1]) + edges)?,
-        )?;
+        let cross = RequestedSize::new(checked_size(u64::from(cross[0]) + edges)?, checked_size(u64::from(cross[1]) + edges)?)?;
         let zero = RequestedSize::new(0, 0)?;
-        match snapshot.orientation {
-            BoxOrientation::Horizontal => crate::box_layout::BoxMeasurement {
-                horizontal: zero,
-                vertical: cross,
-            },
-            BoxOrientation::Vertical => crate::box_layout::BoxMeasurement {
-                horizontal: cross,
-                vertical: zero,
-            },
+        match s.orientation {
+            BoxOrientation::Horizontal => BoxMeasurement { horizontal: zero, vertical: cross },
+            BoxOrientation::Vertical => BoxMeasurement { horizontal: cross, vertical: zero },
         }
     } else {
-        BoxLayout::new(
-            snapshot.orientation,
-            unsigned_spacing(snapshot)?,
-            outer_padding,
-            snapshot.homogeneous,
-        )?
-        .measure(&layout_children(snapshot, &indexed)?)?
+        let zero = RequestedSize::new(0, 0)?;
+        let children: Vec<_> = s.children.iter().map(|c| {
+            let (h, v) = idx.get(&c.id).map_or((zero, zero), |r| (r.horizontal, r.vertical));
+            BoxChild::new(h, v, u32::from(c.packing.padding), c.visible, false, true)
+        }).collect::<Result<_, _>>()?;
+        BoxLayout::new(s.orientation, unsigned_spacing(s)?, pad, s.homogeneous)?.measure(&children)?
     };
     if let Some(center) = center {
-        let request = indexed
-            .get(&center.id)
-            .ok_or(WidgetBoxError::MissingRequest)?;
-        let center_size = main_request(snapshot.orientation, request);
-        let center_edges = u64::from(center.packing.padding) * u64::from(BOX_PADDING_EDGES);
-        let center_minimum = u64::from(center_size.minimum()) + center_edges;
-        let center_natural = u64::from(center_size.natural()) + center_edges;
-        let mut largest = [0_u64; 2];
-        let mut count = 0_u64;
-        for child in snapshot
-            .children
-            .iter()
-            .filter(|child| child.visible && child.id != center.id)
-        {
-            let request = indexed
-                .get(&child.id)
-                .ok_or(WidgetBoxError::MissingRequest)?;
-            let size = main_request(snapshot.orientation, request);
-            let padding = u64::from(child.packing.padding) * u64::from(BOX_PADDING_EDGES);
-            largest[0] = largest[0].max(u64::from(size.minimum()) + padding);
-            largest[1] = largest[1].max(u64::from(size.natural()) + padding);
+        let csz = main_req(s.orientation, idx.get(&center.id).ok_or_else(missing_req)?);
+        let ce = u64::from(center.packing.padding) * u64::from(BOX_PADDING_EDGES);
+        let (cmin, cnat) = (u64::from(csz.minimum()) + ce, u64::from(csz.natural()) + ce);
+        let (mut largest, mut count) = ([0u64; 2], 0u64);
+        for c in s.children.iter().filter(|c| c.visible && c.id != center.id) {
+            let sz = main_req(s.orientation, idx.get(&c.id).ok_or_else(missing_req)?);
+            let p = u64::from(c.packing.padding) * u64::from(BOX_PADDING_EDGES);
+            largest[0] = largest[0].max(u64::from(sz.minimum()) + p);
+            largest[1] = largest[1].max(u64::from(sz.natural()) + p);
             count += 1;
         }
-        let inset = edges + count * u64::from(unsigned_spacing(snapshot)?);
-        let aggregate = if center_minimum > 0 {
-            RequestedSize::new(
-                checked_size(largest[0] * count + center_minimum + inset)?,
-                checked_size(largest[1] * count + center_natural + inset)?,
-            )?
+        let inset = edges + count * u64::from(unsigned_spacing(s)?);
+        let agg = if cmin > 0 {
+            RequestedSize::new(checked_size(largest[0] * count + cmin + inset)?, checked_size(largest[1] * count + cnat + inset)?)?
         } else {
-            RequestedSize::new(
-                checked_size(largest[0] * (count + 1) + inset)?,
-                checked_size(largest[1] * (count + 1) + inset)?,
-            )?
+            RequestedSize::new(checked_size(largest[0] * (count + 1) + inset)?, checked_size(largest[1] * (count + 1) + inset)?)?
         };
-        match snapshot.orientation {
-            BoxOrientation::Horizontal => size.horizontal = aggregate,
-            BoxOrientation::Vertical => size.vertical = aggregate,
-        }
+        match s.orientation { BoxOrientation::Horizontal => size.horizontal = agg, BoxOrientation::Vertical => size.vertical = agg }
     }
-    let mut minimum = size.vertical.minimum();
-    let mut natural = size.vertical.natural();
-    let mut baselines = None;
-    if let Some([above, below, nat_above, nat_below]) = baseline_extents(snapshot, &indexed, false)
-    {
-        minimum = minimum.max(checked_size((above + below) as u64 + edges)?);
-        natural = natural.max(checked_size((nat_above + nat_below) as u64 + edges)?);
-        let position = snapshot.baseline_position;
-        let offset = |baseline: i32| {
-            baseline
-                .checked_add(outer_padding as i32)
-                .ok_or(WidgetBoxError::ArithmeticOverflow)
-        };
+    let (mut min, mut nat, mut baselines) = (size.vertical.minimum(), size.vertical.natural(), None);
+    if let Some([a, b, na, nb]) = baseline_extents(s, &idx, false) {
+        min = min.max(checked_size((a + b) as u64 + edges)?);
+        nat = nat.max(checked_size((na + nb) as u64 + edges)?);
+        let off = |bl: i32| bl.checked_add(pad as i32).ok_or_else(overflow_err);
         baselines = Some(WidgetBaselines {
-            minimum: offset(baseline_at(
-                position,
-                above,
-                below,
-                i64::from(minimum) - edges as i64,
-            )?)?,
-            natural: offset(baseline_at(
-                position,
-                nat_above,
-                nat_below,
-                i64::from(natural) - edges as i64,
-            )?)?,
+            minimum: off(baseline_at(s.baseline_position, a, b, i64::from(min) - edges as i64)?)?,
+            natural: off(baseline_at(s.baseline_position, na, nb, i64::from(nat) - edges as i64)?)?,
         });
     }
-    Ok(WidgetBoxMeasurement {
-        horizontal: size.horizontal,
-        vertical_minimum: minimum,
-        vertical_natural: natural,
-        baselines,
-    })
+    Ok(WidgetBoxMeasurement { horizontal: size.horizontal, vertical_minimum: min, vertical_natural: nat, baselines })
 }
 
-fn axis_rectangle(
-    parent: PixelRect,
-    orientation: BoxOrientation,
-    main: u32,
-    main_size: u32,
-    cross: u32,
-    cross_size: u32,
-) -> Result<PixelRect, WidgetBoxError> {
-    let (x, y, width, height) = match orientation {
-        BoxOrientation::Horizontal => (main, cross, main_size, cross_size),
-        BoxOrientation::Vertical => (cross, main, cross_size, main_size),
-    };
-    Ok(PixelRect::new(
-        parent
-            .x()
-            .checked_add(i64::from(x))
-            .ok_or(WidgetBoxError::ArithmeticOverflow)?,
-        parent
-            .y()
-            .checked_add(i64::from(y))
-            .ok_or(WidgetBoxError::ArithmeticOverflow)?,
-        width,
-        height,
-    )?)
+fn axis_rect(parent: PixelRect, o: BoxOrientation, main: u32, msz: u32, cross: u32, csz: u32) -> Result<PixelRect, ToolkitError> {
+    let (x, y, w, h) = match o { BoxOrientation::Horizontal => (main, cross, msz, csz), BoxOrientation::Vertical => (cross, main, csz, msz) };
+    PixelRect::new(parent.x().checked_add(i64::from(x)).ok_or_else(overflow_err)?, parent.y().checked_add(i64::from(y)).ok_or_else(overflow_err)?, w, h)
+}
+fn mirror_rect(r: PixelRect, parent: PixelRect) -> Result<PixelRect, ToolkitError> {
+    let off = r.x().checked_sub(parent.x()).ok_or_else(overflow_err)?;
+    let x = parent.right().checked_sub(off).and_then(|v| v.checked_sub(i64::from(r.width()))).ok_or_else(overflow_err)?;
+    PixelRect::new(x, r.y(), r.width(), r.height())
+}
+fn contained_in(c: PixelRect, p: PixelRect) -> bool {
+    c.x() >= p.x() && c.y() >= p.y() && c.right() <= p.right() && c.bottom() <= p.bottom()
 }
 
-fn mirror_rectangle(rectangle: PixelRect, parent: PixelRect) -> Result<PixelRect, WidgetBoxError> {
-    let offset = rectangle
-        .x()
-        .checked_sub(parent.x())
-        .ok_or(WidgetBoxError::ArithmeticOverflow)?;
-    let x = parent
-        .right()
-        .checked_sub(offset)
-        .and_then(|x| x.checked_sub(i64::from(rectangle.width())))
-        .ok_or(WidgetBoxError::ArithmeticOverflow)?;
-    Ok(PixelRect::new(
-        x,
-        rectangle.y(),
-        rectangle.width(),
-        rectangle.height(),
-    )?)
-}
-
-fn contained_in(child: PixelRect, parent: PixelRect) -> bool {
-    // Endpoint containment admits empty requests; intersection deliberately
-    // returns None for an empty rectangle and is not a containment predicate.
-    child.x() >= parent.x()
-        && child.y() >= parent.y()
-        && child.right() <= parent.right()
-        && child.bottom() <= parent.bottom()
-}
-
-fn allocate_box(
-    snapshot: &WidgetBoxSnapshot,
-    requests: &[WidgetBoxChildRequest],
-    rectangle: PixelRect,
-    outer_padding: u32,
-    parent_baseline: Option<i32>,
-) -> Result<WidgetBoxAllocation, WidgetBoxError> {
-    if parent_baseline.is_some_and(|baseline| baseline < 0) {
-        return Err(WidgetBoxError::InvalidBaseline);
-    }
-    let indexed = requests_by_id(snapshot, requests)?;
-    let measurement = measure_box(snapshot, requests, outer_padding)?;
-    if rectangle.width() < measurement.horizontal.minimum()
-        || rectangle.height() < measurement.vertical_minimum
-    {
-        return Err(BoxLayoutError::BelowMinimum.into());
-    }
-    let padding = outer_padding
-        .checked_mul(BOX_PADDING_EDGES)
-        .ok_or(WidgetBoxError::ArithmeticOverflow)?;
-    let (main, cross) = match snapshot.orientation {
-        BoxOrientation::Horizontal => (rectangle.width(), rectangle.height()),
-        BoxOrientation::Vertical => (rectangle.height(), rectangle.width()),
+fn allocate_box(s: &WidgetBoxSnapshot, reqs: &[WidgetBoxChildRequest], rect: PixelRect, pad: u32, parent_bl: Option<i32>) -> Result<WidgetBoxAllocation, ToolkitError> {
+    if parent_bl.is_some_and(|b| b < 0) { return Err(box_err(ErrorKind::InvalidArgument, "widget box: invalid baseline")); }
+    let idx = requests_by_id(s, reqs)?;
+    let m = measure_box(s, reqs, pad)?;
+    if rect.width() < m.horizontal.minimum() || rect.height() < m.vertical_minimum { return Err(below_min()); }
+    let padding = pad.checked_mul(BOX_PADDING_EDGES).ok_or_else(overflow_err)?;
+    let (main, cross) = match s.orientation { BoxOrientation::Horizontal => (rect.width(), rect.height()), BoxOrientation::Vertical => (rect.height(), rect.width()) };
+    let imain = main.checked_sub(padding).ok_or_else(overflow_err)?;
+    let icross = cross.checked_sub(padding).ok_or_else(overflow_err)?;
+    let csz = icross.max(MIN_CONTENT_EXTENT);
+    let spacing = unsigned_spacing(s)?;
+    let plan = plan_allocation_axis(s, &idx, main, pad)?;
+    let inset_bl = parent_bl.map(|b| b.checked_sub(pad as i32).ok_or_else(overflow_err)).transpose()?;
+    let baseline = match baseline_extents(s, &idx, true) {
+        Some([a, b, _, _]) if inset_bl.is_none() => Some(baseline_at(s.baseline_position, a, b, i64::from(csz))?),
+        _ => inset_bl,
     };
-    let interior_main = main
-        .checked_sub(padding)
-        .ok_or(WidgetBoxError::ArithmeticOverflow)?;
-    let interior_cross = cross
-        .checked_sub(padding)
-        .ok_or(WidgetBoxError::ArithmeticOverflow)?;
-    let cross_size = interior_cross.max(MIN_WIDGET_BOX_CONTENT_EXTENT);
-    let spacing = unsigned_spacing(snapshot)?;
-    let plan = plan_allocation_axis(snapshot, &indexed, main, outer_padding)?;
-    let inset_baseline = parent_baseline
-        .map(|baseline| {
-            baseline
-                .checked_sub(outer_padding as i32)
-                .ok_or(WidgetBoxError::ArithmeticOverflow)
-        })
-        .transpose()?;
-    let baseline = match baseline_extents(snapshot, &indexed, true) {
-        Some([above, below, _, _]) if inset_baseline.is_none() => Some(baseline_at(
-            snapshot.baseline_position,
-            above,
-            below,
-            i64::from(cross_size),
-        )?),
-        _ => inset_baseline,
-    };
-    let rtl = snapshot.orientation == BoxOrientation::Horizontal
-        && snapshot.direction == WidgetLayoutDirection::RightToLeft;
-    let slot_of = |id| {
-        plan.slots
-            .iter()
-            .find(|slot| slot.id == id)
-            .ok_or(WidgetBoxError::MissingRequest)
-    };
-    let center = visible_center(snapshot);
-    let mut side_positions = [outer_padding, main - outer_padding];
-    let mut positioned = BTreeMap::new();
+    let rtl = s.orientation == BoxOrientation::Horizontal && s.direction == WidgetLayoutDirection::RightToLeft;
+    let slot_of = |id| plan.slots.iter().find(|sl| sl.id == id).ok_or_else(missing_req);
+    let center = visible_center(s);
+    let (mut side_pos, mut positioned) = ([pad, main - pad], BTreeMap::new());
     for pack in [WidgetBoxPack::Start, WidgetBoxPack::End] {
-        let mut cursor = if pack == WidgetBoxPack::Start {
-            outer_padding
-        } else {
-            main - outer_padding
-        };
-        let mut group = snapshot
-            .children
-            .iter()
-            .filter(|child| {
-                child.visible
-                    && child.packing.pack == pack
-                    && center.is_none_or(|center| child.id != center.id)
-            })
-            .peekable();
-        while let Some(child) = group.next() {
-            let planned = slot_of(child.id)?;
-            let slot_size = u32::try_from(planned.slot_extent)
-                .map_err(|_| WidgetBoxError::ArithmeticOverflow)?;
-            let content_size = planned.content_extent;
-            // GTK gives a fill child MAX (1, size) even in an empty slot; only that one-pixel
-            // floor may overhang its slot and the box.
-            let floor_only = content_size == MIN_WIDGET_BOX_CONTENT_EXTENT && slot_size == 0;
-            if content_size > slot_size && !floor_only {
-                return Err(BoxLayoutError::BelowMinimum.into());
-            }
-            let content_offset = if child.packing.fill {
-                u32::from(child.packing.padding)
-            } else {
-                let spare = slot_size - content_size;
-                // GTK packs center-box sides from the far edge in RTL, centering a nonfill
-                // child in its mirrored slot, so the odd pixel stays on the other side.
-                if rtl && center.is_some() {
-                    spare - spare / BOX_PADDING_EDGES
-                } else {
-                    spare / BOX_PADDING_EDGES
-                }
+        let mut cur = if pack == WidgetBoxPack::Start { pad } else { main - pad };
+        let mut group = s.children.iter().filter(|c| c.visible && c.packing.pack == pack && center.is_none_or(|ct| c.id != ct.id)).peekable();
+        while let Some(c) = group.next() {
+            let pl = slot_of(c.id)?;
+            let ssz = u32::try_from(pl.slot_extent).map_err(|_| overflow_err())?;
+            let cts = pl.content_extent;
+            let floor_only = cts == MIN_CONTENT_EXTENT && ssz == 0;
+            if cts > ssz && !floor_only { return Err(below_min()); }
+            let off = if c.packing.fill { u32::from(c.packing.padding) } else {
+                let sp = ssz - cts;
+                if rtl && center.is_some() { sp - sp / BOX_PADDING_EDGES } else { sp / BOX_PADDING_EDGES }
             };
-            let start = if pack == WidgetBoxPack::Start {
-                cursor
-            } else {
-                cursor
-                    .checked_sub(slot_size)
-                    .ok_or(WidgetBoxError::ArithmeticOverflow)?
+            let start = if pack == WidgetBoxPack::Start { cur } else { cur.checked_sub(ssz).ok_or_else(overflow_err)? };
+            let cstart = start.checked_add(off).ok_or_else(overflow_err)?;
+            let place = |o, e| {
+                let r = axis_rect(rect, s.orientation, o, e, pad, csz)?;
+                if rtl { mirror_rect(r, rect) } else { Ok(r) }
             };
-            let content_start = start
-                .checked_add(content_offset)
-                .ok_or(WidgetBoxError::ArithmeticOverflow)?;
-            let place = |offset, extent| {
-                let rectangle_on_axis = axis_rectangle(
-                    rectangle,
-                    snapshot.orientation,
-                    offset,
-                    extent,
-                    outer_padding,
-                    cross_size,
-                )?;
-                if rtl {
-                    mirror_rectangle(rectangle_on_axis, rectangle)
-                } else {
-                    Ok(rectangle_on_axis)
-                }
-            };
-            let slot = place(start, slot_size)?;
-            let content = place(content_start, content_size)?;
-            if !contained_in(slot, rectangle) || (!floor_only && !contained_in(content, rectangle))
-            {
-                return Err(BoxLayoutError::BelowMinimum.into());
-            }
-            positioned.insert(
-                child.id,
-                WidgetBoxChildAllocation {
-                    id: child.id,
-                    slot,
-                    content,
-                    baseline,
-                },
-            );
-            // A visible center uses GTK's final side gap for its clamp bounds;
-            // ordinary allocation needs no unused trailing cursor advance.
+            let (slot, content) = (place(start, ssz)?, place(cstart, cts)?);
+            if !contained_in(slot, rect) || (!floor_only && !contained_in(content, rect)) { return Err(below_min()); }
+            positioned.insert(c.id, WidgetBoxChildAllocation { id: c.id, slot, content, baseline });
             if center.is_some() || group.peek().is_some() {
-                cursor = if pack == WidgetBoxPack::Start {
-                    start
-                        .checked_add(slot_size)
-                        .and_then(|end| end.checked_add(spacing))
-                        .ok_or(WidgetBoxError::ArithmeticOverflow)?
+                cur = if pack == WidgetBoxPack::Start {
+                    start.checked_add(ssz).and_then(|e| e.checked_add(spacing)).ok_or_else(overflow_err)?
                 } else {
-                    start
-                        .checked_sub(spacing)
-                        .ok_or(WidgetBoxError::ArithmeticOverflow)?
+                    start.checked_sub(spacing).ok_or_else(overflow_err)?
                 };
             }
         }
-        side_positions[usize::from(pack == WidgetBoxPack::End)] = cursor;
+        side_pos[usize::from(pack == WidgetBoxPack::End)] = cur;
     }
     if let Some(center) = center {
-        let center_size = slot_of(center.id)?.content_extent;
-        let mut position = outer_padding
-            .checked_add(
-                interior_main
-                    .checked_sub(center_size)
-                    .ok_or(BoxLayoutError::BelowMinimum)?
-                    / BOX_PADDING_EDGES,
-            )
-            .ok_or(WidgetBoxError::ArithmeticOverflow)?;
-        let (lower, upper) = if rtl {
-            (
-                main.checked_sub(side_positions[1])
-                    .ok_or(WidgetBoxError::ArithmeticOverflow)?,
-                main.checked_sub(side_positions[0])
-                    .ok_or(WidgetBoxError::ArithmeticOverflow)?,
-            )
+        let cts = slot_of(center.id)?.content_extent;
+        let mut pos = pad.checked_add(imain.checked_sub(cts).ok_or_else(below_min)? / BOX_PADDING_EDGES).ok_or_else(overflow_err)?;
+        let (lo, hi) = if rtl {
+            (main.checked_sub(side_pos[1]).ok_or_else(overflow_err)?, main.checked_sub(side_pos[0]).ok_or_else(overflow_err)?)
         } else {
-            (side_positions[0], side_positions[1])
+            (side_pos[0], side_pos[1])
         };
-        if position < lower {
-            position = lower;
-        } else if position
-            .checked_add(center_size)
-            .ok_or(WidgetBoxError::ArithmeticOverflow)?
-            > upper
-        {
-            position = upper
-                .checked_sub(center_size)
-                .ok_or(BoxLayoutError::BelowMinimum)?;
-        }
-        let content = axis_rectangle(
-            rectangle,
-            snapshot.orientation,
-            position,
-            center_size,
-            outer_padding,
-            cross_size,
-        )?;
-        if !contained_in(content, rectangle) {
-            return Err(BoxLayoutError::BelowMinimum.into());
-        }
-        positioned.insert(
-            center.id,
-            WidgetBoxChildAllocation {
-                id: center.id,
-                slot: content,
-                content,
-                baseline,
-            },
-        );
+        if pos < lo { pos = lo; }
+        else if pos.checked_add(cts).ok_or_else(overflow_err)? > hi { pos = hi.checked_sub(cts).ok_or_else(below_min)?; }
+        let content = axis_rect(rect, s.orientation, pos, cts, pad, csz)?;
+        if !contained_in(content, rect) { return Err(below_min()); }
+        positioned.insert(center.id, WidgetBoxChildAllocation { id: center.id, slot: content, content, baseline });
     }
     Ok(WidgetBoxAllocation {
-        parent: rectangle,
-        children: snapshot
-            .children
-            .iter()
-            .filter_map(|child| positioned.remove(&child.id))
-            .collect(),
+        parent: rect,
+        children: s.children.iter().filter_map(|c| positioned.remove(&c.id)).collect(),
         unused_main: plan.unused_main,
         baseline,
     })

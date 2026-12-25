@@ -1,34 +1,23 @@
 //! Module: hex_toolkit.css_animation
 //! Purpose: Run GTK3 CSS transitions and @keyframes animations over computed styles.
-//! Created: 2026-11-12
-//! Architecture: css.rs computes the transition-* and animation-* lists per node; StyleContext
-//! keeps a StyleAnimator that starts transitions when the unanimated style changes, runs named
-//! keyframe animations and returns the animated style for a frame time. Values interpolate as
-//! GTK's _gtk_css_value_transition (premultiplied colors, lengths, shadows, cross-faded images).
-//! Behavior references: GTK3.24.52 gtkcssanimatedstyle.c, gtkcsstransition.c,
-//! gtkcssanimation.c, gtkcsseasevalue.c and gtkcsskeyframes.c, GTK authors, LGPL-2.1-or-later.
 
 #![deny(unsafe_code)]
 
 use crate::color::{ProfiledColor, RgbProfile};
 use crate::css::{
-    CssBackgroundSize, CssBoxShadow, CssBoxShadows, CssComputedStyle, CssCornerRadius,
-    CssIconShadows, CssIconTransform, CssImage, CssLengthPercent, CssNumberFlags, CssPosition,
-    CssRadiusLength, CssTransformFunction,
+    CssBackgroundImage, CssBackgroundSize, CssBorderRadii, CssBorderWidths, CssBoxShadow,
+    CssBoxShadows, CssComputedStyle, CssCornerRadius, CssIconShadows, CssIconTransform, CssImage,
+    CssInsets, CssLengthPercent, CssNumberFlags, CssPosition, CssRadiusLength, CssTransformFunction,
 };
 use std::sync::Arc;
 
-const MICROSECONDS_PER_SECOND: f64 = 1_000_000.0;
-const CSS_BEZIER_ITERATIONS: usize = 32;
-const CSS_BEZIER_EPSILON: f64 = 1e-9;
-const CSS_EASE: [f64; 4] = [0.25, 0.1, 0.25, 1.0];
-const CSS_EASE_IN: [f64; 4] = [0.42, 0.0, 1.0, 1.0];
-const CSS_EASE_OUT: [f64; 4] = [0.0, 0.0, 0.58, 1.0];
-const CSS_EASE_IN_OUT: [f64; 4] = [0.42, 0.0, 0.58, 1.0];
-const CSS_LINEAR: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
-const CSS_HALF: f64 = 0.5;
+const US_PER_SEC: f64 = 1_000_000.0;
+const EASE: [f64; 4] = [0.25, 0.1, 0.25, 1.0];
+const EASE_IN: [f64; 4] = [0.42, 0.0, 1.0, 1.0];
+const EASE_OUT: [f64; 4] = [0.0, 0.0, 0.58, 1.0];
+const EASE_IN_OUT: [f64; 4] = [0.42, 0.0, 0.58, 1.0];
+const LINEAR: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
 
-/// Timing function (gtkcsseasevalue.c): a cubic Bezier from (0,0) to (1,1) or steps.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CssTiming {
     Bezier([f64; 4]),
@@ -38,75 +27,49 @@ pub enum CssTiming {
 impl CssTiming {
     fn parse(text: &str) -> Self {
         let text = text.trim();
-        let keyword = match text.to_ascii_lowercase().as_str() {
-            "ease" => Some(Self::Bezier(CSS_EASE)),
-            "linear" => Some(Self::Bezier(CSS_LINEAR)),
-            "ease-in" => Some(Self::Bezier(CSS_EASE_IN)),
-            "ease-out" => Some(Self::Bezier(CSS_EASE_OUT)),
-            "ease-in-out" => Some(Self::Bezier(CSS_EASE_IN_OUT)),
-            "step-start" => Some(Self::Steps {
-                count: 1,
-                start: true,
-            }),
-            "step-end" => Some(Self::Steps {
-                count: 1,
-                start: false,
-            }),
-            _ => None,
-        };
-        if let Some(keyword) = keyword {
-            return keyword;
+        match text.to_ascii_lowercase().as_str() {
+            "ease" => return Self::Bezier(EASE),
+            "linear" => return Self::Bezier(LINEAR),
+            "ease-in" => return Self::Bezier(EASE_IN),
+            "ease-out" => return Self::Bezier(EASE_OUT),
+            "ease-in-out" => return Self::Bezier(EASE_IN_OUT),
+            "step-start" => return Self::Steps { count: 1, start: true },
+            "step-end" => return Self::Steps { count: 1, start: false },
+            _ => {}
         }
-        let Some((name, body)) = crate::css::css_function(text) else {
-            return Self::Bezier(CSS_EASE);
-        };
-        let arguments: Vec<&str> = body.split(',').map(str::trim).collect();
-        match (name.to_ascii_lowercase().as_str(), arguments.as_slice()) {
+        let Some((name, body)) = crate::css::css_function(text) else { return Self::Bezier(EASE); };
+        let args: Vec<&str> = body.split(',').map(str::trim).collect();
+        match (name.to_ascii_lowercase().as_str(), args.as_slice()) {
             ("cubic-bezier", [x1, y1, x2, y2]) => {
-                let number = |value: &str| value.parse::<f64>().unwrap_or_default();
-                Self::Bezier([number(x1), number(y1), number(x2), number(y2)])
+                let n = |v: &str| v.parse::<f64>().unwrap_or_default();
+                Self::Bezier([n(x1), n(y1), n(x2), n(y2)])
             }
             ("steps", [count, rest @ ..]) => Self::Steps {
                 count: count.parse::<u32>().unwrap_or(1).max(1),
-                start: rest
-                    .first()
-                    .is_some_and(|position| position.eq_ignore_ascii_case("start")),
+                start: rest.first().is_some_and(|p| p.eq_ignore_ascii_case("start")),
             },
-            _ => Self::Bezier(CSS_EASE),
+            _ => Self::Bezier(EASE),
         }
     }
 
-    /// Eased progress for linear progress in [0, 1].
     pub fn apply(self, progress: f64) -> f64 {
-        let progress = progress.clamp(0.0, 1.0);
+        let p = progress.clamp(0.0, 1.0);
         match self {
             Self::Steps { count, start } => {
-                let steps = f64::from(count);
-                let step = if start {
-                    (progress * steps).ceil()
-                } else {
-                    (progress * steps).floor()
-                };
-                (step / steps).clamp(0.0, 1.0)
+                let s = f64::from(count);
+                ((if start { (p * s).ceil() } else { (p * s).floor() }) / s).clamp(0.0, 1.0)
             }
             Self::Bezier([x1, y1, x2, y2]) => {
                 let curve = |a: f64, b: f64, t: f64| {
-                    let inverse = 1.0 - t;
-                    3.0 * inverse * inverse * t * a + 3.0 * inverse * t * t * b + t * t * t
+                    let u = 1.0 - t;
+                    3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
                 };
-                let (mut low, mut high) = (0.0, 1.0);
-                let mut t = progress;
-                for _ in 0..CSS_BEZIER_ITERATIONS {
+                let (mut lo, mut hi, mut t) = (0.0, 1.0, p);
+                for _ in 0..32 {
                     let x = curve(x1, x2, t);
-                    if (x - progress).abs() < CSS_BEZIER_EPSILON {
-                        break;
-                    }
-                    if x < progress {
-                        low = t;
-                    } else {
-                        high = t;
-                    }
-                    t = (low + high) * CSS_HALF;
+                    if (x - p).abs() < 1e-9 { break; }
+                    if x < p { lo = t; } else { hi = t; }
+                    t = (lo + hi) * 0.5;
                 }
                 curve(y1, y2, t)
             }
@@ -114,35 +77,15 @@ impl CssTiming {
     }
 }
 
-/// One computed transition: the property name (None is "all"), times in seconds and easing.
 #[derive(Clone, Debug, PartialEq)]
-pub struct CssTransition {
-    pub property: Option<Arc<str>>,
-    pub duration: f64,
-    pub delay: f64,
-    pub timing: CssTiming,
-}
+pub struct CssTransition { pub property: Option<Arc<str>>, pub duration: f64, pub delay: f64, pub timing: CssTiming }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum CssAnimationDirection {
-    #[default]
-    Normal,
-    Reverse,
-    Alternate,
-    AlternateReverse,
-}
+pub enum CssAnimationDirection { #[default] Normal, Reverse, Alternate, AlternateReverse }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum CssFillMode {
-    #[default]
-    None,
-    Forwards,
-    Backwards,
-    Both,
-}
+pub enum CssFillMode { #[default] None, Forwards, Backwards, Both }
 
-/// One computed animation: a @keyframes name and its timing; infinite iterations are
-/// f64::INFINITY.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CssAnimation {
     pub name: Arc<str>,
@@ -155,207 +98,79 @@ pub struct CssAnimation {
     pub fill: CssFillMode,
 }
 
-/// Cascaded text of the transition and animation longhands for one node.
 pub(crate) struct CssAnimationTexts<'t> {
-    pub transition_property: &'t str,
-    pub transition_duration: &'t str,
-    pub transition_timing: &'t str,
-    pub transition_delay: &'t str,
-    pub animation_name: &'t str,
-    pub animation_duration: &'t str,
-    pub animation_timing: &'t str,
-    pub animation_iterations: &'t str,
-    pub animation_direction: &'t str,
-    pub animation_play_state: &'t str,
-    pub animation_delay: &'t str,
-    pub animation_fill: &'t str,
+    pub transition_property: &'t str, pub transition_duration: &'t str,
+    pub transition_timing: &'t str, pub transition_delay: &'t str,
+    pub animation_name: &'t str, pub animation_duration: &'t str,
+    pub animation_timing: &'t str, pub animation_iterations: &'t str,
+    pub animation_direction: &'t str, pub animation_play_state: &'t str,
+    pub animation_delay: &'t str, pub animation_fill: &'t str,
 }
 
 fn css_items(text: &str) -> Vec<String> {
     crate::css::css_comma_items(text, 0)
-        .map(|items| items.into_iter().map(str::to_owned).collect())
+        .map(|v| v.into_iter().map(str::to_owned).collect())
         .unwrap_or_else(|_| vec![text.to_owned()])
 }
 
 fn css_seconds(text: &str) -> f64 {
-    crate::css::parse_css_numeric(text, 0, CssNumberFlags::TIME).map_or(0.0, |time| time.seconds())
+    crate::css::parse_css_numeric(text, 0, CssNumberFlags::TIME).map_or(0.0, |t| t.seconds())
 }
 
-fn nth(list: &[String], index: usize) -> &str {
-    &list[index % list.len()]
-}
+fn nth(list: &[String], i: usize) -> &str { &list[i % list.len()] }
 
-/// GTK builds one transition per transition-property item and one animation per
-/// animation-name item; the other lists repeat over them.
-pub(crate) fn css_animation_lists(
-    texts: &CssAnimationTexts<'_>,
-) -> (Arc<[CssTransition]>, Arc<[CssAnimation]>) {
-    let properties = css_items(texts.transition_property);
-    let durations = css_items(texts.transition_duration);
-    let timings = css_items(texts.transition_timing);
-    let delays = css_items(texts.transition_delay);
-    let transitions = properties
-        .iter()
-        .enumerate()
-        .filter(|(_, name)| !name.eq_ignore_ascii_case("none"))
-        .map(|(index, name)| CssTransition {
-            property: (!name.eq_ignore_ascii_case("all")).then(|| Arc::from(name.as_str())),
-            duration: css_seconds(nth(&durations, index)),
-            delay: css_seconds(nth(&delays, index)),
-            timing: CssTiming::parse(nth(&timings, index)),
-        })
-        .collect();
-    let names = css_items(texts.animation_name);
-    let durations = css_items(texts.animation_duration);
-    let timings = css_items(texts.animation_timing);
-    let iterations = css_items(texts.animation_iterations);
-    let directions = css_items(texts.animation_direction);
-    let states = css_items(texts.animation_play_state);
-    let delays = css_items(texts.animation_delay);
-    let fills = css_items(texts.animation_fill);
-    let animations = names
-        .iter()
-        .enumerate()
-        .filter(|(_, name)| !name.eq_ignore_ascii_case("none"))
-        .map(|(index, name)| CssAnimation {
-            name: Arc::from(name.as_str()),
-            duration: css_seconds(nth(&durations, index)),
-            delay: css_seconds(nth(&delays, index)),
-            timing: CssTiming::parse(nth(&timings, index)),
-            iterations: match nth(&iterations, index) {
-                count if count.eq_ignore_ascii_case("infinite") => f64::INFINITY,
-                count => count.parse::<f64>().unwrap_or(1.0).max(0.0),
-            },
-            direction: match nth(&directions, index).to_ascii_lowercase().as_str() {
-                "reverse" => CssAnimationDirection::Reverse,
-                "alternate" => CssAnimationDirection::Alternate,
-                "alternate-reverse" => CssAnimationDirection::AlternateReverse,
-                _ => CssAnimationDirection::Normal,
-            },
-            paused: nth(&states, index).eq_ignore_ascii_case("paused"),
-            fill: match nth(&fills, index).to_ascii_lowercase().as_str() {
-                "forwards" => CssFillMode::Forwards,
-                "backwards" => CssFillMode::Backwards,
-                "both" => CssFillMode::Both,
-                _ => CssFillMode::None,
-            },
-        })
-        .collect();
+pub(crate) fn css_animation_lists(t: &CssAnimationTexts<'_>) -> (Arc<[CssTransition]>, Arc<[CssAnimation]>) {
+    let (props, tdur, ttim, tdel) = (css_items(t.transition_property), css_items(t.transition_duration), css_items(t.transition_timing), css_items(t.transition_delay));
+    let transitions = props.iter().enumerate().filter(|(_, n)| !n.eq_ignore_ascii_case("none")).map(|(i, n)| CssTransition {
+        property: (!n.eq_ignore_ascii_case("all")).then(|| Arc::from(n.as_str())),
+        duration: css_seconds(nth(&tdur, i)), delay: css_seconds(nth(&tdel, i)), timing: CssTiming::parse(nth(&ttim, i)),
+    }).collect();
+    let (names, adur, atim, iters, dirs, states, adel, fills) = (
+        css_items(t.animation_name), css_items(t.animation_duration), css_items(t.animation_timing),
+        css_items(t.animation_iterations), css_items(t.animation_direction), css_items(t.animation_play_state),
+        css_items(t.animation_delay), css_items(t.animation_fill),
+    );
+    let animations = names.iter().enumerate().filter(|(_, n)| !n.eq_ignore_ascii_case("none")).map(|(i, n)| CssAnimation {
+        name: Arc::from(n.as_str()),
+        duration: css_seconds(nth(&adur, i)), delay: css_seconds(nth(&adel, i)), timing: CssTiming::parse(nth(&atim, i)),
+        iterations: match nth(&iters, i) { c if c.eq_ignore_ascii_case("infinite") => f64::INFINITY, c => c.parse::<f64>().unwrap_or(1.0).max(0.0) },
+        direction: match nth(&dirs, i).to_ascii_lowercase().as_str() {
+            "reverse" => CssAnimationDirection::Reverse, "alternate" => CssAnimationDirection::Alternate,
+            "alternate-reverse" => CssAnimationDirection::AlternateReverse, _ => CssAnimationDirection::Normal,
+        },
+        paused: nth(&states, i).eq_ignore_ascii_case("paused"),
+        fill: match nth(&fills, i).to_ascii_lowercase().as_str() {
+            "forwards" => CssFillMode::Forwards, "backwards" => CssFillMode::Backwards,
+            "both" => CssFillMode::Both, _ => CssFillMode::None,
+        },
+    }).collect();
     (transitions, animations)
 }
 
-/// Animatable properties GTK3 interpolates; shorthand groups move together.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CssAnimatedProperty {
-    Color,
-    BackgroundColor,
-    BackgroundImage,
-    BackgroundPosition,
-    BackgroundSize,
-    BorderColors,
-    BorderWidths,
-    BorderRadii,
-    OutlineColor,
-    OutlineWidth,
-    OutlineOffset,
-    Padding,
-    Margin,
-    MinWidth,
-    MinHeight,
-    Opacity,
-    FontSize,
-    LetterSpacing,
-    BoxShadow,
-    TextShadow,
-    IconShadow,
-    IconTransform,
-    CaretColor,
-    SecondaryCaretColor,
-    TextDecorationColor,
-    Dpi,
+pub(crate) enum CssAnimatedProperty {
+    Color, BackgroundColor, BackgroundImage, BackgroundPosition, BackgroundSize,
+    BorderColors, BorderWidths, BorderRadii, OutlineColor, OutlineWidth, OutlineOffset,
+    Padding, Margin, MinWidth, MinHeight, Opacity, FontSize, LetterSpacing,
+    BoxShadow, TextShadow, IconShadow, IconTransform, CaretColor, SecondaryCaretColor,
+    TextDecorationColor, Dpi,
 }
 
-const CSS_ANIMATED_PROPERTY_COUNT: usize = 26;
-
-const CSS_ANIMATED_PROPERTIES: [(CssAnimatedProperty, &[&str]); CSS_ANIMATED_PROPERTY_COUNT] = [
+const ANIM_PROP_COUNT: usize = 26;
+const ANIM_PROPERTIES: [(CssAnimatedProperty, &[&str]); ANIM_PROP_COUNT] = [
     (CssAnimatedProperty::Color, &["color"]),
-    (
-        CssAnimatedProperty::BackgroundColor,
-        &["background-color", "background"],
-    ),
-    (
-        CssAnimatedProperty::BackgroundImage,
-        &["background-image", "background"],
-    ),
-    (
-        CssAnimatedProperty::BackgroundPosition,
-        &["background-position", "background"],
-    ),
-    (
-        CssAnimatedProperty::BackgroundSize,
-        &["background-size", "background"],
-    ),
-    (
-        CssAnimatedProperty::BorderColors,
-        &[
-            "border-color",
-            "border-top-color",
-            "border-right-color",
-            "border-bottom-color",
-            "border-left-color",
-            "border",
-        ],
-    ),
-    (
-        CssAnimatedProperty::BorderWidths,
-        &[
-            "border-width",
-            "border-top-width",
-            "border-right-width",
-            "border-bottom-width",
-            "border-left-width",
-            "border",
-        ],
-    ),
-    (
-        CssAnimatedProperty::BorderRadii,
-        &[
-            "border-radius",
-            "border-top-left-radius",
-            "border-top-right-radius",
-            "border-bottom-right-radius",
-            "border-bottom-left-radius",
-        ],
-    ),
-    (
-        CssAnimatedProperty::OutlineColor,
-        &["outline-color", "outline"],
-    ),
-    (
-        CssAnimatedProperty::OutlineWidth,
-        &["outline-width", "outline"],
-    ),
+    (CssAnimatedProperty::BackgroundColor, &["background-color", "background"]),
+    (CssAnimatedProperty::BackgroundImage, &["background-image", "background"]),
+    (CssAnimatedProperty::BackgroundPosition, &["background-position", "background"]),
+    (CssAnimatedProperty::BackgroundSize, &["background-size", "background"]),
+    (CssAnimatedProperty::BorderColors, &["border-color", "border-top-color", "border-right-color", "border-bottom-color", "border-left-color", "border"]),
+    (CssAnimatedProperty::BorderWidths, &["border-width", "border-top-width", "border-right-width", "border-bottom-width", "border-left-width", "border"]),
+    (CssAnimatedProperty::BorderRadii, &["border-radius", "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"]),
+    (CssAnimatedProperty::OutlineColor, &["outline-color", "outline"]),
+    (CssAnimatedProperty::OutlineWidth, &["outline-width", "outline"]),
     (CssAnimatedProperty::OutlineOffset, &["outline-offset"]),
-    (
-        CssAnimatedProperty::Padding,
-        &[
-            "padding",
-            "padding-top",
-            "padding-right",
-            "padding-bottom",
-            "padding-left",
-        ],
-    ),
-    (
-        CssAnimatedProperty::Margin,
-        &[
-            "margin",
-            "margin-top",
-            "margin-right",
-            "margin-bottom",
-            "margin-left",
-        ],
-    ),
+    (CssAnimatedProperty::Padding, &["padding", "padding-top", "padding-right", "padding-bottom", "padding-left"]),
+    (CssAnimatedProperty::Margin, &["margin", "margin-top", "margin-right", "margin-bottom", "margin-left"]),
     (CssAnimatedProperty::MinWidth, &["min-width"]),
     (CssAnimatedProperty::MinHeight, &["min-height"]),
     (CssAnimatedProperty::Opacity, &["opacity"]),
@@ -366,564 +181,291 @@ const CSS_ANIMATED_PROPERTIES: [(CssAnimatedProperty, &[&str]); CSS_ANIMATED_PRO
     (CssAnimatedProperty::IconShadow, &["-gtk-icon-shadow"]),
     (CssAnimatedProperty::IconTransform, &["-gtk-icon-transform"]),
     (CssAnimatedProperty::CaretColor, &["caret-color"]),
-    (
-        CssAnimatedProperty::SecondaryCaretColor,
-        &["-gtk-secondary-caret-color"],
-    ),
-    (
-        CssAnimatedProperty::TextDecorationColor,
-        &["text-decoration-color", "text-decoration"],
-    ),
+    (CssAnimatedProperty::SecondaryCaretColor, &["-gtk-secondary-caret-color"]),
+    (CssAnimatedProperty::TextDecorationColor, &["text-decoration-color", "text-decoration"]),
     (CssAnimatedProperty::Dpi, &["-gtk-dpi"]),
 ];
 
+#[inline]
+fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
 impl CssAnimatedProperty {
-    pub const ALL: [Self; CSS_ANIMATED_PROPERTY_COUNT] = {
-        let mut all = [Self::Color; CSS_ANIMATED_PROPERTY_COUNT];
-        let mut index = 0;
-        while index < all.len() {
-            all[index] = CSS_ANIMATED_PROPERTIES[index].0;
-            index += 1;
-        }
+    pub const ALL: [Self; ANIM_PROP_COUNT] = {
+        let mut all = [Self::Color; ANIM_PROP_COUNT];
+        let mut i = 0;
+        while i < all.len() { all[i] = ANIM_PROPERTIES[i].0; i += 1; }
         all
     };
 
-    /// Whether a transition-property or declaration name covers this property.
     pub fn named(self, name: &str) -> bool {
-        CSS_ANIMATED_PROPERTIES
-            .iter()
-            .find(|(property, _)| *property == self)
-            .is_some_and(|(_, names)| names.iter().any(|known| name.eq_ignore_ascii_case(known)))
+        ANIM_PROPERTIES.iter().find(|(p, _)| *p == self).is_some_and(|(_, ns)| ns.iter().any(|k| name.eq_ignore_ascii_case(k)))
     }
 
-    /// Whether the two styles differ in this property.
+    pub const fn is_compositor_safe(self) -> bool {
+        matches!(self, Self::Opacity | Self::BorderRadii | Self::IconTransform)
+    }
+
     pub fn differs(self, from: &CssComputedStyle, to: &CssComputedStyle) -> bool {
         let mut probe = to.clone();
-        self.copy(from, &mut probe);
+        self.interpolate(from, from, 0.0, &mut probe);
         probe != *to
     }
 
-    fn copy(self, from: &CssComputedStyle, into: &mut CssComputedStyle) {
-        self.interpolate(from, from, 0.0, into);
-    }
-
-    /// Write the value at progress between from and to into the output style.
-    pub fn interpolate(
-        self,
-        from: &CssComputedStyle,
-        to: &CssComputedStyle,
-        progress: f64,
-        into: &mut CssComputedStyle,
-    ) {
-        let number = |a: f64, b: f64| a + (b - a) * progress;
-        let whole = |a: u32, b: u32| number(f64::from(a), f64::from(b)).round().max(0.0) as u32;
-        let signed = |a: i32, b: i32| number(f64::from(a), f64::from(b)).round() as i32;
-        let color = |a: ProfiledColor, b: ProfiledColor| css_color_transition(a, b, progress);
+    pub fn interpolate(self, from: &CssComputedStyle, to: &CssComputedStyle, p: f64, into: &mut CssComputedStyle) {
+        let whole = |a: u32, b: u32| lerp(f64::from(a), f64::from(b), p).round().max(0.0) as u32;
+        let signed = |a: i32, b: i32| lerp(f64::from(a), f64::from(b), p).round() as i32;
+        let col = |a: ProfiledColor, b: ProfiledColor| mix_color(a, b, p);
         match self {
-            Self::Color => into.color = color(from.color, to.color),
-            Self::BackgroundColor => into.background = color(from.background, to.background),
-            Self::BackgroundImage => {
-                into.background_image = css_image_transition(from, to, progress);
-            }
-            Self::BackgroundPosition | Self::BackgroundSize => {
-                css_layer_geometry_transition(self, from, to, progress, into);
-            }
+            Self::Color => into.color = col(from.color, to.color),
+            Self::BackgroundColor => into.background = col(from.background, to.background),
+            Self::BackgroundImage => into.background_image = mix_image(from, to, p),
+            Self::BackgroundPosition | Self::BackgroundSize => mix_layer_geometry(self, from, to, p, into),
             Self::BorderColors => {
-                into.border = color(from.border, to.border);
-                into.border_right = color(from.border_right, to.border_right);
-                into.border_bottom = color(from.border_bottom, to.border_bottom);
-                into.border_left = color(from.border_left, to.border_left);
+                into.border = col(from.border, to.border); into.border_right = col(from.border_right, to.border_right);
+                into.border_bottom = col(from.border_bottom, to.border_bottom); into.border_left = col(from.border_left, to.border_left);
             }
             Self::BorderWidths => {
-                let widths = from
-                    .border_widths
-                    .sides()
-                    .into_iter()
-                    .zip(to.border_widths.sides())
-                    .map(|(a, b)| number(a, b))
-                    .collect::<Vec<_>>();
-                into.border_widths = crate::css::CssBorderWidths {
-                    top: widths[0],
-                    right: widths[1],
-                    bottom: widths[2],
-                    left: widths[3],
-                };
+                let (a, b) = (from.border_widths.sides(), to.border_widths.sides());
+                into.border_widths = CssBorderWidths { top: lerp(a[0], b[0], p), right: lerp(a[1], b[1], p), bottom: lerp(a[2], b[2], p), left: lerp(a[3], b[3], p) };
                 into.border_width = into.border_widths.top.round() as u32;
             }
             Self::BorderRadii => {
-                let corner = |a: CssCornerRadius, b: CssCornerRadius| CssCornerRadius {
-                    x: css_radius_transition(a.x, b.x, progress),
-                    y: css_radius_transition(a.y, b.y, progress),
-                };
-                into.border_radii = crate::css::CssBorderRadii {
-                    top_left: corner(from.border_radii.top_left, to.border_radii.top_left),
-                    top_right: corner(from.border_radii.top_right, to.border_radii.top_right),
-                    bottom_right: corner(
-                        from.border_radii.bottom_right,
-                        to.border_radii.bottom_right,
-                    ),
-                    bottom_left: corner(from.border_radii.bottom_left, to.border_radii.bottom_left),
+                let c = |a: CssCornerRadius, b: CssCornerRadius| CssCornerRadius { x: mix_radius(a.x, b.x, p), y: mix_radius(a.y, b.y, p) };
+                into.border_radii = CssBorderRadii {
+                    top_left: c(from.border_radii.top_left, to.border_radii.top_left),
+                    top_right: c(from.border_radii.top_right, to.border_radii.top_right),
+                    bottom_right: c(from.border_radii.bottom_right, to.border_radii.bottom_right),
+                    bottom_left: c(from.border_radii.bottom_left, to.border_radii.bottom_left),
                 };
             }
-            Self::OutlineColor => into.outline.color = color(from.outline.color, to.outline.color),
-            Self::OutlineWidth => into.outline.width = number(from.outline.width, to.outline.width),
-            Self::OutlineOffset => {
-                into.outline.offset = number(from.outline.offset, to.outline.offset);
-            }
-            Self::Padding => {
-                into.padding = crate::widget_paint::WidgetPaintPadding {
-                    left: whole(from.padding.left, to.padding.left),
-                    top: whole(from.padding.top, to.padding.top),
-                    right: whole(from.padding.right, to.padding.right),
-                    bottom: whole(from.padding.bottom, to.padding.bottom),
-                };
-            }
-            Self::Margin => {
-                into.margin = crate::css::CssInsets {
-                    left: signed(from.margin.left, to.margin.left),
-                    top: signed(from.margin.top, to.margin.top),
-                    right: signed(from.margin.right, to.margin.right),
-                    bottom: signed(from.margin.bottom, to.margin.bottom),
-                };
-            }
+            Self::OutlineColor => into.outline.color = col(from.outline.color, to.outline.color),
+            Self::OutlineWidth => into.outline.width = lerp(from.outline.width, to.outline.width, p),
+            Self::OutlineOffset => into.outline.offset = lerp(from.outline.offset, to.outline.offset, p),
+            Self::Padding => into.padding = crate::widget_paint::WidgetPaintPadding {
+                left: whole(from.padding.left, to.padding.left), top: whole(from.padding.top, to.padding.top),
+                right: whole(from.padding.right, to.padding.right), bottom: whole(from.padding.bottom, to.padding.bottom),
+            },
+            Self::Margin => into.margin = CssInsets {
+                left: signed(from.margin.left, to.margin.left), top: signed(from.margin.top, to.margin.top),
+                right: signed(from.margin.right, to.margin.right), bottom: signed(from.margin.bottom, to.margin.bottom),
+            },
             Self::MinWidth => into.minimum_width = whole(from.minimum_width, to.minimum_width),
             Self::MinHeight => into.minimum_height = whole(from.minimum_height, to.minimum_height),
-            Self::Opacity => into.opacity = number(from.opacity, to.opacity).clamp(0.0, 1.0),
-            Self::FontSize => into.font_size = number(from.font_size, to.font_size).max(0.0),
-            Self::LetterSpacing => {
-                into.letter_spacing = number(from.letter_spacing, to.letter_spacing);
-            }
-            Self::BoxShadow => {
-                if let Some(shadows) = css_shadow_transition(
-                    from.box_shadows.shadows(),
-                    to.box_shadows.shadows(),
-                    progress,
-                ) {
-                    into.box_shadows = CssBoxShadows::new(&shadows).unwrap_or(to.box_shadows);
-                }
-            }
-            Self::TextShadow => {
-                if let Some(shadows) = css_shadow_transition(
-                    from.text_shadows.shadows(),
-                    to.text_shadows.shadows(),
-                    progress,
-                ) {
-                    into.text_shadows = CssIconShadows::new(&shadows).unwrap_or(to.text_shadows);
-                }
-            }
-            Self::IconShadow => {
-                if let Some(shadows) = css_shadow_transition(
-                    from.icon_shadows.shadows(),
-                    to.icon_shadows.shadows(),
-                    progress,
-                ) {
-                    into.icon_shadows = CssIconShadows::new(&shadows).unwrap_or(to.icon_shadows);
-                }
-            }
-            Self::IconTransform => {
-                into.icon_transform =
-                    css_transform_transition(&from.icon_transform, &to.icon_transform, progress);
-            }
-            Self::CaretColor => into.caret_color = color(from.caret_color, to.caret_color),
-            Self::SecondaryCaretColor => {
-                into.secondary_caret_color =
-                    color(from.secondary_caret_color, to.secondary_caret_color);
-            }
-            Self::TextDecorationColor => {
-                into.text_decoration.color =
-                    color(from.text_decoration.color, to.text_decoration.color);
-            }
-            Self::Dpi => into.dpi = number(from.dpi, to.dpi),
+            Self::Opacity => into.opacity = lerp(from.opacity, to.opacity, p).clamp(0.0, 1.0),
+            Self::FontSize => into.font_size = lerp(from.font_size, to.font_size, p).max(0.0),
+            Self::LetterSpacing => into.letter_spacing = lerp(from.letter_spacing, to.letter_spacing, p),
+            Self::BoxShadow => if let Some(s) = mix_shadows(from.box_shadows.shadows(), to.box_shadows.shadows(), p) { into.box_shadows = CssBoxShadows::new(&s).unwrap_or(to.box_shadows); },
+            Self::TextShadow => if let Some(s) = mix_shadows(from.text_shadows.shadows(), to.text_shadows.shadows(), p) { into.text_shadows = CssIconShadows::new(&s).unwrap_or(to.text_shadows); },
+            Self::IconShadow => if let Some(s) = mix_shadows(from.icon_shadows.shadows(), to.icon_shadows.shadows(), p) { into.icon_shadows = CssIconShadows::new(&s).unwrap_or(to.icon_shadows); },
+            Self::IconTransform => into.icon_transform = mix_transform(&from.icon_transform, &to.icon_transform, p),
+            Self::CaretColor => into.caret_color = col(from.caret_color, to.caret_color),
+            Self::SecondaryCaretColor => into.secondary_caret_color = col(from.secondary_caret_color, to.secondary_caret_color),
+            Self::TextDecorationColor => into.text_decoration.color = col(from.text_decoration.color, to.text_decoration.color),
+            Self::Dpi => into.dpi = lerp(from.dpi, to.dpi, p),
         }
     }
 }
 
-// GTK interpolates RGBA premultiplied, in encoded sRGB channels.
-fn css_color_transition(from: ProfiledColor, to: ProfiledColor, progress: f64) -> ProfiledColor {
-    let srgb = |color: ProfiledColor| color.convert(RgbProfile::Srgb).color;
-    let (from, to) = (srgb(from), srgb(to));
-    let progress = progress.clamp(0.0, 1.0);
-    let alpha = from.alpha() * (1.0 - progress) + to.alpha() * progress;
-    if alpha <= 0.0 {
-        return ProfiledColor::from_pixel(crate::surface::RgbaPixel::TRANSPARENT, RgbProfile::Srgb);
-    }
-    let [r0, g0, b0] = from.channels();
-    let [r1, g1, b1] = to.channels();
-    let channel = |a: f64, b: f64| {
-        ((a * from.alpha() * (1.0 - progress) + b * to.alpha() * progress) / alpha).clamp(0.0, 1.0)
-    };
-    ProfiledColor::new(
-        [channel(r0, r1), channel(g0, g1), channel(b0, b1)],
-        alpha.clamp(0.0, 1.0),
-        RgbProfile::Srgb,
-    )
-    .unwrap_or(to)
+/// Returns true when a CSS property name can be animated directly on the compositor thread.
+pub fn is_compositor_safe_css_property(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("transform")
+        || CssAnimatedProperty::ALL
+            .iter()
+            .any(|prop| prop.is_compositor_safe() && prop.named(trimmed))
 }
 
-fn css_radius_transition(
-    from: CssRadiusLength,
-    to: CssRadiusLength,
-    progress: f64,
-) -> CssRadiusLength {
-    let number = |a: f64, b: f64| a + (b - a) * progress;
+fn mix_color(from: ProfiledColor, to: ProfiledColor, progress: f64) -> ProfiledColor {
+    let (from, to) = (from.convert(RgbProfile::Srgb).color, to.convert(RgbProfile::Srgb).color);
+    let p = progress.clamp(0.0, 1.0);
+    let alpha = from.alpha() * (1.0 - p) + to.alpha() * p;
+    if alpha <= 0.0 { return ProfiledColor::from_pixel(crate::surface::RgbaPixel::TRANSPARENT, RgbProfile::Srgb); }
+    let ([r0, g0, b0], [r1, g1, b1]) = (from.channels(), to.channels());
+    let ch = |a: f64, b: f64| ((a * from.alpha() * (1.0 - p) + b * to.alpha() * p) / alpha).clamp(0.0, 1.0);
+    ProfiledColor::new([ch(r0, r1), ch(g0, g1), ch(b0, b1)], alpha.clamp(0.0, 1.0), RgbProfile::Srgb).unwrap_or(to)
+}
+
+fn mix_radius(from: CssRadiusLength, to: CssRadiusLength, p: f64) -> CssRadiusLength {
     match (from, to) {
-        (CssRadiusLength::Pixels(a), CssRadiusLength::Pixels(b)) => {
-            CssRadiusLength::Pixels(number(a, b))
-        }
-        (CssRadiusLength::Percent(a), CssRadiusLength::Percent(b)) => {
-            CssRadiusLength::Percent(number(a, b))
-        }
-        _ if progress < 1.0 => from,
+        (CssRadiusLength::Pixels(a), CssRadiusLength::Pixels(b)) => CssRadiusLength::Pixels(lerp(a, b, p)),
+        (CssRadiusLength::Percent(a), CssRadiusLength::Percent(b)) => CssRadiusLength::Percent(lerp(a, b, p)),
+        _ if p < 1.0 => from,
         _ => to,
     }
 }
 
-fn css_length_percent_transition(
-    from: CssLengthPercent,
-    to: CssLengthPercent,
-    progress: f64,
-) -> CssLengthPercent {
-    CssLengthPercent {
-        pixels: from.pixels + (to.pixels - from.pixels) * progress,
-        percent: from.percent + (to.percent - from.percent) * progress,
-    }
+fn mix_lp(a: CssLengthPercent, b: CssLengthPercent, p: f64) -> CssLengthPercent {
+    CssLengthPercent { pixels: lerp(a.pixels, b.pixels, p), percent: lerp(a.percent, b.percent, p) }
 }
 
-// gtkcssbgsizevalue.c: cover and contain only match themselves and auto only auto; values
-// that cannot interpolate keep the start value until the end.
-fn css_background_size_transition(
-    from: CssBackgroundSize,
-    to: CssBackgroundSize,
-    progress: f64,
-) -> CssBackgroundSize {
+fn mix_bg_size(from: CssBackgroundSize, to: CssBackgroundSize, p: f64) -> CssBackgroundSize {
     let axis = |a: Option<CssLengthPercent>, b: Option<CssLengthPercent>| match (a, b) {
-        (Some(a), Some(b)) => Some(Some(css_length_percent_transition(a, b, progress))),
-        (None, None) => Some(None),
-        _ => None,
+        (Some(a), Some(b)) => Some(Some(mix_lp(a, b, p))), (None, None) => Some(None), _ => None,
     };
     match (from, to) {
-        (CssBackgroundSize::Cover, CssBackgroundSize::Cover)
-        | (CssBackgroundSize::Contain, CssBackgroundSize::Contain) => to,
-        (CssBackgroundSize::Explicit([ax, ay]), CssBackgroundSize::Explicit([bx, by])) => {
-            match (axis(ax, bx), axis(ay, by)) {
-                (Some(x), Some(y)) => CssBackgroundSize::Explicit([x, y]),
-                _ if progress < 1.0 => from,
-                _ => to,
+        (CssBackgroundSize::Cover, CssBackgroundSize::Cover) | (CssBackgroundSize::Contain, CssBackgroundSize::Contain) => to,
+        (CssBackgroundSize::Explicit([ax, ay]), CssBackgroundSize::Explicit([bx, by])) => match (axis(ax, bx), axis(ay, by)) {
+            (Some(x), Some(y)) => CssBackgroundSize::Explicit([x, y]), _ if p < 1.0 => from, _ => to,
+        },
+        _ if p < 1.0 => from, _ => to,
+    }
+}
+
+fn mix_layer_geometry(prop: CssAnimatedProperty, from: &CssComputedStyle, to: &CssComputedStyle, p: f64, into: &mut CssComputedStyle) {
+    let (Some(start), Some(end), Some(shown)) = (from.background_image.as_ref(), to.background_image.as_ref(), into.background_image.as_ref()) else { return; };
+    let layers = shown.layers().iter().enumerate().map(|(i, layer)| {
+        let mut layer = layer.clone();
+        if let (Some(a), Some(b)) = (start.layers().get(i), end.layers().get(i)) {
+            if prop == CssAnimatedProperty::BackgroundPosition {
+                layer.position = CssPosition { x: mix_lp(a.position.x, b.position.x, p), y: mix_lp(a.position.y, b.position.y, p) };
+            } else {
+                layer.size = mix_bg_size(a.size, b.size, p);
             }
         }
-        _ if progress < 1.0 => from,
-        _ => to,
-    }
+        layer
+    }).collect();
+    into.background_image = Some(CssBackgroundImage::with_layers(layers));
 }
 
-// background-position and background-size lists repeat over the layers (GTK's repeating
-// array transition), so each shown layer interpolates the two styles' values at its index.
-fn css_layer_geometry_transition(
-    property: CssAnimatedProperty,
-    from: &CssComputedStyle,
-    to: &CssComputedStyle,
-    progress: f64,
-    into: &mut CssComputedStyle,
-) {
-    let (Some(start), Some(end), Some(shown)) = (
-        from.background_image.as_ref(),
-        to.background_image.as_ref(),
-        into.background_image.as_ref(),
-    ) else {
-        return;
-    };
-    let layers = shown
-        .layers()
-        .iter()
-        .enumerate()
-        .map(|(index, layer)| {
-            let mut layer = layer.clone();
-            if let (Some(a), Some(b)) = (start.layers().get(index), end.layers().get(index)) {
-                if property == CssAnimatedProperty::BackgroundPosition {
-                    layer.position = CssPosition {
-                        x: css_length_percent_transition(a.position.x, b.position.x, progress),
-                        y: css_length_percent_transition(a.position.y, b.position.y, progress),
-                    };
-                } else {
-                    layer.size = css_background_size_transition(a.size, b.size, progress);
-                }
-            }
-            layer
-        })
-        .collect();
-    into.background_image = Some(crate::css::CssBackgroundImage::with_layers(layers));
-}
-
-// gtkcsstransformvalue.c: matching function types interpolate per function, padded with
-// identities; otherwise the two matrices interpolate per component into one matrix function.
-fn css_transform_transition(
-    from: &CssIconTransform,
-    to: &CssIconTransform,
-    progress: f64,
-) -> CssIconTransform {
+fn mix_transform(from: &CssIconTransform, to: &CssIconTransform, p: f64) -> CssIconTransform {
     let (start, end) = (from.functions(), to.functions());
-    if start.is_empty() && end.is_empty() {
-        return from.clone();
-    }
-    let matching = start
-        .iter()
-        .zip(end)
-        .all(|(a, b)| std::mem::discriminant(a) == std::mem::discriminant(b));
-    if !matching {
-        let (Some(a), Some(b)) = (
-            crate::css::css_transform_product(start),
-            crate::css::css_transform_product(end),
-        ) else {
-            let kept = if progress < 1.0 { from } else { to };
-            return kept.clone();
+    if start.is_empty() && end.is_empty() { return from.clone(); }
+    if !start.iter().zip(end).all(|(a, b)| std::mem::discriminant(a) == std::mem::discriminant(b)) {
+        let (Some(a), Some(b)) = (crate::css::css_transform_product(start), crate::css::css_transform_product(end)) else {
+            return if p < 1.0 { from.clone() } else { to.clone() };
         };
-        let function = css_transform_function_transition(
-            CssTransformFunction::Matrix(a.coefficients()),
-            CssTransformFunction::Matrix(b.coefficients()),
-            progress,
-        );
-        return CssIconTransform::from_functions(Arc::from([function]));
+        return CssIconTransform::from_functions(Arc::from([mix_transform_fn(
+            CssTransformFunction::Matrix(a.coefficients()), CssTransformFunction::Matrix(b.coefficients()), p,
+        )]));
     }
-    let count = start.len().max(end.len());
-    let mut functions = Vec::with_capacity(count);
-    for index in 0..count {
-        functions.push(match (start.get(index), end.get(index)) {
-            (Some(a), Some(b)) => css_transform_function_transition(*a, *b, progress),
-            (Some(a), None) => css_transform_function_transition(*a, a.identity(), progress),
-            (None, Some(b)) => css_transform_function_transition(b.identity(), *b, progress),
-            (None, None) => break,
-        });
-    }
-    CssIconTransform::from_functions(functions.into())
+    let fns: Vec<_> = (0..start.len().max(end.len())).filter_map(|i| match (start.get(i), end.get(i)) {
+        (Some(a), Some(b)) => Some(mix_transform_fn(*a, *b, p)),
+        (Some(a), None) => Some(mix_transform_fn(*a, a.identity(), p)),
+        (None, Some(b)) => Some(mix_transform_fn(b.identity(), *b, p)),
+        (None, None) => None,
+    }).collect();
+    CssIconTransform::from_functions(fns.into())
 }
 
-// Same-type functions interpolate each argument linearly.
-fn css_transform_function_transition(
-    from: CssTransformFunction,
-    to: CssTransformFunction,
-    progress: f64,
-) -> CssTransformFunction {
+fn mix_transform_fn(from: CssTransformFunction, to: CssTransformFunction, p: f64) -> CssTransformFunction {
     use CssTransformFunction as F;
-
-    let number = |a: f64, b: f64| a + (b - a) * progress;
-    let pair = |a: [f64; 2], b: [f64; 2]| [number(a[0], b[0]), number(a[1], b[1])];
+    let pair = |a: [f64; 2], b: [f64; 2]| [lerp(a[0], b[0], p), lerp(a[1], b[1], p)];
     match (from, to) {
-        (F::Matrix(a), F::Matrix(b)) => F::Matrix(std::array::from_fn(|i| number(a[i], b[i]))),
+        (F::Matrix(a), F::Matrix(b)) => F::Matrix(std::array::from_fn(|i| lerp(a[i], b[i], p))),
         (F::Translate(a), F::Translate(b)) => F::Translate(pair(a, b)),
         (F::Scale(a), F::Scale(b)) => F::Scale(pair(a, b)),
-        (F::Rotate(a), F::Rotate(b)) => F::Rotate(number(a, b)),
+        (F::Rotate(a), F::Rotate(b)) => F::Rotate(lerp(a, b, p)),
         (F::Skew(a), F::Skew(b)) => F::Skew(pair(a, b)),
-        (F::SkewX(a), F::SkewX(b)) => F::SkewX(number(a, b)),
-        (F::SkewY(a), F::SkewY(b)) => F::SkewY(number(a, b)),
-        _ if progress < 1.0 => from,
-        _ => to,
+        (F::SkewX(a), F::SkewX(b)) => F::SkewX(lerp(a, b, p)),
+        (F::SkewY(a), F::SkewY(b)) => F::SkewY(lerp(a, b, p)),
+        _ if p < 1.0 => from, _ => to,
     }
 }
 
-// Shorter shadow lists are padded with transparent zero shadows; inset must match.
-fn css_shadow_transition(
-    from: &[CssBoxShadow],
-    to: &[CssBoxShadow],
-    progress: f64,
-) -> Option<Vec<CssBoxShadow>> {
-    let count = from.len().max(to.len());
-    let mut shadows = Vec::with_capacity(count);
-    for index in 0..count {
-        let blank = |other: &CssBoxShadow| CssBoxShadow {
-            color: ProfiledColor::from_pixel(
-                crate::surface::RgbaPixel::TRANSPARENT,
-                RgbProfile::Srgb,
-            ),
-            inset: other.inset,
-            ..CssBoxShadow::default()
+fn mix_shadows(from: &[CssBoxShadow], to: &[CssBoxShadow], p: f64) -> Option<Vec<CssBoxShadow>> {
+    let mut out = Vec::with_capacity(from.len().max(to.len()));
+    let blank = |inset: bool| CssBoxShadow {
+        color: ProfiledColor::from_pixel(crate::surface::RgbaPixel::TRANSPARENT, RgbProfile::Srgb), inset, ..CssBoxShadow::default()
+    };
+    for i in 0..from.len().max(to.len()) {
+        let (a, b) = match (from.get(i).copied(), to.get(i).copied()) {
+            (Some(a), Some(b)) => (a, b), (Some(a), None) => (a, blank(a.inset)), (None, Some(b)) => (blank(b.inset), b), _ => return None,
         };
-        let a = from.get(index).copied();
-        let b = to.get(index).copied();
-        let (a, b) = match (a, b) {
-            (Some(a), Some(b)) => (a, b),
-            (Some(a), None) => (a, blank(&a)),
-            (None, Some(b)) => (blank(&b), b),
-            (None, None) => return None,
-        };
-        if a.inset != b.inset {
-            return None;
-        }
-        let number = |x: f64, y: f64| x + (y - x) * progress;
-        shadows.push(CssBoxShadow {
-            horizontal_offset: number(a.horizontal_offset, b.horizontal_offset),
-            vertical_offset: number(a.vertical_offset, b.vertical_offset),
-            blur_radius: number(a.blur_radius, b.blur_radius).max(0.0),
-            spread: number(a.spread, b.spread),
-            color: css_color_transition(a.color, b.color, progress),
+        if a.inset != b.inset { return None; }
+        out.push(CssBoxShadow {
+            horizontal_offset: lerp(a.horizontal_offset, b.horizontal_offset, p),
+            vertical_offset: lerp(a.vertical_offset, b.vertical_offset, p),
+            blur_radius: lerp(a.blur_radius, b.blur_radius, p).max(0.0),
+            spread: lerp(a.spread, b.spread, p),
+            color: mix_color(a.color, b.color, p),
             inset: a.inset,
         });
     }
-    Some(shadows)
+    Some(out)
 }
 
-// Images transition as cross-fade(progress, end, start), GTK's default image transition.
-fn css_image_transition(
-    from: &CssComputedStyle,
-    to: &CssComputedStyle,
-    progress: f64,
-) -> Option<crate::css::CssBackgroundImage> {
-    if progress >= 1.0 || from.background_image == to.background_image {
-        return to.background_image.clone();
-    }
-    if progress <= 0.0 {
-        return from.background_image.clone();
-    }
-    let template = to
-        .background_image
-        .clone()
-        .or_else(|| from.background_image.clone())?;
-    let first = |style: &CssComputedStyle| -> Vec<Option<CssImage>> {
-        style
-            .background_image
-            .as_ref()
-            .map_or_else(Vec::new, |image| {
-                image
-                    .layers()
-                    .iter()
-                    .map(|layer| layer.image.clone())
-                    .collect()
-            })
+fn mix_image(from: &CssComputedStyle, to: &CssComputedStyle, p: f64) -> Option<CssBackgroundImage> {
+    if p >= 1.0 || from.background_image == to.background_image { return to.background_image.clone(); }
+    if p <= 0.0 { return from.background_image.clone(); }
+    let template = to.background_image.clone().or_else(|| from.background_image.clone())?;
+    let imgs = |s: &CssComputedStyle| -> Vec<Option<CssImage>> {
+        s.background_image.as_ref().map_or_else(Vec::new, |bg| bg.layers().iter().map(|l| l.image.clone()).collect())
     };
-    let (start, end) = (first(from), first(to));
-    let images = (0..template.layers().len())
-        .map(|index| {
-            CssImage::cross_fade(
-                progress,
-                start.get(index).cloned().flatten(),
-                end.get(index).cloned().flatten(),
-            )
-        })
+    let (start, end) = (imgs(from), imgs(to));
+    let faded = (0..template.layers().len())
+        .map(|i| CssImage::cross_fade(p, start.get(i).cloned().flatten(), end.get(i).cloned().flatten()))
         .collect();
-    Some(template.with_images(images))
+    Some(template.with_images(faded))
 }
 
-/// One running transition: the style it started from, its property and timing in
-/// microseconds of frame time.
 #[derive(Clone, Debug)]
-struct StyleTransition {
-    property: CssAnimatedProperty,
-    from: CssComputedStyle,
-    start: i64,
-    duration: f64,
-    delay: f64,
-    timing: CssTiming,
-}
+struct StyleTransition { property: CssAnimatedProperty, from: CssComputedStyle, start: i64, duration: f64, delay: f64, timing: CssTiming }
 
 impl StyleTransition {
     fn progress(&self, now: i64) -> Option<f64> {
-        let elapsed = (now - self.start) as f64 / MICROSECONDS_PER_SECOND - self.delay;
-        if elapsed < 0.0 {
-            return Some(0.0);
-        }
-        if self.duration <= 0.0 || elapsed >= self.duration {
-            return None;
-        }
+        if !self.duration.is_finite() || !self.delay.is_finite() { return None; }
+        let elapsed = (now - self.start) as f64 / US_PER_SEC - self.delay;
+        if elapsed < 0.0 { return Some(0.0); }
+        if self.duration <= 0.0 || elapsed >= self.duration { return None; }
         Some(self.timing.apply(elapsed / self.duration))
     }
 }
 
-/// Keyframe styles of one @keyframes block: each offset with its computed style and the
-/// properties its declarations name.
 #[derive(Clone, Debug)]
-pub(crate) struct CssKeyframeStyles {
-    pub frames: Vec<(f64, CssComputedStyle, Vec<CssAnimatedProperty>)>,
-}
+pub(crate) struct CssKeyframeStyles { pub frames: Vec<(f64, CssComputedStyle, Vec<CssAnimatedProperty>)> }
 
 #[derive(Clone, Debug)]
-struct StyleAnimationRun {
-    animation: CssAnimation,
-    keyframes: CssKeyframeStyles,
-    start: i64,
-    paused_elapsed: Option<f64>,
-}
+struct StyleAnimationRun { animation: CssAnimation, keyframes: CssKeyframeStyles, start: i64, paused_elapsed: Option<f64> }
 
 impl StyleAnimationRun {
-    // gtkcssanimation.c: delay, iteration count, direction and fill mode give the keyframe
-    // progress, or None when the animation does not apply at this time.
     fn progress(&self, now: i64) -> (Option<f64>, bool) {
-        let animation = &self.animation;
-        let elapsed = self
-            .paused_elapsed
-            .unwrap_or((now - self.start) as f64 / MICROSECONDS_PER_SECOND)
-            - animation.delay;
-        let total = animation.duration * animation.iterations;
-        let running = elapsed < total || animation.iterations.is_infinite();
-        let iteration = if elapsed < 0.0 {
-            if matches!(animation.fill, CssFillMode::Backwards | CssFillMode::Both) {
-                0.0
-            } else {
-                return (None, true);
+        let anim = &self.animation;
+        let speed = f64::from(crate::motion::effective_speed_scale());
+        let (duration, delay) = (anim.duration / speed, anim.delay / speed);
+        if !duration.is_finite() || !delay.is_finite() || anim.iterations.is_nan() { return (None, false); }
+        let elapsed = self.paused_elapsed.unwrap_or((now - self.start) as f64 / US_PER_SEC) - delay;
+        if elapsed < 0.0 {
+            if matches!(anim.fill, CssFillMode::Backwards | CssFillMode::Both) {
+                let local = if matches!(anim.direction, CssAnimationDirection::Reverse | CssAnimationDirection::AlternateReverse) { 1.0 } else { 0.0 };
+                return (Some(anim.timing.apply(local)), true);
             }
-        } else if !running || animation.duration <= 0.0 {
-            if matches!(animation.fill, CssFillMode::Forwards | CssFillMode::Both) {
-                animation.iterations.min(f64::MAX)
-            } else {
-                return (None, false);
-            }
+            return (None, true);
+        }
+        let running = duration > 0.0 && anim.iterations > 0.0 && (anim.iterations.is_infinite() || elapsed < duration * anim.iterations);
+        let iter = if running {
+            elapsed / duration
+        } else if matches!(anim.fill, CssFillMode::Forwards | CssFillMode::Both) {
+            if anim.iterations.is_infinite() { 1.0 } else { anim.iterations }
         } else {
-            elapsed / animation.duration
+            return (None, false);
         };
-        let count = iteration.floor();
-        let mut local = iteration - count;
-        if local == 0.0 && iteration > 0.0 && !running {
-            local = 1.0;
-        }
+        let count = iter.floor();
+        let mut local = iter - count;
+        if local == 0.0 && iter > 0.0 && !running { local = 1.0; }
         let odd = (if local == 1.0 { count - 1.0 } else { count }) % 2.0 == 1.0;
-        let reverse = match animation.direction {
-            CssAnimationDirection::Normal => false,
-            CssAnimationDirection::Reverse => true,
-            CssAnimationDirection::Alternate => odd,
-            CssAnimationDirection::AlternateReverse => !odd,
+        let reverse = match anim.direction {
+            CssAnimationDirection::Normal => false, CssAnimationDirection::Reverse => true,
+            CssAnimationDirection::Alternate => odd, CssAnimationDirection::AlternateReverse => !odd,
         };
-        if reverse {
-            local = 1.0 - local;
-        }
-        (Some(animation.timing.apply(local)), running)
+        if reverse { local = 1.0 - local; }
+        (Some(anim.timing.apply(local)), running)
     }
 
-    // gtkcsskeyframes.c: each property interpolates linearly between the keyframes naming it;
-    // missing 0% and 100% keyframes use the unanimated style.
     fn apply(&self, progress: f64, base: &CssComputedStyle, into: &mut CssComputedStyle) {
-        for property in CssAnimatedProperty::ALL {
-            let mut points: Vec<(f64, &CssComputedStyle)> = self
-                .keyframes
-                .frames
-                .iter()
-                .filter(|(_, _, properties)| properties.contains(&property))
-                .map(|(offset, style, _)| (*offset, style))
-                .collect();
-            if points.is_empty() {
-                continue;
-            }
-            if points.first().is_some_and(|(offset, _)| *offset > 0.0) {
-                points.insert(0, (0.0, base));
-            }
-            if points.last().is_some_and(|(offset, _)| *offset < 1.0) {
-                points.push((1.0, base));
-            }
-            let index = points
-                .windows(2)
-                .position(|pair| progress <= pair[1].0)
-                .unwrap_or(points.len() - 2);
-            let (start, from) = points[index];
-            let (end, to) = points[index + 1];
-            let local = if end > start {
-                (progress - start) / (end - start)
-            } else {
-                1.0
-            };
-            property.interpolate(from, to, local, into);
+        for prop in CssAnimatedProperty::ALL {
+            let mut pts: Vec<(f64, &CssComputedStyle)> = self.keyframes.frames.iter()
+                .filter(|(_, _, ps)| ps.contains(&prop)).map(|(off, s, _)| (*off, s)).collect();
+            if pts.is_empty() { continue; }
+            if pts[0].0 > 0.0 { pts.insert(0, (0.0, base)); }
+            if pts[pts.len() - 1].0 < 1.0 { pts.push((1.0, base)); }
+            let idx = pts.windows(2).position(|w| progress <= w[1].0).unwrap_or(pts.len() - 2);
+            let ((start, from), (end, to)) = (pts[idx], pts[idx + 1]);
+            let local = if end > start { (progress - start) / (end - start) } else { 1.0 };
+            prop.interpolate(from, to, local, into);
         }
     }
 }
 
-/// GtkCssAnimatedStyle state of one style context: running transitions and animations over
-/// the latest unanimated style.
 #[derive(Default)]
 pub(crate) struct StyleAnimator {
     base: Option<CssComputedStyle>,
@@ -934,108 +476,149 @@ pub(crate) struct StyleAnimator {
 }
 
 impl StyleAnimator {
-    /// Advance to an unanimated style at frame time now (us): changed properties start their
-    /// transitions; returns the animated style and whether frames must keep coming.
     pub(crate) fn advance(
         &mut self,
         base: CssComputedStyle,
         now: i64,
         keyframes: &dyn Fn(&str) -> Option<CssKeyframeStyles>,
     ) -> (CssComputedStyle, bool) {
-        if let (Some(previous), Some(shown)) = (&self.base, &self.shown) {
-            if *previous != base {
-                for transition in base.transitions.iter() {
-                    if transition.duration + transition.delay <= 0.0 {
-                        continue;
-                    }
-                    for property in CssAnimatedProperty::ALL {
-                        let named = transition
-                            .property
-                            .as_deref()
-                            .is_none_or(|name| property.named(name));
-                        if !named || !property.differs(previous, &base) {
-                            continue;
-                        }
-                        self.transitions
-                            .retain(|running| running.property != property);
+        if !crate::motion::effective_motion_enabled() {
+            self.transitions.clear(); self.animations.clear();
+            self.base = Some(base.clone()); self.shown = Some(base.clone()); self.running = false;
+            return (base, false);
+        }
+        let speed = f64::from(crate::motion::effective_speed_scale());
+        if let (Some(prev), Some(shown)) = (&self.base, &self.shown) {
+            if *prev != base {
+                for tr in base.transitions.iter() {
+                    if !tr.duration.is_finite() || !tr.delay.is_finite() || tr.duration + tr.delay <= 0.0 { continue; }
+                    for prop in CssAnimatedProperty::ALL {
+                        if !tr.property.as_deref().is_none_or(|n| prop.named(n)) || !prop.differs(prev, &base) { continue; }
+                        self.transitions.retain(|r| r.property != prop);
                         self.transitions.push(StyleTransition {
-                            property,
-                            from: shown.clone(),
-                            start: now,
-                            duration: transition.duration,
-                            delay: transition.delay,
-                            timing: transition.timing,
+                            property: prop, from: shown.clone(), start: now,
+                            duration: tr.duration / speed, delay: tr.delay / speed, timing: tr.timing,
                         });
                     }
                 }
             }
         }
         let mut runs = Vec::new();
-        for animation in base.animations.iter() {
-            let existing = self
-                .animations
-                .iter()
-                .position(|run| run.animation.name == animation.name);
-            let run = match existing {
-                Some(index) => {
-                    let mut run = self.animations.remove(index);
-                    let elapsed = (now - run.start) as f64 / MICROSECONDS_PER_SECOND;
-                    run.paused_elapsed = match (animation.paused, run.paused_elapsed) {
-                        (true, None) => Some(elapsed),
-                        (false, Some(paused)) => {
-                            run.start = now - (paused * MICROSECONDS_PER_SECOND) as i64;
-                            None
-                        }
-                        (_, paused) => paused,
-                    };
-                    run.animation = animation.clone();
-                    Some(run)
-                }
-                None => keyframes(&animation.name).map(|keyframes| StyleAnimationRun {
-                    animation: animation.clone(),
-                    keyframes,
-                    start: now,
-                    paused_elapsed: animation.paused.then_some(0.0),
-                }),
+        for anim in base.animations.iter() {
+            let run = if let Some(idx) = self.animations.iter().position(|r| r.animation.name == anim.name) {
+                let mut run = self.animations.remove(idx);
+                let elapsed = (now - run.start) as f64 / US_PER_SEC;
+                run.paused_elapsed = match (anim.paused, run.paused_elapsed) {
+                    (true, None) => Some(elapsed),
+                    (false, Some(paused)) => { run.start = now - (paused * US_PER_SEC) as i64; None }
+                    (_, paused) => paused,
+                };
+                run.animation = anim.clone();
+                Some(run)
+            } else {
+                keyframes(&anim.name).map(|kf| StyleAnimationRun {
+                    animation: anim.clone(), keyframes: kf, start: now, paused_elapsed: anim.paused.then_some(0.0),
+                })
             };
             runs.extend(run);
         }
         self.animations = runs;
-        let mut shown = base.clone();
-        let mut running = false;
-        self.transitions
-            .retain(|transition| match transition.progress(now) {
-                Some(progress) => {
-                    transition
-                        .property
-                        .interpolate(&transition.from, &base, progress, &mut shown);
-                    running = true;
-                    true
-                }
-                None => false,
-            });
+        let (mut shown, mut running) = (base.clone(), false);
+        self.transitions.retain(|tr| match tr.progress(now) {
+            Some(p) => { tr.property.interpolate(&tr.from, &base, p, &mut shown); running = true; true }
+            None => false,
+        });
         for run in &self.animations {
             let (progress, active) = run.progress(now);
-            if let Some(progress) = progress {
-                let target = shown.clone();
-                run.apply(progress, &target, &mut shown);
-            }
+            if let Some(p) = progress { let target = shown.clone(); run.apply(p, &target, &mut shown); }
             running |= active && run.paused_elapsed.is_none();
         }
-        self.base = Some(base);
-        self.shown = Some(shown.clone());
-        self.running = running;
+        self.base = Some(base); self.shown = Some(shown.clone()); self.running = running;
         (shown, running)
     }
 
-    // Preserve the last base for a possible transition on the next state change.
     pub(crate) fn unchanged_static(&self, style: &CssComputedStyle) -> bool {
-        self.transitions.is_empty()
-            && self.animations.is_empty()
-            && self.base.as_ref() == Some(style)
+        self.transitions.is_empty() && self.animations.is_empty()
+            && self.base.as_ref() == Some(style) && self.shown.as_ref() == Some(style)
     }
 
-    pub(crate) fn running(&self) -> bool {
-        self.running
+    pub(crate) fn prune_settled(&mut self, now: i64) -> bool {
+        if !crate::motion::effective_motion_enabled() { self.stop_all(); return false; }
+        self.transitions.retain(|tr| tr.progress(now).is_some());
+        let mut running = !self.transitions.is_empty();
+        for run in &self.animations {
+            let (_, active) = run.progress(now);
+            running |= active && run.paused_elapsed.is_none();
+        }
+        if !running && self.animations.is_empty() { self.shown = self.base.clone(); }
+        self.running = running;
+        running
+    }
+
+    pub(crate) fn stop_all(&mut self) {
+        self.transitions.clear(); self.animations.clear(); self.shown = self.base.clone(); self.running = false;
+    }
+
+    pub(crate) fn running(&self) -> bool { self.running }
+}
+
+#[cfg(test)]
+mod m1_animation_tests {
+    use super::*;
+    use crate::css::{CssNode, CssState, CssStylesheet, resolve_css};
+    use crate::frame_pacing::GdkFrameClock;
+    use crate::style_context::StyleContext;
+    use crate::widget::WidgetState;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[test]
+    fn m1_zero_duration_infinite_animation_settles_with_zero_wakeups() {
+        let sheet = CssStylesheet::parse(
+            "@keyframes flash { from { opacity: 0.2; } to { opacity: 1.0; } } \
+             button { animation: flash 0s linear 0s infinite forwards; }",
+            0,
+        ).unwrap();
+        let node = CssNode::new("button", None, &[], CssState::default()).unwrap();
+        let base = resolve_css(&[&sheet], &[node]).unwrap();
+        let kf = CssKeyframeStyles {
+            frames: vec![(0.0, base.clone(), vec![CssAnimatedProperty::Opacity]), (1.0, base.clone(), vec![CssAnimatedProperty::Opacity])],
+        };
+        let mut animator = StyleAnimator::default();
+        let (_, running) = animator.advance(base, 1_000, &|_| Some(kf.clone()));
+        assert!(!running, "zero-duration infinite animation must not keep waking frames");
+        assert!(!animator.running());
+    }
+
+    #[test]
+    fn m1_transition_settles_and_stops_frame_clock_wakeups() {
+        let now = Rc::new(Cell::new(0_i64));
+        let clock_now = now.clone();
+        let clock = GdkFrameClock::with_source(move || clock_now.get());
+        let scheduled = Rc::new(Cell::new(Some(0_i64)));
+        let sched_out = scheduled.clone();
+        clock.connect_schedule(move |deadline| sched_out.set(*deadline));
+
+        let widget = WidgetState::new();
+        let ctx = StyleContext::new(&widget, "button", None, &[], CssState::default()).unwrap();
+        ctx.set_frame_clock(Some(&clock));
+        let sheet = Arc::new(CssStylesheet::parse(
+            "button { opacity: 0.2; transition: opacity 100ms linear; } button:hover { opacity: 1.0; }",
+            0,
+        ).unwrap());
+        ctx.add_provider(sheet);
+
+        let _ = ctx.capture().unwrap();
+        assert_eq!(clock.next_wakeup_us(), None);
+
+        ctx.set_state(CssState { hover: true, ..CssState::default() });
+        let mid = ctx.capture().unwrap();
+        assert!(mid.computed().opacity < 0.99);
+        assert!(clock.next_wakeup_us().is_some(), "active transition must schedule clock");
+
+        now.set(150_000);
+        assert!(clock.drive_at(150_000).unwrap());
+        assert_eq!(clock.next_wakeup_us(), None, "settled transition must leave zero pending frame clock wakeups");
+        assert_eq!(scheduled.get(), None);
     }
 }

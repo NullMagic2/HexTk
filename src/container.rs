@@ -1,42 +1,60 @@
-//! Module: hex_toolkit.container
-//! Purpose: Dispatch owning container classes, child properties and focus policies.
-//! Created: 2026-10-27
-//! Architecture: The default class delegates exclusive admissions and layout to a real WidgetBox;
-//! typed hooks and notifications stay on the caller thread. Derived Flow bodies reuse this
-//! component for focus; native drawing shares ancestor offsets and internal child traversal.
-//! Reference: GTK3.24.52 gtkcontainer.c, GTK contributors, LGPL-2.0-or-later.
+//! GTK3 container component (`GtkContainer`): child lifecycle, focus sorting/chain,
+//! border-width/margin adjustments, CSS box extents & painting, and native child-window helpers.
 
+use crate::accessibility::ContainerAccessible;
 use crate::adjustment::Adjustment;
 use crate::box_layout::BoxOrientation;
 use crate::column_store::{ColumnType, ColumnValue};
-use crate::geometry::{GdkRectangle, PixelRect};
+use crate::css::CssComputedStyle;
+use crate::css_paint::{CssBoxPainter, paint_css_box_in_allocation};
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
+use crate::gdk_event::{GdkEvent, GdkEventMask};
+use crate::gdk_window::{GdkWindow, GdkWindowParent};
+use crate::geometry::{GdkRectangle, GeometryError, PixelRect};
 use crate::identity::OwnerId;
 use crate::signal::{HandlerId, Signal};
-use crate::widget::{WidgetChange, WidgetError, WidgetFocusDirection, WidgetState};
+use crate::widget::{
+    WidgetChange, WidgetDraw, WidgetDrawContext, WidgetError, WidgetFocusDirection, WidgetState,
+};
 use crate::widget_box::{
-    WidgetBox, WidgetBoxAllocation, WidgetBoxChildId, WidgetBoxChildRequest, WidgetBoxError,
-    WidgetBoxPack,
+    WidgetBox, WidgetBoxAllocation, WidgetBoxChildId, WidgetBoxChildRequest, WidgetBoxPack,
 };
 use crate::widget_layout::{
-    WidgetAxisAllocation, WidgetAxisSize, WidgetBaselines, WidgetLayoutAxis, WidgetLayoutError,
+    NO_WIDGET_BASELINE, WidgetAxisAllocation, WidgetAxisSize, WidgetBaselines, WidgetLayoutAxis,
+    WidgetLayoutDirection,
 };
 use crate::widget_object::{OwnedWidget, WeakOwnedWidget, WidgetObject};
+use crate::widget_path::WidgetPath;
+use crate::x11::X11Request;
+use crate::x11_worker::X11WorkerError;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::{Rc, Weak};
 
-const CONTAINER_NOTIFY_DETAILS: [&str; 2] = ["border-width", "resize-mode"];
 pub(crate) const CONTAINER_BORDER_EDGES: u32 = 2;
+
+fn werr(kind: ErrorKind, msg: &'static str) -> ToolkitError {
+    ToolkitError::new(ErrorDomain::Widget, kind, msg)
+}
+fn not_child() -> ToolkitError { werr(ErrorKind::ForeignChild, "container: not child") }
+fn inv_prop() -> ToolkitError { werr(ErrorKind::InvalidProperty, "container: invalid property") }
+fn inv_req() -> ToolkitError { werr(ErrorKind::InvalidArgument, "widget class: invalid request") }
+fn class_error(e: ToolkitError) -> ToolkitError {
+    ToolkitError::message(ErrorDomain::Widget, ErrorKind::InvalidArgument, format!("container: class: {:?}", Box::new(e)))
+}
+fn class_drawing(e: impl std::error::Error + 'static) -> ToolkitError {
+    ToolkitError::message(ErrorDomain::Widget, ErrorKind::Render, format!("widget class: drawing: {:?}", Box::new(e)))
+}
 
 #[derive(Debug)]
 pub enum ContainerDrawFailure {
-    Container(Box<ContainerError>),
-    Source(Box<crate::widget::WidgetClassError>),
+    Container(Box<ToolkitError>),
+    Source(Box<ToolkitError>),
     Widget(WidgetError),
-    Native(Box<crate::gdk_window::GdkWindowError>),
-    Geometry(crate::geometry::GeometryError),
+    Native(Box<ToolkitError>),
+    Geometry(GeometryError),
     MissingWindow,
     ScaleMismatch,
     CoordinateRange,
@@ -44,100 +62,31 @@ pub enum ContainerDrawFailure {
 }
 
 impl fmt::Display for ContainerDrawFailure {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(output, "container draw: {self:?}")
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "container draw: {self:?}") }
 }
 
 impl std::error::Error for ContainerDrawFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Container(error) => Some(error.as_ref()),
-            Self::Source(error) => Some(error.as_ref()),
-            Self::Widget(error) => Some(error),
-            Self::Native(error) => Some(error.as_ref()),
-            Self::Geometry(error) => Some(error),
+            Self::Container(e) | Self::Source(e) | Self::Native(e) => Some(e.as_ref()),
+            Self::Widget(e) => Some(e),
+            Self::Geometry(e) => Some(e),
             _ => None,
         }
     }
 }
 
-#[derive(Debug)]
-pub enum ContainerError {
-    Widget(WidgetError),
-    Ownership(WidgetBoxError),
-    NotChild,
-    InvalidProperty,
-    DuplicateChildProperty,
-    Arithmetic,
-    Obsolete,
-    Style(Box<crate::widget::WidgetStyleError>),
-    PathTypeMismatch,
-    Layout(String),
-    Class(Box<crate::widget::WidgetClassError>),
-}
-
-impl fmt::Display for ContainerError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "container: {self:?}")
-    }
-}
-
-impl std::error::Error for ContainerError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Widget(error) => Some(error),
-            Self::Class(error) => Some(error.as_ref()),
-            Self::Ownership(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<WidgetError> for ContainerError {
-    fn from(error: WidgetError) -> Self {
-        Self::Widget(error)
-    }
-}
-
-impl From<WidgetBoxError> for ContainerError {
-    fn from(error: WidgetBoxError) -> Self {
-        Self::Ownership(error)
-    }
-}
-
-fn class_error(error: crate::widget::WidgetClassError) -> ContainerError {
-    ContainerError::Class(Box::new(error))
-}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContainerResizeMode { Parent, Queue, Immediate }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ContainerResizeMode {
-    Parent,
-    Queue,
-    Immediate,
-}
+pub(crate) enum ContainerResizeQueue { Parent, Queued, Handled }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ContainerResizeQueue {
-    Parent,
-    Queued,
-    Handled,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ContainerChildType {
-    Widget,
-    None,
-}
+pub enum ContainerChildType { Widget, None }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum ContainerChildProperty {
-    Expand,
-    Fill,
-    Padding,
-    PackType,
-    Position,
-}
+pub enum ContainerChildProperty { Expand, Fill, Padding, PackType, Position }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContainerChildValue {
@@ -154,23 +103,13 @@ pub struct ContainerChildNotification {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ContainerProperty {
-    BorderWidth,
-    ResizeMode,
-    Child,
-}
+pub enum ContainerProperty { BorderWidth, ResizeMode, Child }
 
 #[derive(Clone)]
 pub enum ContainerValue {
     BorderWidth(u16),
     ResizeMode(ContainerResizeMode),
     Child(OwnedWidget),
-}
-
-#[derive(Clone)]
-pub struct ContainerPropertyNotification {
-    pub property: ContainerProperty,
-    pub value: ContainerValue,
 }
 
 #[derive(Clone)]
@@ -182,149 +121,40 @@ pub enum ContainerEvent {
 }
 
 pub trait ContainerClass {
-    fn get_path_for_child(
-        &self,
-        container: &Container,
-        child: &WidgetState,
-    ) -> Result<crate::widget_path::WidgetPath, ContainerError> {
-        container.get_path_for_child_default(child)
+    fn get_path_for_child(&self, c: &Container, child: &WidgetState) -> Result<WidgetPath, ToolkitError> {
+        c.get_path_for_child_default(child)
     }
-
-    fn add(&self, container: &Container, child: &OwnedWidget) -> Result<(), ContainerError> {
-        container.add_default(child)
+    fn add(&self, c: &Container, child: &OwnedWidget) -> Result<(), ToolkitError> { c.add_default(child) }
+    fn remove(&self, c: &Container, child: &OwnedWidget) -> Result<(), ToolkitError> { c.remove_default(child) }
+    fn forall(&self, c: &Container, _include_internals: bool) -> Result<Vec<OwnedWidget>, ToolkitError> {
+        Ok(c.children_default())
     }
-
-    fn remove(&self, container: &Container, child: &OwnedWidget) -> Result<(), ContainerError> {
-        container.remove_default(child)
+    fn composite_name(&self, c: &Container, child: &WidgetState) -> Result<Option<String>, ToolkitError> {
+        c.child_default_composite_name(child)
     }
-
-    fn forall(
-        &self,
-        container: &Container,
-        include_internals: bool,
-    ) -> Result<Vec<OwnedWidget>, ContainerError> {
-        container.children_default_with_policy(include_internals)
+    fn child_type(&self, _: &Container) -> ContainerChildType { ContainerChildType::Widget }
+    fn get_child_property(&self, c: &Container, child: &OwnedWidget, p: ContainerChildProperty) -> Result<ContainerChildValue, ToolkitError> {
+        c.child_property_default(child, p)
     }
-
-    fn composite_name(
-        &self,
-        container: &Container,
-        child: &WidgetState,
-    ) -> Result<Option<String>, ContainerError> {
-        container.child_default_composite_name(child)
+    fn set_child_property(&self, c: &Container, child: &OwnedWidget, p: ContainerChildProperty, v: ContainerChildValue) -> Result<(), ToolkitError> {
+        c.set_child_property_default(child, p, v)
     }
-
-    fn child_type(&self, _container: &Container) -> ContainerChildType {
-        ContainerChildType::Widget
+    fn set_focus_child(&self, c: &Container, child: Option<&OwnedWidget>) -> Result<(), ToolkitError> {
+        c.set_focus_child_default(child)
     }
-
-    fn get_child_property(
-        &self,
-        container: &Container,
-        child: &OwnedWidget,
-        property: ContainerChildProperty,
-    ) -> Result<ContainerChildValue, ContainerError> {
-        container.child_property_default(child, property)
-    }
-
-    fn set_child_property(
-        &self,
-        container: &Container,
-        child: &OwnedWidget,
-        property: ContainerChildProperty,
-        value: ContainerChildValue,
-    ) -> Result<(), ContainerError> {
-        container.set_child_property_default(child, property, value)
-    }
-
-    fn set_focus_child(
-        &self,
-        container: &Container,
-        child: Option<&OwnedWidget>,
-    ) -> Result<(), ContainerError> {
-        container.set_focus_child_default(child)
-    }
-
-    fn check_resize(&self, container: &Container) -> Result<(), ContainerError> {
-        container.check_resize_default()
-    }
+    fn check_resize(&self, c: &Container) -> Result<(), ToolkitError> { c.check_resize_default() }
 }
 
 struct DefaultContainerClass;
-
 impl ContainerClass for DefaultContainerClass {}
-
-/// One container signal: its after handlers and the stop flags of active emissions.
-#[derive(Default)]
-struct Emission {
-    stops: RefCell<Vec<Rc<Cell<bool>>>>,
-    after: Signal<ContainerEvent>,
-}
-
-struct EmissionGuard<'a>(&'a RefCell<Vec<Rc<Cell<bool>>>>);
-
-impl Drop for EmissionGuard<'_> {
-    fn drop(&mut self) {
-        self.0.borrow_mut().pop();
-    }
-}
-
-impl Emission {
-    fn stop(&self) -> bool {
-        self.stops
-            .borrow()
-            .last()
-            .map(|stopped| stopped.set(true))
-            .is_some()
-    }
-
-    // Membership is fixed at entry; RUN_FIRST runs the class before ordinary handlers,
-    // RUN_LAST after them. A stop request skips the rest of this emission only.
-    fn run(
-        &self,
-        ordinary: &Signal<ContainerEvent>,
-        event: &ContainerEvent,
-        run_first: bool,
-        class: impl FnOnce() -> Result<(), ContainerError>,
-    ) -> Result<(), ContainerError> {
-        let stopped = Rc::new(Cell::new(false));
-        self.stops.borrow_mut().push(stopped.clone());
-        let _guard = EmissionGuard(&self.stops);
-        let ordinary_ids = ordinary.snapshot_ids();
-        let after_ids = self.after.snapshot_ids();
-        let mut class = Some(class);
-        let mut result = Ok(());
-        let mut call_class = |result: &mut Result<(), ContainerError>| {
-            if let Some(class) = class.take() {
-                *result = class();
-            }
-        };
-        if run_first {
-            call_class(&mut result);
-        }
-        if !stopped.get() {
-            ordinary.emit_in(event, &ordinary_ids, |_, ()| false, || stopped.get());
-        }
-        if !stopped.get() {
-            call_class(&mut result);
-        }
-        if !stopped.get() {
-            self.after
-                .emit_in(event, &after_ids, |_, ()| false, || stopped.get());
-        }
-        result
-    }
-}
 
 struct ContainerInner {
     body: WidgetBox,
     metadata: ContainerClassMetadata,
     class: Rc<dyn ContainerClass>,
     concrete_owner_source: RefCell<Option<Weak<dyn Any>>>,
-    internal_children: RefCell<Vec<crate::widget::WeakWidgetState>>,
     border_width: Cell<u16>,
     resize_mode: Cell<ContainerResizeMode>,
-    resize_mode_set: Cell<bool>,
     resize_queued: Cell<bool>,
     reallocate_redraws: Cell<bool>,
     focus_child: RefCell<Option<OwnedWidget>>,
@@ -332,31 +162,20 @@ struct ContainerInner {
     horizontal: RefCell<Option<Adjustment>>,
     vertical: RefCell<Option<Adjustment>>,
     changed: Signal<ContainerEvent>,
-    add: Emission,
-    remove: Emission,
-    resize: Emission,
-    focus: Emission,
     child_notify: Signal<ContainerChildNotification>,
 }
 
-/// GtkBox's position of a widget it does not hold.
-const STRANGER_POSITION: i32 = -1;
-
-/// The zeroed value GtkBox reads for a widget it does not hold.
-fn stranger_child_value(property: ContainerChildProperty) -> ContainerChildValue {
-    match property {
-        ContainerChildProperty::Expand | ContainerChildProperty::Fill => {
-            ContainerChildValue::Boolean(false)
-        }
+fn stranger_child_value(p: ContainerChildProperty) -> ContainerChildValue {
+    match p {
+        ContainerChildProperty::Expand | ContainerChildProperty::Fill => ContainerChildValue::Boolean(false),
         ContainerChildProperty::Padding => ContainerChildValue::Padding(0),
         ContainerChildProperty::PackType => ContainerChildValue::PackType(WidgetBoxPack::Start),
-        ContainerChildProperty::Position => ContainerChildValue::Position(STRANGER_POSITION),
+        ContainerChildProperty::Position => ContainerChildValue::Position(-1),
     }
 }
 
-/// The GtkBox child property name of a typed child property.
-fn child_property_name(property: ContainerChildProperty) -> &'static str {
-    match property {
+fn child_property_name(p: ContainerChildProperty) -> &'static str {
+    match p {
         ContainerChildProperty::Expand => "expand",
         ContainerChildProperty::Fill => "fill",
         ContainerChildProperty::Padding => "padding",
@@ -365,22 +184,10 @@ fn child_property_name(property: ContainerChildProperty) -> &'static str {
     }
 }
 
-impl ContainerInner {
-    fn retire_handlers(&self) {
-        self.changed.disconnect_all();
-        for emission in [&self.add, &self.remove, &self.resize, &self.focus] {
-            emission.after.disconnect_all();
-        }
-        self.child_notify.disconnect_all();
-    }
-}
-
-/// A container component; handles returned for derived widgets also keep their concrete owner.
 #[derive(Clone)]
 pub struct Container {
     inner: Rc<ContainerInner>,
     body: WidgetBox,
-    // Held only to keep the derived widget alive while this handle exists.
     _concrete_owner: Option<Rc<dyn Any>>,
 }
 
@@ -390,416 +197,193 @@ pub struct WeakContainer(Weak<ContainerInner>);
 impl WeakContainer {
     pub fn upgrade(&self) -> Option<Container> {
         let inner = self.0.upgrade()?;
-        let source = inner.concrete_owner_source.borrow().clone();
-        let concrete_owner = match source {
-            Some(source) => Some(source.upgrade()?),
+        let concrete_owner = match inner.concrete_owner_source.borrow().clone() {
+            Some(src) => Some(src.upgrade()?),
             None => None,
         };
-        Some(Container {
-            body: inner.body.clone(),
-            inner,
-            _concrete_owner: concrete_owner,
-        })
-    }
-}
-
-impl WidgetObject for Container {
-    fn widget_state(&self) -> WidgetState {
-        self.widget()
-    }
-
-    fn add_child(
-        &self,
-        child: &OwnedWidget,
-    ) -> Result<(), crate::widget_object::WidgetChildAdditionError> {
-        self.add(child)
-            .map_err(crate::widget_object::WidgetChildAdditionError::class)
-    }
-
-    fn remove_child(
-        &self,
-        child: &OwnedWidget,
-    ) -> Result<(), crate::widget_object::WidgetChildRemovalError> {
-        self.remove(child)
-            .map_err(crate::widget_object::WidgetChildRemovalError::class)
-    }
-
-    fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
-        self.capture_children(false)
-            .map_err(|_| WidgetError::HierarchyUnavailable)
-    }
-
-    fn forall_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
-        self.capture_children(true)
-            .map_err(|_| WidgetError::HierarchyUnavailable)
+        Some(Container { body: inner.body.clone(), inner, _concrete_owner: concrete_owner })
     }
 }
 
 impl Default for Container {
-    fn default() -> Self {
-        Self::new(BoxOrientation::Vertical)
+    fn default() -> Self { Self::new(BoxOrientation::Vertical) }
+}
+
+impl WidgetObject for Container {
+    fn widget_state(&self) -> WidgetState { self.widget() }
+    fn add_child(&self, child: &OwnedWidget) -> Result<(), ToolkitError> { self.add(child).map_err(ToolkitError::class) }
+    fn remove_child(&self, child: &OwnedWidget) -> Result<(), ToolkitError> { self.remove(child).map_err(ToolkitError::class) }
+    fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
+        self.capture_children(false).map_err(|_| werr(ErrorKind::Unavailable, "widget: hierarchy unavailable"))
+    }
+    fn forall_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
+        self.capture_children(true).map_err(|_| werr(ErrorKind::Unavailable, "widget: hierarchy unavailable"))
     }
 }
 
-/// Halves an extent to find the center GTK's focus sort compares.
-const FOCUS_CENTER_DIVISOR: i32 = 2;
+fn focus_coordinates(container: &WidgetState, widget: &WidgetState) -> Result<Option<GdkRectangle>, ToolkitError> {
+    let Some((x, y)) = widget.translate_coordinates(container, 0, 0)? else { return Ok(None) };
+    Ok(Some(GdkRectangle { x, y, ..widget.allocation() }))
+}
+fn focus_center(r: GdkRectangle) -> (i64, i64) { (i64::from(r.x) + i64::from(r.width / 2), i64::from(r.y) + i64::from(r.height / 2)) }
+fn is_tab(d: WidgetFocusDirection) -> bool { matches!(d, WidgetFocusDirection::TabForward | WidgetFocusDirection::TabBackward) }
 
-// get_allocation_coords: the child's allocation size at its origin in container coordinates.
-fn focus_coordinates(
-    container: &WidgetState,
-    widget: &WidgetState,
-) -> Result<Option<GdkRectangle>, ContainerError> {
-    let Some((x, y)) = widget.translate_coordinates(container, 0, 0)? else {
-        return Ok(None);
-    };
-    Ok(Some(GdkRectangle {
-        x,
-        y,
-        ..widget.allocation()
-    }))
+pub(crate) fn all_focus_children(widget: &WidgetState) -> Result<Vec<WidgetState>, ToolkitError> {
+    let Some(body) = widget.capture_owned_body()? else { return Ok(Vec::new()) };
+    Ok(body.all_children()?.iter().map(OwnedWidget::widget_state).collect())
 }
 
-fn focus_center(rectangle: GdkRectangle) -> (i64, i64) {
-    (
-        i64::from(rectangle.x) + i64::from(rectangle.width / FOCUS_CENTER_DIVISOR),
-        i64::from(rectangle.y) + i64::from(rectangle.height / FOCUS_CENTER_DIVISOR),
-    )
-}
-
-fn is_tab(direction: WidgetFocusDirection) -> bool {
-    matches!(
-        direction,
-        WidgetFocusDirection::TabForward | WidgetFocusDirection::TabBackward
-    )
-}
-
-/// Every child of a widget's owning body in forall order, internal children included.
-pub(crate) fn all_focus_children(widget: &WidgetState) -> Result<Vec<WidgetState>, ContainerError> {
-    let Some(body) = widget.capture_owned_body()? else {
-        return Ok(Vec::new());
-    };
-    Ok(body
-        .all_children()?
-        .iter()
-        .map(OwnedWidget::widget_state)
-        .collect())
-}
-
-/// gtk_container_focus: a focusable container takes the focus (FALSE once it has it), else the
-/// chain (kept for Tab) or all children, sorted by direction, is walked from the focus child.
-pub(crate) fn container_focus(
-    widget: &WidgetState,
-    children: Vec<WidgetState>,
-    direction: WidgetFocusDirection,
-) -> Result<bool, ContainerError> {
+pub(crate) fn container_focus(widget: &WidgetState, mut children: Vec<WidgetState>, direction: WidgetFocusDirection) -> Result<bool, ToolkitError> {
     if widget.can_focus() {
-        if widget.has_focus() {
-            return Ok(false);
-        }
+        if widget.has_focus() { return Ok(false); }
         widget.grab_focus()?;
         return Ok(true);
     }
     let sorted = match widget.get_focus_chain() {
         Some(mut chain) if is_tab(direction) => {
-            if direction == WidgetFocusDirection::TabBackward {
-                chain.reverse();
-            }
+            if direction == WidgetFocusDirection::TabBackward { chain.reverse(); }
             chain
         }
         Some(chain) => focus_sort(widget, chain, direction)?,
-        None => {
-            // gtk_container_get_all_children prepends, reversing the forall order.
-            let mut children = children;
-            children.reverse();
-            focus_sort(widget, children, direction)?
-        }
+        None => { children.reverse(); focus_sort(widget, children, direction)? }
     };
     focus_move(widget, &sorted, direction)
 }
 
-/// gtk_container_focus_move: resume at the remembered focus child, then try every later
-/// drawable descendant until one accepts the focus.
-pub(crate) fn focus_move(
-    container: &WidgetState,
-    children: &[WidgetState],
-    direction: WidgetFocusDirection,
-) -> Result<bool, ContainerError> {
+fn focus_move(container: &WidgetState, children: &[WidgetState], direction: WidgetFocusDirection) -> Result<bool, ToolkitError> {
     let mut waiting = container.get_focus_child();
     for child in children {
-        if child.is_destroyed() {
-            continue;
-        }
-        if let Some(current) = &waiting {
-            if !current.shares_state_with(child) {
-                continue;
-            }
+        if child.is_destroyed() { continue; }
+        if let Some(cur) = &waiting {
+            if !cur.shares_state_with(child) { continue; }
             waiting = None;
         } else if !child.is_drawable() || !child.is_ancestor(container)? {
             continue;
         }
-        if child.child_focus(direction)? {
-            return Ok(true);
-        }
+        if child.child_focus(direction)? { return Ok(true); }
     }
     Ok(false)
 }
 
-/// _gtk_container_focus_sort: realized children (prepended) by row then column (mirrored in RTL),
-/// or those beside the old focus area by distance from it, the window focus or the edge.
-pub(crate) fn focus_sort(
-    container: &WidgetState,
-    children: Vec<WidgetState>,
-    direction: WidgetFocusDirection,
-) -> Result<Vec<WidgetState>, ContainerError> {
-    use WidgetFocusDirection as Direction;
-    let mut children: Vec<WidgetState> = children
-        .into_iter()
-        .filter(WidgetState::get_realized)
-        .collect();
+fn focus_sort(container: &WidgetState, children: Vec<WidgetState>, direction: WidgetFocusDirection) -> Result<Vec<WidgetState>, ToolkitError> {
+    use WidgetFocusDirection as D;
+    let mut children: Vec<WidgetState> = children.into_iter().filter(WidgetState::get_realized).collect();
     children.reverse();
     if is_tab(direction) {
-        let rtl = container.direction() == crate::widget_layout::WidgetLayoutDirection::RightToLeft;
+        let rtl = container.direction() == WidgetLayoutDirection::RightToLeft;
         children.sort_by(|a, b| {
-            let (ax, ay) = focus_center(a.allocation());
-            let (bx, by) = focus_center(b.allocation());
-            ay.cmp(&by)
-                .then_with(|| if rtl { bx.cmp(&ax) } else { ax.cmp(&bx) })
+            let ((ax, ay), (bx, by)) = (focus_center(a.allocation()), focus_center(b.allocation()));
+            ay.cmp(&by).then_with(|| if rtl { bx.cmp(&ax) } else { ax.cmp(&bx) })
         });
-        if direction == Direction::TabBackward {
-            children.reverse();
-        }
+        if direction == D::TabBackward { children.reverse(); }
         return Ok(children);
     }
-    let reverse = matches!(direction, Direction::Up | Direction::Left);
-    let vertical = matches!(direction, Direction::Up | Direction::Down);
+    let (reverse, vertical) = (matches!(direction, D::Up | D::Left), matches!(direction, D::Up | D::Down));
     let old = find_old_focus(container, &children);
-    let old_rectangle = match &old {
-        Some(old) => focus_coordinates(container, old)?,
-        None => None,
-    };
-    let center = if let Some(old_rectangle) = old_rectangle {
-        let (left, top) = (i64::from(old_rectangle.x), i64::from(old_rectangle.y));
-        let right = left + i64::from(old_rectangle.width);
-        let bottom = top + i64::from(old_rectangle.height);
+    let old_rect = match &old { Some(o) => focus_coordinates(container, o)?, None => None };
+    let center = if let Some(or) = old_rect {
+        let (l, t, r_old, b_old) = (i64::from(or.x), i64::from(or.y), i64::from(or.x) + i64::from(or.width), i64::from(or.y) + i64::from(or.height));
         let mut kept = Vec::new();
-        for child in children.drain(..) {
-            let is_old = old
-                .as_ref()
-                .is_some_and(|old| old.shares_state_with(&child));
-            let keep = is_old
-                || focus_coordinates(container, &child)?.is_some_and(|area| {
-                    let (x, y) = (i64::from(area.x), i64::from(area.y));
-                    let r = x + i64::from(area.width);
-                    let b = y + i64::from(area.height);
+        for c in children.drain(..) {
+            let keep = old.as_ref().is_some_and(|o| o.shares_state_with(&c))
+                || focus_coordinates(container, &c)?.is_some_and(|a| {
+                    let (x, y, r, b) = (i64::from(a.x), i64::from(a.y), i64::from(a.x) + i64::from(a.width), i64::from(a.y) + i64::from(a.height));
                     match direction {
-                        Direction::Up => r > left && x < right && y <= top,
-                        Direction::Down => r > left && x < right && b >= bottom,
-                        Direction::Left => b > top && y < bottom && x <= left,
-                        _ => b > top && y < bottom && r >= right,
+                        D::Up => r > l && x < r_old && y <= t,
+                        D::Down => r > l && x < r_old && b >= b_old,
+                        D::Left => b > t && y < b_old && x <= l,
+                        _ => b > t && y < b_old && r >= r_old,
                     }
                 });
-            if keep {
-                kept.push(child);
-            }
+            if keep { kept.push(c); }
         }
         children = kept;
-        focus_center(old_rectangle)
+        focus_center(or)
     } else {
-        let focus = container
-            .containing_window()?
-            .and_then(|window| window.get_focus());
-        let coordinates = match &focus {
-            Some(focus) => focus_coordinates(container, &focus.widget_state())?,
-            None => None,
-        };
-        let allocation = container.allocation();
-        let has_window = container.get_has_window();
-        let fallback = GdkRectangle {
-            x: if has_window { 0 } else { allocation.x },
-            y: if has_window { 0 } else { allocation.y },
-            ..allocation
-        };
-        let (x, y) = focus_center(coordinates.unwrap_or(fallback));
-        let edge =
-            |start: i32, size: i32| i64::from(start) + if reverse { i64::from(size) } else { 0 };
-        if vertical {
-            (x, edge(fallback.y, fallback.height))
-        } else {
-            (edge(fallback.x, fallback.width), y)
-        }
+        let focus = container.containing_window()?.and_then(|w| w.get_focus());
+        let coords = match &focus { Some(f) => focus_coordinates(container, &f.widget_state())?, None => None };
+        let alloc = container.allocation();
+        let fb = if container.get_has_window() { GdkRectangle { x: 0, y: 0, ..alloc } } else { alloc };
+        let (x, y) = focus_center(coords.unwrap_or(fb));
+        let edge = |start: i32, sz: i32| i64::from(start) + if reverse { i64::from(sz) } else { 0 };
+        if vertical { (x, edge(fb.y, fb.height)) } else { (edge(fb.x, fb.width), y) }
     };
     let mut keyed = Vec::with_capacity(children.len());
-    for child in children {
-        let rectangle = focus_coordinates(container, &child)?.unwrap_or(child.allocation());
-        keyed.push((focus_center(rectangle), child));
+    for c in children {
+        let r = focus_coordinates(container, &c)?.unwrap_or_else(|| c.allocation());
+        keyed.push((focus_center(r), c));
     }
     keyed.sort_by(|((ax, ay), _), ((bx, by), _)| {
-        let (primary, secondary) = if vertical {
-            (
-                ay.cmp(by),
-                (ax - center.0).abs().cmp(&(bx - center.0).abs()),
-            )
-        } else {
-            (
-                ax.cmp(bx),
-                (ay - center.1).abs().cmp(&(by - center.1).abs()),
-            )
-        };
-        primary.then_with(|| {
-            if reverse {
-                secondary.reverse()
-            } else {
-                secondary
-            }
-        })
+        let (pri, sec) = if vertical { (ay.cmp(by), (ax - center.0).abs().cmp(&(bx - center.0).abs())) }
+            else { (ax.cmp(bx), (ay - center.1).abs().cmp(&(by - center.1).abs())) };
+        pri.then_with(|| if reverse { sec.reverse() } else { sec })
     });
-    if reverse {
-        keyed.reverse();
-    }
-    Ok(keyed.into_iter().map(|(_, child)| child).collect())
+    if reverse { keyed.reverse(); }
+    Ok(keyed.into_iter().map(|(_, c)| c).collect())
 }
 
-// The old focus is the child whose remembered focus chain leads back to the container.
 fn find_old_focus(container: &WidgetState, children: &[WidgetState]) -> Option<WidgetState> {
-    'children: for child in children {
-        let mut current = child.clone();
-        while !current.shares_state_with(container) {
-            let Some(parent) = current.container_parent() else {
-                continue 'children;
-            };
-            let remembered = parent.get_focus_child();
-            if !remembered.is_some_and(|focus| focus.shares_state_with(&current)) {
-                continue 'children;
-            }
-            current = parent;
+    'outer: for child in children {
+        let mut cur = child.clone();
+        while !cur.shares_state_with(container) {
+            let Some(p) = cur.container_parent() else { continue 'outer };
+            if !p.get_focus_child().is_some_and(|f| f.shares_state_with(&cur)) { continue 'outer; }
+            cur = p;
         }
         return Some(child.clone());
     }
     None
 }
 
-/// GtkContainer set-focus-child: the focus adjustments show the deepest remembered focus child
-/// below the new focus child, vertically first; unrealized widgets are not revealed.
-pub(crate) fn reveal_focus_child(
-    child: &WidgetState,
-    horizontal: Option<Adjustment>,
-    vertical: Option<Adjustment>,
-) -> Result<(), ContainerError> {
-    if horizontal.is_none() && vertical.is_none() {
-        return Ok(());
-    }
+pub(crate) fn reveal_focus_child(child: &WidgetState, h: Option<Adjustment>, v: Option<Adjustment>) -> Result<(), ToolkitError> {
+    if h.is_none() && v.is_none() { return Ok(()); }
     let mut deepest = child.clone();
-    while let Some(next) = deepest.get_focus_child() {
-        deepest = next;
-    }
-    if !deepest.get_realized() || !child.get_realized() {
-        return Ok(());
-    }
-    let Some((x, y)) = deepest.translate_coordinates(child, 0, 0)? else {
-        return Ok(());
-    };
-    let allocation = child.allocation();
-    let size = deepest.allocation();
-    let left = f64::from(x) + f64::from(allocation.x);
-    let top = f64::from(y) + f64::from(allocation.y);
-    let layout =
-        |error: crate::adjustment::AdjustmentError| ContainerError::Layout(error.to_string());
-    if let Some(vertical) = vertical {
-        vertical
-            .clamp_page(top, top + f64::from(size.height))
-            .map_err(layout)?;
-    }
-    if let Some(horizontal) = horizontal {
-        horizontal
-            .clamp_page(left, left + f64::from(size.width))
-            .map_err(layout)?;
-    }
+    while let Some(next) = deepest.get_focus_child() { deepest = next; }
+    if !deepest.get_realized() || !child.get_realized() { return Ok(()); }
+    let Some((x, y)) = deepest.translate_coordinates(child, 0, 0)? else { return Ok(()) };
+    let (alloc, sz) = (child.allocation(), deepest.allocation());
+    let (left, top) = (f64::from(x) + f64::from(alloc.x), f64::from(y) + f64::from(alloc.y));
+    if let Some(v) = v { v.clamp_page(top, top + f64::from(sz.height))?; }
+    if let Some(h) = h { h.clamp_page(left, left + f64::from(sz.width))?; }
     Ok(())
 }
 
-fn same_focus_child(left: Option<&OwnedWidget>, right: Option<&OwnedWidget>) -> bool {
-    match (left, right) {
-        (None, None) => true,
-        (Some(left), Some(right)) => left.widget_state().shares_state_with(&right.widget_state()),
-        _ => false,
-    }
-}
-
 impl Container {
-    pub fn new(orientation: BoxOrientation) -> Self {
-        Self::with_class(orientation, Rc::new(DefaultContainerClass))
-    }
-
+    pub fn new(orientation: BoxOrientation) -> Self { Self::with_class(orientation, Rc::new(DefaultContainerClass)) }
     pub fn with_class(orientation: BoxOrientation, class: Rc<dyn ContainerClass>) -> Self {
-        Self::with_class_metadata(
-            orientation,
-            class,
-            ContainerClassMetadata::new(None, None, None),
-        )
+        let c = Self::with_body_component(WidgetBox::new(orientation, 0), class, ContainerClassMetadata::new(None, None, None));
+        let style = c.widget().style_class();
+        let a11y = ContainerAccessible::derive_type(&style.accessible_type());
+        style.set_accessible_type(&a11y).expect("container accessible");
+        let src = c.downgrade();
+        c.widget().set_owned_body_capture(move || src.upgrade().map(OwnedWidget::new)).expect("container body");
+        c
     }
 
-    pub fn with_class_metadata(
-        orientation: BoxOrientation,
-        class: Rc<dyn ContainerClass>,
-        metadata: ContainerClassMetadata,
-    ) -> Self {
-        let container = Self::with_body_component(WidgetBox::new(orientation, 0), class, metadata);
-        let style = container.widget().style_class();
-        let accessible_type =
-            crate::accessibility::ContainerAccessible::derive_type(&style.accessible_type());
-        style
-            .set_accessible_type(&accessible_type)
-            .expect("fresh container accessible class");
-        let body_source = container.downgrade();
-        container
-            .widget()
-            .set_owned_body_capture(move || body_source.upgrade().map(OwnedWidget::new))
-            .expect("fresh custom container body capture");
-        container
-    }
-
-    // Derived containers retain the same body and inventory; this installs only the Container
-    // component, while class/body capture remains the source of virtual traversal.
     pub(crate) fn component_for_body_with_metadata<T: 'static>(
         body: &WidgetBox,
         class: Rc<dyn ContainerClass>,
         owner: Weak<T>,
         metadata: ContainerClassMetadata,
-    ) -> Result<Self, ContainerError> {
-        if let Some(component) = body.widget().tagged_container() {
-            return if component.class_metadata().identity() == metadata.identity() {
-                Ok(component)
-            } else {
-                Err(ContainerError::InvalidProperty)
-            };
+    ) -> Result<Self, ToolkitError> {
+        if let Some(c) = body.widget().tagged_container() {
+            return if c.class_metadata().identity() == metadata.identity() { Ok(c) } else { Err(inv_prop()) };
         }
-        let component = Self::with_body_component(body.clone(), class, metadata);
-        *component.inner.concrete_owner_source.borrow_mut() = Some(owner);
-        Ok(component)
+        let c = Self::with_body_component(body.clone(), class, metadata);
+        *c.inner.concrete_owner_source.borrow_mut() = Some(owner);
+        Ok(c)
     }
 
-    fn with_body_component(
-        body: WidgetBox,
-        class: Rc<dyn ContainerClass>,
-        metadata: ContainerClassMetadata,
-    ) -> Self {
+    fn with_body_component(body: WidgetBox, class: Rc<dyn ContainerClass>, metadata: ContainerClassMetadata) -> Self {
         metadata.0.frozen.set(true);
-        let resize_mode = if body.widget().is_toplevel() {
-            ContainerResizeMode::Queue
-        } else {
-            ContainerResizeMode::Parent
-        };
-        let container = Self {
+        let mode = if body.widget().is_toplevel() { ContainerResizeMode::Queue } else { ContainerResizeMode::Parent };
+        let c = Self {
             body: body.clone(),
             inner: Rc::new(ContainerInner {
-                body,
-                metadata,
-                class,
+                body, metadata, class,
                 concrete_owner_source: RefCell::new(None),
-                internal_children: RefCell::new(Vec::new()),
                 border_width: Cell::new(0),
-                resize_mode: Cell::new(resize_mode),
-                resize_mode_set: Cell::new(false),
+                resize_mode: Cell::new(mode),
                 resize_queued: Cell::new(false),
                 reallocate_redraws: Cell::new(false),
                 focus_child: RefCell::new(None),
@@ -807,925 +391,322 @@ impl Container {
                 horizontal: RefCell::new(None),
                 vertical: RefCell::new(None),
                 changed: Signal::new(),
-                add: Emission::default(),
-                remove: Emission::default(),
-                resize: Emission::default(),
-                focus: Emission::default(),
                 child_notify: Signal::new(),
             }),
             _concrete_owner: None,
         };
-        container.widget().tag_container(container.downgrade());
-        // Dispose (g_signal_handlers_destroy) retires every container signal handler once the
-        // destroy delivery, including the removal of the children, has run.
-        let weak = Rc::downgrade(&container.inner);
-        container.widget().connect_retained_changed(move |change| {
-            if let (WidgetChange::Destroyed, Some(inner)) = (change, weak.upgrade()) {
-                inner.retire_handlers();
+        c.widget().tag_container(c.downgrade());
+        let weak = Rc::downgrade(&c.inner);
+        c.widget().connect_retained_changed(move |ch| {
+            if let (WidgetChange::Destroyed, Some(inner)) = (ch, weak.upgrade()) {
+                inner.changed.disconnect_all();
+                inner.child_notify.disconnect_all();
             }
         });
-        container
+        c
     }
 
-    pub(crate) fn with_concrete_owner<T: 'static>(&self, owner: Rc<T>) -> Self {
-        Self {
-            _concrete_owner: Some(owner),
-            ..self.clone()
-        }
+    pub(crate) fn with_concrete_owner<T: 'static>(&self, owner: Rc<T>) -> Self { Self { _concrete_owner: Some(owner), ..self.clone() } }
+    pub fn widget(&self) -> WidgetState { self.body.widget() }
+    pub fn downgrade(&self) -> WeakContainer { WeakContainer(Rc::downgrade(&self.inner)) }
+    pub(crate) fn reallocate_redraws(&self) -> bool { self.inner.reallocate_redraws.get() }
+    pub fn class_metadata(&self) -> ContainerClassMetadata { self.inner.metadata.clone() }
+    pub fn border_width(&self) -> u16 { self.inner.border_width.get() }
+    pub fn resize_mode(&self) -> ContainerResizeMode { self.inner.resize_mode.get() }
+    pub fn child_type(&self) -> ContainerChildType { self.inner.class.child_type(self) }
+    pub fn focus_child(&self) -> Option<OwnedWidget> { self.inner.focus_child.borrow().clone() }
+    pub fn focus_hadjustment(&self) -> Option<Adjustment> { self.inner.horizontal.borrow().clone() }
+    pub fn focus_vadjustment(&self) -> Option<Adjustment> { self.inner.vertical.borrow().clone() }
+    pub fn set_focus_hadjustment(&self, a: Option<Adjustment>) { drop(self.inner.horizontal.replace(a)); }
+    pub fn set_focus_vadjustment(&self, a: Option<Adjustment>) { drop(self.inner.vertical.replace(a)); }
+    pub fn set_focus_chain(&self, chain: &[OwnedWidget]) { drop(self.inner.focus_chain.replace(Some(chain.iter().map(OwnedWidget::downgrade).collect()))); }
+    pub fn unset_focus_chain(&self) { drop(self.inner.focus_chain.take()); }
+    pub fn disconnect_property_changed(&self, h: HandlerId) -> bool { self.widget().disconnect_notify(h) }
+    pub(crate) fn automatic_border_width(&self) -> u16 { if self.inner.metadata.0.handle_border_width.get() { self.border_width() } else { 0 } }
+    pub(crate) fn retire_focus_adjustments(&self) {
+        if self.widget().is_destroyed() { self.inner.horizontal.take(); self.inner.vertical.take(); }
     }
 
-    pub fn widget(&self) -> WidgetState {
-        self.body.widget()
+    pub fn focus_chain(&self) -> Option<Vec<OwnedWidget>> {
+        self.inner.focus_chain.borrow().as_ref().map(|ch| {
+            ch.iter().filter_map(WeakOwnedWidget::upgrade).filter(|c| !c.widget_state().is_destroyed()).collect()
+        })
     }
 
-    pub fn downgrade(&self) -> WeakContainer {
-        WeakContainer(Rc::downgrade(&self.inner))
-    }
-
-    pub fn set_reallocate_redraws(&self, enabled: bool) {
-        self.inner.reallocate_redraws.set(enabled);
-    }
-
-    pub(crate) fn reallocate_redraws(&self) -> bool {
-        self.inner.reallocate_redraws.get()
-    }
-
-    /// Returns a newly owned path from the class hook; it must describe the child's type.
-    pub fn get_path_for_child(
-        &self,
-        child: &WidgetState,
-    ) -> Result<crate::widget_path::WidgetPath, ContainerError> {
+    pub fn get_path_for_child(&self, child: &WidgetState) -> Result<WidgetPath, ToolkitError> {
         self.ensure_widget_child(child)?;
         let path = self.inner.class.get_path_for_child(self, child)?;
         if path.get_object_type() != Some(child.style_path_type()) {
-            return Err(ContainerError::PathTypeMismatch);
+            return Err(werr(ErrorKind::Io, "container: path type mismatch"));
         }
         Ok(path.copy())
     }
 
-    pub fn get_path_for_child_default(
-        &self,
-        child: &WidgetState,
-    ) -> Result<crate::widget_path::WidgetPath, ContainerError> {
+    pub(crate) fn get_path_for_child_default(&self, child: &WidgetState) -> Result<WidgetPath, ToolkitError> {
         self.ensure_widget_child(child)?;
-        let style_error = |error| ContainerError::Style(Box::new(error));
-        let path = self.widget().get_path().map_err(style_error)?.copy();
-        child.append_style_path_node(&path).map_err(style_error)?;
+        let path = self.widget().get_path()?.copy();
+        child.append_style_path_node(&path)?;
         Ok(path)
     }
 
-    fn ensure_widget_child(&self, child: &WidgetState) -> Result<(), ContainerError> {
-        if child
-            .container_parent()
-            .is_some_and(|parent| parent.shares_state_with(&self.widget()))
-        {
-            Ok(())
-        } else {
-            Err(ContainerError::NotChild)
-        }
+    fn ensure_widget_child(&self, child: &WidgetState) -> Result<(), ToolkitError> {
+        if child.container_parent().is_some_and(|p| p.shares_state_with(&self.widget())) { Ok(()) } else { Err(not_child()) }
     }
-
-    fn ensure_child(&self, child: &OwnedWidget) -> Result<(), ContainerError> {
-        self.ensure_widget_child(&child.widget_state())
-    }
-
-    /// A live widget this live container does not hold: GtkBox answers its child properties
-    /// with zeroed values and ignores writes to them, without a warning.
+    fn ensure_child(&self, child: &OwnedWidget) -> Result<(), ToolkitError> { self.ensure_widget_child(&child.widget_state()) }
     fn is_stranger(&self, child: &OwnedWidget) -> bool {
-        !self.widget().is_destroyed()
-            && !child.widget_state().is_destroyed()
-            && self.ensure_child(child).is_err()
+        !self.widget().is_destroyed() && !child.widget_state().is_destroyed() && self.ensure_child(child).is_err()
     }
 
-    /// gtk_container_child_set_property on a stranger: the write changes nothing, yet the
-    /// frozen notify queue still emits child-notify on that widget, newest first.
-    fn notify_stranger(
-        &self,
-        child: &OwnedWidget,
-        properties: impl IntoIterator<Item = ContainerChildProperty>,
-    ) -> Result<(), ContainerError> {
+    fn notify_stranger(&self, child: &OwnedWidget, props: impl IntoIterator<Item = ContainerChildProperty>) -> Result<(), ToolkitError> {
         let mut names: Vec<Rc<str>> = Vec::new();
-        for property in properties {
-            let name: Rc<str> = Rc::from(child_property_name(property));
-            if !names.contains(&name) {
-                names.insert(0, name);
-            }
+        for p in props {
+            let n: Rc<str> = Rc::from(child_property_name(p));
+            if !names.contains(&n) { names.insert(0, n); }
         }
-        child
-            .widget_state()
-            .dispatch_child_properties_changed(&names)
-            .map_err(ContainerError::Widget)?;
-        Err(ContainerError::NotChild)
+        child.widget_state().dispatch_child_properties_changed(&names)?;
+        Err(not_child())
     }
 
-    pub fn add(&self, child: &OwnedWidget) -> Result<(), ContainerError> {
-        if child.widget_state().has_container_parent() {
-            return Err(ContainerError::NotChild);
-        }
+    pub fn add(&self, child: &OwnedWidget) -> Result<(), ToolkitError> {
+        if child.widget_state().has_container_parent() { return Err(not_child()); }
         self.change_child(child, true)
     }
+    pub(crate) fn add_default(&self, child: &OwnedWidget) -> Result<(), ToolkitError> { self.body.add(child.clone()).map(|_| ()) }
+    pub fn remove(&self, child: &OwnedWidget) -> Result<(), ToolkitError> { self.ensure_child(child)?; self.change_child(child, false) }
+    pub(crate) fn remove_default(&self, child: &OwnedWidget) -> Result<(), ToolkitError> { self.body.remove(self.child_id(child)?) }
 
-    pub fn add_default(&self, child: &OwnedWidget) -> Result<(), ContainerError> {
-        self.body.add(child.clone())?;
-        Ok(())
+    fn change_child(&self, child: &OwnedWidget, added: bool) -> Result<(), ToolkitError> {
+        let res = if added { self.inner.class.add(self, child) } else { self.inner.class.remove(self, child) };
+        self.inner.changed.emit(&if added { ContainerEvent::Added(child.clone()) } else { ContainerEvent::Removed(child.clone()) });
+        if let Some(a11y) = self.widget().peek_accessible() {
+            let _ = if added { a11y.container_child_added(self, child) } else { a11y.container_child_removed(self, child) };
+        }
+        res
     }
 
-    /// gtk_container_remove: a widget this container does not parent is refused before the
-    /// remove signal is emitted (GTK's g_return_if_fail).
-    pub fn remove(&self, child: &OwnedWidget) -> Result<(), ContainerError> {
+    fn child_id(&self, child: &OwnedWidget) -> Result<WidgetBoxChildId, ToolkitError> {
         self.ensure_child(child)?;
-        self.change_child(child, false)
+        self.body.snapshot().children.iter().find(|e| e.widget.shares_state_with(&child.widget_state())).map(|e| e.id).ok_or_else(not_child)
     }
 
-    // Signals still run when the class refuses; a cached parent Accessible hears afterwards,
-    // even when the emission was stopped.
-    fn change_child(&self, child: &OwnedWidget, added: bool) -> Result<(), ContainerError> {
-        let (emission, event) = if added {
-            (&self.inner.add, ContainerEvent::Added(child.clone()))
-        } else {
-            (&self.inner.remove, ContainerEvent::Removed(child.clone()))
-        };
-        let result = emission.run(&self.inner.changed, &event, true, || {
-            if added {
-                self.inner.class.add(self, child)
-            } else {
-                self.inner.class.remove(self, child)
-            }
-        });
-        if let Some(accessible) = self.widget().peek_accessible() {
-            let _ = if added {
-                accessible.container_child_added(self, child)
-            } else {
-                accessible.container_child_removed(self, child)
-            };
-        }
-        result
-    }
-
-    pub fn stop_remove_emission(&self) -> bool {
-        self.inner.remove.stop()
-    }
-
-    pub fn stop_add_emission(&self) -> bool {
-        self.inner.add.stop()
-    }
-
-    pub fn stop_check_resize_emission(&self) -> bool {
-        self.inner.resize.stop()
-    }
-
-    pub fn stop_focus_child_emission(&self) -> bool {
-        self.inner.focus.stop()
-    }
-
-    fn connect_child_callback(
-        signal: &Signal<ContainerEvent>,
-        added: bool,
-        callback: impl Fn(&OwnedWidget) + 'static,
-    ) -> HandlerId {
-        signal.connect(move |event| match event {
-            ContainerEvent::Added(child) if added => callback(child),
-            ContainerEvent::Removed(child) if !added => callback(child),
-            _ => {}
-        })
-    }
-
-    pub fn connect_add(&self, callback: impl Fn(&OwnedWidget) + 'static) -> HandlerId {
-        Self::connect_child_callback(&self.inner.changed, true, callback)
-    }
-
-    pub fn connect_add_after(&self, callback: impl Fn(&OwnedWidget) + 'static) -> HandlerId {
-        Self::connect_child_callback(&self.inner.add.after, true, callback)
-    }
-
-    pub fn connect_remove(&self, callback: impl Fn(&OwnedWidget) + 'static) -> HandlerId {
-        Self::connect_child_callback(&self.inner.changed, false, callback)
-    }
-
-    pub fn connect_remove_after(&self, callback: impl Fn(&OwnedWidget) + 'static) -> HandlerId {
-        Self::connect_child_callback(&self.inner.remove.after, false, callback)
-    }
-
-    fn connect_resize_callback(
-        signal: &Signal<ContainerEvent>,
-        callback: impl Fn() + 'static,
-    ) -> HandlerId {
-        signal.connect(move |event| {
-            if matches!(event, ContainerEvent::CheckResize) {
-                callback();
-            }
-        })
-    }
-
-    pub fn connect_check_resize(&self, callback: impl Fn() + 'static) -> HandlerId {
-        Self::connect_resize_callback(&self.inner.changed, callback)
-    }
-
-    pub fn connect_check_resize_after(&self, callback: impl Fn() + 'static) -> HandlerId {
-        Self::connect_resize_callback(&self.inner.resize.after, callback)
-    }
-
-    fn connect_focus_callback(
-        signal: &Signal<ContainerEvent>,
-        callback: impl Fn(Option<&OwnedWidget>) + 'static,
-    ) -> HandlerId {
-        signal.connect(move |event| {
-            if let ContainerEvent::FocusChild(child) = event {
-                callback(child.as_ref());
-            }
-        })
-    }
-
-    pub fn connect_focus_child(
-        &self,
-        callback: impl Fn(Option<&OwnedWidget>) + 'static,
-    ) -> HandlerId {
-        Self::connect_focus_callback(&self.inner.changed, callback)
-    }
-
-    pub fn connect_focus_child_after(
-        &self,
-        callback: impl Fn(Option<&OwnedWidget>) + 'static,
-    ) -> HandlerId {
-        Self::connect_focus_callback(&self.inner.focus.after, callback)
-    }
-
-    fn disconnect_in(&self, emission: &Emission, handler: HandlerId) -> bool {
-        self.inner.changed.disconnect(handler) || emission.after.disconnect(handler)
-    }
-
-    fn block_in(&self, emission: &Emission, handler: HandlerId, blocked: bool) -> bool {
-        self.inner.changed.set_blocked(handler, blocked)
-            || emission.after.set_blocked(handler, blocked)
-    }
-
-    pub fn disconnect_add(&self, handler: HandlerId) -> bool {
-        self.disconnect_in(&self.inner.add, handler)
-    }
-
-    pub fn set_add_handler_blocked(&self, handler: HandlerId, blocked: bool) -> bool {
-        self.block_in(&self.inner.add, handler, blocked)
-    }
-
-    pub fn disconnect_remove(&self, handler: HandlerId) -> bool {
-        self.disconnect_in(&self.inner.remove, handler)
-    }
-
-    pub fn set_remove_handler_blocked(&self, handler: HandlerId, blocked: bool) -> bool {
-        self.block_in(&self.inner.remove, handler, blocked)
-    }
-
-    pub fn disconnect_check_resize(&self, handler: HandlerId) -> bool {
-        self.disconnect_in(&self.inner.resize, handler)
-    }
-
-    pub fn set_check_resize_handler_blocked(&self, handler: HandlerId, blocked: bool) -> bool {
-        self.block_in(&self.inner.resize, handler, blocked)
-    }
-
-    pub fn disconnect_focus_child(&self, handler: HandlerId) -> bool {
-        self.disconnect_in(&self.inner.focus, handler)
-    }
-
-    pub fn set_focus_child_handler_blocked(&self, handler: HandlerId, blocked: bool) -> bool {
-        self.block_in(&self.inner.focus, handler, blocked)
-    }
-
-    pub fn connect_event(&self, callback: impl Fn(&ContainerEvent) + 'static) -> HandlerId {
-        self.inner.changed.connect(callback)
-    }
-
-    pub fn disconnect_event(&self, handler: HandlerId) -> bool {
-        self.inner.changed.disconnect(handler)
-    }
-
-    pub fn remove_default(&self, child: &OwnedWidget) -> Result<(), ContainerError> {
-        let id = self.child_id(child)?;
-        self.body.remove(id)?;
-        Ok(())
-    }
-
-    fn child_id(&self, child: &OwnedWidget) -> Result<WidgetBoxChildId, ContainerError> {
-        self.ensure_child(child)?;
-        self.body
-            .snapshot()
-            .children
-            .iter()
-            .find(|entry| entry.widget.shares_state_with(&child.widget_state()))
-            .map(|entry| entry.id)
-            .ok_or(ContainerError::NotChild)
-    }
-
-    pub fn child_type(&self) -> ContainerChildType {
-        self.inner.class.child_type(self)
-    }
-
-    pub fn set_internal_child(
-        &self,
-        child: &WidgetState,
-        internal: bool,
-    ) -> Result<(), ContainerError> {
+    pub fn child_composite_name(&self, child: &WidgetState) -> Result<Option<String>, ToolkitError> {
         self.ensure_widget_child(child)?;
-        let mut children = self.inner.internal_children.borrow_mut();
-        children.retain(|weak| {
-            weak.upgrade()
-                .is_some_and(|w| self.is_internal_candidate(&w))
-        });
-        let index = children.iter().position(|weak| {
-            weak.upgrade()
-                .is_some_and(|widget| widget.shares_state_with(child))
-        });
-        match (index, internal) {
-            (None, true) => children.push(child.downgrade()),
-            (Some(index), false) => {
-                children.remove(index);
-            }
-            _ => {}
-        }
-        Ok(())
+        if !child.composite_child() { return Ok(None); }
+        if let Some(name) = child.explicit_composite_name() { return Ok(Some(name.to_string())); }
+        let val = self.inner.class.composite_name(self, child)?;
+        if val.as_ref().is_some_and(|v| v.contains('\0')) { return Err(inv_prop()); }
+        Ok(val)
     }
 
-    fn is_internal_candidate(&self, widget: &WidgetState) -> bool {
-        widget
-            .container_parent()
-            .is_some_and(|parent| parent.shares_state_with(&self.widget()))
-    }
-
-    fn is_internal(&self, child: &WidgetState) -> bool {
-        self.inner.internal_children.borrow().iter().any(|weak| {
-            weak.upgrade().is_some_and(|widget| {
-                self.is_internal_candidate(&widget) && widget.shares_state_with(child)
-            })
-        })
-    }
-
-    pub fn child_composite_name(
-        &self,
-        child: &WidgetState,
-    ) -> Result<Option<String>, ContainerError> {
+    pub fn child_default_composite_name(&self, child: &WidgetState) -> Result<Option<String>, ToolkitError> {
         self.ensure_widget_child(child)?;
-        if !child.composite_child() {
-            return Ok(None);
-        }
-        if let Some(name) = child.explicit_composite_name() {
-            return Ok(Some(name.to_string()));
-        }
-        let value = self.inner.class.composite_name(self, child)?;
-        if value.as_ref().is_some_and(|value| value.contains('\0')) {
-            return Err(ContainerError::InvalidProperty);
-        }
-        Ok(value)
+        let idx = self.capture_children(true)?.iter().position(|e| e.widget_state().shares_state_with(child)).map_or(0, |i| i + 1);
+        Ok(Some(format!("{}-{idx}", child.style_class().get_type_name())))
     }
 
-    pub fn child_default_composite_name(
-        &self,
-        child: &WidgetState,
-    ) -> Result<Option<String>, ContainerError> {
-        self.ensure_widget_child(child)?;
-        let index = self
-            .capture_children(true)?
-            .iter()
-            .position(|entry| entry.widget_state().shares_state_with(child))
-            .map_or(0, |index| index + 1);
-        let type_name = child.style_class().get_type_name();
-        Ok(Some(format!("{type_name}-{index}")))
+    pub(crate) fn children_default(&self) -> Vec<OwnedWidget> {
+        self.body.snapshot().children.into_iter().map(|e| e.object).collect()
     }
+    pub fn children(&self) -> Result<Vec<OwnedWidget>, ToolkitError> { self.capture_children(false) }
 
-    fn children_default_with_policy(
-        &self,
-        include_internals: bool,
-    ) -> Result<Vec<OwnedWidget>, ContainerError> {
-        let mut children = self.children_default();
-        if !include_internals {
-            children.retain(|child| !self.is_internal(&child.widget_state()));
-        }
-        Ok(children)
-    }
-
-    pub fn children_default(&self) -> Vec<OwnedWidget> {
-        let children = self.body.snapshot().children;
-        children.into_iter().map(|entry| entry.object).collect()
-    }
-
-    pub fn children(&self) -> Result<Vec<OwnedWidget>, ContainerError> {
-        self.capture_children(false)
-    }
-
-    fn capture_children(
-        &self,
-        include_internals: bool,
-    ) -> Result<Vec<OwnedWidget>, ContainerError> {
+    fn capture_children(&self, include_internals: bool) -> Result<Vec<OwnedWidget>, ToolkitError> {
         let children = self.inner.class.forall(self, include_internals)?;
-        for child in &children {
-            self.ensure_child(child)?;
-        }
+        for c in &children { self.ensure_child(c)?; }
         Ok(children)
     }
 
-    pub fn foreach(&self, callback: impl FnMut(&OwnedWidget)) -> Result<usize, ContainerError> {
-        self.visit(false, callback)
+    pub fn foreach(&self, cb: impl FnMut(&OwnedWidget)) -> Result<usize, ToolkitError> { self.visit(false, cb) }
+    pub fn forall(&self, cb: impl FnMut(&OwnedWidget)) -> Result<usize, ToolkitError> { self.visit(true, cb) }
+    fn visit(&self, internals: bool, cb: impl FnMut(&OwnedWidget)) -> Result<usize, ToolkitError> {
+        let c = self.capture_children(internals)?;
+        c.iter().for_each(cb);
+        Ok(c.len())
     }
 
-    pub fn forall(&self, callback: impl FnMut(&OwnedWidget)) -> Result<usize, ContainerError> {
-        self.visit(true, callback)
-    }
-
-    fn visit(
-        &self,
-        include_internals: bool,
-        callback: impl FnMut(&OwnedWidget),
-    ) -> Result<usize, ContainerError> {
-        let children = self.capture_children(include_internals)?;
-        children.iter().for_each(callback);
-        Ok(children.len())
-    }
-
-    pub fn child_property(
-        &self,
-        child: &OwnedWidget,
-        property: ContainerChildProperty,
-    ) -> Result<ContainerChildValue, ContainerError> {
-        if self.is_stranger(child) {
-            return Ok(stranger_child_value(property));
-        }
+    pub fn child_property(&self, child: &OwnedWidget, p: ContainerChildProperty) -> Result<ContainerChildValue, ToolkitError> {
+        if self.is_stranger(child) { return Ok(stranger_child_value(p)); }
         self.ensure_child(child)?;
-        self.inner.class.get_child_property(self, child, property)
+        self.inner.class.get_child_property(self, child, p)
     }
 
-    pub fn child_property_default(
-        &self,
-        child: &OwnedWidget,
-        property: ContainerChildProperty,
-    ) -> Result<ContainerChildValue, ContainerError> {
+    pub(crate) fn child_property_default(&self, child: &OwnedWidget, p: ContainerChildProperty) -> Result<ContainerChildValue, ToolkitError> {
         let id = self.child_id(child)?;
-        let snapshot = self.body.snapshot();
-        let index = snapshot
-            .children
-            .iter()
-            .position(|entry| entry.id == id)
-            .ok_or(ContainerError::NotChild)?;
-        let packing = snapshot.children[index].packing;
-        Ok(match property {
-            ContainerChildProperty::Expand => ContainerChildValue::Boolean(packing.expand),
-            ContainerChildProperty::Fill => ContainerChildValue::Boolean(packing.fill),
-            ContainerChildProperty::Padding => ContainerChildValue::Padding(packing.padding),
-            ContainerChildProperty::PackType => ContainerChildValue::PackType(packing.pack),
-            ContainerChildProperty::Position => ContainerChildValue::Position(index as i32),
+        let snap = self.body.snapshot();
+        let idx = snap.children.iter().position(|e| e.id == id).ok_or_else(not_child)?;
+        let pk = snap.children[idx].packing;
+        Ok(match p {
+            ContainerChildProperty::Expand => ContainerChildValue::Boolean(pk.expand),
+            ContainerChildProperty::Fill => ContainerChildValue::Boolean(pk.fill),
+            ContainerChildProperty::Padding => ContainerChildValue::Padding(pk.padding),
+            ContainerChildProperty::PackType => ContainerChildValue::PackType(pk.pack),
+            ContainerChildProperty::Position => ContainerChildValue::Position(idx as i32),
         })
     }
 
-    pub fn set_child_property(
-        &self,
-        child: &OwnedWidget,
-        property: ContainerChildProperty,
-        value: ContainerChildValue,
-    ) -> Result<(), ContainerError> {
-        if self.is_stranger(child) {
-            return self.notify_stranger(child, [property]);
-        }
+    pub fn set_child_property(&self, child: &OwnedWidget, p: ContainerChildProperty, v: ContainerChildValue) -> Result<(), ToolkitError> {
+        if self.is_stranger(child) { return self.notify_stranger(child, [p]); }
         self.ensure_child(child)?;
-        // gtk_container_child_set_property queues child-notify for the written property even
-        // when the value is unchanged; the freeze merges it with the class's own notification.
-        let widget = child.widget_state();
-        widget.freeze_child_notify();
-        let result = self
-            .inner
-            .class
-            .set_child_property(self, child, property, value)
-            .and_then(|()| self.notify_child(child, property));
-        let thawed = widget.thaw_child_notify().map_err(ContainerError::Widget);
-        result.and(thawed)
-    }
-
-    pub fn set_child_property_default(
-        &self,
-        child: &OwnedWidget,
-        property: ContainerChildProperty,
-        value: ContainerChildValue,
-    ) -> Result<(), ContainerError> {
-        use ContainerChildProperty as Property;
-        use ContainerChildValue as Value;
-        let id = self.child_id(child)?;
-        let mut packing = self.body.query_child_packing(id)?;
-        match (property, value) {
-            (Property::Expand, Value::Boolean(value)) => packing.expand = value,
-            (Property::Fill, Value::Boolean(value)) => packing.fill = value,
-            (Property::Padding, Value::Padding(value)) => packing.padding = value,
-            (Property::PackType, Value::PackType(value)) => packing.pack = value,
-            (Property::Position, Value::Position(value)) => {
-                self.body.reorder_child(id, value)?;
-                return Ok(());
-            }
-            _ => return Err(ContainerError::InvalidProperty),
-        }
-        self.body.set_child_packing(id, packing)?;
-        Ok(())
-    }
-
-    pub fn child_get(
-        &self,
-        child: &OwnedWidget,
-        properties: impl IntoIterator<Item = ContainerChildProperty>,
-    ) -> Result<Vec<ContainerChildValue>, ContainerError> {
-        properties
-            .into_iter()
-            .map(|property| self.child_property(child, property))
-            .collect()
-    }
-
-    /// Like a frozen child notify queue: the committed prefix is notified, newest first, even
-    /// when a later property fails.
-    pub fn child_set(
-        &self,
-        child: &OwnedWidget,
-        properties: impl IntoIterator<Item = (ContainerChildProperty, ContainerChildValue)>,
-    ) -> Result<(), ContainerError> {
-        if self.is_stranger(child) {
-            return self.notify_stranger(child, properties.into_iter().map(|(name, _)| name));
-        }
-        self.ensure_child(child)?;
-        let mut notified = Vec::new();
-        let mut failure = Ok(());
-        for (property, value) in properties {
-            failure = self.ensure_child(child).and_then(|()| {
-                self.inner
-                    .class
-                    .set_child_property(self, child, property, value)
-            });
-            if failure.is_err() {
-                break;
-            }
-            if !notified.contains(&property) {
-                notified.push(property);
-            }
-        }
-        for property in notified.into_iter().rev() {
-            self.inner.child_notify.emit(&ContainerChildNotification {
-                child: child.clone(),
-                property,
-            });
-        }
-        failure
-    }
-
-    pub fn add_with_properties(
-        &self,
-        child: &OwnedWidget,
-        properties: impl IntoIterator<Item = (ContainerChildProperty, ContainerChildValue)>,
-    ) -> Result<(), ContainerError> {
-        self.add(child)?;
-        self.child_set(child, properties)
-    }
-
-    pub fn notify_child(
-        &self,
-        child: &OwnedWidget,
-        property: ContainerChildProperty,
-    ) -> Result<(), ContainerError> {
-        self.ensure_child(child)?;
-        self.inner.child_notify.emit(&ContainerChildNotification {
-            child: child.clone(),
-            property,
+        let w = child.widget_state();
+        w.freeze_child_notify();
+        let res = self.inner.class.set_child_property(self, child, p, v).and_then(|()| {
+            self.inner.child_notify.emit(&ContainerChildNotification { child: child.clone(), property: p });
+            w.child_notify(child_property_name(p))
         });
-        // gtk_container_child_notify emits child-notify on the child itself.
-        child
-            .widget_state()
-            .child_notify(child_property_name(property))
-            .map_err(ContainerError::Widget)
+        let thawed = w.thaw_child_notify();
+        res.and(thawed)
     }
 
-    pub fn connect_child_notify(
-        &self,
-        callback: impl Fn(&ContainerChildNotification) + 'static,
-    ) -> HandlerId {
-        self.inner.child_notify.connect(callback)
-    }
-
-    pub fn disconnect_child_notify(&self, handler: HandlerId) -> bool {
-        self.inner.child_notify.disconnect(handler)
-    }
-
-    pub fn border_width(&self) -> u16 {
-        self.inner.border_width.get()
-    }
-
-    pub fn set_border_width(&self, value: u16) -> Result<(), ContainerError> {
-        self.set_border_width_raw(u32::from(value))
-    }
-
-    // The direct guint input is compared before GTK's unsigned-short narrowing; notify precedes the
-    // realized-only resize tail, and property assignment restricts input to 0..65535.
-    pub fn set_border_width_raw(&self, value: u32) -> Result<(), ContainerError> {
-        if u32::from(self.inner.border_width.get()) == value {
-            return Ok(());
+    pub(crate) fn set_child_property_default(&self, child: &OwnedWidget, p: ContainerChildProperty, v: ContainerChildValue) -> Result<(), ToolkitError> {
+        use ContainerChildProperty as P;
+        use ContainerChildValue as V;
+        let id = self.child_id(child)?;
+        let mut pk = self.body.query_child_packing(id)?;
+        match (p, v) {
+            (P::Expand, V::Boolean(v)) => pk.expand = v,
+            (P::Fill, V::Boolean(v)) => pk.fill = v,
+            (P::Padding, V::Padding(v)) => pk.padding = v,
+            (P::PackType, V::PackType(v)) => pk.pack = v,
+            (P::Position, V::Position(v)) => return self.body.reorder_child(id, v),
+            _ => return Err(inv_prop()),
         }
-        self.inner.border_width.set(value as u16);
-        let _ = self.widget().notify_property("border-width");
-        if self.widget().get_realized() {
-            self.widget().queue_resize()?;
+        self.body.set_child_packing(id, pk)
+    }
+
+    pub fn child_set(&self, child: &OwnedWidget, props: impl IntoIterator<Item = (ContainerChildProperty, ContainerChildValue)>) -> Result<(), ToolkitError> {
+        if self.is_stranger(child) { return self.notify_stranger(child, props.into_iter().map(|(p, _)| p)); }
+        self.ensure_child(child)?;
+        let (mut notified, mut fail) = (Vec::new(), Ok(()));
+        for (p, v) in props {
+            fail = self.ensure_child(child).and_then(|()| self.inner.class.set_child_property(self, child, p, v));
+            if fail.is_err() { break; }
+            if !notified.contains(&p) { notified.push(p); }
         }
+        for p in notified.into_iter().rev() {
+            self.inner.child_notify.emit(&ContainerChildNotification { child: child.clone(), property: p });
+        }
+        fail
+    }
+
+    pub fn add_with_properties(&self, child: &OwnedWidget, props: impl IntoIterator<Item = (ContainerChildProperty, ContainerChildValue)>) -> Result<(), ToolkitError> {
+        self.add(child)?;
+        self.child_set(child, props)
+    }
+
+    crate::signal_methods! {
+        pub connect connect_event(&ContainerEvent) => [inner.changed];
+        pub disconnect disconnect_event => [inner.changed];
+        pub connect connect_child_notify(&ContainerChildNotification) => [inner.child_notify];
+        pub disconnect disconnect_child_notify => [inner.child_notify];
+    }
+
+    pub fn set_border_width(&self, value: u16) -> Result<(), ToolkitError> {
+        if self.inner.border_width.replace(value) == value { return Ok(()); }
+        self.widget().notify_property("border-width");
+        if self.widget().get_realized() { self.widget().queue_resize()?; }
         Ok(())
     }
 
-    pub fn resize_mode(&self) -> ContainerResizeMode {
-        self.inner.resize_mode.get()
-    }
-
-    pub fn set_resize_mode(&self, value: ContainerResizeMode) -> Result<(), ContainerError> {
-        self.inner.resize_mode_set.set(true);
-        self.change_resize_mode(value)
-    }
-
-    // A class default cannot override even an equal explicit caller assignment.
-    pub fn set_default_resize_mode(
-        &self,
-        value: ContainerResizeMode,
-    ) -> Result<(), ContainerError> {
-        if self.inner.resize_mode_set.get() {
-            return Ok(());
-        }
-        self.change_resize_mode(value)
-    }
-
-    pub fn resize_mode_is_explicit(&self) -> bool {
-        self.inner.resize_mode_set.get()
-    }
-
-    fn change_resize_mode(&self, value: ContainerResizeMode) -> Result<(), ContainerError> {
-        let value = if self.widget().is_toplevel() && value == ContainerResizeMode::Parent {
-            ContainerResizeMode::Queue
-        } else {
-            value
-        };
-        if self.inner.resize_mode.get() == value {
-            return Ok(());
-        }
-        self.inner.resize_mode.set(value);
+    pub fn set_resize_mode(&self, value: ContainerResizeMode) -> Result<(), ToolkitError> {
+        let v = if self.widget().is_toplevel() && value == ContainerResizeMode::Parent { ContainerResizeMode::Queue } else { value };
+        if self.inner.resize_mode.replace(v) == v { return Ok(()); }
         self.widget().queue_resize()?;
-        let _ = self.widget().notify_property("resize-mode");
+        self.widget().notify_property("resize-mode");
         Ok(())
     }
 
-    pub(crate) fn queue_resize_handler(
-        &self,
-        newly_requested: bool,
-    ) -> Result<ContainerResizeQueue, ContainerError> {
-        let widget = self.widget();
+    pub(crate) fn queue_resize_handler(&self, newly_requested: bool) -> Result<ContainerResizeQueue, ToolkitError> {
+        let w = self.widget();
         match self.resize_mode() {
             ContainerResizeMode::Parent => Ok(ContainerResizeQueue::Parent),
-            _ if !newly_requested
-                || !widget.is_visible()
-                || !(widget.is_toplevel() || widget.get_realized()) =>
-            {
-                Ok(ContainerResizeQueue::Handled)
-            }
-            ContainerResizeMode::Immediate => {
-                self.check_resize()?;
-                Ok(ContainerResizeQueue::Handled)
-            }
-            ContainerResizeMode::Queue if widget.needs_allocate() => {
-                self.inner.resize_queued.set(true);
-                Ok(ContainerResizeQueue::Queued)
-            }
+            _ if !newly_requested || !w.is_visible() || !(w.is_toplevel() || w.get_realized()) => Ok(ContainerResizeQueue::Handled),
+            ContainerResizeMode::Immediate => { self.check_resize()?; Ok(ContainerResizeQueue::Handled) }
+            ContainerResizeMode::Queue if w.needs_allocate() => { self.inner.resize_queued.set(true); Ok(ContainerResizeQueue::Queued) }
             ContainerResizeMode::Queue => Ok(ContainerResizeQueue::Handled),
         }
     }
 
     pub(crate) fn resize_frame_pending(&self) -> bool {
-        self.inner.resize_queued.get()
-            || (self.resize_mode() == ContainerResizeMode::Queue && self.widget().needs_allocate())
+        self.inner.resize_queued.get() || (self.resize_mode() == ContainerResizeMode::Queue && self.widget().needs_allocate())
     }
-
-    pub(crate) fn dispatch_resize_frame(&self) -> Result<(), ContainerError> {
+    pub(crate) fn dispatch_resize_frame(&self) -> Result<(), ToolkitError> {
         self.inner.resize_queued.set(false);
-        if self.widget().needs_allocate() {
-            self.check_resize()?;
-        }
+        if self.widget().needs_allocate() { self.check_resize()?; }
         Ok(())
     }
 
-    /// Notifications raised by the assignment are delivered when the freeze ends.
-    pub fn set_property(
-        &self,
-        property: ContainerProperty,
-        value: ContainerValue,
-    ) -> Result<(), ContainerError> {
+    pub fn set_property(&self, property: ContainerProperty, value: ContainerValue) -> Result<(), ToolkitError> {
         let _freeze = self.widget().freeze_property_notify();
         match (property, value) {
-            (ContainerProperty::BorderWidth, ContainerValue::BorderWidth(value)) => {
-                self.set_border_width(value)
-            }
-            (ContainerProperty::ResizeMode, ContainerValue::ResizeMode(value)) => {
-                self.set_resize_mode(value)
-            }
-            (ContainerProperty::Child, ContainerValue::Child(child)) => self.add(&child),
-            _ => Err(ContainerError::InvalidProperty),
+            (ContainerProperty::BorderWidth, ContainerValue::BorderWidth(v)) => self.set_border_width(v),
+            (ContainerProperty::ResizeMode, ContainerValue::ResizeMode(v)) => self.set_resize_mode(v),
+            (ContainerProperty::Child, ContainerValue::Child(c)) => self.add(&c),
+            _ => Err(inv_prop()),
         }
     }
 
-    pub fn connect_property_changed(
-        &self,
-        callback: impl Fn(&ContainerPropertyNotification) + 'static,
-    ) -> HandlerId {
-        let weak = self.downgrade();
-        self.widget()
-            .connect_notify_details(&CONTAINER_NOTIFY_DETAILS, move |event| {
-                let Some(owner) = weak.upgrade() else { return };
-                let (property, value) = match event.name {
-                    "border-width" => (
-                        ContainerProperty::BorderWidth,
-                        ContainerValue::BorderWidth(owner.border_width()),
-                    ),
-                    "resize-mode" => (
-                        ContainerProperty::ResizeMode,
-                        ContainerValue::ResizeMode(owner.resize_mode()),
-                    ),
-                    _ => return,
-                };
-                callback(&ContainerPropertyNotification { property, value });
-            })
+    pub fn check_resize(&self) -> Result<(), ToolkitError> {
+        self.inner.changed.emit(&ContainerEvent::CheckResize);
+        self.inner.class.check_resize(self)
     }
 
-    pub fn disconnect_property_changed(&self, handler: HandlerId) -> bool {
-        self.widget().disconnect_notify(handler)
-    }
-
-    /// GTK RUN_LAST ordering: ordinary handlers, class closure, then after handlers.
-    pub fn check_resize(&self) -> Result<(), ContainerError> {
-        let event = ContainerEvent::CheckResize;
-        self.inner
-            .resize
-            .run(&self.inner.changed, &event, false, || {
-                self.inner.class.check_resize(self)
-            })
-    }
-
-    pub fn check_resize_default(&self) -> Result<(), ContainerError> {
-        let widget = self.widget();
-        if !widget.own_allocation_needed() {
-            return widget.ensure_allocate().map_err(class_error);
+    pub(crate) fn check_resize_default(&self) -> Result<(), ToolkitError> {
+        let w = self.widget();
+        if !w.own_allocation_needed() { return w.ensure_allocate().map_err(class_error); }
+        let (min, _) = w.get_preferred_size().map_err(class_error)?;
+        let (alloc, mut bl) = w.allocated_size();
+        if min.width > alloc.width || min.height > alloc.height {
+            if self.resize_mode() == ContainerResizeMode::Parent { w.queue_resize()?; return Ok(()); }
+            bl = NO_WIDGET_BASELINE;
         }
-        let (minimum, _) = widget.get_preferred_size().map_err(class_error)?;
-        let (allocation, baseline) = widget.allocated_size();
-        let baseline = if minimum.width > allocation.width || minimum.height > allocation.height {
-            if self.resize_mode() == ContainerResizeMode::Parent {
-                widget.queue_resize()?;
-                return Ok(());
-            }
-            crate::widget_layout::NO_WIDGET_BASELINE
-        } else {
-            baseline
-        };
-        widget
-            .size_allocate_with_baseline(allocation, baseline)
-            .map(drop)
-            .map_err(class_error)
+        w.size_allocate_with_baseline(alloc, bl).map(drop).map_err(class_error)
     }
 
-    pub fn resize_children(&self) -> Result<(), ContainerError> {
-        let widget = self.widget();
-        let (allocation, baseline) = widget.allocated_size();
-        widget
-            .size_allocate_with_baseline(allocation, baseline)
-            .map(drop)
-            .map_err(class_error)
-    }
-
-    /// Takes caller-resolved requests including widget policies; each child allocation goes through
-    /// its WidgetClass after the Box layout commit. No frame scheduling or painting.
-    pub fn allocate(
-        &self,
-        requests: &[WidgetBoxChildRequest],
-        bounds: PixelRect,
-        baseline: Option<i32>,
-    ) -> Result<WidgetBoxAllocation, ContainerError> {
+    pub fn allocate(&self, reqs: &[WidgetBoxChildRequest], bounds: PixelRect, baseline: Option<i32>) -> Result<WidgetBoxAllocation, ToolkitError> {
         let border = u32::from(self.border_width());
-        let padding = border * CONTAINER_BORDER_EDGES;
-        if bounds.width() < padding || bounds.height() < padding {
-            return Err(ContainerError::Arithmetic);
-        }
+        let pad = border * CONTAINER_BORDER_EDGES;
+        if bounds.width() < pad || bounds.height() < pad { return Err(werr(ErrorKind::InvalidArgument, "container: arithmetic")); }
         let children = self.body.snapshot().children;
-        let allocation = self
-            .body
-            .capture_layout()?
-            .allocate(requests, bounds, border, baseline)?;
-        let coordinate = |value: i64| i32::try_from(value).map_err(|_| ContainerError::Arithmetic);
-        let size = |value: u32| i32::try_from(value).map_err(|_| ContainerError::Arithmetic);
-        for entry in &allocation.children {
-            let child = children
-                .iter()
-                .find(|child| child.id == entry.id)
-                .ok_or(ContainerError::Obsolete)?;
-            let rectangle = GdkRectangle {
-                x: coordinate(entry.content.x())?,
-                y: coordinate(entry.content.y())?,
-                width: size(entry.content.width())?,
-                height: size(entry.content.height())?,
+        let alloc = self.body.capture_layout()?.allocate(reqs, bounds, border, baseline)?;
+        for entry in &alloc.children {
+            let c = children.iter().find(|c| c.id == entry.id).ok_or_else(|| werr(ErrorKind::InvalidArgument, "container: obsolete"))?;
+            let r = GdkRectangle {
+                x: i32::try_from(entry.content.x()).map_err(|_| werr(ErrorKind::InvalidArgument, "container: arithmetic"))?,
+                y: i32::try_from(entry.content.y()).map_err(|_| werr(ErrorKind::InvalidArgument, "container: arithmetic"))?,
+                width: i32::try_from(entry.content.width()).map_err(|_| werr(ErrorKind::InvalidArgument, "container: arithmetic"))?,
+                height: i32::try_from(entry.content.height()).map_err(|_| werr(ErrorKind::InvalidArgument, "container: arithmetic"))?,
             };
-            let baseline = entry
-                .baseline
-                .unwrap_or(crate::widget_layout::NO_WIDGET_BASELINE);
-            child
-                .widget
-                .size_allocate_with_baseline(rectangle, baseline)
-                .map_err(|error: crate::widget::WidgetClassError| {
-                    ContainerError::Layout(error.to_string())
-                })?;
+            c.widget.size_allocate_with_baseline(r, entry.baseline.unwrap_or(NO_WIDGET_BASELINE))?;
         }
-        Ok(allocation)
+        Ok(alloc)
     }
 
-    pub fn focus_child(&self) -> Option<OwnedWidget> {
-        self.inner.focus_child.borrow().clone()
+    pub fn set_focus_child(&self, child: Option<&OwnedWidget>) -> Result<(), ToolkitError> {
+        let res = self.inner.class.set_focus_child(self, child);
+        self.inner.changed.emit(&ContainerEvent::FocusChild(child.cloned()));
+        res
     }
 
-    /// GTK RUN_FIRST ordering: class closure, ordinary handlers, then after handlers.
-    pub fn set_focus_child(&self, child: Option<&OwnedWidget>) -> Result<(), ContainerError> {
-        let event = ContainerEvent::FocusChild(child.cloned());
-        self.inner.focus.run(&self.inner.changed, &event, true, || {
-            self.inner.class.set_focus_child(self, child)
-        })
-    }
-
-    // An equal base identity keeps the original record; a new child is revealed through the
-    // focus adjustments.
-    pub fn set_focus_child_default(
-        &self,
-        child: Option<&OwnedWidget>,
-    ) -> Result<(), ContainerError> {
-        if !same_focus_child(self.focus_child().as_ref(), child) {
-            let previous = self.inner.focus_child.replace(child.cloned());
-            drop(previous);
-        }
+    pub(crate) fn set_focus_child_default(&self, child: Option<&OwnedWidget>) -> Result<(), ToolkitError> {
+        let same = match (self.focus_child().as_ref(), child) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.widget_state().shares_state_with(&b.widget_state()),
+            _ => false,
+        };
+        if !same { drop(self.inner.focus_child.replace(child.cloned())); }
         match child {
-            Some(child) => reveal_focus_child(
-                &child.widget_state(),
-                self.focus_hadjustment(),
-                self.focus_vadjustment(),
-            ),
+            Some(c) => reveal_focus_child(&c.widget_state(), self.focus_hadjustment(), self.focus_vadjustment()),
             None => Ok(()),
         }
     }
 
-    pub(crate) fn retire_focus_adjustments(&self) {
-        if self.widget().is_destroyed() {
-            self.inner.horizontal.take();
-            self.inner.vertical.take();
-        }
-    }
-
-    pub fn focus_hadjustment(&self) -> Option<Adjustment> {
-        self.inner.horizontal.borrow().clone()
-    }
-
-    pub fn focus_vadjustment(&self) -> Option<Adjustment> {
-        self.inner.vertical.borrow().clone()
-    }
-
-    pub fn set_focus_hadjustment(&self, adjustment: Option<Adjustment>) {
-        let previous = self.inner.horizontal.replace(adjustment);
-        drop(previous);
-    }
-
-    pub fn set_focus_vadjustment(&self, adjustment: Option<Adjustment>) {
-        let previous = self.inner.vertical.replace(adjustment);
-        drop(previous);
-    }
-
-    pub fn set_focus_chain(&self, chain: &[OwnedWidget]) {
-        let chain = chain.iter().map(OwnedWidget::downgrade).collect();
-        let previous = self.inner.focus_chain.replace(Some(chain));
-        drop(previous);
-    }
-
-    pub fn focus_chain(&self) -> Option<Vec<OwnedWidget>> {
-        self.inner.focus_chain.borrow().as_ref().map(|chain| {
-            chain
-                .iter()
-                .filter_map(WeakOwnedWidget::upgrade)
-                .filter(|child| !child.widget_state().is_destroyed())
-                .collect()
-        })
-    }
-
-    pub fn unset_focus_chain(&self) {
-        let previous = self.inner.focus_chain.take();
-        drop(previous);
-    }
-
-    /// gtk_container_focus over this component's children, internals included, in class order.
-    pub fn focus(&self, direction: WidgetFocusDirection) -> Result<bool, ContainerError> {
-        let children = self.capture_children(true)?;
-        let children = children.iter().map(OwnedWidget::widget_state).collect();
+    pub fn focus(&self, direction: WidgetFocusDirection) -> Result<bool, ToolkitError> {
+        let children = self.capture_children(true)?.iter().map(OwnedWidget::widget_state).collect();
         container_focus(&self.widget(), children, direction)
     }
 
-    pub fn focus_next(&self, forward: bool) -> Result<bool, ContainerError> {
-        self.focus(if forward {
-            WidgetFocusDirection::TabForward
-        } else {
-            WidgetFocusDirection::TabBackward
-        })
+    pub fn propagate_draw(&self, child: &OwnedWidget, ctx: &WidgetDrawContext, win: Option<&GdkWindow>) -> Result<(), ContainerDrawFailure> {
+        self.ensure_child(child).map_err(|e| ContainerDrawFailure::Container(Box::new(e)))?;
+        propagate_child_draw(&self.widget(), child, ctx, win)
     }
 }
 
@@ -1737,765 +718,245 @@ pub struct ContainerPropertyFlags {
     pub construct_only: bool,
 }
 
-impl ContainerPropertyFlags {
-    pub const READ_WRITE: Self = Self {
-        readable: true,
-        writable: true,
-        construct: false,
-        construct_only: false,
-    };
-}
-
 struct ContainerPropertySpecInner {
     name: String,
     value_type: ColumnType,
+    #[allow(dead_code)]
     default_value: ColumnValue,
     flags: ContainerPropertyFlags,
     installation: Cell<Option<(OwnerId, u32)>>,
 }
 
-/// Shared nominal child-property specification; an installation claims it once, and copied handles
-/// keep the original owner and nonzero ID.
 #[derive(Clone)]
 pub struct ContainerPropertySpec(Rc<ContainerPropertySpecInner>);
 
 impl ContainerPropertySpec {
-    pub fn new(
-        name: &str,
-        value_type: ColumnType,
-        default_value: ColumnValue,
-        flags: ContainerPropertyFlags,
-    ) -> Result<Self, ContainerError> {
-        let name = container_property_name(name)?;
-        if !value_type.accepts(&default_value) {
-            return Err(ContainerError::InvalidProperty);
-        }
-        Ok(Self(Rc::new(ContainerPropertySpecInner {
-            name,
-            value_type,
-            default_value,
-            flags,
-            installation: Cell::new(None),
-        })))
-    }
-
-    pub fn name(&self) -> &str {
-        &self.0.name
-    }
-
-    pub fn value_type(&self) -> &ColumnType {
-        &self.0.value_type
-    }
-
-    pub fn flags(&self) -> ContainerPropertyFlags {
-        self.0.flags
-    }
-
-    pub(crate) fn installation(&self) -> Option<(OwnerId, u32)> {
-        self.0.installation.get()
-    }
-
-    pub fn default_value(&self) -> ColumnValue {
-        self.0.default_value.clone()
-    }
+    pub fn name(&self) -> &str { &self.0.name }
+    pub fn value_type(&self) -> &ColumnType { &self.0.value_type }
+    pub fn flags(&self) -> ContainerPropertyFlags { self.0.flags }
+    pub(crate) fn installation(&self) -> Option<(OwnerId, u32)> { self.0.installation.get() }
 }
 
-pub type ContainerNamedChildGetter = Rc<
-    dyn Fn(
-        &Container,
-        &OwnedWidget,
-        u32,
-        &ContainerPropertySpec,
-    ) -> Result<ColumnValue, ContainerError>,
->;
-pub type ContainerNamedChildSetter = Rc<
-    dyn Fn(
-        &Container,
-        &OwnedWidget,
-        u32,
-        &ContainerPropertySpec,
-        &ColumnValue,
-    ) -> Result<(), ContainerError>,
->;
+pub type ContainerNamedChildGetter = Rc<dyn Fn(&Container, &OwnedWidget, u32, &ContainerPropertySpec) -> Result<ColumnValue, ToolkitError>>;
+pub type ContainerNamedChildSetter = Rc<dyn Fn(&Container, &OwnedWidget, u32, &ContainerPropertySpec, &ColumnValue) -> Result<(), ToolkitError>>;
 
 struct ContainerClassMetadataInner {
     identity: OwnerId,
     parent: Option<ContainerClassMetadata>,
+    #[allow(dead_code)]
     getter: Option<ContainerNamedChildGetter>,
+    #[allow(dead_code)]
     setter: Option<ContainerNamedChildSetter>,
     properties: RefCell<BTreeMap<String, ContainerPropertySpec>>,
     frozen: Cell<bool>,
     handle_border_width: Cell<bool>,
 }
 
-/// Class-local registry with immutable parent links and owner-qualified read/write callbacks
-/// consumed by real child get/set; metadata itself never supplies per-child value storage.
 #[derive(Clone)]
 pub struct ContainerClassMetadata(Rc<ContainerClassMetadataInner>);
 
 impl ContainerClassMetadata {
-    pub fn new(
-        parent: Option<&Self>,
-        getter: Option<ContainerNamedChildGetter>,
-        setter: Option<ContainerNamedChildSetter>,
-    ) -> Self {
-        if let Some(parent) = parent {
-            parent.0.frozen.set(true);
-        }
+    pub fn new(parent: Option<&Self>, getter: Option<ContainerNamedChildGetter>, setter: Option<ContainerNamedChildSetter>) -> Self {
+        if let Some(p) = parent { p.0.frozen.set(true); }
         Self(Rc::new(ContainerClassMetadataInner {
             identity: OwnerId::new(),
             parent: parent.cloned(),
-            getter: getter.or_else(|| parent.and_then(|parent| parent.0.getter.clone())),
-            setter: setter.or_else(|| parent.and_then(|parent| parent.0.setter.clone())),
+            getter: getter.or_else(|| parent.and_then(|p| p.0.getter.clone())),
+            setter: setter.or_else(|| parent.and_then(|p| p.0.setter.clone())),
             properties: RefCell::new(BTreeMap::new()),
             frozen: Cell::new(false),
-            handle_border_width: Cell::new(
-                parent.is_some_and(|parent| parent.0.handle_border_width.get()),
-            ),
+            handle_border_width: Cell::new(parent.is_some_and(|p| p.0.handle_border_width.get())),
         }))
     }
-
-    pub(crate) fn identity(&self) -> OwnerId {
-        self.0.identity
-    }
-
-    fn ancestry(&self) -> impl Iterator<Item = Self> {
-        std::iter::successors(Some(self.clone()), |class| class.0.parent.clone())
-    }
-
-    pub fn install_child_property(
-        &self,
-        id: u32,
-        specification: &ContainerPropertySpec,
-    ) -> Result<(), ContainerError> {
-        let flags = specification.flags();
-        if self.0.frozen.get()
-            || id == 0
-            || specification.installation().is_some()
-            || flags.construct
-            || flags.construct_only
-            || flags.readable && self.0.getter.is_none()
-            || flags.writable && self.0.setter.is_none()
-        {
-            return Err(ContainerError::InvalidProperty);
-        }
-        let mut properties = self.0.properties.borrow_mut();
-        if properties.contains_key(specification.name()) {
-            return Err(ContainerError::DuplicateChildProperty);
-        }
-        specification
-            .0
-            .installation
-            .set(Some((self.0.identity, id)));
-        properties.insert(specification.name().to_owned(), specification.clone());
-        Ok(())
-    }
-
-    /// Index zero must be absent and duplicates are skipped. A failure keeps the installed prefix,
-    /// matching the source class operation.
-    pub fn install_child_properties(
-        &self,
-        specifications: &[Option<ContainerPropertySpec>],
-    ) -> Result<(), ContainerError> {
-        if specifications.len() <= 1 || specifications[0].is_some() {
-            return Err(ContainerError::InvalidProperty);
-        }
-        for (id, specification) in specifications.iter().enumerate().skip(1) {
-            let specification = specification
-                .as_ref()
-                .ok_or(ContainerError::InvalidProperty)?;
-            match self.install_child_property(id as u32, specification) {
-                Ok(()) | Err(ContainerError::DuplicateChildProperty) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-
-    pub fn find_child_property(
-        &self,
-        name: &str,
-    ) -> Result<Option<ContainerPropertySpec>, ContainerError> {
+    pub(crate) fn identity(&self) -> OwnerId { self.0.identity }
+    pub fn find_child_property(&self, name: &str) -> Result<Option<ContainerPropertySpec>, ToolkitError> {
         let name = container_property_name(name)?;
-        Ok(self
-            .ancestry()
-            .find_map(|class| class.0.properties.borrow().get(&name).cloned()))
+        Ok(std::iter::successors(Some(self.clone()), |c| c.0.parent.clone())
+            .find_map(|c| c.0.properties.borrow().get(&name).cloned()))
     }
-
-    pub fn list_child_properties(&self) -> Vec<ContainerPropertySpec> {
-        let mut properties = BTreeMap::new();
-        for class in self.ancestry() {
-            for (name, specification) in class.0.properties.borrow().iter() {
-                properties
-                    .entry(name.clone())
-                    .or_insert_with(|| specification.clone());
-            }
-        }
-        properties.into_values().collect()
-    }
-
-    fn property_owner(
-        &self,
-        specification: &ContainerPropertySpec,
-    ) -> Result<(Self, u32), ContainerError> {
-        let (owner, id) = specification
-            .installation()
-            .ok_or(ContainerError::InvalidProperty)?;
-        self.ancestry()
-            .find(|class| class.identity() == owner)
-            .map(|class| (class, id))
-            .ok_or(ContainerError::InvalidProperty)
-    }
-
-    pub fn handle_border_width(&self) -> Result<(), ContainerError> {
-        if self.0.frozen.get() {
-            return Err(ContainerError::InvalidProperty);
-        }
+    pub fn handle_border_width(&self) -> Result<(), ToolkitError> {
+        if self.0.frozen.get() { return Err(inv_prop()); }
         self.0.handle_border_width.set(true);
         Ok(())
     }
 }
 
-/// GParamSpec naming: a leading ASCII letter, then letters, digits, '-' or '_' (canonical '-').
-pub(crate) fn container_property_name(name: &str) -> Result<String, ContainerError> {
-    let mut bytes = name.bytes();
-    if !bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
-        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    {
-        return Err(ContainerError::InvalidProperty);
+pub(crate) fn container_property_name(name: &str) -> Result<String, ToolkitError> {
+    let mut b = name.bytes();
+    if !b.next().is_some_and(|c| c.is_ascii_alphabetic()) || !b.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) {
+        return Err(inv_prop());
     }
     Ok(name.replace('_', "-"))
 }
 
-impl Container {
-    pub fn class_metadata(&self) -> ContainerClassMetadata {
-        self.inner.metadata.clone()
-    }
-
-    fn named_child_spec(
-        &self,
-        child: &OwnedWidget,
-        name: &str,
-    ) -> Result<(ContainerPropertySpec, ContainerClassMetadata, u32), ContainerError> {
-        self.ensure_child(child)?;
-        let specification = self
-            .inner
-            .metadata
-            .find_child_property(name)?
-            .ok_or(ContainerError::InvalidProperty)?;
-        let (owner, id) = self.inner.metadata.property_owner(&specification)?;
-        Ok((specification, owner, id))
-    }
-
-    pub fn named_child_property(
-        &self,
-        child: &OwnedWidget,
-        name: &str,
-    ) -> Result<ColumnValue, ContainerError> {
-        let (specification, owner, id) = self.named_child_spec(child, name)?;
-        let getter = owner.0.getter.as_ref();
-        let getter = getter
-            .filter(|_| specification.flags().readable)
-            .ok_or(ContainerError::InvalidProperty)?;
-        let value = getter(self, child, id, &specification)?;
-        if !specification.value_type().accepts(&value) {
-            return Err(ContainerError::InvalidProperty);
-        }
-        Ok(value)
-    }
-
-    pub fn set_named_child_property(
-        &self,
-        child: &OwnedWidget,
-        name: &str,
-        value: ColumnValue,
-    ) -> Result<(), ContainerError> {
-        let (specification, owner, id) = self.named_child_spec(child, name)?;
-        if !specification.flags().writable || !specification.value_type().accepts(&value) {
-            return Err(ContainerError::InvalidProperty);
-        }
-        let setter = owner
-            .0
-            .setter
-            .as_ref()
-            .ok_or(ContainerError::InvalidProperty)?;
-        setter(self, child, id, &specification, &value)?;
-        child
-            .widget_state()
-            .child_notify(specification.name())
-            .map(drop)
-            .map_err(ContainerError::Widget)
-    }
-
-    pub(crate) fn automatic_border_width(&self) -> u16 {
-        if self.inner.metadata.0.handle_border_width.get() {
-            self.border_width()
-        } else {
-            0
-        }
-    }
+fn layout_add(v: i32, d: i32) -> Result<i32, ToolkitError> {
+    v.checked_add(d).ok_or(ToolkitError::new(ErrorDomain::Layout, ErrorKind::Overflow, "widget layout: arithmetic overflow"))
+}
+fn axis_margin_sum(w: &WidgetState, axis: WidgetLayoutAxis) -> i32 {
+    let m = w.layout_properties().margins();
+    match axis { WidgetLayoutAxis::Horizontal => i32::from(m.left) + i32::from(m.right), WidgetLayoutAxis::Vertical => i32::from(m.top) + i32::from(m.bottom) }
+}
+fn outer_constraint(w: &WidgetState, axis: WidgetLayoutAxis, fs: i32) -> i32 {
+    let opp = if axis == WidgetLayoutAxis::Horizontal { WidgetLayoutAxis::Vertical } else { WidgetLayoutAxis::Horizontal };
+    if fs < 0 { fs } else { fs.saturating_add(axis_margin_sum(w, opp)).max(0) }
+}
+fn without_margins(w: &WidgetState, axis: WidgetLayoutAxis, req: WidgetAxisSize) -> WidgetAxisSize {
+    let m = axis_margin_sum(w, axis);
+    WidgetAxisSize { minimum: req.minimum.saturating_sub(m).max(0), natural: req.natural.saturating_sub(m).max(0) }
+}
+fn grouped_content(w: &WidgetState, axis: WidgetLayoutAxis, fs: i32) -> Result<Option<WidgetAxisSize>, ToolkitError> {
+    Ok(w.grouped_request(axis, outer_constraint(w, axis, fs))?.map(|g| without_margins(w, axis, g)))
 }
 
-fn layout_add(value: i32, delta: i32) -> Result<i32, WidgetLayoutError> {
-    value
-        .checked_add(delta)
-        .ok_or(WidgetLayoutError::ArithmeticOverflow)
+pub(crate) fn adjust_container_size_request(w: &WidgetState, axis: WidgetLayoutAxis, req: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError> {
+    let p = i32::from(w.layout_container_border_width()) * CONTAINER_BORDER_EDGES as i32;
+    w.layout_properties().adjust_size_request(axis, WidgetAxisSize { minimum: layout_add(req.minimum, p)?, natural: layout_add(req.natural, p)? })
 }
 
-// Automatic container border adjustments precede the shared Widget rules. The Widget default
-// hooks use these phases, so every container without its own border handling honors it.
-pub(crate) fn adjust_container_size_request(
-    widget: &WidgetState,
-    axis: WidgetLayoutAxis,
-    request: WidgetAxisSize,
-) -> Result<WidgetAxisSize, WidgetLayoutError> {
-    let padding = i32::from(widget.layout_container_border_width()) * CONTAINER_BORDER_EDGES as i32;
-    let request = WidgetAxisSize {
-        minimum: layout_add(request.minimum, padding)?,
-        natural: layout_add(request.natural, padding)?,
+pub(crate) fn adjust_container_size_allocation(w: &WidgetState, axis: WidgetLayoutAxis, a: WidgetAxisAllocation) -> Result<WidgetAxisAllocation, ToolkitError> {
+    let b = i32::from(w.layout_container_border_width());
+    let p = b * CONTAINER_BORDER_EDGES as i32;
+    let adj = WidgetAxisAllocation {
+        request: WidgetAxisSize { minimum: layout_add(a.request.minimum, -p)?, natural: layout_add(a.request.natural, -p)? },
+        position: layout_add(a.position, b)?,
+        size: layout_add(a.size, -p)?,
     };
-    widget
-        .layout_properties()
-        .adjust_size_request(axis, request)
+    w.layout_properties().adjust_size_allocation(axis, w.direction(), adj)
 }
 
-pub(crate) fn adjust_container_size_allocation(
-    widget: &WidgetState,
-    axis: WidgetLayoutAxis,
-    allocation: WidgetAxisAllocation,
-) -> Result<WidgetAxisAllocation, WidgetLayoutError> {
-    let border = i32::from(widget.layout_container_border_width());
-    let padding = border * CONTAINER_BORDER_EDGES as i32;
-    let allocation = WidgetAxisAllocation {
-        request: WidgetAxisSize {
-            minimum: layout_add(allocation.request.minimum, -padding)?,
-            natural: layout_add(allocation.request.natural, -padding)?,
-        },
-        position: layout_add(allocation.position, border)?,
-        size: layout_add(allocation.size, -padding)?,
-    };
-    widget
-        .layout_properties()
-        .adjust_size_allocation(axis, widget.direction(), allocation)
+pub(crate) fn bordered_content_axis(w: &WidgetState, axis: WidgetLayoutAxis, fs: i32) -> Result<WidgetAxisSize, ToolkitError> {
+    if let Some(g) = grouped_content(w, axis, fs)? { return Ok(g); }
+    Ok(without_margins(w, axis, w.preferred_axis(axis, outer_constraint(w, axis, fs))?))
 }
 
-/// A child's cached gtk_widget_get_preferred_* request (class adjust included) minus its own
-/// margins, for parents applying margins; size-group members answer their group request.
-pub(crate) fn bordered_content_axis(
-    widget: &WidgetState,
-    axis: WidgetLayoutAxis,
-    for_size: i32,
-) -> Result<WidgetAxisSize, crate::widget::WidgetClassError> {
-    if let Some(grouped) = grouped_content(widget, axis, for_size)? {
-        return Ok(grouped);
+pub(crate) fn bordered_content_height_and_baseline(w: &WidgetState, width: i32) -> Result<(WidgetAxisSize, WidgetBaselines), ToolkitError> {
+    if let Some(g) = grouped_content(w, WidgetLayoutAxis::Vertical, width)? {
+        return Ok((g, WidgetBaselines { minimum: NO_WIDGET_BASELINE, natural: NO_WIDGET_BASELINE }));
     }
-    let request = widget.preferred_axis(axis, outer_constraint(widget, axis, for_size))?;
-    Ok(without_margins(widget, axis, request))
+    let (req, bl) = w.preferred_height_and_baseline_for_width(outer_constraint(w, WidgetLayoutAxis::Vertical, width))?;
+    let top = i32::from(w.layout_properties().margins().top);
+    let shift = |b: i32| if b >= 0 { (b - top).max(0) } else { b };
+    Ok((without_margins(w, WidgetLayoutAxis::Vertical, req), WidgetBaselines { minimum: shift(bl.minimum), natural: shift(bl.natural) }))
 }
 
-pub(crate) fn bordered_content_height_and_baseline(
-    widget: &WidgetState,
-    width: i32,
-) -> Result<(WidgetAxisSize, WidgetBaselines), crate::widget::WidgetClassError> {
-    // Grouped requests carry no baseline.
-    if let Some(grouped) = grouped_content(widget, WidgetLayoutAxis::Vertical, width)? {
-        let none = WidgetBaselines {
-            minimum: crate::widget_layout::NO_WIDGET_BASELINE,
-            natural: crate::widget_layout::NO_WIDGET_BASELINE,
-        };
-        return Ok((grouped, none));
+pub(crate) fn adjust_container_baseline_request(w: &WidgetState, b: WidgetBaselines) -> Result<WidgetBaselines, ToolkitError> {
+    let bw = i32::from(w.layout_container_border_width());
+    w.layout_properties().adjust_baseline_request(WidgetBaselines { minimum: layout_add(b.minimum, bw)?, natural: layout_add(b.natural, bw)? })
+}
+
+pub(crate) fn adjust_container_baseline_allocation(w: &WidgetState, b: i32) -> Result<i32, ToolkitError> {
+    let b = if b >= 0 { layout_add(b, -i32::from(w.layout_container_border_width()))? } else { b };
+    w.layout_properties().adjust_baseline_allocation(b)
+}
+
+pub(crate) fn propagate_bin_draw(parent: &WidgetState, child: &OwnedWidget, ctx: &WidgetDrawContext) -> Result<(), ContainerDrawFailure> {
+    propagate_child_draw(parent, child, ctx, None)
+}
+fn native_failure(e: ToolkitError) -> ContainerDrawFailure { ContainerDrawFailure::Native(Box::new(e)) }
+fn worker_failure(e: X11WorkerError) -> ContainerDrawFailure {
+    native_failure(ToolkitError::message(ErrorDomain::Window, ErrorKind::InvalidArgument, format!("gdk window: worker: {e:?}")))
+}
+
+fn propagate_child_draw(parent: &WidgetState, child: &OwnedWidget, ctx: &WidgetDrawContext, win: Option<&GdkWindow>) -> Result<(), ContainerDrawFailure> {
+    let frame_win = ctx.target_window().map_err(ContainerDrawFailure::Widget)?;
+    if let (Some(f), Some(s)) = (&frame_win, win) && !same_draw_window(f, s) { return Err(ContainerDrawFailure::Stale); }
+    let draw_win = frame_win.as_ref().or(win);
+    let w = child.widget_state();
+    if !w.is_drawable() { return Ok(()); }
+    if !w.container_parent().is_some_and(|p| p.shares_state_with(parent)) {
+        return Err(ContainerDrawFailure::Widget(werr(ErrorKind::InvalidArgument, "widget: parent mismatch")));
     }
-    let vertical = WidgetLayoutAxis::Vertical;
-    let (request, baselines) = widget
-        .preferred_height_and_baseline_for_width(outer_constraint(widget, vertical, width))?;
-    let top = i32::from(widget.layout_properties().margins().top);
-    let shift = |baseline: i32| {
-        if baseline >= 0 {
-            (baseline - top).max(0)
-        } else {
-            baseline
-        }
-    };
-    let baselines = WidgetBaselines {
-        minimum: shift(baselines.minimum),
-        natural: shift(baselines.natural),
-    };
-    Ok((without_margins(widget, vertical, request), baselines))
-}
-
-// A content constraint of the other axis grows by that axis' margins: the cached request takes
-// the margin-inclusive extent and removes the margins itself.
-fn outer_constraint(widget: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> i32 {
-    let other = match axis {
-        WidgetLayoutAxis::Horizontal => WidgetLayoutAxis::Vertical,
-        WidgetLayoutAxis::Vertical => WidgetLayoutAxis::Horizontal,
-    };
-    if for_size < 0 {
-        for_size
-    } else {
-        for_size
-            .saturating_add(axis_margin_sum(widget, other))
-            .max(0)
-    }
-}
-
-fn without_margins(
-    widget: &WidgetState,
-    axis: WidgetLayoutAxis,
-    request: WidgetAxisSize,
-) -> WidgetAxisSize {
-    let margins = axis_margin_sum(widget, axis);
-    WidgetAxisSize {
-        minimum: request.minimum.saturating_sub(margins).max(0),
-        natural: request.natural.saturating_sub(margins).max(0),
-    }
-}
-
-fn axis_margin_sum(widget: &WidgetState, axis: WidgetLayoutAxis) -> i32 {
-    let margins = widget.layout_properties().margins();
-    match axis {
-        WidgetLayoutAxis::Horizontal => i32::from(margins.left) + i32::from(margins.right),
-        WidgetLayoutAxis::Vertical => i32::from(margins.top) + i32::from(margins.bottom),
-    }
-}
-
-// The caller's constraint is a content extent of the other axis; the group request takes the
-// margin-inclusive one, and the parent adds this widget's own margins back afterwards.
-fn grouped_content(
-    widget: &WidgetState,
-    axis: WidgetLayoutAxis,
-    for_size: i32,
-) -> Result<Option<WidgetAxisSize>, crate::widget::WidgetClassError> {
-    let constraint = outer_constraint(widget, axis, for_size);
-    let Some(grouped) = widget.grouped_request(axis, constraint)? else {
-        return Ok(None);
-    };
-    Ok(Some(without_margins(widget, axis, grouped)))
-}
-
-pub(crate) fn adjust_container_baseline_request(
-    widget: &WidgetState,
-    baselines: WidgetBaselines,
-) -> Result<WidgetBaselines, WidgetLayoutError> {
-    let border = i32::from(widget.layout_container_border_width());
-    let baselines = WidgetBaselines {
-        minimum: layout_add(baselines.minimum, border)?,
-        natural: layout_add(baselines.natural, border)?,
-    };
-    widget
-        .layout_properties()
-        .adjust_baseline_request(baselines)
-}
-
-pub(crate) fn adjust_container_baseline_allocation(
-    widget: &WidgetState,
-    baseline: i32,
-) -> Result<i32, WidgetLayoutError> {
-    let baseline = if baseline >= 0 {
-        layout_add(baseline, -i32::from(widget.layout_container_border_width()))?
-    } else {
-        baseline
-    };
-    widget
-        .layout_properties()
-        .adjust_baseline_allocation(baseline)
-}
-
-impl Container {
-    /// None selects explicit Widget drawing; a supplied native window filters propagation to the
-    /// window containing the child. Coordinates stay logical; native reads precede draw callbacks.
-    pub fn propagate_draw(
-        &self,
-        child: &OwnedWidget,
-        context: &crate::widget::WidgetDrawContext,
-        drawing_window: Option<&crate::gdk_window::GdkWindow>,
-    ) -> Result<(), ContainerDrawFailure> {
-        self.ensure_child(child)
-            .map_err(|error| ContainerDrawFailure::Container(Box::new(error)))?;
-        propagate_child_draw(&self.widget(), child, context, drawing_window)
-    }
-}
-
-/// gtk_container_propagate_draw for a concrete bin that claims its child directly (HandleBox):
-/// the frame's own window selects the child, as Container::propagate_draw does.
-pub(crate) fn propagate_bin_draw(
-    parent: &WidgetState,
-    child: &OwnedWidget,
-    context: &crate::widget::WidgetDrawContext,
-) -> Result<(), ContainerDrawFailure> {
-    propagate_child_draw(parent, child, context, None)
-}
-
-fn native_failure(error: crate::gdk_window::GdkWindowError) -> ContainerDrawFailure {
-    ContainerDrawFailure::Native(Box::new(error))
-}
-
-fn worker_failure(error: crate::x11_worker::X11WorkerError) -> ContainerDrawFailure {
-    native_failure(crate::gdk_window::GdkWindowError::Worker(error))
-}
-
-fn propagate_child_draw(
-    parent: &WidgetState,
-    child: &OwnedWidget,
-    context: &crate::widget::WidgetDrawContext,
-    drawing_window: Option<&crate::gdk_window::GdkWindow>,
-) -> Result<(), ContainerDrawFailure> {
-    let frame_window = context
-        .target_window()
-        .map_err(ContainerDrawFailure::Widget)?;
-    if let (Some(frame), Some(selected)) = (&frame_window, drawing_window) {
-        if !same_container_draw_window(frame, selected) {
-            return Err(ContainerDrawFailure::Stale);
-        }
-    }
-    let drawing_window = frame_window.as_ref().or(drawing_window);
-    let widget = child.widget_state();
-    if !widget.is_drawable() {
-        return Ok(());
-    }
-    if !widget
-        .container_parent()
-        .is_some_and(|now| now.shares_state_with(parent))
-    {
-        return Err(ContainerDrawFailure::Widget(WidgetError::ParentMismatch));
-    }
-    if drawing_window.is_none() && parent.get_window().is_none() {
-        return draw_raster_child(&widget, context);
-    }
-    let parent_window = parent
-        .get_window()
-        .ok_or(ContainerDrawFailure::MissingWindow)?;
-    let child_window = widget
-        .get_window()
-        .ok_or(ContainerDrawFailure::MissingWindow)?;
-    let scale = parent_window.get_scale_factor();
-    if child_window.get_scale_factor() != scale {
-        return Err(ContainerDrawFailure::ScaleMismatch);
-    }
-    let has_window = widget.get_has_window();
-    // Windowless children live in `child_window`; if this frame targets a different native
-    // window, skip immediately without blocking on an X11 ancestry/offset round-trip.
-    if !has_window
-        && drawing_window.is_some_and(|target| !same_container_draw_window(target, &child_window))
-    {
-        return Ok(());
-    }
-    // Windowless children share the parent's coordinates. No native ancestry
-    // query is needed, but draws for a different native target still skip them.
-    let observed = if !has_window && parent_window.shares_object_with(&child_window) {
+    if draw_win.is_none() && parent.get_window().is_none() { return draw_raster_child(&w, ctx); }
+    let (pwin, cwin) = (parent.get_window().ok_or(ContainerDrawFailure::MissingWindow)?, w.get_window().ok_or(ContainerDrawFailure::MissingWindow)?);
+    let scale = pwin.get_scale_factor();
+    if cwin.get_scale_factor() != scale { return Err(ContainerDrawFailure::ScaleMismatch); }
+    let has_win = w.get_has_window();
+    if !has_win && draw_win.is_some_and(|t| !same_draw_window(t, &cwin)) { return Ok(()); }
+    let obs = if !has_win && pwin.shares_object_with(&cwin) {
         Some(([0, 0], true))
     } else {
-        parent_window
-            .native_display()
-            .worker()
-            .wait_native(container_native_draw_offset(
-                &parent_window,
-                &child_window,
-                has_window,
-                drawing_window,
-            ))
-            .map_err(worker_failure)??
+        pwin.native_display().worker().wait_native(native_draw_offset(&pwin, &cwin, has_win, draw_win)).map_err(worker_failure)??
     };
-    let Some((offset, common_window)) = observed else {
-        return Ok(());
-    };
-    let parent_allocation = parent.allocation();
-    let child_allocation = widget.allocation();
-    let mut canvas = if common_window && !parent.get_has_window() {
-        (0, 0)
-    } else {
-        (
-            i64::from(parent_allocation.x),
-            i64::from(parent_allocation.y),
-        )
-    };
-    if has_window {
-        canvas.0 -= i64::from(child_allocation.x);
-        canvas.1 -= i64::from(child_allocation.y);
-    }
-    // Keep the native displacement in device pixels: rounding it back to
-    // logical integers would shift windows at fractional output ratios.
-    let translated = context
-        .translated_native(offset[0], offset[1], scale)
-        .and_then(|context| context.translated(canvas.0, canvas.1))
+    let Some((off, common)) = obs else { return Ok(()) };
+    let (pa, ca) = (parent.allocation(), w.allocation());
+    let mut canvas = if common && !parent.get_has_window() { (0, 0) } else { (i64::from(pa.x), i64::from(pa.y)) };
+    if has_win { canvas.0 -= i64::from(ca.x); canvas.1 -= i64::from(ca.y); }
+    let translated = ctx.translated_native(off[0], off[1], scale)
+        .and_then(|c| c.translated(canvas.0, canvas.1))
         .map_err(ContainerDrawFailure::Geometry)?;
-    draw_raster_child(&widget, &translated)
+    draw_raster_child(&w, &translated)
 }
 
-fn draw_raster_child(
-    widget: &WidgetState,
-    context: &crate::widget::WidgetDrawContext,
-) -> Result<(), ContainerDrawFailure> {
-    let clip = widget.clip();
-    let extent =
-        |value: i32| u32::try_from(value).map_err(|_| ContainerDrawFailure::CoordinateRange);
-    let clip = PixelRect::new(
-        i64::from(clip.x),
-        i64::from(clip.y),
-        extent(clip.width)?,
-        extent(clip.height)?,
-    )
-    .map_err(ContainerDrawFailure::Geometry)?;
-    let Some(clip) = context.clip.intersection(clip) else {
-        return Ok(());
-    };
-    let mut clipped = context.clone();
+pub(crate) fn draw_raster_child(w: &WidgetState, ctx: &WidgetDrawContext) -> Result<(), ContainerDrawFailure> {
+    let cl = w.clip();
+    let ext = |v: i32| u32::try_from(v).map_err(|_| ContainerDrawFailure::CoordinateRange);
+    let rect = PixelRect::new(i64::from(cl.x), i64::from(cl.y), ext(cl.width)?, ext(cl.height)?).map_err(ContainerDrawFailure::Geometry)?;
+    let Some(clip) = ctx.clip.intersection(rect) else { return Ok(()) };
+    let mut clipped = ctx.clone();
     clipped.clip = clip;
-    widget
-        .draw_checked(&clipped)
-        .map_err(|error| ContainerDrawFailure::Source(Box::new(error)))?;
+    w.draw_checked(&clipped).map_err(|e| ContainerDrawFailure::Source(Box::new(e)))?;
     Ok(())
 }
 
-// Draws the internal-inclusive children with windowless children above native windows, and
-// native children in their server stacking order; a raster tree draws them in forall order.
-pub(crate) fn draw_container_children(
-    draw: &crate::widget::WidgetDraw,
-) -> Result<bool, crate::widget::WidgetClassError> {
-    let result = (|| -> Result<(), ContainerDrawFailure> {
-        let owner = draw
-            .widget
-            .capture_owning_body()
-            .map_err(ContainerDrawFailure::Widget)?;
-        let children = owner.all_children().map_err(ContainerDrawFailure::Widget)?;
-        if !children
-            .iter()
-            .any(|child| child.widget_state().is_drawable())
-        {
-            return Ok(());
-        }
-        let drawing_window = draw
-            .context
-            .target_window()
-            .map_err(ContainerDrawFailure::Widget)?;
-        let Some(window) = draw.widget.get_window() else {
-            if drawing_window.is_some() {
-                return Err(ContainerDrawFailure::MissingWindow);
-            }
-            for child in &children {
-                let widget = child.widget_state();
-                if widget.is_drawable() {
-                    draw_raster_child(&widget, &draw.context)?;
-                }
-            }
+pub(crate) fn draw_container_children(draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    let res = (|| -> Result<(), ContainerDrawFailure> {
+        let children = draw.widget.capture_owning_body().map_err(ContainerDrawFailure::Widget)?.all_children().map_err(ContainerDrawFailure::Widget)?;
+        if !children.iter().any(|c| c.widget_state().is_drawable()) { return Ok(()); }
+        let draw_win = draw.context.target_window().map_err(ContainerDrawFailure::Widget)?;
+        let Some(win) = draw.widget.get_window() else {
+            if draw_win.is_some() { return Err(ContainerDrawFailure::MissingWindow); }
+            for c in &children { let w = c.widget_state(); if w.is_drawable() { draw_raster_child(&w, &draw.context)?; } }
             return Ok(());
         };
-        let mut order = Vec::with_capacity(children.len());
-        let mut stacked = false;
-        for child in children {
-            let widget = child.widget_state();
-            if !widget.is_drawable() {
-                continue;
-            }
-            let native = widget
-                .get_window()
-                .ok_or(ContainerDrawFailure::MissingWindow)?;
-            let depth = if same_container_draw_window(&native, &window) {
+        let (mut order, mut stacked) = (Vec::with_capacity(children.len()), false);
+        for c in children {
+            let w = c.widget_state();
+            if !w.is_drawable() { continue; }
+            let native = w.get_window().ok_or(ContainerDrawFailure::MissingWindow)?;
+            let depth = if same_draw_window(&native, &win) {
                 i32::MAX
             } else {
                 stacked = true;
-                let siblings = window
-                    .native_display()
-                    .worker()
-                    .wait_native(async {
-                        let parent = native.get_parent().await?;
-                        match parent.and_then(|parent| parent.as_window()) {
-                            Some(parent) => parent.get_children().await,
-                            None => Ok(Vec::new()),
-                        }
-                    })
-                    .map_err(worker_failure)?
-                    .map_err(native_failure)?;
-                siblings
-                    .iter()
-                    .position(|other| same_container_draw_window(other, &native))
-                    .map_or(-1, |index| index as i32)
+                let sibs = win.native_display().worker().wait_native(async {
+                    match native.get_parent().await?.and_then(|p| p.as_window()) {
+                        Some(p) => p.get_children().await,
+                        None => Ok(Vec::new()),
+                    }
+                }).map_err(worker_failure)?.map_err(native_failure)?;
+                sibs.iter().position(|o| same_draw_window(o, &native)).map_or(-1, |i| i as i32)
             };
-            order.push((child, depth));
+            order.push((c, depth));
         }
-        if stacked {
-            order.sort_by(|left, right| right.1.cmp(&left.1));
-        }
-        for (child, _) in order {
-            propagate_child_draw(&draw.widget, &child, &draw.context, drawing_window.as_ref())?;
-        }
+        if stacked { order.sort_by(|a, b| b.1.cmp(&a.1)); }
+        for (c, _) in order { propagate_child_draw(&draw.widget, &c, &draw.context, draw_win.as_ref())?; }
         Ok(())
     })();
-    result
-        .map(|()| false)
-        .map_err(|error| crate::widget::WidgetClassError::ContainerDraw(Box::new(error)))
+    res.map(|()| false).map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Render, format!("widget class: container draw: {:?}", Box::new(e))))
 }
 
-fn same_container_draw_window(
-    left: &crate::gdk_window::GdkWindow,
-    right: &crate::gdk_window::GdkWindow,
-) -> bool {
-    left.native_window() == right.native_window()
-        && left.get_display() == right.get_display()
-        && left
-            .native_display()
-            .worker()
-            .shares_connection_with(&right.native_display().worker())
+fn same_draw_window(a: &GdkWindow, b: &GdkWindow) -> bool {
+    a.native_window() == b.native_window() && a.get_display() == b.get_display()
+        && a.native_display().worker().shares_connection_with(&b.native_display().worker())
 }
 
-// Returns the child-to-parent native offset in device pixels and whether the parent window was
-// reached, or None when the child lives outside the selected drawing window.
-async fn container_native_draw_offset(
-    parent: &crate::gdk_window::GdkWindow,
-    child: &crate::gdk_window::GdkWindow,
-    child_has_window: bool,
-    drawing_window: Option<&crate::gdk_window::GdkWindow>,
-) -> Result<Option<([i64; 2], bool)>, ContainerDrawFailure> {
-    let in_window = if child_has_window {
-        child.get_parent().await.map_err(native_failure)?
-    } else {
-        Some(crate::gdk_window::GdkWindowParent::Window(child.clone()))
-    };
-    let in_window = in_window.ok_or(ContainerDrawFailure::MissingWindow)?;
-    if drawing_window.is_some_and(|window| {
-        in_window.native_id() != window.native_window().id()
-            || in_window.get_display() != window.get_display()
-    }) {
+async fn native_draw_offset(parent: &GdkWindow, child: &GdkWindow, has_win: bool, draw_win: Option<&GdkWindow>) -> Result<Option<([i64; 2], bool)>, ContainerDrawFailure> {
+    let in_win = if has_win { child.get_parent().await.map_err(native_failure)? } else { Some(GdkWindowParent::Window(child.clone())) }
+        .ok_or(ContainerDrawFailure::MissingWindow)?;
+    if draw_win.is_some_and(|w| in_win.native_id() != w.native_window().id() || in_win.get_display() != w.get_display()) {
         return Ok(None);
     }
-    let offset = child
-        .drawing_offset_to(parent)
-        .await
-        .map_err(native_failure)?;
-    Ok(Some((offset.unwrap_or([0, 0]), offset.is_some())))
+    let off = child.drawing_offset_to(parent).await.map_err(native_failure)?;
+    Ok(Some((off.unwrap_or([0, 0]), off.is_some())))
 }
 
-fn class_drawing(error: impl std::error::Error + 'static) -> crate::widget::WidgetClassError {
-    crate::widget::WidgetClassError::Drawing(Box::new(error))
+fn widget_css_style(w: &WidgetState) -> Result<CssComputedStyle, ToolkitError> {
+    Ok(w.get_style_context()?.capture()?.computed())
+}
+fn css_length(v: f64) -> Result<i32, ToolkitError> {
+    if !v.is_finite() || v < 0.0 || v > f64::from(i32::MAX) { return Err(inv_req()); }
+    Ok(if v < 1.0 { v.ceil() } else { v.floor() } as i32)
 }
 
-fn widget_css_style(
-    widget: &WidgetState,
-) -> Result<crate::css::CssComputedStyle, crate::widget::WidgetClassError> {
-    let style_error = |error: crate::widget::WidgetStyleError| {
-        crate::widget::WidgetClassError::Style(Box::new(error))
-    };
-    let context = widget.get_style_context().map_err(style_error)?;
-    let capture = context
-        .capture()
-        .map_err(|error| style_error(error.into()))?;
-    Ok(capture.computed())
-}
-
-// GTK gadgets round CSS lengths below one pixel up and larger lengths down.
-fn css_length(value: f64) -> Result<i32, crate::widget::WidgetClassError> {
-    if !value.is_finite() || value < 0.0 || value > f64::from(i32::MAX) {
-        return Err(crate::widget::WidgetClassError::InvalidRequest);
-    }
-    Ok(if value < 1.0 {
-        value.ceil()
-    } else {
-        value.floor()
-    } as i32)
-}
-
-/// GTK3 CSS gadget box of a widget's own node: margin, border and padding per edge plus the CSS
-/// minimum content sizes, which gadgets add around measured content and remove on allocation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct CssBoxExtents {
     pub(crate) left: i32,
@@ -2507,217 +968,90 @@ pub(crate) struct CssBoxExtents {
 }
 
 impl CssBoxExtents {
-    pub(crate) fn of(widget: &WidgetState) -> Result<Self, crate::widget::WidgetClassError> {
-        Self::of_style(&widget_css_style(widget)?)
-    }
-
-    /// Extents of any computed node style, such as a widget's private sub-node.
-    pub(crate) fn of_style(
-        style: &crate::css::CssComputedStyle,
-    ) -> Result<Self, crate::widget::WidgetClassError> {
-        let length = |value: u32| {
-            i32::try_from(value).map_err(|_| crate::widget::WidgetClassError::InvalidRequest)
-        };
-        let edge = |margin: i32, border: f64, padding: u32| {
-            margin
-                .checked_add(css_length(border)?)
-                .and_then(|sum| sum.checked_add(length(padding).ok()?))
-                .ok_or(crate::widget::WidgetClassError::InvalidRequest)
-        };
-        let (margin, padding, border) = (style.margin, style.padding, style.border_widths);
+    pub(crate) fn of(w: &WidgetState) -> Result<Self, ToolkitError> { Self::of_style(&widget_css_style(w)?) }
+    pub(crate) fn of_style(s: &CssComputedStyle) -> Result<Self, ToolkitError> {
+        let len = |v: u32| i32::try_from(v).map_err(|_| inv_req());
+        let edge = |m: i32, b: f64, p: u32| m.checked_add(css_length(b)?).and_then(|s| s.checked_add(len(p).ok()?)).ok_or_else(inv_req);
+        let (m, p, b) = (s.margin, s.padding, s.border_widths);
         Ok(Self {
-            left: edge(margin.left, border.left, padding.left)?,
-            right: edge(margin.right, border.right, padding.right)?,
-            top: edge(margin.top, border.top, padding.top)?,
-            bottom: edge(margin.bottom, border.bottom, padding.bottom)?,
-            min_width: length(style.minimum_width)?,
-            min_height: length(style.minimum_height)?,
+            left: edge(m.left, b.left, p.left)?, right: edge(m.right, b.right, p.right)?,
+            top: edge(m.top, b.top, p.top)?, bottom: edge(m.bottom, b.bottom, p.bottom)?,
+            min_width: len(s.minimum_width)?, min_height: len(s.minimum_height)?,
         })
     }
-
     fn extra(&self, axis: WidgetLayoutAxis) -> i32 {
-        match axis {
-            WidgetLayoutAxis::Horizontal => self.left.saturating_add(self.right),
-            WidgetLayoutAxis::Vertical => self.top.saturating_add(self.bottom),
-        }
+        match axis { WidgetLayoutAxis::Horizontal => self.left.saturating_add(self.right), WidgetLayoutAxis::Vertical => self.top.saturating_add(self.bottom) }
     }
-
-    /// Content constraint for a for-size given on axis; -1 stays unconstrained.
-    pub(crate) fn content_constraint(&self, axis: WidgetLayoutAxis, for_size: i32) -> i32 {
-        if for_size < 0 {
-            for_size
-        } else {
-            (for_size - self.extra(axis)).max(0)
-        }
+    pub(crate) fn content_constraint(&self, axis: WidgetLayoutAxis, fs: i32) -> i32 { if fs < 0 { fs } else { (fs - self.extra(axis)).max(0) } }
+    pub(crate) fn request(&self, axis: WidgetLayoutAxis, content: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError> {
+        let min = if axis == WidgetLayoutAxis::Horizontal { self.min_width } else { self.min_height };
+        let out = |v: i32| v.max(min).checked_add(self.extra(axis)).ok_or_else(inv_req);
+        Ok(WidgetAxisSize { minimum: out(content.minimum)?, natural: out(content.natural)? })
     }
-
-    /// Outer request: content raised to the CSS minimum, plus the box extents.
-    pub(crate) fn request(
-        &self,
-        axis: WidgetLayoutAxis,
-        content: WidgetAxisSize,
-    ) -> Result<WidgetAxisSize, crate::widget::WidgetClassError> {
-        let minimum = match axis {
-            WidgetLayoutAxis::Horizontal => self.min_width,
-            WidgetLayoutAxis::Vertical => self.min_height,
-        };
-        let outer = |value: i32| {
-            value
-                .max(minimum)
-                .checked_add(self.extra(axis))
-                .ok_or(crate::widget::WidgetClassError::InvalidRequest)
-        };
-        Ok(WidgetAxisSize {
-            minimum: outer(content.minimum)?,
-            natural: outer(content.natural)?,
-        })
+    pub(crate) fn measure_around(w: &WidgetState, axis: WidgetLayoutAxis, fs: i32, content: impl FnOnce(i32) -> WidgetAxisSize) -> WidgetAxisSize {
+        let opp = if axis == WidgetLayoutAxis::Horizontal { WidgetLayoutAxis::Vertical } else { WidgetLayoutAxis::Horizontal };
+        Self::of(w).and_then(|e| {
+            let sz = content(e.content_constraint(opp, fs));
+            if sz.minimum < 0 { Ok(sz) } else { e.request(axis, sz) }
+        }).unwrap_or(WidgetAxisSize { minimum: -1, natural: -1 })
     }
-
-    /// Outer baseline of a content baseline; -1 stays unset.
-    pub(crate) fn outer_baseline(&self, baseline: i32) -> i32 {
-        if baseline < 0 {
-            baseline
-        } else {
-            baseline.saturating_add(self.top)
-        }
-    }
-
-    /// Content baseline of an allocated outer baseline; -1 stays unset.
-    pub(crate) fn content_baseline(&self, baseline: i32) -> i32 {
-        if baseline < 0 {
-            baseline
-        } else {
-            (baseline - self.top).max(0)
-        }
-    }
-
-    /// Content rectangle of an allocation; extents larger than the allocation leave zero size.
-    pub(crate) fn content_box(&self, allocation: GdkRectangle) -> GdkRectangle {
+    pub(crate) fn outer_baseline(&self, b: i32) -> i32 { if b < 0 { b } else { b.saturating_add(self.top) } }
+    pub(crate) fn content_baseline(&self, b: i32) -> i32 { if b < 0 { b } else { (b - self.top).max(0) } }
+    pub(crate) fn content_box(&self, a: GdkRectangle) -> GdkRectangle {
         GdkRectangle {
-            x: allocation.x.saturating_add(self.left),
-            y: allocation.y.saturating_add(self.top),
-            width: (allocation.width - self.extra(WidgetLayoutAxis::Horizontal)).max(0),
-            height: (allocation.height - self.extra(WidgetLayoutAxis::Vertical)).max(0),
+            x: a.x.saturating_add(self.left), y: a.y.saturating_add(self.top),
+            width: (a.width - self.extra(WidgetLayoutAxis::Horizontal)).max(0),
+            height: (a.height - self.extra(WidgetLayoutAxis::Vertical)).max(0),
         }
     }
 }
 
-/// Paints a node's CSS background, gradient and uniform border inside its margin box, as gadgets
-/// do before content; transparent boxes paint nothing, nonuniform borders refuse.
-pub(crate) fn draw_css_box(
-    widget: &WidgetState,
-    context: &crate::widget::WidgetDrawContext,
-    allocation: GdkRectangle,
-) -> Result<(), crate::widget::WidgetClassError> {
-    draw_css_style_box(widget_css_style(widget)?, context, allocation)
+pub(crate) fn draw_css_box(w: &WidgetState, ctx: &WidgetDrawContext, alloc: GdkRectangle) -> Result<(), ToolkitError> {
+    draw_css_style_box(widget_css_style(w)?, ctx, alloc)
+}
+pub(crate) fn draw_css_style_box(style: CssComputedStyle, ctx: &WidgetDrawContext, alloc: GdkRectangle) -> Result<(), ToolkitError> {
+    paint_css_box_in_allocation(&style, ctx, alloc).map_err(class_drawing)
+}
+pub(crate) fn draw_css_outline(style: &CssComputedStyle, ctx: &WidgetDrawContext, a: GdkRectangle) -> Result<(), ToolkitError> {
+    if a.width <= 0 || a.height <= 0 { return Ok(()); }
+    let bounds = PixelRect::new(a.x.into(), a.y.into(), a.width as u32, a.height as u32).map_err(class_drawing)?;
+    let mut painter = CssBoxPainter::new(ctx.clip, Default::default()).map_err(class_drawing)?;
+    painter.paint_outline(style, bounds).map_err(class_drawing)?;
+    ctx.paint_vector_paints(&painter.into_fills()).map_err(class_drawing)
 }
 
-/// draw_css_box for any computed node style, such as a widget's private sub-node.
-pub(crate) fn draw_css_style_box(
-    style: crate::css::CssComputedStyle,
-    context: &crate::widget::WidgetDrawContext,
-    allocation: GdkRectangle,
-) -> Result<(), crate::widget::WidgetClassError> {
-    crate::css_paint::paint_css_box_in_allocation(&style, context, allocation)
-        .map_err(class_drawing)
-}
-
-/// Creates a native child of parent for widget at logical geometry, selecting the widget's
-/// events plus extra, and registers it so its events reach the widget.
-pub(crate) fn create_widget_child_window(
-    widget: &WidgetState,
-    parent: &crate::gdk_window::GdkWindow,
-    geometry: GdkRectangle,
-    extra: crate::gdk_event::GdkEventMask,
-    input_only: bool,
-) -> Result<crate::gdk_window::GdkWindow, crate::widget::WidgetNativeError> {
-    use crate::gdk_window::GdkWindowError;
-    let events = widget.get_events().union(extra);
+pub(crate) fn create_widget_child_window(w: &WidgetState, parent: &GdkWindow, geom: GdkRectangle, extra: GdkEventMask, input_only: bool) -> Result<GdkWindow, ToolkitError> {
     let backend = parent.native_display();
-    let created = backend
-        .worker()
-        .wait_native(backend.create_child_logical(parent, geometry, events, input_only))
-        .map_err(GdkWindowError::Worker)??;
-    widget.register_window(created.window.clone())?;
+    let created = wait_window(parent, async { backend.create_child_logical(parent, geom, w.get_events().union(extra), input_only).await.map_err(ToolkitError::from) })?;
+    w.register_window(created.window.clone())?;
     Ok(created.window)
 }
 
-/// Realizes a windowed widget: its own InputOutput child of the parent window at its allocation
-/// becomes the widget window, as GTK windowed realize implementations create it.
-pub(crate) fn realize_own_window(
-    widget: &WidgetState,
-    extra: crate::gdk_event::GdkEventMask,
-) -> Result<crate::gdk_window::GdkWindow, crate::widget::WidgetNativeError> {
-    use crate::widget::WidgetNativeError;
-    widget.ensure_live()?;
-    if widget.get_realized() {
-        return Err(WidgetNativeError::AlreadyRealized);
+pub(crate) fn realize_own_window(w: &WidgetState, extra: GdkEventMask) -> Result<GdkWindow, ToolkitError> {
+    w.ensure_live()?;
+    if w.get_realized() { return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::AlreadyAttached, "widget native: already realized")); }
+    if !w.get_has_window() { return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Native, "widget native: wrong window")); }
+    let parent = w.get_parent_window()?.ok_or(ToolkitError::new(ErrorDomain::Native, ErrorKind::NotFound, "widget native: missing window"))?;
+    let win = create_widget_child_window(w, &parent, w.allocation(), extra, false)?;
+    if let Err(e) = w.set_realized(true).and_then(|()| w.set_window(Some(win.clone()))) {
+        let _ = w.unregister_window(&win);
+        let _ = w.set_window(None);
+        let _ = w.set_realized(false);
+        return Err(e);
     }
-    if !widget.get_has_window() {
-        return Err(WidgetNativeError::WrongWindow);
-    }
-    let parent = widget
-        .get_parent_window()?
-        .ok_or(WidgetNativeError::MissingWindow)?;
-    let window = create_widget_child_window(widget, &parent, widget.allocation(), extra, false)?;
-    let committed = widget
-        .set_realized(true)
-        .and_then(|()| widget.set_window(Some(window.clone())));
-    if let Err(error) = committed {
-        let _ = widget.unregister_window(&window);
-        let _ = widget.set_window(None);
-        let _ = widget.set_realized(false);
-        return Err(error);
-    }
-    Ok(window)
+    Ok(win)
 }
 
-/// Unregisters and destroys a secondary native window a widget created.
-pub(crate) async fn destroy_widget_child_window(
-    widget: &WidgetState,
-    window: &crate::gdk_window::GdkWindow,
-) -> Result<Option<crate::x11::X11Request>, crate::widget::WidgetNativeError> {
-    if widget.owns_registered_window(window) {
-        widget.unregister_window(window)?;
-    }
-    Ok(window.destroy().await?)
+pub(crate) async fn destroy_widget_child_window(w: &WidgetState, win: &GdkWindow) -> Result<Option<X11Request>, ToolkitError> {
+    if w.owns_registered_window(win) { w.unregister_window(win)?; }
+    Ok(win.destroy().await?)
 }
 
-/// Waits for one native window operation on its display worker.
-pub(crate) fn wait_window<T>(
-    window: &crate::gdk_window::GdkWindow,
-    operation: impl std::future::Future<Output = Result<T, crate::gdk_window::GdkWindowError>>,
-) -> Result<T, crate::widget::WidgetNativeError> {
-    Ok(window
-        .native_display()
-        .worker()
-        .wait_native(operation)
-        .map_err(crate::gdk_window::GdkWindowError::Worker)??)
+pub(crate) fn wait_window<T>(win: &GdkWindow, op: impl std::future::Future<Output = Result<T, ToolkitError>>) -> Result<T, ToolkitError> {
+    win.native_display().worker().wait_native(op)
+        .map_err(|e| ToolkitError::message(ErrorDomain::Window, ErrorKind::InvalidArgument, format!("gdk window: worker: {e:?}")))?
 }
 
-/// Delivers the synthetic configure event GTK windowed widgets send after resizing their
-/// window: the widget allocation on its window, through the widget event signals.
-pub(crate) fn send_configure(
-    widget: &WidgetState,
-    window: &crate::gdk_window::GdkWindow,
-) -> Result<bool, crate::widget::WidgetNativeError> {
-    let event = crate::gdk_event::GdkEvent::native_configure(window, widget.allocation())?;
-    Ok(widget.emit_event(&event, true))
-}
-
-pub(crate) fn draw_css_outline(
-    style: &crate::css::CssComputedStyle,
-    context: &crate::widget::WidgetDrawContext,
-    allocation: GdkRectangle,
-) -> Result<(), crate::widget::WidgetClassError> {
-    if allocation.width <= 0 || allocation.height <= 0 {
-        return Ok(());
-    }
-    let bounds = crate::geometry::PixelRect::new(
-        allocation.x.into(), allocation.y.into(), allocation.width as u32, allocation.height as u32,
-    ).map_err(class_drawing)?;
-    let mut painter = crate::css_paint::CssBoxPainter::new(context.clip, Default::default())
-        .map_err(class_drawing)?;
-    painter.paint_outline(style, bounds).map_err(class_drawing)?;
-    context.paint_vector_paints(&painter.into_fills()).map_err(class_drawing)
+pub(crate) fn send_configure(w: &WidgetState, win: &GdkWindow) -> Result<bool, ToolkitError> {
+    Ok(w.emit_event(&GdkEvent::native_configure(win, w.allocation())?, true))
 }

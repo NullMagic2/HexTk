@@ -41,7 +41,7 @@ pub struct Signal<T, R = ()> {
 }
 
 /// Boolean signal: the first handler returning true stops delivery.
-pub type HandledSignal<T> = Signal<T, bool>;
+pub(crate) type HandledSignal<T> = Signal<T, bool>;
 
 impl<T, R> Clone for Signal<T, R> {
     fn clone(&self) -> Self {
@@ -74,7 +74,7 @@ impl<T, R> Signal<T, R> {
     }
 
     /// An after-phase handler: it runs after every ordinary handler, in connection order.
-    pub fn connect_after(&self, callback: impl Fn(&T) -> R + 'static) -> HandlerId {
+    pub(crate) fn connect_after(&self, callback: impl Fn(&T) -> R + 'static) -> HandlerId {
         self.insert(callback, AFTER_PHASE)
     }
 
@@ -105,7 +105,7 @@ impl<T, R> Signal<T, R> {
     }
 
     /// Returns false if the handler is absent.
-    pub fn set_blocked(&self, id: HandlerId, blocked: bool) -> bool {
+    pub(crate) fn set_blocked(&self, id: HandlerId, blocked: bool) -> bool {
         self.replace_blocked(id, blocked).is_some()
     }
 
@@ -149,6 +149,7 @@ impl<T, R> Signal<T, R> {
             .filter(|handler| !handler.blocked)?
             .callback
             .clone();
+        let _stall = crate::stall_detector::StallGuard::enter("Signal::emit");
         Some(callback(value))
     }
 
@@ -177,7 +178,7 @@ impl<T, R> Signal<T, R> {
     }
 
     /// Returns the first handler's result and stops there.
-    pub(crate) fn emit_first(&self, value: &T) -> Option<R> {
+    pub fn emit_first(&self, value: &T) -> Option<R> {
         let mut result = None;
         self.emit_until(value, |_, returned| {
             result = Some(returned);
@@ -189,7 +190,7 @@ impl<T, R> Signal<T, R> {
 
 impl<T, R> Signal<T, Option<R>> {
     /// Returns the first Some result and stops there.
-    pub(crate) fn emit_first_some(&self, value: &T) -> Option<R> {
+    pub fn emit_first_some(&self, value: &T) -> Option<R> {
         let mut result = None;
         self.emit_until(value, |_, returned| {
             result = returned;
@@ -218,7 +219,7 @@ impl<T> Signal<T, bool> {
     }
 
     /// Delivers every observer, ignoring their return values.
-    pub fn emit_all(&self, value: &T) {
+    pub(crate) fn emit_all(&self, value: &T) {
         self.emit_until(value, |_, _| false);
     }
 
@@ -247,7 +248,7 @@ pub struct PropertyNotify {
 /// GObject "notify" with its detail for non-widget objects: a handler connected with a detail
 /// hears only that property, as "notify::name" does; one emission per changed property.
 #[derive(Clone, Default)]
-pub struct NotifySignal(Signal<PropertyNotify>);
+pub(crate) struct NotifySignal(Signal<PropertyNotify>);
 
 impl NotifySignal {
     pub fn new() -> Self {

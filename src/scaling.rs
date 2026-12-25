@@ -5,30 +5,8 @@
 //! Layout stays in logical units; rendering and native hit testing explicitly map
 //! shared edges to physical pixels without discovering output settings.
 
-use crate::geometry::{GeometryError, PixelRect};
-
-/// A rejected fractional scale or mapped geometry.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ScalingError {
-    ZeroRatio,
-    GeometryOverflow,
-    Geometry(GeometryError),
-}
-
-impl std::fmt::Display for ScalingError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "fractional scaling: {self:?}")
-    }
-}
-
-impl std::error::Error for ScalingError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Geometry(error) => Some(error),
-            _ => None,
-        }
-    }
-}
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
+use crate::geometry::PixelRect;
 
 /// An exact positive logical-to-physical ratio in lowest terms, free of floating-point
 /// accumulation. Specific to one output; it does not discover monitor settings.
@@ -49,9 +27,9 @@ impl Default for ScaleFactor {
 
 impl ScaleFactor {
     /// Validate and reduce a logical-to-physical scale ratio.
-    pub fn new(numerator: u32, denominator: u32) -> Result<Self, ScalingError> {
+    pub fn new(numerator: u32, denominator: u32) -> Result<Self, ToolkitError> {
         if numerator == 0 || denominator == 0 {
-            return Err(ScalingError::ZeroRatio);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Io, "scaling: zero ratio"));
         }
         let mut divisor = numerator;
         let mut remainder = denominator;
@@ -81,36 +59,36 @@ impl ScaleFactor {
 
     /// Resolve a physical edge to the nearest logical integer with the same
     /// positive-infinity tie rule as forward layout snapping.
-    pub fn unscale_edge(self, physical: i64) -> Result<i64, ScalingError> {
+    pub fn unscale_edge(self, physical: i64) -> Result<i64, ToolkitError> {
         self.inverse().snap_edge(physical)
     }
 
     /// Convert physical geometry between densities in one rounding step. The original
     /// physical value and its source ratio retain fractional logical detail.
-    pub fn rescale_edge(self, physical: i64, target: Self) -> Result<i64, ScalingError> {
+    pub fn rescale_edge(self, physical: i64, target: Self) -> Result<i64, ToolkitError> {
         let product =
             i128::from(physical) * i128::from(target.numerator) * i128::from(self.denominator);
         let divisor = i128::from(target.denominator) * i128::from(self.numerator);
         let floor = product.div_euclid(divisor);
         let remainder = product.rem_euclid(divisor);
         i64::try_from(floor + i128::from(remainder >= divisor - remainder))
-            .map_err(|_| ScalingError::GeometryOverflow)
+            .map_err(|_| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "scaling: geometry overflow"))
     }
 
     /// Map one shared edge to its nearest pixel; exact ties go toward positive infinity.
     /// Applying this to adjacent edges produces no rounding gaps or overlaps.
-    pub fn snap_edge(self, logical: i64) -> Result<i64, ScalingError> {
+    pub fn snap_edge(self, logical: i64) -> Result<i64, ToolkitError> {
         let product = i128::from(logical) * i128::from(self.numerator);
         let divisor = i128::from(self.denominator);
         let floor = product.div_euclid(divisor);
         let remainder = product.rem_euclid(divisor);
         let rounded = floor + i128::from(remainder >= divisor - remainder);
-        i64::try_from(rounded).map_err(|_| ScalingError::GeometryOverflow)
+        i64::try_from(rounded).map_err(|_| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "scaling: geometry overflow"))
     }
 
     /// Snap all edges consistently. PixelRect input coordinates are logical units
     /// here; the returned rectangle uses physical units. Tiny extents may become empty.
-    pub fn snap_rect(self, logical: PixelRect) -> Result<PixelRect, ScalingError> {
+    pub fn snap_rect(self, logical: PixelRect) -> Result<PixelRect, ToolkitError> {
         self.rect_from_edges(
             self.snap_edge(logical.x())?,
             self.snap_edge(logical.y())?,
@@ -121,7 +99,7 @@ impl ScaleFactor {
 
     /// Expand nonempty damage outward so every touched physical pixel is covered.
     /// Empty axes remain empty. Adjacent outward damage may overlap intentionally.
-    pub fn damage_rect(self, logical: PixelRect) -> Result<PixelRect, ScalingError> {
+    pub fn damage_rect(self, logical: PixelRect) -> Result<PixelRect, ToolkitError> {
         let floor = |edge| self.directed_edge(edge, false);
         let ceil = |edge| self.directed_edge(edge, true);
         let left = floor(logical.x())?;
@@ -145,12 +123,12 @@ impl ScaleFactor {
         physical as f64 * f64::from(self.denominator) / f64::from(self.numerator)
     }
 
-    fn directed_edge(self, edge: i64, upward: bool) -> Result<i64, ScalingError> {
+    fn directed_edge(self, edge: i64, upward: bool) -> Result<i64, ToolkitError> {
         let product = i128::from(edge) * i128::from(self.numerator);
         let divisor = i128::from(self.denominator);
         let floor = product.div_euclid(divisor);
         let value = floor + i128::from(upward && product.rem_euclid(divisor) != 0);
-        i64::try_from(value).map_err(|_| ScalingError::GeometryOverflow)
+        i64::try_from(value).map_err(|_| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "scaling: geometry overflow"))
     }
 
     fn rect_from_edges(
@@ -159,11 +137,11 @@ impl ScaleFactor {
         top: i64,
         right: i64,
         bottom: i64,
-    ) -> Result<PixelRect, ScalingError> {
+    ) -> Result<PixelRect, ToolkitError> {
         let width = u32::try_from(i128::from(right) - i128::from(left))
-            .map_err(|_| ScalingError::GeometryOverflow)?;
+            .map_err(|_| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "scaling: geometry overflow"))?;
         let height = u32::try_from(i128::from(bottom) - i128::from(top))
-            .map_err(|_| ScalingError::GeometryOverflow)?;
-        PixelRect::new(left, top, width, height).map_err(ScalingError::Geometry)
+            .map_err(|_| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "scaling: geometry overflow"))?;
+        PixelRect::new(left, top, width, height).map_err(|err| ToolkitError::message(ErrorDomain::Widget, ErrorKind::InvalidGeometry, format!("scaling: geometry: {err:?}")))
     }
 }

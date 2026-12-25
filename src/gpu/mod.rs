@@ -3,8 +3,11 @@
 //! OpenGL/EGL APIs directly via `libloading`, with automatic fallback to CPU X11 PutImage.
 //! Zero extra crate dependencies (no `ash`, no `naga`, no runtime SPIR-V compiler).
 
+pub mod canvas;
+pub mod compositor;
 #[cfg(target_os = "linux")]
 mod opengl;
+pub mod render_thread;
 pub mod scene;
 #[cfg(target_os = "linux")]
 mod vulkan;
@@ -13,7 +16,18 @@ mod vulkan_2d;
 #[cfg(target_os = "linux")]
 mod vulkan_shaders;
 
-pub use scene::{GpuDrawList, GpuDrawOp};
+pub use canvas::{CanvasFrame, FrameProducer, GpuCanvas, WeakGpuCanvas};
+pub use compositor::{
+    AnimationEvent, AnimationEventKind, AnimationId, CanvasStreamBinding, CaretBlinkSpec,
+    CompositorAnimation, CompositorCurve, CssTiming, CursorBlinkPolicy, KineticAxis, KineticPhase,
+    KineticScroll2D, LayerId, LayerPropsPatch, LayerTransform, SceneDiff, SceneLayer, SceneTree,
+    TransitionSpec, is_compositor_safe_css_property,
+};
+pub use render_thread::{
+    PresentedFrame, RenderExecutor, RenderSurfaceHandle, RenderSurfaceId, RenderSurfaceMeta,
+    RenderWorker,
+};
+pub use scene::{GpuDrawList, GpuDrawOp, QuadPixels};
 
 use crate::surface::RgbaPixel;
 use std::fmt;
@@ -153,6 +167,25 @@ pub fn set_gpu_preference(preference: GpuPreference) {
     crate::window::notify_global_gpu_preference_changed();
 }
 
+/// Simple hardware acceleration toggle.
+/// - `true` enables automatic hardware GPU acceleration ([`GpuPreference::Auto`]: Vulkan -> OpenGL/EGL -> CPU fallback).
+/// - `false` forces smooth CPU rendering ([`GpuPreference::Cpu`]).
+///
+/// Open windows without a per-window override live-switch on the next frame/repaint while
+/// preserving widget state, text, focus, and geometry.
+pub fn set_hardware_acceleration(enabled: bool) {
+    set_gpu_preference(if enabled {
+        GpuPreference::Auto
+    } else {
+        GpuPreference::Cpu
+    });
+}
+
+/// Returns `true` when hardware GPU acceleration is enabled (i.e. preference is not [`GpuPreference::Cpu`]).
+pub fn hardware_acceleration() -> bool {
+    gpu_preference() != GpuPreference::Cpu
+}
+
 /// Clears any programmatic override set by [`set_gpu_preference`], returning to the `HEXTK_GPU`
 /// environment variable (defaulting to [`GpuPreference::Auto`]).
 pub fn reset_gpu_preference() {
@@ -163,6 +196,39 @@ pub fn reset_gpu_preference() {
 
 pub(crate) fn gpu_preference_epoch() -> u64 {
     GPU_PREFERENCE_EPOCH.load(Ordering::Acquire)
+}
+
+/// Returns `true` when `name` identifies a known software/CPU rasterizer driver
+/// (e.g. Mesa llvmpipe, lavapipe, softpipe, swrast, Google SwiftShader, or generic software renderers).
+pub(crate) fn is_software_driver_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("llvmpipe")
+        || lower.contains("lavapipe")
+        || lower.contains("swiftshader")
+        || lower.contains("softpipe")
+        || lower.contains("swrast")
+        || lower.contains("software")
+        || lower.contains("microsoft basic render")
+}
+
+/// Clamps an optional dirty rectangle to `(width, height)` for partial texture/staging upload.
+/// Returns `Some((x0, y0, rw, rh))` only when the backing image already holds the previous frame
+/// (`initialized == true`) and the clamped dirty region is a strict non-empty sub-rectangle.
+pub(crate) fn clamp_dirty_region(
+    width: u32,
+    height: u32,
+    dirty: Option<crate::geometry::PixelRect>,
+    initialized: bool,
+) -> Option<(u32, u32, u32, u32)> {
+    dirty.filter(|_| initialized).and_then(|r| {
+        let x0 = r.x().clamp(0, i64::from(width)) as u32;
+        let y0 = r.y().clamp(0, i64::from(height)) as u32;
+        let x1 = (r.x() + i64::from(r.width())).clamp(0, i64::from(width)) as u32;
+        let y1 = (r.y() + i64::from(r.height())).clamp(0, i64::from(height)) as u32;
+        let rw = x1.saturating_sub(x0);
+        let rh = y1.saturating_sub(y0);
+        (rw > 0 && rh > 0 && (rw < width || rh < height)).then_some((x0, y0, rw, rh))
+    })
 }
 
 /// Probes all available system GPU backends (Vulkan and OpenGL/EGL) in preference order.
@@ -192,6 +258,24 @@ pub struct GpuDeviceInfo {
     pub hardware: bool,
 }
 
+impl GpuDeviceInfo {
+    /// Returns `true` only when this device is backed by real GPU hardware (never a software
+    /// rasterizer such as llvmpipe, lavapipe, SwiftShader, softpipe, or swrast).
+    pub fn is_hardware(&self) -> bool {
+        self.hardware && !is_software_driver_name(&self.name)
+    }
+}
+
+/// Structured diagnostics describing a window's requested vs. active rendering backend.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RendererDiagnostics {
+    pub requested: GpuPreference,
+    pub active: GpuBackendKind,
+    pub hardware_accelerated: bool,
+    pub device_name: Option<String>,
+    pub fallback_reason: Option<String>,
+}
+
 /// Error from probing, initializing, or presenting on a GPU backend.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GpuError(pub String);
@@ -204,8 +288,24 @@ impl fmt::Display for GpuError {
 
 impl std::error::Error for GpuError {}
 
-/// Probes available system GPU APIs according to `preference` (default: Vulkan -> OpenGL).
-/// Returns `None` when CPU mode is requested or no system GPU driver is available.
+/// Under `GpuPreference::Auto`, only real hardware GPUs qualify (Vulkan preferred over OpenGL).
+/// Software rasterizers return `None` so callers fall back cleanly to smooth CPU rendering.
+fn select_auto_probe(
+    vk: Option<GpuDeviceInfo>,
+    gl: Option<GpuDeviceInfo>,
+) -> Option<GpuDeviceInfo> {
+    if vk.as_ref().is_some_and(GpuDeviceInfo::is_hardware) {
+        return vk;
+    }
+    if gl.as_ref().is_some_and(GpuDeviceInfo::is_hardware) {
+        return gl;
+    }
+    None
+}
+
+/// Probes available system GPU APIs according to `preference` (default: hardware Vulkan -> hardware OpenGL).
+/// Returns `None` when CPU mode is requested, when no system GPU driver is available, or when
+/// `GpuPreference::Auto` finds only software rasterizers (which fall back cleanly to CPU).
 pub fn probe_gpu(preference: GpuPreference) -> Option<GpuDeviceInfo> {
     #[cfg(target_os = "linux")]
     {
@@ -213,18 +313,7 @@ pub fn probe_gpu(preference: GpuPreference) -> Option<GpuDeviceInfo> {
             GpuPreference::Cpu => None,
             GpuPreference::Vulkan => vulkan::probe(),
             GpuPreference::OpenGl => opengl::probe(),
-            GpuPreference::Auto => {
-                // Prefer hardware Vulkan, then hardware OpenGL, then software Vulkan/OpenGL.
-                let vk = vulkan::probe();
-                if vk.as_ref().is_some_and(|info| info.hardware) {
-                    return vk;
-                }
-                let gl = opengl::probe();
-                if gl.as_ref().is_some_and(|info| info.hardware) {
-                    return gl;
-                }
-                vk.or(gl)
-            }
+            GpuPreference::Auto => select_auto_probe(vulkan::probe(), opengl::probe()),
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -280,27 +369,34 @@ impl GpuPresenter {
                     // Default to hardware Vulkan (full Vulkan 2D SDF + glyph atlas + swapchain),
                     // then fall back to hardware OpenGL/EGL (matching 2D SDF + glyph atlas + FBO),
                     // and finally fall back smoothly to CPU rendering if no hardware GPU exists.
-                    if let Ok((win, info)) =
-                        vulkan::VulkanWindow::new(display_name, window_id, width, height)
-                    {
-                        if info.hardware {
+                    let vk_reason = match vulkan::VulkanWindow::new(
+                        display_name,
+                        window_id,
+                        width,
+                        height,
+                    ) {
+                        Ok((win, info)) if info.is_hardware() => {
                             return Ok(Self {
                                 backend: PresenterBackend::Vulkan(win),
                                 info,
                             });
                         }
-                    }
+                        Ok((_, info)) => {
+                            format!("Vulkan device '{}' is a software rasterizer", info.name)
+                        }
+                        Err(err) => format!("Vulkan unavailable: {err}"),
+                    };
                     match opengl::OpenGlWindow::new(display_name, window_id, width, height) {
-                        Ok((win, info)) if info.hardware => Ok(Self {
+                        Ok((win, info)) if info.is_hardware() => Ok(Self {
                             backend: PresenterBackend::OpenGl(win),
                             info,
                         }),
-                        Ok(_) => Err(GpuError(
-                            "no hardware GPU available; falling back to smooth CPU rendering"
-                                .into(),
-                        )),
+                        Ok((_, info)) => Err(GpuError(format!(
+                            "no hardware GPU available ({vk_reason}; OpenGL renderer '{}' is a software rasterizer); falling back to CPU rendering",
+                            info.name
+                        ))),
                         Err(gl_err) => Err(GpuError(format!(
-                            "no hardware GPU available ({gl_err}); falling back to CPU rendering"
+                            "no hardware GPU available ({vk_reason}; OpenGL unavailable: {gl_err}); falling back to CPU rendering"
                         ))),
                     }
                 }
@@ -342,35 +438,39 @@ impl GpuPresenter {
                 })
             }
             GpuPreference::Auto => {
-                if let Ok((win, info)) = vulkan::VulkanWindow::new_wayland(
+                let vk_reason = match vulkan::VulkanWindow::new_wayland(
                     handles.display,
                     handles.surface,
                     width,
                     height,
                 ) {
-                    if info.hardware {
+                    Ok((win, info)) if info.is_hardware() => {
                         return Ok(Self {
                             backend: PresenterBackend::Vulkan(win),
                             info,
                         });
                     }
-                }
+                    Ok((_, info)) => {
+                        format!("Vulkan device '{}' is a software rasterizer", info.name)
+                    }
+                    Err(err) => format!("Vulkan unavailable: {err}"),
+                };
                 match opengl::OpenGlWindow::new_wayland(
                     handles.display,
                     handles.surface,
                     width,
                     height,
                 ) {
-                    Ok((win, info)) if info.hardware => Ok(Self {
+                    Ok((win, info)) if info.is_hardware() => Ok(Self {
                         backend: PresenterBackend::OpenGl(win),
                         info,
                     }),
-                    Ok(_) => Err(GpuError(
-                        "no hardware Wayland GPU available; falling back to smooth wl_shm rendering"
-                            .into(),
-                    )),
+                    Ok((_, info)) => Err(GpuError(format!(
+                        "no hardware Wayland GPU available ({vk_reason}; OpenGL renderer '{}' is a software rasterizer); falling back to wl_shm rendering",
+                        info.name
+                    ))),
                     Err(gl_err) => Err(GpuError(format!(
-                        "no hardware Wayland GPU available ({gl_err}); falling back to wl_shm rendering"
+                        "no hardware Wayland GPU available ({vk_reason}; OpenGL unavailable: {gl_err}); falling back to wl_shm rendering"
                     ))),
                 }
             }
@@ -414,17 +514,47 @@ impl GpuPresenter {
 
     /// Executes a recorded 2D widget `GpuDrawList` directly on the GPU and presents the frame.
     pub fn render_draw_list(&mut self, list: &GpuDrawList) -> Result<(), GpuError> {
-        self.render_pass(list, true, &[], &[list.clip])
+        self.render_pass(list, true, None, &[list.clip])
     }
 
+    /// Synchronously imports `frame` into this presenter's GPU backend (warming the internal
+    /// DMA-BUF texture cache on success) and returns an explicit error if the device, format,
+    /// or DRM modifier is rejected.
+    pub fn try_import_dmabuf(&mut self, frame: &crate::dmabuf::DmabufFrame) -> Result<(), GpuError> {
+        #[cfg(target_os = "linux")]
+        match &mut self.backend {
+            PresenterBackend::Vulkan(win) => win.try_import_dmabuf(frame),
+            PresenterBackend::OpenGl(win) => win.try_import_dmabuf(frame),
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = frame;
+            Err(GpuError("DMA-BUF GPU import is only supported on Linux".into()))
+        }
+    }
+
+    /// Reports the DMA-BUF zero-copy capabilities of this presenter's active GPU backend.
+    pub fn dmabuf_capabilities(&self) -> crate::dmabuf::DmabufCapabilities {
+        #[cfg(target_os = "linux")]
+        match &self.backend {
+            PresenterBackend::Vulkan(win) => win.dmabuf_capabilities(&self.info.name),
+            PresenterBackend::OpenGl(win) => win.dmabuf_capabilities(&self.info.name),
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            crate::dmabuf::DmabufCapabilities::cpu()
+        }
+    }
+
+    /// A window with `cuts` keeps its transparency, also when nothing is cut out of it.
     pub(crate) fn render_pass(
         &mut self, list: &GpuDrawList, present: bool,
-        cuts: &[crate::geometry::PixelRect], damage: &[crate::geometry::PixelRect],
+        cuts: Option<&[crate::geometry::PixelRect]>, damage: &[crate::geometry::PixelRect],
     ) -> Result<(), GpuError> {
         #[cfg(target_os = "linux")]
         match &mut self.backend {
             PresenterBackend::Vulkan(win) => win.render_draw_list(list, present, cuts, damage),
-            PresenterBackend::OpenGl(win) => win.render_draw_list(list, present, cuts),
+            PresenterBackend::OpenGl(win) => win.render_draw_list(list, present, cuts.unwrap_or_default()),
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -445,8 +575,8 @@ impl GpuPresenter {
         self.present_rgba_region(pixels, width, height, alpha, None)
     }
 
-    /// Presents a frame, uploading only the `dirty` sub-rectangle when the backend supports
-    /// persistent backing images (e.g. Vulkan).
+    /// Presents a frame, uploading only the `dirty` sub-rectangle when the backend holds a
+    /// persistent backing image/texture (Vulkan and OpenGL/EGL).
     pub fn present_rgba_region(
         &mut self,
         pixels: &[RgbaPixel],
@@ -465,7 +595,7 @@ impl GpuPresenter {
                 win.present_rgba(&pixels[..expected], width, height, alpha, dirty)
             }
             PresenterBackend::OpenGl(win) => {
-                win.present_rgba(&pixels[..expected], width, height, alpha)
+                win.present_rgba(&pixels[..expected], width, height, alpha, dirty)
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -473,5 +603,161 @@ impl GpuPresenter {
             let _ = (pixels, width, height, alpha, dirty);
             unreachable!()
         }
+    }
+}
+
+#[cfg(test)]
+mod m1_tests {
+    use super::*;
+    use crate::geometry::PixelRect;
+
+    #[test]
+    fn m1_software_driver_rejection_and_auto_probe() {
+        for name in [
+            "llvmpipe (LLVM 19.1.1, 256 bits)",
+            "lavapipe",
+            "Google SwiftShader",
+            "softpipe",
+            "Mesa swrast",
+            "Generic Software Rasterizer",
+            "Microsoft Basic Render Driver",
+        ] {
+            assert!(
+                is_software_driver_name(name),
+                "expected '{name}' to be classified as software rasterizer"
+            );
+            let vk_info = GpuDeviceInfo {
+                backend: GpuBackendKind::Vulkan,
+                name: name.to_owned(),
+                hardware: true, // Even if a buggy driver claims hardware, is_hardware() rejects it.
+            };
+            assert!(!vk_info.is_hardware());
+            let gl_info = GpuDeviceInfo {
+                backend: GpuBackendKind::OpenGl,
+                name: name.to_owned(),
+                hardware: false,
+            };
+            assert!(!gl_info.is_hardware());
+            assert_eq!(select_auto_probe(Some(vk_info), Some(gl_info)), None);
+        }
+
+        let hw_vk = GpuDeviceInfo {
+            backend: GpuBackendKind::Vulkan,
+            name: "AMD Radeon RX 7800 XT (RADV NAVI32)".to_owned(),
+            hardware: true,
+        };
+        let hw_gl = GpuDeviceInfo {
+            backend: GpuBackendKind::OpenGl,
+            name: "Mesa Intel(R) Iris(R) Xe Graphics".to_owned(),
+            hardware: true,
+        };
+        let sw_vk = GpuDeviceInfo {
+            backend: GpuBackendKind::Vulkan,
+            name: "llvmpipe (LLVM 19.1.1, 256 bits)".to_owned(),
+            hardware: false,
+        };
+        assert!(hw_vk.is_hardware());
+        assert!(hw_gl.is_hardware());
+        // Auto prefers hardware Vulkan, falls back to hardware OpenGL when Vulkan is software,
+        // and falls back cleanly to None (CPU) when neither is real hardware.
+        assert_eq!(
+            select_auto_probe(Some(hw_vk.clone()), Some(hw_gl.clone())),
+            Some(hw_vk)
+        );
+        assert_eq!(select_auto_probe(Some(sw_vk), Some(hw_gl.clone())), Some(hw_gl));
+        assert_eq!(select_auto_probe(None, None), None);
+    }
+
+    #[test]
+    fn m1_hardware_acceleration_toggle_and_window_diagnostics() {
+        use crate::entry::Entry;
+        use crate::widget_object::OwnedWidget;
+        use crate::window::{Window, WindowDefaultSize};
+
+        reset_gpu_preference();
+        let epoch_before = gpu_preference_epoch();
+
+        let win = Window::new();
+        win.set_default_size(640, 480);
+        let entry = Entry::new("hello hextk").expect("entry");
+        entry.widget().show().expect("show entry");
+        let owned = OwnedWidget::new(entry.clone());
+        win.set_child(Some(&owned)).expect("set_child");
+        win.set_focus(Some(&owned)).expect("set_focus");
+
+        set_hardware_acceleration(false);
+        assert!(!hardware_acceleration());
+        assert_eq!(gpu_preference(), GpuPreference::Cpu);
+        assert!(gpu_preference_epoch() > epoch_before);
+        assert_eq!(
+            win.renderer_diagnostics(),
+            RendererDiagnostics {
+                requested: GpuPreference::Cpu,
+                active: GpuBackendKind::Cpu,
+                hardware_accelerated: false,
+                device_name: None,
+                fallback_reason: None,
+            }
+        );
+
+        let epoch_cpu = gpu_preference_epoch();
+        set_hardware_acceleration(true);
+        assert!(hardware_acceleration());
+        assert_eq!(gpu_preference(), GpuPreference::Auto);
+        assert!(gpu_preference_epoch() > epoch_cpu);
+
+        let diag = win.renderer_diagnostics();
+        assert_eq!(diag.requested, GpuPreference::Auto);
+        assert_eq!(diag.active, GpuBackendKind::Cpu);
+        assert!(!diag.hardware_accelerated);
+        assert!(diag.device_name.is_none());
+        assert!(
+            diag.fallback_reason.is_some(),
+            "fallback_reason must explain why CPU is active when Auto was requested"
+        );
+
+        // Live toggle preserves widget text, focus, and window geometry.
+        assert_eq!(entry.get_text().expect("get_text"), "hello hextk");
+        assert!(
+            win.get_focus()
+                .is_some_and(|w| w.widget_state().shares_state_with(&entry.widget()))
+        );
+        assert_eq!(
+            win.default_size(),
+            WindowDefaultSize {
+                width: 640,
+                height: 480,
+            }
+        );
+
+        // Per-window CPU override produces no fallback_reason even while global is Auto.
+        win.set_gpu_preference(Some(GpuPreference::Cpu));
+        let override_diag = win.renderer_diagnostics();
+        assert_eq!(override_diag.requested, GpuPreference::Cpu);
+        assert_eq!(override_diag.active, GpuBackendKind::Cpu);
+        assert_eq!(override_diag.fallback_reason, None);
+
+        reset_gpu_preference();
+    }
+
+    #[test]
+    fn m1_partial_damage_region_clamping() {
+        let sub = PixelRect::new(10, 20, 40, 30).unwrap();
+        // Uninitialized backing always performs a full upload (None).
+        assert_eq!(clamp_dirty_region(800, 600, Some(sub), false), None);
+        // Initialized backing clamps sub-rect cleanly.
+        assert_eq!(
+            clamp_dirty_region(800, 600, Some(sub), true),
+            Some((10, 20, 40, 30))
+        );
+        // Full-frame dirty rect collapses to full upload (None).
+        let full = PixelRect::new(0, 0, 800, 600).unwrap();
+        assert_eq!(clamp_dirty_region(800, 600, Some(full), true), None);
+        // Out-of-bounds partial rect is clamped to intersection.
+        let edge = PixelRect::new(790, 580, 50, 50).unwrap();
+        assert_eq!(
+            clamp_dirty_region(800, 600, Some(edge), true),
+            Some((790, 580, 10, 20))
+        );
     }
 }

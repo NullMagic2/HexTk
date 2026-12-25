@@ -8,6 +8,7 @@
 //! Context deadlines wake tasks like GLib timeouts; registered toplevels drive their frame
 //! clocks here. Rust std supplies scheduling without GTK/GLib or C executors.
 
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::identity::OwnerId;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -25,24 +26,6 @@ pub struct TaskId {
     owner: OwnerId,
     sequence: u64,
 }
-
-/// Failures scheduling or driving a local context.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ContextError {
-    ReentrantIteration,
-    InvalidTimeout,
-    Closed,
-    /// The main loop iterates another context.
-    ForeignLoop,
-}
-
-impl std::fmt::Display for ContextError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "main context: {self:?}")
-    }
-}
-
-impl std::error::Error for ContextError {}
 
 /// Futures polled and completed by one context turn.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -99,7 +82,8 @@ impl Wake for TaskWake {
     }
 }
 
-struct Inner {
+#[doc(hidden)]
+pub struct Inner {
     owner: OwnerId,
     next_id: Cell<u64>,
     running: Cell<bool>,
@@ -113,6 +97,8 @@ struct Inner {
     // The loop whose sources belong to this context, as GLib sources attach to their context;
     // weak because the loop holds its context.
     default_loop: RefCell<Option<std::rc::Weak<LoopInner>>>,
+    widget_registry: RefCell<crate::observable::WidgetRegistry>,
+    command_queue: RefCell<Option<crate::observable::UiCommandQueue>>,
 }
 
 /// Marks a task as executing while it is polled or its future retires.
@@ -151,16 +137,8 @@ pub struct MainContext {
     inner: Rc<Inner>,
 }
 
-#[derive(Clone)]
-pub struct WeakMainContext {
-    inner: std::rc::Weak<Inner>,
-}
-
-impl WeakMainContext {
-    pub fn upgrade(&self) -> Option<MainContext> {
-        self.inner.upgrade().map(|inner| MainContext { inner })
-    }
-}
+crate::impl_rc_handle!(MainContext => Inner, inner);
+pub(crate) type WeakMainContext = crate::handle::WeakHandle<MainContext>;
 
 impl Default for MainContext {
     fn default() -> Self {
@@ -169,14 +147,12 @@ impl Default for MainContext {
 }
 
 impl MainContext {
-    pub fn shares_context(&self, other: &Self) -> bool {
+    pub(crate) fn shares_context(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.inner, &other.inner)
     }
 
     pub fn downgrade(&self) -> WeakMainContext {
-        WeakMainContext {
-            inner: Rc::downgrade(&self.inner),
-        }
+        crate::handle::RcHandle::downgrade(self)
     }
 
     pub fn new() -> Self {
@@ -193,8 +169,42 @@ impl MainContext {
                 timers: RefCell::default(),
                 next_timer: Cell::new(0),
                 default_loop: RefCell::new(None),
+                widget_registry: RefCell::default(),
+                command_queue: RefCell::new(None),
             }),
         }
+    }
+
+    pub(crate) fn register_widget_proxy<W: crate::handle::RcHandle + 'static>(
+        &self,
+        target: &W,
+    ) -> (
+        crate::observable::WidgetId,
+        Arc<AtomicBool>,
+        crate::observable::UiCommandQueue,
+    ) {
+        let queue = {
+            let mut slot = self.inner.command_queue.borrow_mut();
+            match slot.as_ref() {
+                Some(existing) => existing.clone(),
+                None => {
+                    let created = crate::observable::UiCommandQueue::new();
+                    *slot = Some(created.clone());
+                    drop(slot);
+                    self.spawn_local(created.drain_future(self));
+                    created
+                }
+            }
+        };
+        let (id, alive) = self.inner.widget_registry.borrow_mut().register(target);
+        (id, alive, queue)
+    }
+
+    pub(crate) fn upgrade_registered_widget(
+        &self,
+        id: crate::observable::WidgetId,
+    ) -> Option<Box<dyn std::any::Any>> {
+        self.inner.widget_registry.borrow_mut().upgrade(id)
     }
 
     /// The loop gtk_main iterates on this context: its sources also run in every plain
@@ -207,9 +217,9 @@ impl MainContext {
     }
 
     /// Makes the loop the context's default loop; a loop of another context is refused.
-    pub fn set_default_main_loop(&self, main_loop: &MainLoop) -> Result<(), ContextError> {
+    pub fn set_default_main_loop(&self, main_loop: &MainLoop) -> Result<(), ToolkitError> {
         if !main_loop.0.context.shares_context(self) {
-            return Err(ContextError::ForeignLoop);
+            return Err(ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::ForeignChild, "context: foreign loop"));
         }
         let retired = self
             .inner
@@ -288,12 +298,8 @@ impl MainContext {
         id.owner == self.inner.owner && self.inner.polling.borrow().contains(&id)
     }
 
-    /// Number of stored unfinished tasks, excluding a currently polling task.
-    pub fn pending_tasks(&self) -> usize {
-        self.inner.tasks.borrow().len()
-    }
 
-    pub fn has_ready_tasks(&self) -> bool {
+    pub(crate) fn has_ready_tasks(&self) -> bool {
         if self.next_timer().is_some_and(|due| due <= Instant::now()) {
             return true;
         }
@@ -312,19 +318,20 @@ impl MainContext {
                 .any(|batch| batch.borrow().iter().any(|id| !polling.contains(id)))
     }
 
-    pub fn iteration(&self) -> Result<IterationReport, ContextError> {
+
+    pub fn iteration(&self) -> Result<IterationReport, ToolkitError> {
         self.iterate(false)
     }
 
-    pub fn nested_iteration(&self) -> Result<IterationReport, ContextError> {
+    pub(crate) fn nested_iteration(&self) -> Result<IterationReport, ToolkitError> {
         self.iterate(true)
     }
 
-    fn iterate(&self, allow_nested: bool) -> Result<IterationReport, ContextError> {
+    fn iterate(&self, allow_nested: bool) -> Result<IterationReport, ToolkitError> {
         let previous = self.inner.running.replace(true);
         let _running = Restore(&self.inner.running, previous);
         if previous && !allow_nested {
-            return Err(ContextError::ReentrantIteration);
+            return Err(ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::Busy, "context: reentrant iteration"));
         }
         self.fire_due_timers();
         // A nested turn can consume the unpolled suffix of an outer turn. Those
@@ -375,7 +382,11 @@ impl MainContext {
                 ready: self.inner.ready.clone(),
             }));
             report.polled += 1;
-            match task.as_mut().poll(&mut Context::from_waker(&waker)) {
+            let poll_outcome = {
+                let _stall = crate::stall_detector::StallGuard::enter("MainContext::poll_task");
+                task.as_mut().poll(&mut Context::from_waker(&waker))
+            };
+            match poll_outcome {
                 Poll::Ready(()) => report.completed += 1,
                 Poll::Pending => {
                     if !self.inner.poll_cancellations.borrow_mut().remove(&id) {
@@ -448,20 +459,6 @@ impl Drop for ContextDeadline {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ContextFutureError {
-    Context(ContextError),
-    TimedOut,
-}
-
-impl std::fmt::Display for ContextFutureError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "context future: {self:?}")
-    }
-}
-
-impl std::error::Error for ContextFutureError {}
-
 struct ScopedFutureWake {
     ready: Arc<WakeQueue>,
     notified: AtomicBool,
@@ -487,11 +484,11 @@ impl MainContext {
         &self,
         future: F,
         timeout: Duration,
-    ) -> Result<F::Output, ContextFutureError> {
+    ) -> Result<F::Output, ToolkitError> {
         let mut future = std::pin::pin!(future);
         let deadline = Instant::now()
             .checked_add(timeout)
-            .ok_or(ContextFutureError::TimedOut)?;
+            .ok_or(ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, "context future: timed out"))?;
         let wake = Arc::new(ScopedFutureWake {
             ready: self.inner.ready.clone(),
             notified: AtomicBool::new(false),
@@ -500,7 +497,7 @@ impl MainContext {
         let mut context = Context::from_waker(&waker);
         loop {
             if Instant::now() >= deadline {
-                return Err(ContextFutureError::TimedOut);
+                return Err(ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, "context future: timed out"));
             }
             wake.notified.store(false, Ordering::Release);
             let notifications = self.inner.ready.notifications();
@@ -508,7 +505,7 @@ impl MainContext {
                 return Ok(output);
             }
             self.nested_iteration()
-                .map_err(ContextFutureError::Context)?;
+                .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidText, format!("context future: context: {err:?}")))?;
             self.wait_ready_until(Some(deadline), notifications, || {
                 wake.notified.load(Ordering::Acquire)
             });
@@ -566,125 +563,8 @@ impl MainContext {
     }
 }
 
-/// Synchronization authority shared by one MainLoop and its handles; inert before initialization,
-/// then a nonrecursive mutex unless custom callbacks exist. Custom lock/unlock must pair.
-#[derive(Clone)]
-pub struct GdkThreadLocks(Arc<GdkThreadLockInner>);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GdkThreadError {
-    AlreadyConfigured,
-    ReentrantEnter,
-    ForeignLeave,
-}
-
-struct GdkThreadLockInner {
-    mode: Mutex<GdkThreadMode>,
-    owner: Mutex<Option<std::thread::ThreadId>>,
-    released: Condvar,
-}
-
-type GdkThreadCallback = Box<dyn Fn() + Send + Sync>;
-
-#[derive(Clone)]
-enum GdkThreadMode {
-    Disabled,
-    Default,
-    Custom(Arc<(GdkThreadCallback, GdkThreadCallback)>),
-}
-
-impl Default for GdkThreadLocks {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl GdkThreadLocks {
-    pub fn new() -> Self {
-        Self(Arc::new(GdkThreadLockInner {
-            mode: Mutex::new(GdkThreadMode::Disabled),
-            owner: Mutex::new(None),
-            released: Condvar::new(),
-        }))
-    }
-
-    fn mode_lock(&self) -> MutexGuard<'_, GdkThreadMode> {
-        self.0.mode.lock().expect("thread configuration poisoned")
-    }
-
-    pub fn threads_init(&self) {
-        let mut mode = self.mode_lock();
-        if matches!(*mode, GdkThreadMode::Disabled) {
-            *mode = GdkThreadMode::Default;
-        }
-    }
-
-    pub fn threads_set_lock_functions(
-        &self,
-        enter: impl Fn() + Send + Sync + 'static,
-        leave: impl Fn() + Send + Sync + 'static,
-    ) -> Result<(), GdkThreadError> {
-        let mut mode = self.mode_lock();
-        if !matches!(*mode, GdkThreadMode::Disabled) {
-            return Err(GdkThreadError::AlreadyConfigured);
-        }
-        *mode = GdkThreadMode::Custom(Arc::new((Box::new(enter), Box::new(leave))));
-        Ok(())
-    }
-
-    fn mode(&self) -> GdkThreadMode {
-        self.mode_lock().clone()
-    }
-
-    pub fn threads_enter(&self) -> Result<(), GdkThreadError> {
-        self.enter_mode(&self.mode())
-    }
-
-    pub fn threads_leave(&self) -> Result<(), GdkThreadError> {
-        self.leave_mode(&self.mode())
-    }
-
-    fn enter_mode(&self, mode: &GdkThreadMode) -> Result<(), GdkThreadError> {
-        match mode {
-            GdkThreadMode::Disabled => {}
-            GdkThreadMode::Custom(callbacks) => (callbacks.0)(),
-            GdkThreadMode::Default => {
-                let current = std::thread::current().id();
-                let mut owner = self.0.owner.lock().expect("thread lock poisoned");
-                if *owner == Some(current) {
-                    return Err(GdkThreadError::ReentrantEnter);
-                }
-                while owner.is_some() {
-                    owner = self.0.released.wait(owner).expect("thread lock poisoned");
-                }
-                *owner = Some(current);
-            }
-        }
-        Ok(())
-    }
-
-    fn leave_mode(&self, mode: &GdkThreadMode) -> Result<(), GdkThreadError> {
-        match mode {
-            GdkThreadMode::Disabled => {}
-            GdkThreadMode::Custom(callbacks) => (callbacks.1)(),
-            GdkThreadMode::Default => {
-                let current = std::thread::current().id();
-                let mut owner = self.0.owner.lock().expect("thread lock poisoned");
-                if owner.is_some_and(|owner| owner != current) {
-                    return Err(GdkThreadError::ForeignLeave);
-                }
-                // Upstream explicitly permits leaving an unlocked default lock.
-                *owner = None;
-                drop(owner);
-                self.0.released.notify_one();
-            }
-        }
-        Ok(())
-    }
-}
-
-pub const DEFAULT_IDLE_PRIORITY: i32 = 200;
-pub const DEFAULT_TIMEOUT_PRIORITY: i32 = 0;
+pub(crate) const DEFAULT_IDLE_PRIORITY: i32 = 200;
+pub(crate) const DEFAULT_TIMEOUT_PRIORITY: i32 = 0;
 pub(crate) const HIGH_TIMEOUT_PRIORITY: i32 = -100;
 pub(crate) const HIGH_IDLE_PRIORITY: i32 = 100;
 
@@ -695,7 +575,6 @@ pub struct MainSourceId {
 }
 
 struct LoopSource {
-    thread_locks: Option<GdkThreadLocks>,
     priority: i32,
     interval: Option<Duration>,
     due: Instant,
@@ -722,7 +601,6 @@ struct SharedLoopState {
 }
 
 struct SharedLoop {
-    thread_locks: GdkThreadLocks,
     owner: OwnerId,
     state: Mutex<SharedLoopState>,
     ready: Arc<WakeQueue>,
@@ -734,10 +612,10 @@ impl SharedLoop {
     }
 }
 
-fn due_after(interval: Option<Duration>) -> Result<Instant, ContextError> {
+fn due_after(interval: Option<Duration>) -> Result<Instant, ToolkitError> {
     Instant::now()
         .checked_add(interval.unwrap_or_default())
-        .ok_or(ContextError::InvalidTimeout)
+        .ok_or(ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, "context: invalid timeout"))
 }
 
 /// Cross-thread admission and cancellation retain Send callbacks until the MainLoop adopts them.
@@ -746,15 +624,12 @@ fn due_after(interval: Option<Duration>) -> Result<Instant, ContextError> {
 pub struct MainLoopHandle(Arc<SharedLoop>);
 
 impl MainLoopHandle {
-    pub fn thread_locks(&self) -> GdkThreadLocks {
-        self.0.thread_locks.clone()
-    }
 
-    fn reserve(&self, incoming: Option<SendLoopSource>) -> Result<MainSourceId, ContextError> {
+    fn reserve(&self, incoming: Option<SendLoopSource>) -> Result<MainSourceId, ToolkitError> {
         let id = {
             let mut shared = self.0.lock();
             if shared.closed {
-                return Err(ContextError::Closed);
+                return Err(ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::Unavailable, "context: closed"));
             }
             shared.next_source += 1;
             let id = MainSourceId {
@@ -778,7 +653,7 @@ impl MainLoopHandle {
         priority: i32,
         interval: Option<Duration>,
         callback: impl FnMut() -> bool + Send + 'static,
-    ) -> Result<MainSourceId, ContextError> {
+    ) -> Result<MainSourceId, ToolkitError> {
         self.reserve(Some(SendLoopSource {
             priority,
             interval,
@@ -787,35 +662,42 @@ impl MainLoopHandle {
         }))
     }
 
+    /// Schedules a one-shot Send callback on the owning MainLoop without a magic bool return.
+    pub fn post(
+        &self,
+        callback: impl FnOnce() + Send + 'static,
+    ) -> Result<MainSourceId, ToolkitError> {
+        let mut once = Some(callback);
+        self.source(DEFAULT_IDLE_PRIORITY, None, move || {
+            if let Some(run) = once.take() {
+                run();
+            }
+            false
+        })
+    }
+
     pub fn idle_add(
         &self,
         callback: impl FnMut() -> bool + Send + 'static,
-    ) -> Result<MainSourceId, ContextError> {
+    ) -> Result<MainSourceId, ToolkitError> {
         self.source(DEFAULT_IDLE_PRIORITY, None, callback)
     }
 
-    pub fn idle_add_full(
-        &self,
-        priority: i32,
-        callback: impl FnMut() -> bool + Send + 'static,
-    ) -> Result<MainSourceId, ContextError> {
-        self.source(priority, None, callback)
-    }
 
     pub fn timeout_add(
         &self,
         milliseconds: u64,
         callback: impl FnMut() -> bool + Send + 'static,
-    ) -> Result<MainSourceId, ContextError> {
+    ) -> Result<MainSourceId, ToolkitError> {
         self.timeout_add_full(DEFAULT_TIMEOUT_PRIORITY, milliseconds, callback)
     }
 
-    pub fn timeout_add_full(
+    pub(crate) fn timeout_add_full(
         &self,
         priority: i32,
         milliseconds: u64,
         callback: impl FnMut() -> bool + Send + 'static,
-    ) -> Result<MainSourceId, ContextError> {
+    ) -> Result<MainSourceId, ToolkitError> {
         self.source(
             priority,
             Some(Duration::from_millis(milliseconds)),
@@ -823,22 +705,7 @@ impl MainLoopHandle {
         )
     }
 
-    pub fn timeout_add_seconds(
-        &self,
-        seconds: u64,
-        callback: impl FnMut() -> bool + Send + 'static,
-    ) -> Result<MainSourceId, ContextError> {
-        self.timeout_add_seconds_full(DEFAULT_TIMEOUT_PRIORITY, seconds, callback)
-    }
 
-    pub fn timeout_add_seconds_full(
-        &self,
-        priority: i32,
-        seconds: u64,
-        callback: impl FnMut() -> bool + Send + 'static,
-    ) -> Result<MainSourceId, ContextError> {
-        self.source(priority, Some(Duration::from_secs(seconds)), callback)
-    }
 
     pub fn source_remove(&self, id: MainSourceId) -> bool {
         if id.owner != self.0.owner {
@@ -882,7 +749,8 @@ impl MainLoopHandle {
     }
 }
 
-struct LoopInner {
+#[doc(hidden)]
+pub struct LoopInner {
     context: MainContext,
     shared: Arc<SharedLoop>,
     sources: RefCell<BTreeMap<MainSourceId, LoopSource>>,
@@ -898,36 +766,14 @@ impl Drop for LoopInner {
 #[derive(Clone)]
 pub struct MainLoop(Rc<LoopInner>);
 
-#[derive(Clone)]
-pub struct WeakMainLoop(std::rc::Weak<LoopInner>);
-
-impl WeakMainLoop {
-    pub fn upgrade(&self) -> Option<MainLoop> {
-        self.0.upgrade().map(MainLoop)
-    }
-}
+crate::impl_rc_handle!(MainLoop => LoopInner);
+pub(crate) type WeakMainLoop = crate::handle::WeakHandle<MainLoop>;
 
 /// Dialog-style loops share the owner's sources without being main_quit targets; only the
 /// caller's active flag ends the wait.
 pub(crate) struct NestedMainLoop {
     owner: MainLoop,
 }
-
-/// Why a nested loop or nested future wait ended without a result.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum NestedFutureError {
-    Context(ContextError),
-    Thread(GdkThreadError),
-    Interrupted,
-}
-
-impl std::fmt::Display for NestedFutureError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "nested main loop: {self:?}")
-    }
-}
-
-impl std::error::Error for NestedFutureError {}
 
 // The private loop drives an owned context task so wakes between a poll and its blocking wait stay
 // visible; the active flag admits external interruption without targeting main_quit.
@@ -981,14 +827,14 @@ impl<T> NestedFuture<'_, T> {
         self.completion.active.clone()
     }
 
-    pub(crate) fn wait(&mut self) -> Result<T, NestedFutureError> {
+    pub(crate) fn wait(&mut self) -> Result<T, ToolkitError> {
         let result = self.nested.run_while(&self.completion.active);
         if let Some(task) = self.task.take() {
             self.context.cancel(task);
         }
         result?;
         let output = self.completion.output.borrow_mut().take();
-        output.ok_or(NestedFutureError::Interrupted)
+        output.ok_or(ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, "nested future: interrupted"))
     }
 }
 
@@ -1022,29 +868,19 @@ impl NestedMainLoop {
         }
     }
 
-    /// Releases the GDK lock, iterates the owner loop while active, then reacquires the lock.
-    pub(crate) fn run_while(&self, active: &Cell<bool>) -> Result<(), NestedFutureError> {
-        let locks = self.owner.thread_locks();
-        let mode = locks.mode();
-        locks.leave_mode(&mode).map_err(NestedFutureError::Thread)?;
+    /// Iterates the owner loop while active until the nested wait completes.
+    pub(crate) fn run_while(&self, active: &Cell<bool>) -> Result<(), ToolkitError> {
         let mut iteration = Ok(());
         while iteration.is_ok() && active.get() {
             iteration = self.owner.main_iteration_do(true).map(drop);
         }
-        let reacquire = locks.enter_mode(&mode).map_err(NestedFutureError::Thread);
-        iteration.map_err(NestedFutureError::Context)?;
-        reacquire
+        iteration.map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidText, format!("nested future: context: {err:?}")))
     }
 }
 
 impl MainLoop {
     pub fn new(context: MainContext) -> Self {
-        Self::with_thread_locks(context, GdkThreadLocks::new())
-    }
-
-    pub fn with_thread_locks(context: MainContext, thread_locks: GdkThreadLocks) -> Self {
         let shared = Arc::new(SharedLoop {
-            thread_locks,
             owner: OwnerId::new(),
             state: Mutex::new(SharedLoopState {
                 next_source: 0,
@@ -1062,11 +898,7 @@ impl MainLoop {
     }
 
     pub fn downgrade(&self) -> WeakMainLoop {
-        WeakMainLoop(Rc::downgrade(&self.0))
-    }
-
-    pub fn thread_locks(&self) -> GdkThreadLocks {
-        self.0.shared.thread_locks.clone()
+        crate::handle::RcHandle::downgrade(self)
     }
 
     pub fn handle(&self) -> MainLoopHandle {
@@ -1083,7 +915,7 @@ impl MainLoop {
     }
 
     // Adopts cross-thread sources and drops local sources whose shared entry was cancelled.
-    fn drain_shared(&self) -> Result<(), ContextError> {
+    fn drain_shared(&self) -> Result<(), ToolkitError> {
         let (active, incoming, closed) = {
             let mut shared = self.0.shared.lock();
             let active: BTreeSet<_> = shared
@@ -1111,7 +943,6 @@ impl MainLoop {
             for (id, source) in incoming {
                 let callback: Box<dyn FnMut() -> bool> = source.callback;
                 let source = LoopSource {
-                    thread_locks: Some(self.0.shared.thread_locks.clone()),
                     priority: source.priority,
                     interval: source.interval,
                     due: source.due,
@@ -1122,7 +953,7 @@ impl MainLoop {
         }
         drop(retired);
         if closed {
-            Err(ContextError::Closed)
+            Err(ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::Unavailable, "context: closed"))
         } else {
             Ok(())
         }
@@ -1137,12 +968,11 @@ impl MainLoop {
         priority: i32,
         interval: Option<Duration>,
         callback: impl FnMut() -> bool + 'static,
-    ) -> Result<MainSourceId, ContextError> {
+    ) -> Result<MainSourceId, ToolkitError> {
         self.drain_shared()?;
         let due = due_after(interval)?;
         let id = self.handle().reserve(None)?;
         let source = LoopSource {
-            thread_locks: None,
             priority,
             interval,
             due,
@@ -1152,18 +982,32 @@ impl MainLoop {
         Ok(id)
     }
 
+    /// Schedules a one-shot local callback on this MainLoop without a magic bool return.
+    pub fn post(
+        &self,
+        callback: impl FnOnce() + 'static,
+    ) -> Result<MainSourceId, ToolkitError> {
+        let mut once = Some(callback);
+        self.source(DEFAULT_IDLE_PRIORITY, None, move || {
+            if let Some(run) = once.take() {
+                run();
+            }
+            false
+        })
+    }
+
     pub fn idle_add(
         &self,
         callback: impl FnMut() -> bool + 'static,
-    ) -> Result<MainSourceId, ContextError> {
+    ) -> Result<MainSourceId, ToolkitError> {
         self.source(DEFAULT_IDLE_PRIORITY, None, callback)
     }
 
-    pub fn idle_add_full(
+    pub(crate) fn idle_add_full(
         &self,
         priority: i32,
         callback: impl FnMut() -> bool + 'static,
-    ) -> Result<MainSourceId, ContextError> {
+    ) -> Result<MainSourceId, ToolkitError> {
         self.source(priority, None, callback)
     }
 
@@ -1171,16 +1015,16 @@ impl MainLoop {
         &self,
         milliseconds: u64,
         callback: impl FnMut() -> bool + 'static,
-    ) -> Result<MainSourceId, ContextError> {
+    ) -> Result<MainSourceId, ToolkitError> {
         self.timeout_add_full(DEFAULT_TIMEOUT_PRIORITY, milliseconds, callback)
     }
 
-    pub fn timeout_add_full(
+    pub(crate) fn timeout_add_full(
         &self,
         priority: i32,
         milliseconds: u64,
         callback: impl FnMut() -> bool + 'static,
-    ) -> Result<MainSourceId, ContextError> {
+    ) -> Result<MainSourceId, ToolkitError> {
         self.source(
             priority,
             Some(Duration::from_millis(milliseconds)),
@@ -1188,22 +1032,7 @@ impl MainLoop {
         )
     }
 
-    pub fn timeout_add_seconds(
-        &self,
-        seconds: u64,
-        callback: impl FnMut() -> bool + 'static,
-    ) -> Result<MainSourceId, ContextError> {
-        self.timeout_add_seconds_full(DEFAULT_TIMEOUT_PRIORITY, seconds, callback)
-    }
 
-    pub fn timeout_add_seconds_full(
-        &self,
-        priority: i32,
-        seconds: u64,
-        callback: impl FnMut() -> bool + 'static,
-    ) -> Result<MainSourceId, ContextError> {
-        self.source(priority, Some(Duration::from_secs(seconds)), callback)
-    }
 
     pub fn source_remove(&self, id: MainSourceId) -> bool {
         let removed = self.handle().source_remove(id);
@@ -1212,7 +1041,7 @@ impl MainLoop {
         removed
     }
 
-    pub fn events_pending(&self) -> bool {
+    pub(crate) fn events_pending(&self) -> bool {
         if self.0.shared.lock().closed {
             return false;
         }
@@ -1297,9 +1126,6 @@ impl MainLoop {
         }
     }
 
-    pub fn main_level(&self) -> usize {
-        self.0.loops.borrow().len()
-    }
 
     pub fn main_quit(&self) {
         if let Some(active) = self.0.loops.borrow().last() {
@@ -1307,13 +1133,10 @@ impl MainLoop {
         }
     }
 
-    pub fn main_iteration(&self) -> Result<bool, ContextError> {
-        self.main_iteration_do(true)
-    }
 
     /// Dispatches due sources of the best priority (tasks at default priority), then the context
     /// default loop's due sources; true when the innermost main loop was asked to quit.
-    pub fn main_iteration_do(&self, blocking: bool) -> Result<bool, ContextError> {
+    pub fn main_iteration_do(&self, blocking: bool) -> Result<bool, ToolkitError> {
         let notifications = self.0.context.inner.ready.notifications();
         self.drain_shared()?;
         let peer = self.default_peer();
@@ -1365,26 +1188,16 @@ impl MainLoop {
                 _ => return,
             }
         }
-        let (callback, thread_locks) = {
+        let callback = {
             let mut sources = self.0.sources.borrow_mut();
-            let source = sources.get_mut(&id);
-            let thread_locks = source
-                .as_ref()
-                .and_then(|source| source.thread_locks.clone());
-            (
-                source.and_then(|source| source.callback.take()),
-                thread_locks,
-            )
+            sources
+                .get_mut(&id)
+                .and_then(|source| source.callback.take())
         };
         let Some(mut callback) = callback else {
             let retired = self.0.shared.lock().sources.remove(&id);
             drop(retired);
             return;
-        };
-        let mode = thread_locks.as_ref().map(GdkThreadLocks::mode);
-        let entered = match (&thread_locks, &mode) {
-            (Some(locks), Some(mode)) => locks.enter_mode(mode).is_ok(),
-            _ => true,
         };
         let current = || {
             let shared = self.0.shared.lock();
@@ -1393,10 +1206,10 @@ impl MainLoop {
                 .get(&id)
                 .is_some_and(|source| !source.cancelled)
         };
-        let mut keep = entered && current() && callback();
-        if let (true, Some(locks), Some(mode)) = (entered, &thread_locks, &mode) {
-            keep &= locks.leave_mode(mode).is_ok();
-        }
+        let keep = current() && {
+            let _stall = crate::stall_detector::StallGuard::enter("MainLoop::dispatch_source");
+            callback()
+        };
         let retired = {
             let mut shared = self.0.shared.lock();
             let mut sources = self.0.sources.borrow_mut();
@@ -1423,7 +1236,7 @@ impl MainLoop {
         drop(retired);
     }
 
-    pub fn main(&self) -> Result<(), ContextError> {
+    pub fn main(&self) -> Result<(), ToolkitError> {
         let active = Rc::new(Cell::new(true));
         self.0.loops.borrow_mut().push(active.clone());
         struct Scope<'a>(&'a RefCell<Vec<Rc<Cell<bool>>>>);
@@ -1439,9 +1252,9 @@ impl MainLoop {
         Ok(())
     }
 
-    pub(crate) fn enter_nested(&self) -> Result<NestedMainLoop, ContextError> {
+    pub(crate) fn enter_nested(&self) -> Result<NestedMainLoop, ToolkitError> {
         if self.0.shared.lock().closed {
-            return Err(ContextError::Closed);
+            return Err(ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::Unavailable, "context: closed"));
         }
         Ok(NestedMainLoop {
             owner: self.clone(),
@@ -1449,21 +1262,16 @@ impl MainLoop {
     }
 }
 
-pub fn always_true() -> bool {
-    true
-}
 
-pub fn always_false() -> bool {
-    false
-}
 
 #[derive(Clone)]
-pub struct RuntimeEvent {
+pub(crate) struct RuntimeEvent {
     pub target: crate::widget::WidgetState,
     pub event: crate::gdk_event::GdkEvent,
 }
 
-struct EventRuntimeInner {
+#[doc(hidden)]
+pub struct EventRuntimeInner {
     context: MainContext,
     coordinates: crate::event_controller::EventCoordinates,
     current: RefCell<Vec<RuntimeEvent>>,
@@ -1505,14 +1313,8 @@ impl Drop for RuntimeNativeBinding {
 #[derive(Clone)]
 pub struct EventRuntime(Rc<EventRuntimeInner>);
 
-#[derive(Clone)]
-pub struct WeakEventRuntime(std::rc::Weak<EventRuntimeInner>);
-
-impl WeakEventRuntime {
-    pub fn upgrade(&self) -> Option<EventRuntime> {
-        self.0.upgrade().map(EventRuntime)
-    }
-}
+crate::impl_rc_handle!(EventRuntime => EventRuntimeInner);
+pub(crate) type WeakEventRuntime = crate::handle::WeakHandle<EventRuntime>;
 
 struct CurrentEventScope<'a>(&'a RefCell<Vec<RuntimeEvent>>);
 
@@ -1520,39 +1322,6 @@ impl Drop for CurrentEventScope<'_> {
     fn drop(&mut self) {
         let retired = self.0.borrow_mut().pop();
         drop(retired);
-    }
-}
-
-#[derive(Debug)]
-pub enum EventRuntimeError {
-    Event(crate::gdk_event::GdkEventError),
-    NativeWindow(crate::gdk_window::GdkWindowError),
-    Widget(crate::widget::WidgetError),
-    Context(ContextError),
-    MissingTarget,
-    DuplicateWindow,
-    Coordinates(crate::event_controller::ControllerError),
-    TimingContextMismatch,
-    Window(crate::window::WindowError),
-    Clipboard(crate::clipboard::ClipboardError),
-    ClipboardContextMismatch,
-    NativeDesktop(Box<crate::gdk_desktop::GdkNativeDesktopError>),
-    NativeTimeout,
-}
-
-impl std::fmt::Display for EventRuntimeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "event runtime: {self:?}")
-    }
-}
-
-impl std::error::Error for EventRuntimeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Clipboard(error) => Some(error),
-            Self::NativeDesktop(error) => Some(error.as_ref()),
-            _ => None,
-        }
     }
 }
 
@@ -1572,19 +1341,14 @@ impl EventRuntime {
         }))
     }
 
-    /// The display tooltip service that receives dispatched events after propagation.
-    pub fn set_tooltip_service(&self, service: Option<&crate::widget::WidgetTooltipService>) {
-        let retired = self.0.tooltips.replace(service.cloned());
-        drop(retired);
-    }
 
-    pub fn tooltip_service(&self) -> Option<crate::widget::WidgetTooltipService> {
+    pub(crate) fn tooltip_service(&self) -> Option<crate::widget::WidgetTooltipService> {
         self.0.tooltips.borrow().clone()
     }
 
     /// gtk_init's tooltips: a display's first motion or crossing creates its current tooltip
     /// (_gtk_tooltip_handle_event); a set_tooltip_service service still takes precedence.
-    pub fn install_display_tooltips(&self) {
+    pub(crate) fn install_display_tooltips(&self) {
         let mut tooltips = self.0.display_tooltips.borrow_mut();
         if tooltips.is_none() {
             *tooltips = Some(Vec::new());
@@ -1673,24 +1437,13 @@ impl EventRuntime {
     }
 
     pub fn downgrade(&self) -> WeakEventRuntime {
-        WeakEventRuntime(Rc::downgrade(&self.0))
+        crate::handle::RcHandle::downgrade(self)
     }
 
-    pub fn set_clipboard_runtime(
-        &self,
-        runtime: Option<&crate::clipboard::ClipboardRuntime>,
-    ) -> Result<(), EventRuntimeError> {
-        if runtime.is_some_and(|runtime| !runtime.context().shares_context(&self.0.context)) {
-            return Err(EventRuntimeError::ClipboardContextMismatch);
-        }
-        let retired = self.0.clipboards.replace(runtime.cloned());
-        drop(retired);
-        Ok(())
-    }
 
     /// Without an installed runtime, clipboards of native displays use their X server, stamped
     /// with this runtime's current event time (gtk_clipboard_get_for_display).
-    pub fn clipboard_runtime(&self) -> Option<crate::clipboard::ClipboardRuntime> {
+    pub(crate) fn clipboard_runtime(&self) -> Option<crate::clipboard::ClipboardRuntime> {
         let mut clipboards = self.0.clipboards.borrow_mut();
         if clipboards.is_none() {
             let runtime = self.downgrade();
@@ -1708,12 +1461,12 @@ impl EventRuntime {
     }
 
     /// Makes the event current for the callback; nested calls stack.
-    pub fn with_current_event<T>(
+    pub(crate) fn with_current_event<T>(
         &self,
         target: &crate::widget::WidgetState,
         event: &crate::gdk_event::GdkEvent,
         callback: impl FnOnce() -> T,
-    ) -> Result<T, EventRuntimeError> {
+    ) -> Result<T, ToolkitError> {
         self.0.current.borrow_mut().push(RuntimeEvent {
             target: target.clone(),
             event: event.clone(),
@@ -1721,7 +1474,7 @@ impl EventRuntime {
         let _scope = CurrentEventScope(&self.0.current);
         let _runtime_scope = target
             .scope_event_runtime(self)
-            .map_err(EventRuntimeError::Widget)?;
+            .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, format!("event runtime: widget: {err:?}")))?;
         Ok(callback())
     }
 
@@ -1733,26 +1486,29 @@ impl EventRuntime {
         &self,
         window: crate::gdk_device::GdkDeviceWindow,
         widget: &crate::widget::WidgetState,
-    ) -> Result<(), EventRuntimeError> {
+    ) -> Result<(), ToolkitError> {
         let offset = crate::gdk_event::GdkEventPoint::default();
         self.register_window_at(window, widget, None, offset)
     }
 
-    pub fn register_window_at(
+    pub(crate) fn register_window_at(
         &self,
         window: crate::gdk_device::GdkDeviceWindow,
         widget: &crate::widget::WidgetState,
         parent: Option<crate::gdk_device::GdkDeviceWindow>,
         offset: crate::gdk_event::GdkEventPoint,
-    ) -> Result<(), EventRuntimeError> {
+    ) -> Result<(), ToolkitError> {
         self.0
             .coordinates
             .register_window(window, widget, parent, offset)
-            .map_err(|error| match error {
-                crate::event_controller::ControllerError::DuplicateWindow => {
-                    EventRuntimeError::DuplicateWindow
+            .map_err(|error| {
+                if error.is(ErrorKind::AlreadyAttached)
+                    || error.has_tag("controller: duplicate window")
+                {
+                    ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::AlreadyAttached, "event runtime: duplicate window")
+                } else {
+                    ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidGeometry, format!("event runtime: coordinates: {:?}", error))
                 }
-                other => EventRuntimeError::Coordinates(other),
             })
     }
 
@@ -1760,12 +1516,12 @@ impl EventRuntime {
         &self,
         native: &crate::gdk_window::GdkWindow,
         widget: &crate::widget::WidgetState,
-    ) -> Result<(), EventRuntimeError> {
+    ) -> Result<(), ToolkitError> {
         self.0
             .coordinates
             .register_native_window(native, widget)
             .await
-            .map_err(EventRuntimeError::Coordinates)?;
+            .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidGeometry, format!("event runtime: coordinates: {err:?}")))?;
         self.finish_native_window_registration(native, widget)
     }
 
@@ -1773,12 +1529,12 @@ impl EventRuntime {
         &self,
         native: &crate::gdk_window::GdkWindow,
         widget: &crate::widget::WidgetState,
-    ) -> Result<(), EventRuntimeError> {
+    ) -> Result<(), ToolkitError> {
         self.0
             .coordinates
             .register_owned_native_window(native, widget)
             .await
-            .map_err(EventRuntimeError::Coordinates)?;
+            .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidGeometry, format!("event runtime: coordinates: {err:?}")))?;
         self.finish_native_window_registration(native, widget)
     }
 
@@ -1788,26 +1544,26 @@ impl EventRuntime {
         &self,
         native: &crate::gdk_window::GdkWindow,
         widget: &crate::widget::WidgetState,
-    ) -> Result<(), EventRuntimeError> {
+    ) -> Result<(), ToolkitError> {
         let window = crate::gdk_device::GdkDeviceWindow::new(
             &native.get_display(),
             u64::from(native.native_window().id()),
         )
         .map_err(|error| {
-            EventRuntimeError::Event(crate::gdk_event::GdkEventError::Device(error))
+            ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, format!("event runtime: event: {:?}", ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk event: device: {:?}", error))))
         })?;
         let admission = self
             .0
             .coordinates
             .registration_identity(&window)
-            .map_err(EventRuntimeError::Coordinates)?;
+            .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidGeometry, format!("event runtime: coordinates: {err:?}")))?;
         let decorated = widget
             .containing_window()
-            .map_err(EventRuntimeError::Widget)
+            .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, format!("event runtime: widget: {err:?}")))
             .and_then(|owner| match owner {
                 Some(owner) => owner
                     .set_decoration_runtime(self)
-                    .map_err(EventRuntimeError::Window),
+                    .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::Native, format!("event runtime: window: {err:?}"))),
                 None => Ok(()),
             });
         if let Err(error) = decorated {
@@ -1885,7 +1641,7 @@ impl EventRuntime {
         drop(retired);
     }
 
-    pub fn get_event_widget(
+    pub(crate) fn get_event_widget(
         &self,
         event: &crate::gdk_event::GdkEvent,
     ) -> Option<crate::widget::WidgetState> {
@@ -1908,7 +1664,7 @@ impl EventRuntime {
             .map(|current| current.event.clone())
     }
 
-    pub fn get_current_event_time(&self) -> u32 {
+    pub(crate) fn get_current_event_time(&self) -> u32 {
         self.get_current_event().map_or(0, |event| event.get_time())
     }
 
@@ -1916,41 +1672,32 @@ impl EventRuntime {
         self.get_current_event().and_then(|event| event.get_state())
     }
 
-    pub fn get_current_event_device(&self) -> Option<crate::gdk_device::GdkDevice> {
+    pub(crate) fn get_current_event_device(&self) -> Option<crate::gdk_device::GdkDevice> {
         self.get_current_event()
             .and_then(|event| event.get_device())
     }
 
-    pub fn key_snooper_install(
-        &self,
-        callback: impl Fn(&RuntimeEvent) -> bool + 'static,
-    ) -> crate::signal::HandlerId {
-        self.0.snoopers.connect(callback)
-    }
 
-    pub fn key_snooper_remove(&self, id: crate::signal::HandlerId) -> bool {
-        self.0.snoopers.disconnect(id)
-    }
 
     /// gtk_propagate_event: key events reach the target first only while it holds the grab, then
     /// its toplevel Window; other events bubble until handled. Snoopers belong to main_do_event.
-    pub fn propagate_event(
+    pub(crate) fn propagate_event(
         &self,
         target: &crate::widget::WidgetState,
         event: &crate::gdk_event::GdkEvent,
-    ) -> Result<bool, EventRuntimeError> {
+    ) -> Result<bool, ToolkitError> {
         let _scope = target
             .scope_event_runtime(self)
-            .map_err(EventRuntimeError::Widget)?;
+            .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, format!("event runtime: widget: {err:?}")))?;
         self.propagate(target, event, false, None)
     }
 
     /// gtk_widget_event: target-phase controllers run only on the event window's own widget.
-    pub fn widget_event(
+    pub(crate) fn widget_event(
         &self,
         widget: &crate::widget::WidgetState,
         event: &crate::gdk_event::GdkEvent,
-    ) -> Result<bool, EventRuntimeError> {
+    ) -> Result<bool, ToolkitError> {
         self.bind_controller_timing(widget)?;
         let target = self
             .get_event_widget(event)
@@ -1963,7 +1710,7 @@ impl EventRuntime {
         &self,
         widget: &crate::widget::WidgetState,
         event: &crate::gdk_event::GdkEvent,
-    ) -> Result<bool, EventRuntimeError> {
+    ) -> Result<bool, ToolkitError> {
         self.bind_controller_timing(widget)?;
         let phase = crate::event_controller::PropagationPhase::Capture;
         let handled = widget.dispatch_event_controllers(event, phase);
@@ -1976,7 +1723,7 @@ impl EventRuntime {
         event: &crate::gdk_event::GdkEvent,
         captured: bool,
         topmost: Option<&crate::widget::WidgetState>,
-    ) -> Result<bool, EventRuntimeError> {
+    ) -> Result<bool, ToolkitError> {
         let deliver = |widget: &crate::widget::WidgetState| {
             if captured {
                 self.captured_event(widget, event)
@@ -1987,12 +1734,12 @@ impl EventRuntime {
         if is_key_event(event) {
             let toplevel = widget
                 .containing_window()
-                .map_err(EventRuntimeError::Widget)?;
+                .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, format!("event runtime: widget: {err:?}")))?;
             if let Some(window) = toplevel {
                 let window = window.widget();
                 let mut handled = false;
                 if !widget.shares_state_with(&window)
-                    && widget.has_grab().map_err(EventRuntimeError::Widget)?
+                    && widget.has_grab().map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, format!("event runtime: widget: {err:?}")))?
                 {
                     handled = deliver(widget)?;
                 }
@@ -2016,7 +1763,7 @@ impl EventRuntime {
         widget: &crate::widget::WidgetState,
         event: &crate::gdk_event::GdkEvent,
         topmost: Option<&crate::widget::WidgetState>,
-    ) -> Result<bool, EventRuntimeError> {
+    ) -> Result<bool, ToolkitError> {
         let scroll = event.get_event_type() == crate::gdk_event::GdkEventType::Scroll;
         let mut current = widget.clone();
         loop {
@@ -2046,7 +1793,7 @@ impl EventRuntime {
         widget: &crate::widget::WidgetState,
         event: &crate::gdk_event::GdkEvent,
         topmost: Option<&crate::widget::WidgetState>,
-    ) -> Result<bool, EventRuntimeError> {
+    ) -> Result<bool, ToolkitError> {
         let scroll = event.get_event_type() == crate::gdk_event::GdkEventType::Scroll;
         let mut route = vec![widget.clone()];
         let mut current = widget.clone();
@@ -2076,42 +1823,24 @@ impl EventRuntime {
         Ok(handled)
     }
 
-    /// Caller-driven native acquisition stays separate from dispatch. Translation failure leaves
-    /// the raw event intact; owner changes use the same early-return clipboard branch as GDK.
-    pub async fn main_do_x11_owner_change(
-        &self,
-        display: &crate::gdk_desktop::GdkNativeDisplay,
-        event: &crate::x11::X11Event,
-    ) -> Result<Option<bool>, EventRuntimeError> {
-        let event = display
-            .selection_owner_change_event(event)
-            .await
-            .map_err(|error| EventRuntimeError::NativeDesktop(Box::new(error)))?;
-        event
-            .as_ref()
-            .map(|event| self.main_do_event(event))
-            .transpose()
-    }
 
     /// gtk_main_do_event: settings and owner changes go to their services; other events need a
     /// window widget (else false) and follow GTK grab, modality and per-type routing.
     pub fn main_do_event(
         &self,
         event: &crate::gdk_event::GdkEvent,
-    ) -> Result<bool, EventRuntimeError> {
+    ) -> Result<bool, ToolkitError> {
         use crate::gdk_event::GdkEventType;
         match event.get_event_type() {
             GdkEventType::Setting => return Ok(self.handle_setting_event(event)),
             GdkEventType::OwnerChange => {
                 if event.get_window().is_none() {
-                    return Err(EventRuntimeError::Clipboard(
-                        crate::clipboard::ClipboardError::InvalidValue,
-                    ));
+                    return Err(ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, format!("event runtime: clipboard: {:?}", ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "clipboard: invalid value"))));
                 }
                 if let Some(runtime) = self.clipboard_runtime() {
                     runtime
                         .handle_owner_change(event)
-                        .map_err(EventRuntimeError::Clipboard)?;
+                        .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, format!("event runtime: clipboard: {err:?}")))?;
                 }
                 return Ok(true);
             }
@@ -2127,7 +1856,7 @@ impl EventRuntime {
             Some(rewritten) => (
                 rewritten,
                 self.get_event_widget(rewritten)
-                    .ok_or(EventRuntimeError::MissingTarget)?,
+                    .ok_or(ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::NotFound, "event runtime: missing target"))?,
             ),
             None => (event, event_widget),
         };
@@ -2155,9 +1884,9 @@ impl EventRuntime {
         &self,
         event_widget: &crate::widget::WidgetState,
         event: &crate::gdk_event::GdkEvent,
-    ) -> Result<bool, EventRuntimeError> {
+    ) -> Result<bool, ToolkitError> {
         use crate::gdk_event::GdkEventType as T;
-        let widget_error = EventRuntimeError::Widget;
+        let widget_error = |err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, format!("event runtime: widget: {err:?}"));
         let kind = event.get_event_type();
         let group = event_widget.input_window_group().map_err(widget_error)?;
         let device = event.get_device();
@@ -2341,10 +2070,10 @@ impl EventRuntime {
     pub(crate) fn try_switch_sibling_widget_menu(
         &self,
         event_widget: &crate::widget::WidgetState,
-    ) -> Result<bool, EventRuntimeError> {
+    ) -> Result<bool, ToolkitError> {
         let Some(window) = event_widget
             .containing_window()
-            .map_err(EventRuntimeError::Widget)?
+            .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, format!("event runtime: widget: {err:?}")))?
         else {
             return Ok(false);
         };
@@ -2414,12 +2143,12 @@ impl EventRuntime {
         window: &crate::window::Window,
         grab_widget: &crate::widget::WidgetState,
         event: &crate::gdk_event::GdkEvent,
-    ) -> Result<(), EventRuntimeError> {
+    ) -> Result<(), ToolkitError> {
         let policy = grab_widget.setting_integer(VISIBLE_FOCUS_SETTING, VISIBLE_FOCUS_AUTOMATIC);
         if policy != VISIBLE_FOCUS_NEVER {
             window
                 .set_focus_visible(true)
-                .map_err(EventRuntimeError::Window)?;
+                .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::Native, format!("event runtime: window: {err:?}")))?;
         }
         let alt = event
             .get_keyval()
@@ -2434,7 +2163,7 @@ impl EventRuntime {
         } else {
             window
                 .set_mnemonics_visible(false)
-                .map_err(EventRuntimeError::Window)?;
+                .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::Native, format!("event runtime: window: {err:?}")))?;
         }
         Ok(())
     }
@@ -2521,7 +2250,7 @@ impl EventRuntime {
         &self,
         event: &crate::gdk_event::GdkEvent,
         event_widget: &crate::widget::WidgetState,
-    ) -> Result<Option<crate::gdk_event::GdkEvent>, EventRuntimeError> {
+    ) -> Result<Option<crate::gdk_event::GdkEvent>, ToolkitError> {
         use crate::gdk_event::GdkEventType as T;
         if !matches!(
             event.get_event_type(),
@@ -2556,7 +2285,7 @@ impl EventRuntime {
         let Some(grab_widget) = self.get_event_widget_for_window(&info.window) else {
             return Ok(None);
         };
-        let widget_error = EventRuntimeError::Widget;
+        let widget_error = |err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, format!("event runtime: widget: {err:?}"));
         let same_group = match (
             grab_widget.input_window_group().map_err(widget_error)?,
             event_widget.input_window_group().map_err(widget_error)?,
@@ -2584,11 +2313,11 @@ impl EventRuntime {
         &self,
         event: &crate::gdk_event::GdkEvent,
         window: &crate::gdk_device::GdkDeviceWindow,
-    ) -> Result<crate::gdk_event::GdkEvent, EventRuntimeError> {
+    ) -> Result<crate::gdk_event::GdkEvent, ToolkitError> {
         use crate::gdk_event::GdkEventPayload as P;
         let target = self
             .native_window_for(window)
-            .ok_or(EventRuntimeError::MissingTarget)?;
+            .ok_or(ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::NotFound, "event runtime: missing target"))?;
         let mut payload = event.payload().clone();
         let pointer = match &mut payload {
             P::Button { pointer, .. }
@@ -2607,7 +2336,7 @@ impl EventRuntime {
                         .get_window()
                         .and_then(|window| self.native_window_for(&window))
                 })
-                .ok_or(EventRuntimeError::MissingTarget)?;
+                .ok_or(ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::NotFound, "event runtime: missing target"))?;
             let origins = self
                 .0
                 .context
@@ -2615,12 +2344,15 @@ impl EventRuntime {
                     async { (source.get_origin().await, target.get_origin().await) },
                     GRAB_REWRITE_ORIGIN_TIMEOUT,
                 )
-                .map_err(|error| match error {
-                    ContextFutureError::Context(error) => EventRuntimeError::Context(error),
-                    ContextFutureError::TimedOut => EventRuntimeError::NativeTimeout,
+                .map_err(|error| {
+                    if error.has_tag("context future: timed out") {
+                        ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::Native, "event runtime: native timeout")
+                    } else {
+                        ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidText, format!("event runtime: context: {:?}", error))
+                    }
                 })?;
-            let old = origins.0.map_err(EventRuntimeError::NativeWindow)?;
-            let new = origins.1.map_err(EventRuntimeError::NativeWindow)?;
+            let old = origins.0.map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::Native, format!("event runtime: native window: {err:?}")))?;
+            let new = origins.1.map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::Native, format!("event runtime: native window: {err:?}")))?;
             let source_scale = source.get_scale_factor();
             let target_scale = target.get_scale_factor();
             let translate = |value: f64, old: i16, new: i16| {
@@ -2637,93 +2369,34 @@ impl EventRuntime {
         let mut rewritten = event.copy();
         let window = target
             .state_event_window()
-            .map_err(EventRuntimeError::NativeWindow)?;
+            .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::Native, format!("event runtime: native window: {err:?}")))?;
         rewritten
             .set_window(Some(window))
             .and_then(|()| rewritten.set_payload(payload))
-            .map_err(EventRuntimeError::Event)?;
+            .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidArgument, format!("event runtime: event: {err:?}")))?;
         Ok(rewritten)
     }
 
     /// Accepts only a crossing for this registered native window, keeping the core device and
     /// screen. Filters and pointer observation stay with the original native dispatch.
-    pub fn main_do_x11_crossing(
+    pub(crate) fn main_do_x11_crossing(
         &self,
         native: &crate::gdk_window::GdkWindow,
         event: &crate::x11::X11Event,
-    ) -> Result<Option<bool>, EventRuntimeError> {
+    ) -> Result<Option<bool>, ToolkitError> {
         let Some(event) = native
             .translate_crossing_event(event)
-            .map_err(EventRuntimeError::NativeWindow)?
+            .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::Native, format!("event runtime: native window: {err:?}")))?
         else {
             return Ok(None);
         };
         self.main_do_event(&event).map(Some)
     }
 
-    pub fn queue_event(
-        &self,
-        event: crate::gdk_event::GdkEvent,
-        callback: impl FnOnce(Result<bool, EventRuntimeError>) + 'static,
-    ) -> TaskId {
-        let runtime = self.downgrade();
-        self.0.context.post(move || {
-            callback(
-                runtime
-                    .upgrade()
-                    .ok_or(EventRuntimeError::MissingTarget)
-                    .and_then(|runtime| runtime.main_do_event(&event)),
-            )
-        })
-    }
 
-    /// Dispatches a raw backend event, then any multi-click it completes (classified before
-    /// dispatch); returns whether the original event was handled.
-    pub fn main_do_native_event(
-        &self,
-        display: &crate::gdk_desktop::GdkDisplay,
-        event: &crate::gdk_event::GdkEvent,
-    ) -> Result<bool, EventRuntimeError> {
-        let generated = display
-            .native_click_event(event)
-            .map_err(EventRuntimeError::Event)?;
-        let handled = self.main_do_event(event)?;
-        if let Some(generated) = generated {
-            if display.is_closed() {
-                return Err(EventRuntimeError::Event(
-                    crate::gdk_event::GdkEventError::DisplayClosed,
-                ));
-            }
-            self.main_do_event(&generated)?;
-        }
-        Ok(handled)
-    }
 
-    pub fn set_main_loop(&self, main_loop: Option<MainLoop>) -> Result<(), EventRuntimeError> {
-        if main_loop
-            .as_ref()
-            .is_some_and(|main_loop| !main_loop.0.context.shares_context(&self.0.context))
-        {
-            return Err(EventRuntimeError::TimingContextMismatch);
-        }
-        let unchanged = match (self.0.timing.borrow().as_ref(), main_loop.as_ref()) {
-            (None, None) => true,
-            (Some(service), Some(main_loop)) => service.uses_main_loop(main_loop),
-            _ => false,
-        };
-        if !unchanged {
-            let retired = self
-                .0
-                .timing
-                .replace(main_loop.map(RuntimeTimingService::new));
-            if let Some(retired) = retired {
-                retired.close();
-            }
-        }
-        Ok(())
-    }
 
-    pub fn timing_service(&self) -> Option<WeakRuntimeTimingService> {
+    pub(crate) fn timing_service(&self) -> Option<WeakRuntimeTimingService> {
         self.0
             .timing
             .borrow()
@@ -2734,14 +2407,14 @@ impl EventRuntime {
     fn bind_controller_timing(
         &self,
         widget: &crate::widget::WidgetState,
-    ) -> Result<(), EventRuntimeError> {
+    ) -> Result<(), ToolkitError> {
         let Some(service) = self.timing_service() else {
             return Ok(());
         };
         for controller in widget.event_controllers() {
             controller
                 .bind_runtime_timing(service.clone())
-                .map_err(EventRuntimeError::Coordinates)?;
+                .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidGeometry, format!("event runtime: coordinates: {err:?}")))?;
         }
         Ok(())
     }
@@ -2782,6 +2455,10 @@ fn is_menu_shell(widget: &crate::widget::WidgetState) -> bool {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        if let Some(queue) = self.command_queue.get_mut().take() {
+            queue.close();
+        }
+        self.widget_registry.get_mut().clear();
         let retired = std::mem::take(self.tasks.get_mut());
         drop(retired);
     }
@@ -2834,13 +2511,13 @@ impl WeakRuntimeTimingService {
             .map(RuntimeTimingService)
     }
 
-    pub fn same_service(&self, other: &Self) -> bool {
+    pub(crate) fn same_service(&self, other: &Self) -> bool {
         self.0.ptr_eq(&other.0)
     }
 }
 
 impl RuntimeTimingService {
-    pub(crate) fn new(main_loop: MainLoop) -> Self {
+    pub fn new(main_loop: MainLoop) -> Self {
         Self(Rc::new(RuntimeTimingInner {
             main_loop,
             closed: Cell::new(false),
@@ -2870,18 +2547,18 @@ impl RuntimeTimingService {
     pub(crate) fn wait_owned_future<F: Future + 'static>(
         &self,
         future: F,
-    ) -> Result<F::Output, NestedFutureError>
+    ) -> Result<F::Output, ToolkitError>
     where
         F::Output: 'static,
     {
         if !self.is_active() {
-            return Err(NestedFutureError::Context(ContextError::Closed));
+            return Err(ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidText, format!("nested future: context: {:?}", ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::Unavailable, "context: closed"))));
         }
         let nested = self
             .0
             .main_loop
             .enter_nested()
-            .map_err(NestedFutureError::Context)?;
+            .map_err(|err| ToolkitError::message(ErrorDomain::Toolkit, ErrorKind::InvalidText, format!("nested future: context: {err:?}")))?;
         let mut task = nested.spawn_future(future);
         let active = Rc::downgrade(&task.active());
         let mut waits = self.0.waits.borrow_mut();
@@ -2896,7 +2573,7 @@ impl RuntimeTimingService {
         result
     }
 
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         self.0.closed.set(true);
         let waits = self.0.waits.take();
         for active in waits.into_iter().filter_map(|active| active.upgrade()) {
@@ -2912,7 +2589,7 @@ impl RuntimeTimingService {
         &self,
         milliseconds: u64,
         callback: impl FnMut() + 'static,
-    ) -> Result<RuntimeTimer, ContextError> {
+    ) -> Result<RuntimeTimer, ToolkitError> {
         self.timeout_full(DEFAULT_TIMEOUT_PRIORITY, milliseconds, callback)
     }
 
@@ -2921,9 +2598,9 @@ impl RuntimeTimingService {
         &self,
         priority: i32,
         mut callback: impl FnMut() + 'static,
-    ) -> Result<RuntimeTimer, ContextError> {
+    ) -> Result<RuntimeTimer, ToolkitError> {
         if !self.is_active() {
-            return Err(ContextError::Closed);
+            return Err(ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::Unavailable, "context: closed"));
         }
         let weak = self.downgrade();
         let identity = Rc::new(Cell::new(None));
@@ -2953,9 +2630,9 @@ impl RuntimeTimingService {
         priority: i32,
         milliseconds: u64,
         mut callback: impl FnMut() + 'static,
-    ) -> Result<RuntimeTimer, ContextError> {
+    ) -> Result<RuntimeTimer, ToolkitError> {
         if !self.is_active() {
-            return Err(ContextError::Closed);
+            return Err(ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::Unavailable, "context: closed"));
         }
         let weak = self.downgrade();
         let identity = Rc::new(Cell::new(None));

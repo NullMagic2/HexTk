@@ -1,125 +1,52 @@
-//! Module: hex_toolkit.variant
-//! Purpose: Own typed action values and variant text parsing/formatting.
-//! Created: 2026-11-07
-//! Architecture: Immutable Rust values cross action callbacks through ordinary
-//! owned targets. Parsing stages syntax, infers homogeneous container types, then
-//! resolves values without invoking callbacks or loading GLib. This is text/value
-//! support, not GVariant binary serialization or a native object binding.
-//! Provenance: GLib GVariant Text Format and GVariantType public specifications;
-//! Ryan Lortie and GLib contributors, LGPL-2.1-or-later. Independently written Rust.
+//! Typed action values and GVariant text format parsing/formatting.
 
 use std::fmt;
 
-pub const MAX_VARIANT_DEPTH: usize = 64;
-pub const MAX_VARIANT_TYPE_BYTES: usize = 255;
-const UNICODE_SHORT_ESCAPE_DIGITS: usize = 4;
-const UNICODE_LONG_ESCAPE_DIGITS: usize = 8;
-const BYTE_ESCAPE_DIGITS: usize = 3;
-const OCTAL_RADIX: u32 = 8;
-const HEX_RADIX: u32 = 16;
-const DECIMAL_RADIX: u32 = 10;
-const HEX_DIGIT_BITS: u32 = u8::BITS / 2;
-const DOUBLE_FRACTION_BITS: u32 = f64::MANTISSA_DIGITS - 1;
-const DOUBLE_FRACTION_MASK: u64 = (1_u64 << DOUBLE_FRACTION_BITS) - 1;
-const DOUBLE_SIGN_MASK: u64 = 1_u64 << (u64::BITS - 1);
-const DOUBLE_MAX_BINARY_EXPONENT: i32 = f64::MAX_EXP - 1;
-const DOUBLE_MIN_NORMAL_EXPONENT: i32 = f64::MIN_EXP - 1;
-const DOUBLE_MIN_SUBNORMAL_EXPONENT: i32 = DOUBLE_MIN_NORMAL_EXPONENT - DOUBLE_FRACTION_BITS as i32;
-// Saturated exponents stay far beyond any representable shift without i64 overflow.
-const NUMERIC_EXPONENT_CLAMP: i64 = 1 << 60;
-const DECIMAL_BINARY_DENOMINATOR_FACTOR: u16 = DECIMAL_RADIX as u16 / 2;
-const PRETTY_DOUBLE_SIGNIFICANT_DIGITS: usize = 17;
-const PRETTY_DOUBLE_FIXED_MIN_EXPONENT: i32 = -4;
-const PRETTY_DOUBLE_EXPONENT_WIDTH: usize = 2;
-const PRETTY_BYTE_HEX_WIDTH: usize = (u8::BITS / HEX_DIGIT_BITS) as usize;
+pub(crate) const MAX_VARIANT_DEPTH: usize = 64;
+pub(crate) const MAX_VARIANT_TYPE_BYTES: usize = 255;
+
+const DOUBLE_FRAC_BITS: u32 = 52;
+const DOUBLE_FRAC_MASK: u64 = (1_u64 << 52) - 1;
+const DOUBLE_SIGN_MASK: u64 = 1_u64 << 63;
+const DOUBLE_MAX_EXP: i32 = 1023;
+const DOUBLE_MIN_NORMAL: i32 = -1022;
+const DOUBLE_MIN_SUBNORMAL: i32 = -1074;
+const EXP_CLAMP: i64 = 1 << 60;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VariantBasicType {
-    Boolean,
-    Byte,
-    Int16,
-    Uint16,
-    Int32,
-    Uint32,
-    Int64,
-    Uint64,
-    Handle,
-    Double,
-    String,
-    ObjectPath,
-    Signature,
+    Boolean, Byte, Int16, Uint16, Int32, Uint32, Int64, Uint64, Handle, Double, String, ObjectPath, Signature,
 }
+
+const BASIC_META: [(VariantBasicType, u8, &str); 13] = [
+    (VariantBasicType::Boolean, b'b', "boolean"),
+    (VariantBasicType::Byte, b'y', "byte"),
+    (VariantBasicType::Int16, b'n', "int16"),
+    (VariantBasicType::Uint16, b'q', "uint16"),
+    (VariantBasicType::Int32, b'i', "int32"),
+    (VariantBasicType::Uint32, b'u', "uint32"),
+    (VariantBasicType::Int64, b'x', "int64"),
+    (VariantBasicType::Uint64, b't', "uint64"),
+    (VariantBasicType::Handle, b'h', "handle"),
+    (VariantBasicType::Double, b'd', "double"),
+    (VariantBasicType::String, b's', "string"),
+    (VariantBasicType::ObjectPath, b'o', "objectpath"),
+    (VariantBasicType::Signature, b'g', "signature"),
+];
 
 impl VariantBasicType {
     pub const fn code(self) -> char {
-        match self {
-            Self::Boolean => 'b',
-            Self::Byte => 'y',
-            Self::Int16 => 'n',
-            Self::Uint16 => 'q',
-            Self::Int32 => 'i',
-            Self::Uint32 => 'u',
-            Self::Int64 => 'x',
-            Self::Uint64 => 't',
-            Self::Handle => 'h',
-            Self::Double => 'd',
-            Self::String => 's',
-            Self::ObjectPath => 'o',
-            Self::Signature => 'g',
+        let mut i = 0;
+        while i < BASIC_META.len() {
+            if BASIC_META[i].0 as u8 == self as u8 { return BASIC_META[i].1 as char; }
+            i += 1;
         }
+        'b'
     }
-
-    fn from_code(code: u8) -> Option<Self> {
-        Some(match code {
-            b'b' => Self::Boolean,
-            b'y' => Self::Byte,
-            b'n' => Self::Int16,
-            b'q' => Self::Uint16,
-            b'i' => Self::Int32,
-            b'u' => Self::Uint32,
-            b'x' => Self::Int64,
-            b't' => Self::Uint64,
-            b'h' => Self::Handle,
-            b'd' => Self::Double,
-            b's' => Self::String,
-            b'o' => Self::ObjectPath,
-            b'g' => Self::Signature,
-            _ => return None,
-        })
-    }
-
-    fn keyword(word: &str) -> Option<Self> {
-        Some(match word {
-            "boolean" => Self::Boolean,
-            "byte" => Self::Byte,
-            "int16" => Self::Int16,
-            "uint16" => Self::Uint16,
-            "int32" => Self::Int32,
-            "uint32" => Self::Uint32,
-            "int64" => Self::Int64,
-            "uint64" => Self::Uint64,
-            "handle" => Self::Handle,
-            "double" => Self::Double,
-            "string" => Self::String,
-            "objectpath" => Self::ObjectPath,
-            "signature" => Self::Signature,
-            _ => return None,
-        })
-    }
-
+    fn from_code(c: u8) -> Option<Self> { BASIC_META.iter().find(|m| m.1 == c).map(|m| m.0) }
+    fn keyword(w: &str) -> Option<Self> { BASIC_META.iter().find(|m| m.2 == w).map(|m| m.0) }
     fn numeric(self) -> bool {
-        matches!(
-            self,
-            Self::Byte
-                | Self::Int16
-                | Self::Uint16
-                | Self::Int32
-                | Self::Uint32
-                | Self::Int64
-                | Self::Uint64
-                | Self::Handle
-                | Self::Double
-        )
+        !matches!(self, Self::Boolean | Self::String | Self::ObjectPath | Self::Signature)
     }
 }
 
@@ -134,880 +61,407 @@ pub enum VariantType {
 }
 
 impl VariantType {
-    // Publicly built types must keep basic dictionary keys and bounded nesting.
     fn validate(&self, depth: usize) -> Result<(), VariantTextError> {
-        if depth >= MAX_VARIANT_DEPTH {
-            return Err(error(0, VariantTextErrorKind::Depth));
-        }
+        if depth >= MAX_VARIANT_DEPTH { return Err(err(0, VariantTextErrorKind::Depth)); }
         match self {
-            Self::Array(child) | Self::Maybe(child) => child.validate(depth + 1),
-            Self::Tuple(children) => children
-                .iter()
-                .try_for_each(|child| child.validate(depth + 1)),
-            Self::DictEntry(key, value) => {
-                if !matches!(key.as_ref(), Self::Basic(_)) {
-                    return Err(error(0, VariantTextErrorKind::InvalidType));
-                }
-                value.validate(depth + 1)
+            Self::Array(c) | Self::Maybe(c) => c.validate(depth + 1),
+            Self::Tuple(cs) => cs.iter().try_for_each(|c| c.validate(depth + 1)),
+            Self::DictEntry(k, v) => {
+                if !matches!(k.as_ref(), Self::Basic(_)) { return Err(err(0, VariantTextErrorKind::InvalidType)); }
+                v.validate(depth + 1)
             }
             _ => Ok(()),
         }
     }
 
     pub fn parse(text: &str) -> Result<Self, VariantTextError> {
-        if text.len() > MAX_VARIANT_TYPE_BYTES {
-            return Err(error(
-                MAX_VARIANT_TYPE_BYTES,
-                VariantTextErrorKind::InvalidType,
-            ));
-        }
-        let mut offset = 0;
-        let result = parse_type(text.as_bytes(), &mut offset, 0)?;
-        if offset != text.len() {
-            return Err(error(offset, VariantTextErrorKind::InvalidType));
-        }
-        Ok(result)
+        if text.len() > MAX_VARIANT_TYPE_BYTES { return Err(err(MAX_VARIANT_TYPE_BYTES, VariantTextErrorKind::InvalidType)); }
+        let mut off = 0;
+        let res = parse_type(text.as_bytes(), &mut off, 0)?;
+        if off != text.len() { return Err(err(off, VariantTextErrorKind::InvalidType)); }
+        Ok(res)
     }
 
     pub fn signature(&self) -> String {
-        let mut text = String::new();
-        self.write_signature(&mut text);
-        text
+        let mut s = String::new();
+        self.write_sig(&mut s);
+        s
     }
 
-    fn write_signature(&self, text: &mut String) {
+    fn write_sig(&self, s: &mut String) {
         match self {
-            Self::Basic(kind) => text.push(kind.code()),
-            Self::Variant => text.push('v'),
-            Self::Array(child) | Self::Maybe(child) => {
-                text.push(if matches!(self, Self::Array(_)) {
-                    'a'
-                } else {
-                    'm'
-                });
-                child.write_signature(text);
-            }
-            Self::Tuple(children) => {
-                text.push('(');
-                for child in children {
-                    child.write_signature(text);
-                }
-                text.push(')');
-            }
-            Self::DictEntry(key, value) => {
-                text.push('{');
-                key.write_signature(text);
-                value.write_signature(text);
-                text.push('}');
-            }
+            Self::Basic(k) => s.push(k.code()),
+            Self::Variant => s.push('v'),
+            Self::Array(c) => { s.push('a'); c.write_sig(s); }
+            Self::Maybe(c) => { s.push('m'); c.write_sig(s); }
+            Self::Tuple(cs) => { s.push('('); for c in cs { c.write_sig(s); } s.push(')'); }
+            Self::DictEntry(k, v) => { s.push('{'); k.write_sig(s); v.write_sig(s); s.push('}'); }
         }
     }
 }
 
-fn parse_type(
-    bytes: &[u8],
-    offset: &mut usize,
-    depth: usize,
-) -> Result<VariantType, VariantTextError> {
-    if depth >= MAX_VARIANT_DEPTH {
-        return Err(error(*offset, VariantTextErrorKind::Depth));
-    }
-    let code = *bytes
-        .get(*offset)
-        .ok_or_else(|| error(*offset, VariantTextErrorKind::InvalidType))?;
-    *offset += 1;
-    if let Some(basic) = VariantBasicType::from_code(code) {
-        return Ok(VariantType::Basic(basic));
-    }
+fn parse_type(b: &[u8], off: &mut usize, depth: usize) -> Result<VariantType, VariantTextError> {
+    if depth >= MAX_VARIANT_DEPTH { return Err(err(*off, VariantTextErrorKind::Depth)); }
+    let code = *b.get(*off).ok_or_else(|| err(*off, VariantTextErrorKind::InvalidType))?;
+    *off += 1;
+    if let Some(basic) = VariantBasicType::from_code(code) { return Ok(VariantType::Basic(basic)); }
     Ok(match code {
         b'v' => VariantType::Variant,
-        b'a' | b'm' => {
-            let child = Box::new(parse_type(bytes, offset, depth + 1)?);
-            if code == b'a' {
-                VariantType::Array(child)
-            } else {
-                VariantType::Maybe(child)
-            }
-        }
+        b'a' => VariantType::Array(Box::new(parse_type(b, off, depth + 1)?)),
+        b'm' => VariantType::Maybe(Box::new(parse_type(b, off, depth + 1)?)),
         b'(' => {
-            let mut children = Vec::new();
-            while bytes.get(*offset) != Some(&b')') {
-                children.push(parse_type(bytes, offset, depth + 1)?);
-            }
-            *offset += 1;
-            VariantType::Tuple(children)
+            let mut cs = Vec::new();
+            while b.get(*off) != Some(&b')') { cs.push(parse_type(b, off, depth + 1)?); }
+            *off += 1;
+            VariantType::Tuple(cs)
         }
         b'{' => {
-            let key = parse_type(bytes, offset, depth + 1)?;
-            if !matches!(key, VariantType::Basic(_)) {
-                return Err(error(*offset, VariantTextErrorKind::InvalidType));
-            }
-            let value = parse_type(bytes, offset, depth + 1)?;
-            if bytes.get(*offset) != Some(&b'}') {
-                return Err(error(*offset, VariantTextErrorKind::InvalidType));
-            }
-            *offset += 1;
-            VariantType::DictEntry(Box::new(key), Box::new(value))
+            let k = parse_type(b, off, depth + 1)?;
+            if !matches!(k, VariantType::Basic(_)) { return Err(err(*off, VariantTextErrorKind::InvalidType)); }
+            let v = parse_type(b, off, depth + 1)?;
+            if b.get(*off) != Some(&b'}') { return Err(err(*off, VariantTextErrorKind::InvalidType)); }
+            *off += 1;
+            VariantType::DictEntry(Box::new(k), Box::new(v))
         }
-        _ => return Err(error(*offset - 1, VariantTextErrorKind::InvalidType)),
+        _ => return Err(err(*off - 1, VariantTextErrorKind::InvalidType)),
     })
 }
 
-// Container types retain empty-array/maybe authority and dictionary order.
-// Float values preserve IEEE bits, including signed zero and nonfinite values.
 #[derive(Clone, Debug, PartialEq)]
 pub enum VariantValue {
-    Boolean(bool),
-    Byte(u8),
-    Int16(i16),
-    Uint16(u16),
-    Int32(i32),
-    Uint32(u32),
-    Int64(i64),
-    Uint64(u64),
-    Handle(i32),
-    Double(f64),
-    String(String),
-    ObjectPath(String),
-    Signature(String),
-    Array {
-        element_type: VariantType,
-        values: Vec<VariantValue>,
-    },
+    Boolean(bool), Byte(u8), Int16(i16), Uint16(u16), Int32(i32), Uint32(u32), Int64(i64), Uint64(u64),
+    Handle(i32), Double(f64), String(String), ObjectPath(String), Signature(String),
+    Array { element_type: VariantType, values: Vec<VariantValue> },
     Tuple(Vec<VariantValue>),
     DictEntry(Box<VariantValue>, Box<VariantValue>),
-    Maybe {
-        element_type: VariantType,
-        value: Option<Box<VariantValue>>,
-    },
+    Maybe { element_type: VariantType, value: Option<Box<VariantValue>> },
     Variant(Box<VariantValue>),
 }
 
 impl VariantValue {
-    // Action binding no-op detection compares canonical typed bits, not f64 equality.
-    pub(crate) fn equivalent(&self, other: &Self) -> bool {
-        self.equivalent_inner(other, false)
-    }
+    pub(crate) fn equivalent(&self, other: &Self) -> bool { self.eq_inner(other, false) }
+    pub(crate) fn text_equivalent(&self, other: &Self) -> bool { self.eq_inner(other, true) }
 
-    pub(crate) fn text_equivalent(&self, other: &Self) -> bool {
-        self.equivalent_inner(other, true)
-    }
-
-    fn equivalent_inner(&self, other: &Self, text_identity: bool) -> bool {
+    fn eq_inner(&self, other: &Self, text_id: bool) -> bool {
         use VariantValue as V;
-        let all = |left: &[V], right: &[V]| {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(a, b)| a.equivalent_inner(b, text_identity))
-        };
+        let all = |l: &[V], r: &[V]| l.len() == r.len() && l.iter().zip(r).all(|(a, b)| a.eq_inner(b, text_id));
         match (self, other) {
-            (V::Double(a), V::Double(b)) => {
-                a.to_bits() == b.to_bits()
-                    || text_identity
-                        && a.is_nan()
-                        && b.is_nan()
-                        && a.is_sign_negative() == b.is_sign_negative()
-            }
-            (
-                V::Array {
-                    element_type: a,
-                    values: left,
-                },
-                V::Array {
-                    element_type: b,
-                    values: right,
-                },
-            ) => a == b && all(left, right),
-            (V::Tuple(left), V::Tuple(right)) => all(left, right),
-            (V::DictEntry(ak, av), V::DictEntry(bk, bv)) => {
-                ak.equivalent_inner(bk, text_identity) && av.equivalent_inner(bv, text_identity)
-            }
-            (
-                V::Maybe {
-                    element_type: a,
-                    value: left,
-                },
-                V::Maybe {
-                    element_type: b,
-                    value: right,
-                },
-            ) => {
-                a == b
-                    && match (left, right) {
-                        (None, None) => true,
-                        (Some(a), Some(b)) => a.equivalent_inner(b, text_identity),
-                        _ => false,
-                    }
-            }
-            (V::Variant(a), V::Variant(b)) => a.equivalent_inner(b, text_identity),
+            (V::Double(a), V::Double(b)) => a.to_bits() == b.to_bits() || (text_id && a.is_nan() && b.is_nan() && a.is_sign_negative() == b.is_sign_negative()),
+            (V::Array { element_type: a, values: l }, V::Array { element_type: b, values: r }) => a == b && all(l, r),
+            (V::Tuple(l), V::Tuple(r)) => all(l, r),
+            (V::DictEntry(ak, av), V::DictEntry(bk, bv)) => ak.eq_inner(bk, text_id) && av.eq_inner(bv, text_id),
+            (V::Maybe { element_type: a, value: l }, V::Maybe { element_type: b, value: r }) => a == b && match (l, r) {
+                (None, None) => true, (Some(a), Some(b)) => a.eq_inner(b, text_id), _ => false,
+            },
+            (V::Variant(a), V::Variant(b)) => a.eq_inner(b, text_id),
             (a, b) => a == b,
         }
     }
 
     pub fn value_type(&self) -> VariantType {
         use VariantBasicType as B;
-        let basic = match self {
-            Self::Boolean(_) => B::Boolean,
-            Self::Byte(_) => B::Byte,
-            Self::Int16(_) => B::Int16,
-            Self::Uint16(_) => B::Uint16,
-            Self::Int32(_) => B::Int32,
-            Self::Uint32(_) => B::Uint32,
-            Self::Int64(_) => B::Int64,
-            Self::Uint64(_) => B::Uint64,
-            Self::Handle(_) => B::Handle,
-            Self::Double(_) => B::Double,
-            Self::String(_) => B::String,
-            Self::ObjectPath(_) => B::ObjectPath,
-            Self::Signature(_) => B::Signature,
-            Self::Array { element_type, .. } => {
-                return VariantType::Array(Box::new(element_type.clone()));
-            }
-            Self::Maybe { element_type, .. } => {
-                return VariantType::Maybe(Box::new(element_type.clone()));
-            }
-            Self::Tuple(values) => {
-                return VariantType::Tuple(values.iter().map(Self::value_type).collect());
-            }
-            Self::DictEntry(key, value) => {
-                return VariantType::DictEntry(
-                    Box::new(key.value_type()),
-                    Box::new(value.value_type()),
-                );
-            }
-            Self::Variant(_) => return VariantType::Variant,
-        };
-        VariantType::Basic(basic)
-    }
-
-    // Publicly constructed trees must satisfy the same type rules as text inputs
-    // before they enter an action key or a text formatter.
-    pub fn checked_type(&self) -> Result<VariantType, VariantTextError> {
-        self.checked_type_at(0)
-    }
-
-    fn checked_type_at(&self, depth: usize) -> Result<VariantType, VariantTextError> {
-        if depth >= MAX_VARIANT_DEPTH {
-            return Err(error(0, VariantTextErrorKind::Depth));
+        match self {
+            Self::Boolean(_) => VariantType::Basic(B::Boolean), Self::Byte(_) => VariantType::Basic(B::Byte),
+            Self::Int16(_) => VariantType::Basic(B::Int16), Self::Uint16(_) => VariantType::Basic(B::Uint16),
+            Self::Int32(_) => VariantType::Basic(B::Int32), Self::Uint32(_) => VariantType::Basic(B::Uint32),
+            Self::Int64(_) => VariantType::Basic(B::Int64), Self::Uint64(_) => VariantType::Basic(B::Uint64),
+            Self::Handle(_) => VariantType::Basic(B::Handle), Self::Double(_) => VariantType::Basic(B::Double),
+            Self::String(_) => VariantType::Basic(B::String), Self::ObjectPath(_) => VariantType::Basic(B::ObjectPath),
+            Self::Signature(_) => VariantType::Basic(B::Signature),
+            Self::Array { element_type, .. } => VariantType::Array(Box::new(element_type.clone())),
+            Self::Maybe { element_type, .. } => VariantType::Maybe(Box::new(element_type.clone())),
+            Self::Tuple(vs) => VariantType::Tuple(vs.iter().map(Self::value_type).collect()),
+            Self::DictEntry(k, v) => VariantType::DictEntry(Box::new(k.value_type()), Box::new(v.value_type())),
+            Self::Variant(_) => VariantType::Variant,
         }
-        let child = |value: &Self| value.checked_type_at(depth + 1);
+    }
+
+    pub(crate) fn checked_type(&self) -> Result<VariantType, VariantTextError> { self.checked_at(0) }
+
+    fn checked_at(&self, depth: usize) -> Result<VariantType, VariantTextError> {
+        if depth >= MAX_VARIANT_DEPTH { return Err(err(0, VariantTextErrorKind::Depth)); }
+        let ch = |v: &Self| v.checked_at(depth + 1);
         let kind = match self {
-            Self::String(text) | Self::ObjectPath(text) | Self::Signature(text) => {
-                if text.contains('\0') {
-                    return Err(error(0, VariantTextErrorKind::EmbeddedNul));
-                }
-                if matches!(self, Self::ObjectPath(_)) && !valid_object_path(text) {
-                    return Err(error(0, VariantTextErrorKind::InvalidObjectPath));
-                }
-                if matches!(self, Self::Signature(_)) && !valid_bus_signature(text) {
-                    return Err(error(0, VariantTextErrorKind::InvalidSignature));
-                }
+            Self::String(t) | Self::ObjectPath(t) | Self::Signature(t) => {
+                if t.contains('\0') { return Err(err(0, VariantTextErrorKind::EmbeddedNul)); }
+                if matches!(self, Self::ObjectPath(_)) && !valid_object_path(t) { return Err(err(0, VariantTextErrorKind::InvalidObjectPath)); }
+                if matches!(self, Self::Signature(_)) && !valid_bus_signature(t) { return Err(err(0, VariantTextErrorKind::InvalidSignature)); }
                 self.value_type()
             }
-            Self::Array {
-                element_type,
-                values,
-            } => {
-                for value in values {
-                    if child(value)? != *element_type {
-                        return Err(error(0, VariantTextErrorKind::TypeConflict));
-                    }
-                }
+            Self::Array { element_type, values } => {
+                for v in values { if ch(v)? != *element_type { return Err(err(0, VariantTextErrorKind::TypeConflict)); } }
                 VariantType::Array(Box::new(element_type.clone()))
             }
-            Self::Maybe {
-                element_type,
-                value,
-            } => {
-                if let Some(value) = value {
-                    if child(value)? != *element_type {
-                        return Err(error(0, VariantTextErrorKind::TypeConflict));
-                    }
-                }
+            Self::Maybe { element_type, value } => {
+                if let Some(v) = value && ch(v)? != *element_type { return Err(err(0, VariantTextErrorKind::TypeConflict)); }
                 VariantType::Maybe(Box::new(element_type.clone()))
             }
-            Self::Tuple(values) => {
-                VariantType::Tuple(values.iter().map(child).collect::<Result<_, _>>()?)
-            }
-            Self::DictEntry(key, value) => {
-                VariantType::DictEntry(Box::new(child(key)?), Box::new(child(value)?))
-            }
-            Self::Variant(value) => {
-                child(value)?;
-                VariantType::Variant
-            }
+            Self::Tuple(vs) => VariantType::Tuple(vs.iter().map(ch).collect::<Result<_, _>>()?),
+            Self::DictEntry(k, v) => VariantType::DictEntry(Box::new(ch(k)?), Box::new(ch(v)?)),
+            Self::Variant(v) => { ch(v)?; VariantType::Variant }
             _ => self.value_type(),
         };
         kind.validate(depth)?;
         Ok(kind)
     }
 
-    /// Produce explicitly typed variant text. This is a parseable representation,
-    /// not GLib's optional pretty-print spelling or binary ABI.
     pub fn to_text(&self) -> Result<String, VariantTextError> {
         self.checked_type()?;
-        let mut writer = VariantTextWriter {
-            text: String::new(),
-        };
-        writer.value(self, true);
-        Ok(writer.text)
+        let mut w = Writer { out: String::new(), pretty: false };
+        w.write(self, true);
+        Ok(w.out)
     }
 
-    /// GTK action keys use the typed GLib pretty-print form: first-element
-    /// annotations, bytestring shorthand and locale-independent 17-digit doubles.
-    pub fn to_canonical_text(&self) -> Result<String, VariantTextError> {
+    pub(crate) fn to_canonical_text(&self) -> Result<String, VariantTextError> {
         self.checked_type()?;
-        let mut writer = VariantTextWriter {
-            text: String::new(),
-        };
-        writer.pretty_value(self, true);
-        Ok(writer.text)
+        let mut w = Writer { out: String::new(), pretty: true };
+        w.write(self, true);
+        Ok(w.out)
     }
 
     pub fn parse(text: &str) -> Result<Self, VariantTextError> {
-        Self::parse_as(text, None)
-    }
-
-    pub fn parse_as(text: &str, expected: Option<&VariantType>) -> Result<Self, VariantTextError> {
-        if let Some(offset) = text.bytes().position(|byte| byte == 0) {
-            return Err(error(offset, VariantTextErrorKind::EmbeddedNul));
-        }
-        let mut parser = Parser { text, offset: 0 };
-        let syntax = parser.value(0)?;
-        parser.space();
-        if parser.offset != text.len() {
-            return Err(error(parser.offset, VariantTextErrorKind::TrailingInput));
-        }
-        let kind = if let Some(expected) = expected {
-            expected.validate(0)?;
-            expected.clone()
-        } else {
-            syntax.pattern()?.resolve(syntax.offset)?
-        };
-        syntax.convert(&kind, 0)
+        if let Some(off) = text.bytes().position(|b| b == 0) { return Err(err(off, VariantTextErrorKind::EmbeddedNul)); }
+        let mut p = Parser { text, offset: 0 };
+        let syn = p.value(0)?;
+        p.space();
+        if p.offset != text.len() { return Err(err(p.offset, VariantTextErrorKind::TrailingInput)); }
+        let kind = syn.pattern()?.resolve(syn.offset)?;
+        syn.convert(&kind, 0)
     }
 }
 
-struct VariantTextWriter {
-    text: String,
-}
+struct Writer { out: String, pretty: bool }
 
-// Writers run after checked_type, so container element shapes are already known.
-impl VariantTextWriter {
-    fn push(&mut self, text: &str) {
-        self.text.push_str(text);
-    }
-
-    fn annotation(&mut self, value: &VariantValue) {
-        self.push("@");
-        self.push(&value.value_type().signature());
-        self.push(" ");
-    }
+impl Writer {
+    fn push(&mut self, s: &str) { self.out.push_str(s); }
+    fn annotation(&mut self, v: &VariantValue) { self.push("@"); self.push(&v.value_type().signature()); self.push(" "); }
 
     fn quoted(&mut self, text: &str) {
-        self.push("'");
+        let q = if self.pretty && text.contains('\'') { '"' } else { '\'' };
+        self.out.push(q);
         for ch in text.chars() {
-            match ch {
-                '\'' => self.push("\\'"),
-                '\\' => self.push("\\\\"),
-                '\n' => self.push("\\n"),
-                '\r' => self.push("\\r"),
-                '\t' => self.push("\\t"),
-                ch if ch.is_control() => self.push(&format!("\\u{:04x}", u32::from(ch))),
-                ch => self.text.push(ch),
-            }
-        }
-        self.push("'");
-    }
-
-    fn pretty_quoted(&mut self, text: &str) {
-        let quote = if text.contains('\'') { '"' } else { '\'' };
-        self.text.push(quote);
-        for ch in text.chars() {
-            if crate::keysym::unicode_is_printable(ch) {
-                if ch == '\\' || ch == quote {
-                    self.push("\\");
+            if self.pretty {
+                if crate::keysym::unicode_is_printable(ch) {
+                    if ch == '\\' || ch == q { self.out.push('\\'); }
+                    self.out.push(ch);
+                } else {
+                    match ch {
+                        '\u{7}' => self.push("\\a"), '\u{8}' => self.push("\\b"), '\u{c}' => self.push("\\f"),
+                        '\n' => self.push("\\n"), '\r' => self.push("\\r"), '\t' => self.push("\\t"), '\u{b}' => self.push("\\v"),
+                        c if u32::from(c) <= 0xffff => self.push(&format!("\\u{:04x}", u32::from(c))),
+                        c => self.push(&format!("\\U{:08x}", u32::from(c))),
+                    }
                 }
-                self.text.push(ch);
-                continue;
-            }
-            match ch {
-                '\u{7}' => self.push("\\a"),
-                '\u{8}' => self.push("\\b"),
-                '\u{c}' => self.push("\\f"),
-                '\n' => self.push("\\n"),
-                '\r' => self.push("\\r"),
-                '\t' => self.push("\\t"),
-                '\u{b}' => self.push("\\v"),
-                ch if u32::from(ch) <= u32::from(u16::MAX) => self.push(&format!(
-                    "\\u{:0width$x}",
-                    u32::from(ch),
-                    width = UNICODE_SHORT_ESCAPE_DIGITS
-                )),
-                ch => self.push(&format!(
-                    "\\U{:0width$x}",
-                    u32::from(ch),
-                    width = UNICODE_LONG_ESCAPE_DIGITS
-                )),
+            } else {
+                match ch {
+                    '\'' => self.push("\\'"), '\\' => self.push("\\\\"), '\n' => self.push("\\n"),
+                    '\r' => self.push("\\r"), '\t' => self.push("\\t"),
+                    c if c.is_control() => self.push(&format!("\\u{:04x}", u32::from(c))),
+                    c => self.out.push(c),
+                }
             }
         }
-        self.text.push(quote);
+        self.out.push(q);
     }
 
     fn pretty_bytes(&mut self, values: &[VariantValue]) -> bool {
-        let bytes: Vec<u8> = values
-            .iter()
-            .filter_map(|value| match value {
-                VariantValue::Byte(byte) => Some(*byte),
-                _ => None,
-            })
-            .collect();
-        let Some((0, bytes)) = bytes.split_last() else {
-            return false;
-        };
-        if bytes.contains(&0) {
-            return false;
-        }
-        let quote = if bytes.contains(&b'\'') { "\"" } else { "'" };
-        self.push("b");
-        self.push(quote);
-        for byte in bytes {
-            match byte {
-                b'\x08' => self.push("\\b"),
-                b'\x0c' => self.push("\\f"),
-                b'\n' => self.push("\\n"),
-                b'\r' => self.push("\\r"),
-                b'\t' => self.push("\\t"),
-                b'\x0b' => self.push("\\v"),
-                b'\\' => self.push("\\\\"),
-                b'"' => self.push("\\\""),
-                byte if byte.is_ascii_graphic() || *byte == b' ' => {
-                    self.text.push(char::from(*byte))
-                }
-                byte => self.push(&format!("\\{byte:0width$o}", width = BYTE_ESCAPE_DIGITS)),
+        let bytes: Vec<u8> = values.iter().filter_map(|v| match v { VariantValue::Byte(b) => Some(*b), _ => None }).collect();
+        let Some((0, body)) = bytes.split_last() else { return false; };
+        if body.contains(&0) { return false; }
+        let q = if body.contains(&b'\'') { "\"" } else { "'" };
+        self.push("b"); self.push(q);
+        for &b in body {
+            match b {
+                b'\x08' => self.push("\\b"), b'\x0c' => self.push("\\f"), b'\n' => self.push("\\n"),
+                b'\r' => self.push("\\r"), b'\t' => self.push("\\t"), b'\x0b' => self.push("\\v"),
+                b'\\' => self.push("\\\\"), b'"' => self.push("\\\""),
+                b if b.is_ascii_graphic() || b == b' ' => self.out.push(char::from(b)),
+                b => self.push(&format!("\\{b:03o}")),
             }
         }
-        self.push(quote);
+        self.push(q);
         true
     }
 
-    fn pretty_value(&mut self, value: &VariantValue, annotate: bool) {
-        use VariantValue as V;
-        let keyword = match value {
-            V::ObjectPath(_) => "objectpath ",
-            V::Signature(_) => "signature ",
-            V::Byte(_) => "byte ",
-            V::Int16(_) => "int16 ",
-            V::Uint16(_) => "uint16 ",
-            V::Uint32(_) => "uint32 ",
-            V::Int64(_) => "int64 ",
-            V::Uint64(_) => "uint64 ",
-            V::Handle(_) => "handle ",
-            _ => "",
-        };
-        if annotate {
-            self.push(keyword);
-        }
-        match value {
-            V::Maybe { .. } => {
-                if annotate {
-                    self.annotation(value);
-                }
-                let mut child = value;
-                let mut present = 0;
-                while let V::Maybe { value, .. } = child {
-                    match value {
-                        Some(value) => {
-                            present += 1;
-                            child = value;
-                        }
-                        None => {
-                            for _ in 0..present {
-                                self.push("just ");
-                            }
-                            return self.push("nothing");
-                        }
-                    }
-                }
-                self.pretty_value(child, false)
-            }
-            V::Array {
-                element_type,
-                values,
-            } => {
-                if matches!(element_type, VariantType::Basic(VariantBasicType::Byte))
-                    && self.pretty_bytes(values)
-                {
-                    return;
-                }
-                let dictionary = matches!(element_type, VariantType::DictEntry(_, _));
-                if values.is_empty() && annotate {
-                    self.annotation(value);
-                }
-                self.push(if dictionary { "{" } else { "[" });
-                for (index, value) in values.iter().enumerate() {
-                    if index != 0 {
-                        self.push(", ");
-                    }
-                    match value {
-                        V::DictEntry(key, value) if dictionary => {
-                            self.pretty_value(key, annotate && index == 0);
-                            self.push(": ");
-                            self.pretty_value(value, annotate && index == 0);
-                        }
-                        value => self.pretty_value(value, annotate && index == 0),
-                    }
-                }
-                self.push(if dictionary { "}" } else { "]" })
-            }
-            V::Tuple(values) => {
-                self.push("(");
-                for (index, value) in values.iter().enumerate() {
-                    if index != 0 {
-                        self.push(", ");
-                    }
-                    self.pretty_value(value, annotate);
-                }
-                if values.len() == 1 {
-                    self.push(",");
-                }
-                self.push(")")
-            }
-            V::DictEntry(key, value) => {
-                self.push("{");
-                self.pretty_value(key, annotate);
-                self.push(", ");
-                self.pretty_value(value, annotate);
-                self.push("}")
-            }
-            V::Variant(value) => {
-                self.push("<");
-                self.pretty_value(value, true);
-                self.push(">")
-            }
-            V::String(value) | V::ObjectPath(value) | V::Signature(value) => {
-                self.pretty_quoted(value)
-            }
-            V::Boolean(value) => self.push(if *value { "true" } else { "false" }),
-            V::Byte(value) => self.push(&format!(
-                "0x{value:0width$x}",
-                width = PRETTY_BYTE_HEX_WIDTH
-            )),
-            V::Int16(value) => self.push(&value.to_string()),
-            V::Uint16(value) => self.push(&value.to_string()),
-            V::Int32(value) | V::Handle(value) => self.push(&value.to_string()),
-            V::Uint32(value) => self.push(&value.to_string()),
-            V::Int64(value) => self.push(&value.to_string()),
-            V::Uint64(value) => self.push(&value.to_string()),
-            V::Double(value) => self.push(&pretty_double(*value)),
-        }
-    }
-
-    fn value(&mut self, value: &VariantValue, annotate: bool) {
+    fn write(&mut self, value: &VariantValue, annotate: bool) {
         use VariantValue as V;
         if annotate {
-            self.annotation(value);
-        }
-        match value {
-            V::Boolean(value) => self.push(if *value { "true" } else { "false" }),
-            V::Byte(value) => self.push(&format!("0x{value:02x}")),
-            V::Int16(value) => self.push(&value.to_string()),
-            V::Uint16(value) => self.push(&value.to_string()),
-            V::Int32(value) | V::Handle(value) => self.push(&value.to_string()),
-            V::Uint32(value) => self.push(&value.to_string()),
-            V::Int64(value) => self.push(&value.to_string()),
-            V::Uint64(value) => self.push(&value.to_string()),
-            V::Double(value) if value.is_nan() => self.push(if value.is_sign_negative() {
-                "-nan"
+            if self.pretty {
+                let kw = match value {
+                    V::ObjectPath(_) => "objectpath ", V::Signature(_) => "signature ", V::Byte(_) => "byte ",
+                    V::Int16(_) => "int16 ", V::Uint16(_) => "uint16 ", V::Uint32(_) => "uint32 ",
+                    V::Int64(_) => "int64 ", V::Uint64(_) => "uint64 ", V::Handle(_) => "handle ", _ => "",
+                };
+                self.push(kw);
             } else {
-                "nan"
-            }),
-            V::Double(value) => self.push(&format!("{value:?}")),
-            V::String(value) | V::ObjectPath(value) | V::Signature(value) => self.quoted(value),
-            V::Array {
-                element_type,
-                values,
-            } => {
-                let dictionary = matches!(element_type, VariantType::DictEntry(_, _));
-                self.push(if dictionary { "{" } else { "[" });
-                for (index, value) in values.iter().enumerate() {
-                    if index != 0 {
-                        self.push(", ");
-                    }
-                    match value {
-                        V::DictEntry(key, value) if dictionary => {
-                            self.value(key, false);
-                            self.push(": ");
-                            self.value(value, false);
+                self.annotation(value);
+            }
+        }
+        match value {
+            V::Boolean(b) => self.push(if *b { "true" } else { "false" }),
+            V::Byte(b) => self.push(&format!("0x{b:02x}")),
+            V::Int16(v) => self.push(&v.to_string()), V::Uint16(v) => self.push(&v.to_string()),
+            V::Int32(v) | V::Handle(v) => self.push(&v.to_string()), V::Uint32(v) => self.push(&v.to_string()),
+            V::Int64(v) => self.push(&v.to_string()), V::Uint64(v) => self.push(&v.to_string()),
+            V::Double(v) if self.pretty => self.push(&pretty_double(*v)),
+            V::Double(v) if v.is_nan() => self.push(if v.is_sign_negative() { "-nan" } else { "nan" }),
+            V::Double(v) => self.push(&format!("{v:?}")),
+            V::String(s) | V::ObjectPath(s) | V::Signature(s) => self.quoted(s),
+            V::Maybe { value: inner, .. } => {
+                if self.pretty {
+                    if annotate { self.annotation(value); }
+                    let (mut cur, mut n) = (value, 0);
+                    while let V::Maybe { value: c, .. } = cur {
+                        match c {
+                            Some(v) => { n += 1; cur = v; }
+                            None => { for _ in 0..n { self.push("just "); } return self.push("nothing"); }
                         }
-                        value => self.value(value, false),
+                    }
+                    self.write(cur, false);
+                } else {
+                    match inner { Some(v) => { self.push("just "); self.write(v, false); } None => self.push("nothing") }
+                }
+            }
+            V::Array { element_type, values } => {
+                if self.pretty && matches!(element_type, VariantType::Basic(VariantBasicType::Byte)) && self.pretty_bytes(values) { return; }
+                let dict = matches!(element_type, VariantType::DictEntry(_, _));
+                if self.pretty && values.is_empty() && annotate { self.annotation(value); }
+                self.push(if dict { "{" } else { "[" });
+                for (i, v) in values.iter().enumerate() {
+                    if i != 0 { self.push(", "); }
+                    let sub = self.pretty && annotate && i == 0;
+                    match v {
+                        V::DictEntry(k, val) if dict => { self.write(k, sub); self.push(": "); self.write(val, sub); }
+                        v => self.write(v, sub),
                     }
                 }
-                self.push(if dictionary { "}" } else { "]" })
+                self.push(if dict { "}" } else { "]" });
             }
-            V::Tuple(values) => {
+            V::Tuple(vs) => {
                 self.push("(");
-                for (index, value) in values.iter().enumerate() {
-                    if index != 0 {
-                        self.push(", ");
-                    }
-                    self.value(value, false);
+                for (i, v) in vs.iter().enumerate() {
+                    if i != 0 { self.push(", "); }
+                    self.write(v, self.pretty && annotate);
                 }
-                if values.len() == 1 {
-                    self.push(",");
-                }
-                self.push(")")
+                if vs.len() == 1 { self.push(","); }
+                self.push(")");
             }
-            V::DictEntry(key, value) => {
-                self.push("{");
-                self.value(key, false);
-                self.push(", ");
-                self.value(value, false);
-                self.push("}")
+            V::DictEntry(k, v) => {
+                let sub = self.pretty && annotate;
+                self.push("{"); self.write(k, sub); self.push(", "); self.write(v, sub); self.push("}");
             }
-            V::Maybe { value, .. } => match value {
-                Some(value) => {
-                    self.push("just ");
-                    self.value(value, false)
-                }
-                None => self.push("nothing"),
-            },
-            V::Variant(value) => {
-                self.push("<");
-                self.value(value, true);
-                self.push(">")
-            }
+            V::Variant(v) => { self.push("<"); self.write(v, true); self.push(">"); }
         }
     }
 }
 
-// Implement the C-locale %.17g spelling with Rust's nearest/even decimal
-// formatter, then retain the variant grammar's explicit floating-point marker.
-fn pretty_double(value: f64) -> String {
-    if value.is_nan() {
-        return if value.is_sign_negative() {
-            "-nan"
-        } else {
-            "nan"
-        }
-        .to_owned();
-    }
-    if value.is_infinite() {
-        return if value.is_sign_negative() {
-            "-inf"
-        } else {
-            "inf"
-        }
-        .to_owned();
-    }
-    let scientific = format!(
-        "{value:.precision$e}",
-        precision = PRETTY_DOUBLE_SIGNIFICANT_DIGITS - 1
-    );
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .expect("Rust scientific formatting");
-    let exponent: i32 = exponent.parse().expect("Rust scientific exponent");
-    let (sign, mantissa) = mantissa
-        .strip_prefix('-')
-        .map_or(("", mantissa), |value| ("-", value));
-    let mut digits: String = mantissa.chars().filter(|ch| *ch != '.').collect();
-    while digits.len() > 1 && digits.ends_with('0') {
-        digits.pop();
-    }
-    if exponent < PRETTY_DOUBLE_FIXED_MIN_EXPONENT
-        || exponent >= PRETTY_DOUBLE_SIGNIFICANT_DIGITS as i32
-    {
-        let fraction = if digits.len() == 1 {
-            String::new()
-        } else {
-            format!(".{}", &digits[1..])
-        };
-        format!(
-            "{sign}{}{fraction}e{}{:0width$}",
-            &digits[..1],
-            if exponent < 0 { '-' } else { '+' },
-            exponent.unsigned_abs(),
-            width = PRETTY_DOUBLE_EXPONENT_WIDTH
-        )
-    } else if exponent < 0 {
-        format!("{sign}0.{}{}", "0".repeat((-exponent - 1) as usize), digits)
+fn pretty_double(v: f64) -> String {
+    if v.is_nan() { return if v.is_sign_negative() { "-nan" } else { "nan" }.to_owned(); }
+    if v.is_infinite() { return if v.is_sign_negative() { "-inf" } else { "inf" }.to_owned(); }
+    let sci = format!("{v:.16e}");
+    let (mant, exp_s) = sci.split_once('e').unwrap();
+    let exp: i32 = exp_s.parse().unwrap();
+    let (sign, mant) = mant.strip_prefix('-').map_or(("", mant), |s| ("-", s));
+    let mut digits: String = mant.chars().filter(|&c| c != '.').collect();
+    while digits.len() > 1 && digits.ends_with('0') { digits.pop(); }
+    if !(-4..17).contains(&exp) {
+        let frac = if digits.len() == 1 { String::new() } else { format!(".{}", &digits[1..]) };
+        format!("{sign}{}{frac}e{}{:02}", &digits[..1], if exp < 0 { '-' } else { '+' }, exp.unsigned_abs())
+    } else if exp < 0 {
+        format!("{sign}0.{}{digits}", "0".repeat((-exp - 1) as usize))
     } else {
-        let point = exponent as usize + 1;
-        if point >= digits.len() {
-            format!("{sign}{digits}{}.0", "0".repeat(point - digits.len()))
-        } else {
-            format!("{sign}{}.{}", &digits[..point], &digits[point..])
-        }
+        let pt = exp as usize + 1;
+        if pt >= digits.len() { format!("{sign}{digits}{}.0", "0".repeat(pt - digits.len())) }
+        else { format!("{sign}{}.{}", &digits[..pt], &digits[pt..]) }
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct VariantTextError {
-    pub offset: usize,
-    pub kind: VariantTextErrorKind,
-}
+pub struct VariantTextError { pub offset: usize, pub kind: VariantTextErrorKind }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VariantTextErrorKind {
-    Depth,
-    EmbeddedNul,
-    UnexpectedToken,
-    UnknownKeyword,
-    UnexpectedEnd,
-    UnterminatedString,
-    InvalidEscape,
-    InvalidType,
-    TypeConflict,
-    CannotInfer,
-    InvalidNumber,
-    NumberRange,
-    InvalidObjectPath,
-    InvalidSignature,
-    TrailingInput,
+    Depth, EmbeddedNul, UnexpectedToken, UnknownKeyword, UnexpectedEnd, UnterminatedString,
+    InvalidEscape, InvalidType, TypeConflict, CannotInfer, InvalidNumber, NumberRange,
+    InvalidObjectPath, InvalidSignature, TrailingInput,
 }
 
 impl fmt::Display for VariantTextError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "variant text at byte {}: {:?}",
-            self.offset, self.kind
-        )
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "variant text at byte {}: {:?}", self.offset, self.kind) }
 }
-
 impl std::error::Error for VariantTextError {}
-
-fn error(offset: usize, kind: VariantTextErrorKind) -> VariantTextError {
-    VariantTextError { offset, kind }
-}
+fn err(offset: usize, kind: VariantTextErrorKind) -> VariantTextError { VariantTextError { offset, kind } }
 
 #[derive(Clone)]
 enum Pattern {
-    Any,
-    Numeric,
-    String,
-    Basic(VariantBasicType),
-    Variant,
-    Array(Box<Pattern>),
-    Tuple(Vec<Pattern>),
-    Entry(Box<Pattern>, Box<Pattern>),
-    Maybe(Box<Pattern>),
-    Optional(Box<Pattern>),
+    Any, Numeric, String, Basic(VariantBasicType), Variant,
+    Array(Box<Pattern>), Tuple(Vec<Pattern>), Entry(Box<Pattern>, Box<Pattern>),
+    Maybe(Box<Pattern>), Optional(Box<Pattern>),
 }
 
 impl Pattern {
-    fn exact(kind: &VariantType) -> Self {
-        match kind {
-            VariantType::Basic(basic) => Self::Basic(*basic),
-            VariantType::Variant => Self::Variant,
-            VariantType::Array(child) => Self::Array(Box::new(Self::exact(child))),
-            VariantType::Maybe(child) => Self::Maybe(Box::new(Self::exact(child))),
-            VariantType::Tuple(children) => Self::Tuple(children.iter().map(Self::exact).collect()),
-            VariantType::DictEntry(key, value) => {
-                Self::Entry(Box::new(Self::exact(key)), Box::new(Self::exact(value)))
-            }
+    fn exact(k: &VariantType) -> Self {
+        match k {
+            VariantType::Basic(b) => Self::Basic(*b), VariantType::Variant => Self::Variant,
+            VariantType::Array(c) => Self::Array(Box::new(Self::exact(c))),
+            VariantType::Maybe(c) => Self::Maybe(Box::new(Self::exact(c))),
+            VariantType::Tuple(cs) => Self::Tuple(cs.iter().map(Self::exact).collect()),
+            VariantType::DictEntry(k, v) => Self::Entry(Box::new(Self::exact(k)), Box::new(Self::exact(v))),
         }
     }
 
-    fn unify(self, other: Self, offset: usize) -> Result<Self, VariantTextError> {
+    fn unify(self, other: Self, off: usize) -> Result<Self, VariantTextError> {
         use Pattern as P;
         Ok(match (self, other) {
-            (P::Any, value) | (value, P::Any) => value,
-            (P::Optional(a), P::Optional(b)) => P::Optional(Box::new(a.unify(*b, offset)?)),
-            (P::Optional(a), P::Maybe(b)) | (P::Maybe(b), P::Optional(a)) => {
-                P::Maybe(Box::new(P::Optional(a).unify(*b, offset)?))
-            }
-            (P::Optional(a), b) | (b, P::Optional(a)) => a.unify(b, offset)?,
-            (P::Maybe(a), P::Maybe(b)) => P::Maybe(Box::new(a.unify(*b, offset)?)),
+            (P::Any, v) | (v, P::Any) => v,
+            (P::Optional(a), P::Optional(b)) => P::Optional(Box::new(a.unify(*b, off)?)),
+            (P::Optional(a), P::Maybe(b)) | (P::Maybe(b), P::Optional(a)) => P::Maybe(Box::new(P::Optional(a).unify(*b, off)?)),
+            (P::Optional(a), b) | (b, P::Optional(a)) => a.unify(b, off)?,
+            (P::Maybe(a), P::Maybe(b)) => P::Maybe(Box::new(a.unify(*b, off)?)),
             (P::Numeric, P::Numeric) => P::Numeric,
             (P::Numeric, P::Basic(b)) | (P::Basic(b), P::Numeric) if b.numeric() => P::Basic(b),
             (P::String, P::String) => P::String,
-            (P::String, P::Basic(b)) | (P::Basic(b), P::String)
-                if matches!(
-                    b,
-                    VariantBasicType::String
-                        | VariantBasicType::ObjectPath
-                        | VariantBasicType::Signature
-                ) =>
-            {
-                P::Basic(b)
-            }
+            (P::String, P::Basic(b)) | (P::Basic(b), P::String) if matches!(b, VariantBasicType::String | VariantBasicType::ObjectPath | VariantBasicType::Signature) => P::Basic(b),
             (P::Basic(a), P::Basic(b)) if a == b => P::Basic(a),
             (P::Variant, P::Variant) => P::Variant,
-            (P::Array(a), P::Array(b)) => P::Array(Box::new(a.unify(*b, offset)?)),
-            (P::Tuple(a), P::Tuple(b)) if a.len() == b.len() => P::Tuple(
-                a.into_iter()
-                    .zip(b)
-                    .map(|(a, b)| a.unify(b, offset))
-                    .collect::<Result<_, _>>()?,
-            ),
-            (P::Entry(ak, av), P::Entry(bk, bv)) => P::Entry(
-                Box::new(ak.unify(*bk, offset)?),
-                Box::new(av.unify(*bv, offset)?),
-            ),
-            _ => return Err(error(offset, VariantTextErrorKind::TypeConflict)),
+            (P::Array(a), P::Array(b)) => P::Array(Box::new(a.unify(*b, off)?)),
+            (P::Tuple(a), P::Tuple(b)) if a.len() == b.len() => P::Tuple(a.into_iter().zip(b).map(|(x, y)| x.unify(y, off)).collect::<Result<_, _>>()?),
+            (P::Entry(ak, av), P::Entry(bk, bv)) => P::Entry(Box::new(ak.unify(*bk, off)?), Box::new(av.unify(*bv, off)?)),
+            _ => return Err(err(off, VariantTextErrorKind::TypeConflict)),
         })
     }
 
-    fn dictionary_key(self, offset: usize) -> Result<Self, VariantTextError> {
-        let key = match self {
-            Self::Optional(key) => *key,
-            key => key,
-        };
-        match key {
-            Self::Basic(_) | Self::Numeric | Self::String => Ok(key),
-            _ => Err(error(offset, VariantTextErrorKind::TypeConflict)),
-        }
+    fn dict_key(self, off: usize) -> Result<Self, VariantTextError> {
+        let k = match self { Self::Optional(k) => *k, k => k };
+        match k { Self::Basic(_) | Self::Numeric | Self::String => Ok(k), _ => Err(err(off, VariantTextErrorKind::TypeConflict)) }
     }
 
-    fn resolve(self, offset: usize) -> Result<VariantType, VariantTextError> {
+    fn resolve(self, off: usize) -> Result<VariantType, VariantTextError> {
         Ok(match self {
-            Self::Any => return Err(error(offset, VariantTextErrorKind::CannotInfer)),
+            Self::Any => return Err(err(off, VariantTextErrorKind::CannotInfer)),
             Self::Numeric => VariantType::Basic(VariantBasicType::Int32),
             Self::String => VariantType::Basic(VariantBasicType::String),
-            Self::Basic(basic) => VariantType::Basic(basic),
+            Self::Basic(b) => VariantType::Basic(b),
             Self::Variant => VariantType::Variant,
-            Self::Optional(child) => return child.resolve(offset),
-            Self::Array(child) => VariantType::Array(Box::new(child.resolve(offset)?)),
-            Self::Maybe(child) => VariantType::Maybe(Box::new(child.resolve(offset)?)),
-            Self::Tuple(children) => VariantType::Tuple(
-                children
-                    .into_iter()
-                    .map(|child| child.resolve(offset))
-                    .collect::<Result<_, _>>()?,
-            ),
-            Self::Entry(key, value) => {
-                let key = key.resolve(offset)?;
-                if !matches!(key, VariantType::Basic(_)) {
-                    return Err(error(offset, VariantTextErrorKind::TypeConflict));
-                }
-                VariantType::DictEntry(Box::new(key), Box::new(value.resolve(offset)?))
+            Self::Optional(c) => return c.resolve(off),
+            Self::Array(c) => VariantType::Array(Box::new(c.resolve(off)?)),
+            Self::Maybe(c) => VariantType::Maybe(Box::new(c.resolve(off)?)),
+            Self::Tuple(cs) => VariantType::Tuple(cs.into_iter().map(|c| c.resolve(off)).collect::<Result<_, _>>()?),
+            Self::Entry(k, v) => {
+                let k = k.resolve(off)?;
+                if !matches!(k, VariantType::Basic(_)) { return Err(err(off, VariantTextErrorKind::TypeConflict)); }
+                VariantType::DictEntry(Box::new(k), Box::new(v.resolve(off)?))
             }
         })
     }
 }
 
-struct Syntax<'a> {
-    offset: usize,
-    kind: SyntaxKind<'a>,
-}
-
+struct Syntax<'a> { offset: usize, kind: SyntaxKind<'a> }
 enum SyntaxKind<'a> {
-    Boolean(bool),
-    String(String),
-    Bytes(Vec<u8>),
-    Number(&'a str),
-    Array(Vec<Syntax<'a>>),
-    Dictionary(Vec<Syntax<'a>>),
-    Tuple(Vec<Syntax<'a>>),
-    Entry(Box<Syntax<'a>>, Box<Syntax<'a>>),
-    Maybe(Option<Box<Syntax<'a>>>),
-    Variant(Box<Syntax<'a>>),
-    Annotated(VariantType, Box<Syntax<'a>>),
+    Boolean(bool), String(String), Bytes(Vec<u8>), Number(&'a str),
+    Array(Vec<Syntax<'a>>), Dictionary(Vec<Syntax<'a>>), Tuple(Vec<Syntax<'a>>),
+    Entry(Box<Syntax<'a>>, Box<Syntax<'a>>), Maybe(Option<Box<Syntax<'a>>>),
+    Variant(Box<Syntax<'a>>), Annotated(VariantType, Box<Syntax<'a>>),
 }
 
 impl Syntax<'_> {
@@ -1015,812 +469,393 @@ impl Syntax<'_> {
         let inner = match &self.kind {
             SyntaxKind::Boolean(_) => Pattern::Basic(VariantBasicType::Boolean),
             SyntaxKind::String(_) => Pattern::String,
-            SyntaxKind::Bytes(_) => {
-                Pattern::Array(Box::new(Pattern::Basic(VariantBasicType::Byte)))
+            SyntaxKind::Bytes(_) => Pattern::Array(Box::new(Pattern::Basic(VariantBasicType::Byte))),
+            SyntaxKind::Number(t) => if num_is_float(t) { Pattern::Basic(VariantBasicType::Double) } else { Pattern::Numeric },
+            SyntaxKind::Array(cs) => {
+                let mut el = Pattern::Any;
+                for c in cs { el = el.unify(c.pattern()?, c.offset)?; }
+                Pattern::Array(Box::new(el))
             }
-            SyntaxKind::Number(text) => {
-                if number_is_float(text) {
-                    Pattern::Basic(VariantBasicType::Double)
-                } else {
-                    Pattern::Numeric
+            SyntaxKind::Dictionary(es) => {
+                let (mut kp, mut vp) = (Pattern::Any, None);
+                for e in es {
+                    let SyntaxKind::Entry(k, v) = &e.kind else { return Err(err(e.offset, VariantTextErrorKind::TypeConflict)); };
+                    kp = kp.unify(k.pattern()?, k.offset)?;
+                    if vp.is_none() { vp = Some(v.pattern()?); }
                 }
+                if !es.is_empty() { kp = kp.dict_key(self.offset)?; }
+                Pattern::Array(Box::new(Pattern::Entry(Box::new(kp), Box::new(vp.unwrap_or(Pattern::Any)))))
             }
-            SyntaxKind::Array(children) => {
-                let mut element = Pattern::Any;
-                for child in children {
-                    element = element.unify(child.pattern()?, child.offset)?;
-                }
-                Pattern::Array(Box::new(element))
-            }
-            SyntaxKind::Dictionary(entries) => {
-                let mut key_pattern = Pattern::Any;
-                let mut value_pattern = None;
-                for entry in entries {
-                    let SyntaxKind::Entry(key, value) = &entry.kind else {
-                        return Err(error(entry.offset, VariantTextErrorKind::TypeConflict));
-                    };
-                    key_pattern = key_pattern.unify(key.pattern()?, key.offset)?;
-                    if value_pattern.is_none() {
-                        value_pattern = Some(value.pattern()?);
-                    }
-                }
-                if !entries.is_empty() {
-                    key_pattern = key_pattern.dictionary_key(self.offset)?;
-                }
-                Pattern::Array(Box::new(Pattern::Entry(
-                    Box::new(key_pattern),
-                    Box::new(value_pattern.unwrap_or(Pattern::Any)),
-                )))
-            }
-            SyntaxKind::Tuple(children) => Pattern::Tuple(
-                children
-                    .iter()
-                    .map(Self::pattern)
-                    .collect::<Result<_, _>>()?,
-            ),
-            SyntaxKind::Entry(key, value) => Pattern::Entry(
-                Box::new(key.pattern()?.dictionary_key(key.offset)?),
-                Box::new(value.pattern()?),
-            ),
-            SyntaxKind::Maybe(value) => {
-                return Ok(Pattern::Maybe(Box::new(match value {
-                    Some(value) => value.pattern()?,
-                    None => Pattern::Any,
-                })));
-            }
+            SyntaxKind::Tuple(cs) => Pattern::Tuple(cs.iter().map(Self::pattern).collect::<Result<_, _>>()?),
+            SyntaxKind::Entry(k, v) => Pattern::Entry(Box::new(k.pattern()?.dict_key(k.offset)?), Box::new(v.pattern()?)),
+            SyntaxKind::Maybe(v) => return Ok(Pattern::Maybe(Box::new(match v { Some(v) => v.pattern()?, None => Pattern::Any }))),
             SyntaxKind::Variant(_) => Pattern::Variant,
-            SyntaxKind::Annotated(kind, _) => {
-                return Ok(Pattern::exact(kind));
-            }
+            SyntaxKind::Annotated(k, _) => return Ok(Pattern::exact(k)),
         };
         Ok(Pattern::Optional(Box::new(inner)))
     }
 
     fn convert(self, kind: &VariantType, depth: usize) -> Result<VariantValue, VariantTextError> {
-        if depth >= MAX_VARIANT_DEPTH {
-            return Err(error(self.offset, VariantTextErrorKind::Depth));
+        if depth >= MAX_VARIANT_DEPTH { return Err(err(self.offset, VariantTextErrorKind::Depth)); }
+        let (off, syn) = (self.offset, match self.kind { SyntaxKind::Annotated(_, c) => return c.convert(kind, depth + 1), k => k });
+        if let VariantType::Maybe(el) = kind {
+            let ch = match syn { SyntaxKind::Maybe(c) => c, k => Some(Box::new(Syntax { offset: off, kind: k })) };
+            return Ok(VariantValue::Maybe { element_type: (**el).clone(), value: ch.map(|c| c.convert(el, depth + 1).map(Box::new)).transpose()? });
         }
-        let Syntax {
-            offset,
-            kind: syntax,
-        } = self;
-        let syntax = match syntax {
-            SyntaxKind::Annotated(_, child) => {
-                return child.convert(kind, depth + 1);
+        let mis = || err(off, VariantTextErrorKind::TypeConflict);
+        Ok(match (syn, kind) {
+            (SyntaxKind::Boolean(b), VariantType::Basic(VariantBasicType::Boolean)) => VariantValue::Boolean(b),
+            (SyntaxKind::String(s), VariantType::Basic(VariantBasicType::String)) => VariantValue::String(s),
+            (SyntaxKind::String(s), VariantType::Basic(VariantBasicType::ObjectPath)) => {
+                if !valid_object_path(&s) { return Err(err(off, VariantTextErrorKind::InvalidObjectPath)); }
+                VariantValue::ObjectPath(s)
             }
-            syntax => syntax,
-        };
-        if let VariantType::Maybe(element) = kind {
-            let child = match syntax {
-                SyntaxKind::Maybe(child) => child,
-                kind => Some(Box::new(Syntax { offset, kind })),
-            };
-            return Ok(VariantValue::Maybe {
-                element_type: (**element).clone(),
-                value: child
-                    .map(|child| child.convert(element, depth + 1).map(Box::new))
-                    .transpose()?,
-            });
-        }
-        let mismatch = || error(offset, VariantTextErrorKind::TypeConflict);
-        Ok(match (syntax, kind) {
-            (SyntaxKind::Boolean(value), VariantType::Basic(VariantBasicType::Boolean)) => {
-                VariantValue::Boolean(value)
+            (SyntaxKind::String(s), VariantType::Basic(VariantBasicType::Signature)) => {
+                if !valid_bus_signature(&s) { return Err(err(off, VariantTextErrorKind::InvalidSignature)); }
+                VariantValue::Signature(s)
             }
-            (SyntaxKind::String(text), VariantType::Basic(VariantBasicType::String)) => {
-                VariantValue::String(text)
+            (SyntaxKind::Number(t), VariantType::Basic(b)) => parse_number(t, *b, off)?,
+            (SyntaxKind::Bytes(bs), VariantType::Array(el)) if **el == VariantType::Basic(VariantBasicType::Byte) =>
+                VariantValue::Array { element_type: (**el).clone(), values: bs.into_iter().map(VariantValue::Byte).collect() },
+            (SyntaxKind::Dictionary(_), VariantType::Array(el)) if !matches!(el.as_ref(), VariantType::DictEntry(_, _)) => return Err(mis()),
+            (SyntaxKind::Array(cs) | SyntaxKind::Dictionary(cs), VariantType::Array(el)) =>
+                VariantValue::Array { element_type: (**el).clone(), values: cs.into_iter().map(|c| c.convert(el, depth + 1)).collect::<Result<_, _>>()? },
+            (SyntaxKind::Tuple(cs), VariantType::Tuple(ts)) if cs.len() == ts.len() =>
+                VariantValue::Tuple(cs.into_iter().zip(ts).map(|(c, t)| c.convert(t, depth + 1)).collect::<Result<_, _>>()?),
+            (SyntaxKind::Entry(k, v), VariantType::DictEntry(kt, vt)) =>
+                VariantValue::DictEntry(Box::new(k.convert(kt, depth + 1)?), Box::new(v.convert(vt, depth + 1)?)),
+            (SyntaxKind::Variant(c), VariantType::Variant) => {
+                let ct = c.pattern()?.resolve(c.offset)?;
+                VariantValue::Variant(Box::new(c.convert(&ct, depth + 1)?))
             }
-            (SyntaxKind::String(text), VariantType::Basic(VariantBasicType::ObjectPath)) => {
-                if !valid_object_path(&text) {
-                    return Err(error(offset, VariantTextErrorKind::InvalidObjectPath));
-                }
-                VariantValue::ObjectPath(text)
-            }
-            (SyntaxKind::String(text), VariantType::Basic(VariantBasicType::Signature)) => {
-                if !valid_bus_signature(&text) {
-                    return Err(error(offset, VariantTextErrorKind::InvalidSignature));
-                }
-                VariantValue::Signature(text)
-            }
-            (SyntaxKind::Number(text), VariantType::Basic(basic)) => {
-                parse_number(text, *basic, offset)?
-            }
-            (SyntaxKind::Bytes(bytes), VariantType::Array(element))
-                if **element == VariantType::Basic(VariantBasicType::Byte) =>
-            {
-                VariantValue::Array {
-                    element_type: (**element).clone(),
-                    values: bytes.into_iter().map(VariantValue::Byte).collect(),
-                }
-            }
-            (SyntaxKind::Dictionary(_), VariantType::Array(element))
-                if !matches!(element.as_ref(), VariantType::DictEntry(_, _)) =>
-            {
-                return Err(mismatch());
-            }
-            (
-                SyntaxKind::Array(children) | SyntaxKind::Dictionary(children),
-                VariantType::Array(element),
-            ) => VariantValue::Array {
-                element_type: (**element).clone(),
-                values: children
-                    .into_iter()
-                    .map(|child| child.convert(element, depth + 1))
-                    .collect::<Result<_, _>>()?,
-            },
-            (SyntaxKind::Tuple(children), VariantType::Tuple(types))
-                if children.len() == types.len() =>
-            {
-                VariantValue::Tuple(
-                    children
-                        .into_iter()
-                        .zip(types)
-                        .map(|(child, kind)| child.convert(kind, depth + 1))
-                        .collect::<Result<_, _>>()?,
-                )
-            }
-            (SyntaxKind::Entry(key, value), VariantType::DictEntry(kt, vt)) => {
-                VariantValue::DictEntry(
-                    Box::new(key.convert(kt, depth + 1)?),
-                    Box::new(value.convert(vt, depth + 1)?),
-                )
-            }
-            (SyntaxKind::Variant(child), VariantType::Variant) => {
-                let child_type = child.pattern()?.resolve(child.offset)?;
-                VariantValue::Variant(Box::new(child.convert(&child_type, depth + 1)?))
-            }
-            _ => return Err(mismatch()),
+            _ => return Err(mis()),
         })
     }
 }
 
-struct Parser<'a> {
-    text: &'a str,
-    offset: usize,
-}
+struct Parser<'a> { text: &'a str, offset: usize }
 
 impl<'a> Parser<'a> {
-    fn space(&mut self) {
-        while self.peek().is_some_and(variant_space) {
-            self.offset += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.text.as_bytes().get(self.offset).copied()
-    }
-
-    fn require(&mut self, byte: u8) -> Result<(), VariantTextError> {
+    fn peek(&self) -> Option<u8> { self.text.as_bytes().get(self.offset).copied() }
+    fn space(&mut self) { while self.peek().is_some_and(vspace) { self.offset += 1; } }
+    fn require(&mut self, b: u8) -> Result<(), VariantTextError> {
         self.space();
-        if self.peek() != Some(byte) {
-            return Err(error(self.offset, VariantTextErrorKind::UnexpectedToken));
-        }
+        if self.peek() != Some(b) { return Err(err(self.offset, VariantTextErrorKind::UnexpectedToken)); }
         self.offset += 1;
         Ok(())
     }
 
     fn value(&mut self, depth: usize) -> Result<Syntax<'a>, VariantTextError> {
         self.space();
-        let offset = self.offset;
-        if depth >= MAX_VARIANT_DEPTH {
-            return Err(error(offset, VariantTextErrorKind::Depth));
-        }
-        let byte = self
-            .peek()
-            .ok_or_else(|| error(offset, VariantTextErrorKind::UnexpectedEnd))?;
-        let kind = match byte {
+        let off = self.offset;
+        if depth >= MAX_VARIANT_DEPTH { return Err(err(off, VariantTextErrorKind::Depth)); }
+        let b = self.peek().ok_or_else(|| err(off, VariantTextErrorKind::UnexpectedEnd))?;
+        let kind = match b {
             b'@' => {
                 self.offset += 1;
-                let start = self.offset;
-                let mut brackets = 0_usize;
-                while let Some(byte) = self.peek() {
-                    if variant_space(byte) || b",:>]".contains(&byte) {
-                        break;
-                    }
-                    match byte {
-                        b'(' | b'{' => brackets += 1,
-                        b')' | b'}' if brackets == 0 => break,
-                        b')' | b'}' => brackets -= 1,
-                        _ => (),
-                    }
+                let s = self.offset;
+                let mut br = 0usize;
+                while let Some(c) = self.peek() {
+                    if vspace(c) || b",:>]".contains(&c) { break; }
+                    match c { b'(' | b'{' => br += 1, b')' | b'}' if br == 0 => break, b')' | b'}' => br -= 1, _ => {} }
                     self.offset += 1;
                 }
-                let text = self
-                    .text
-                    .get(start..self.offset)
-                    .ok_or_else(|| error(start, VariantTextErrorKind::InvalidType))?;
-                let kind = VariantType::parse(text).map_err(|mut error| {
-                    error.offset += start;
-                    error
-                })?;
-                SyntaxKind::Annotated(kind, Box::new(self.value(depth + 1)?))
+                let t = self.text.get(s..self.offset).ok_or_else(|| err(s, VariantTextErrorKind::InvalidType))?;
+                let k = VariantType::parse(t).map_err(|mut e| { e.offset += s; e })?;
+                SyntaxKind::Annotated(k, Box::new(self.value(depth + 1)?))
             }
             b'\'' | b'"' => SyntaxKind::String(self.string()?),
-            b'b' if matches!(self.text.as_bytes().get(offset + 1), Some(b'\'' | b'"')) => {
-                self.offset += 1;
-                SyntaxKind::Bytes(self.bytestring()?)
-            }
-            b'[' => {
-                self.offset += 1;
-                SyntaxKind::Array(self.sequence(b']', depth + 1)?)
-            }
+            b'b' if matches!(self.text.as_bytes().get(off + 1), Some(b'\'' | b'"')) => { self.offset += 1; SyntaxKind::Bytes(self.bytestring()?) }
+            b'[' => { self.offset += 1; SyntaxKind::Array(self.sequence(b']', depth + 1)?) }
             b'(' => {
                 self.offset += 1;
-                let children = self.sequence(b')', depth + 1)?;
-                if children.len() == 1
-                    && !self.text[..self.offset - 1]
-                        .trim_end_matches(|scalar: char| {
-                            scalar.is_ascii() && variant_space(scalar as u8)
-                        })
-                        .ends_with(',')
-                {
-                    return Err(error(offset, VariantTextErrorKind::UnexpectedToken));
+                let cs = self.sequence(b')', depth + 1)?;
+                if cs.len() == 1 && !self.text[..self.offset - 1].trim_end_matches(|c: char| c.is_ascii() && vspace(c as u8)).ends_with(',') {
+                    return Err(err(off, VariantTextErrorKind::UnexpectedToken));
                 }
-                SyntaxKind::Tuple(children)
+                SyntaxKind::Tuple(cs)
             }
             b'{' => return self.dictionary(depth + 1),
-            b'<' => {
-                self.offset += 1;
-                let child = self.value(depth + 1)?;
-                self.require(b'>')?;
-                SyntaxKind::Variant(Box::new(child))
-            }
+            b'<' => { self.offset += 1; let c = self.value(depth + 1)?; self.require(b'>')?; SyntaxKind::Variant(Box::new(c)) }
             b'-' | b'+' | b'.' | b'0'..=b'9' => {
-                let start = self.offset;
-                while self
-                    .peek()
-                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
-                {
-                    self.offset += 1;
-                }
-                SyntaxKind::Number(&self.text[start..self.offset])
+                let s = self.offset;
+                while self.peek().is_some_and(|c| c.is_ascii_alphanumeric() || b"+-.".contains(&c)) { self.offset += 1; }
+                SyntaxKind::Number(&self.text[s..self.offset])
             }
             b'a'..=b'z' => {
-                let start = self.offset;
-                while self.peek().is_some_and(|byte| byte.is_ascii_alphanumeric()) {
-                    self.offset += 1;
-                }
-                let word = &self.text[start..self.offset];
-                if word.is_empty() {
-                    return Err(error(offset, VariantTextErrorKind::UnexpectedToken));
-                }
-                match word {
-                    "true" => SyntaxKind::Boolean(true),
-                    "false" => SyntaxKind::Boolean(false),
-                    "nothing" => SyntaxKind::Maybe(None),
-                    "just" => SyntaxKind::Maybe(Some(Box::new(self.value(depth + 1)?))),
-                    _ if VariantBasicType::keyword(word).is_some() => SyntaxKind::Annotated(
-                        VariantType::Basic(VariantBasicType::keyword(word).unwrap()),
-                        Box::new(self.value(depth + 1)?),
-                    ),
-                    _ if word.starts_with("inf") || word.starts_with("nan") => {
-                        SyntaxKind::Number(word)
-                    }
-                    _ => return Err(error(offset, VariantTextErrorKind::UnknownKeyword)),
+                let s = self.offset;
+                while self.peek().is_some_and(|c| c.is_ascii_alphanumeric()) { self.offset += 1; }
+                let w = &self.text[s..self.offset];
+                match w {
+                    "true" => SyntaxKind::Boolean(true), "false" => SyntaxKind::Boolean(false),
+                    "nothing" => SyntaxKind::Maybe(None), "just" => SyntaxKind::Maybe(Some(Box::new(self.value(depth + 1)?))),
+                    _ if VariantBasicType::keyword(w).is_some() =>
+                        SyntaxKind::Annotated(VariantType::Basic(VariantBasicType::keyword(w).unwrap()), Box::new(self.value(depth + 1)?)),
+                    _ if w.starts_with("inf") || w.starts_with("nan") => SyntaxKind::Number(w),
+                    _ => return Err(err(off, VariantTextErrorKind::UnknownKeyword)),
                 }
             }
-            _ => return Err(error(offset, VariantTextErrorKind::UnexpectedToken)),
+            _ => return Err(err(off, VariantTextErrorKind::UnexpectedToken)),
         };
-        Ok(Syntax { offset, kind })
+        Ok(Syntax { offset: off, kind })
     }
 
     fn sequence(&mut self, close: u8, depth: usize) -> Result<Vec<Syntax<'a>>, VariantTextError> {
-        let mut children = Vec::new();
+        let mut cs = Vec::new();
         self.space();
-        if self.peek() == Some(close) {
-            self.offset += 1;
-            return Ok(children);
-        }
+        if self.peek() == Some(close) { self.offset += 1; return Ok(cs); }
         loop {
-            children.push(self.value(depth)?);
+            cs.push(self.value(depth)?);
             self.space();
-            if self.peek() == Some(close) {
-                self.offset += 1;
-                return Ok(children);
-            }
+            if self.peek() == Some(close) { self.offset += 1; return Ok(cs); }
             self.require(b',')?;
             self.space();
             if self.peek() == Some(close) {
-                if close != b')' || children.len() != 1 {
-                    return Err(error(self.offset, VariantTextErrorKind::UnexpectedToken));
-                }
+                if close != b')' || cs.len() != 1 { return Err(err(self.offset, VariantTextErrorKind::UnexpectedToken)); }
                 self.offset += 1;
-                return Ok(children);
+                return Ok(cs);
             }
         }
     }
 
     fn dictionary(&mut self, depth: usize) -> Result<Syntax<'a>, VariantTextError> {
-        let offset = self.offset;
-        self.offset += 1;
-        self.space();
-        let mut entries = Vec::new();
-        if self.peek() == Some(b'}') {
-            self.offset += 1;
-            return Ok(Syntax {
-                offset,
-                kind: SyntaxKind::Dictionary(entries),
-            });
-        }
+        let off = self.offset;
+        self.offset += 1; self.space();
+        if self.peek() == Some(b'}') { self.offset += 1; return Ok(Syntax { offset: off, kind: SyntaxKind::Dictionary(Vec::new()) }); }
         let mut key = self.value(depth)?;
         self.space();
         if self.peek() == Some(b',') {
             self.offset += 1;
-            let value = self.value(depth)?;
+            let val = self.value(depth)?;
             self.require(b'}')?;
-            return Ok(Syntax {
-                offset,
-                kind: SyntaxKind::Entry(Box::new(key), Box::new(value)),
-            });
+            return Ok(Syntax { offset: off, kind: SyntaxKind::Entry(Box::new(key), Box::new(val)) });
         }
+        let mut es = Vec::new();
         loop {
             self.require(b':')?;
-            let value = self.value(depth)?;
-            entries.push(Syntax {
-                offset: key.offset,
-                kind: SyntaxKind::Entry(Box::new(key), Box::new(value)),
-            });
+            let val = self.value(depth)?;
+            es.push(Syntax { offset: key.offset, kind: SyntaxKind::Entry(Box::new(key), Box::new(val)) });
             self.space();
-            if self.peek() == Some(b'}') {
-                self.offset += 1;
-                break;
-            }
+            if self.peek() == Some(b'}') { self.offset += 1; break; }
             self.require(b',')?;
             key = self.value(depth)?;
         }
-        Ok(Syntax {
-            offset,
-            kind: SyntaxKind::Dictionary(entries),
-        })
+        Ok(Syntax { offset: off, kind: SyntaxKind::Dictionary(es) })
     }
 
     fn string(&mut self) -> Result<String, VariantTextError> {
         let start = self.offset;
-        let quote = self
-            .peek()
-            .ok_or_else(|| error(start, VariantTextErrorKind::UnexpectedEnd))?;
+        let q = self.peek().ok_or_else(|| err(start, VariantTextErrorKind::UnexpectedEnd))?;
         self.offset += 1;
-        let mut output = String::new();
-        while let Some(byte) = self.peek() {
-            if byte == quote {
-                self.offset += 1;
-                return Ok(output);
-            }
-            let mut scalar = self.text[self.offset..].chars().next().unwrap();
-            self.offset += scalar.len_utf8();
-            if scalar == '\\' {
-                scalar = self.text[self.offset..]
-                    .chars()
-                    .next()
-                    .ok_or_else(|| error(self.offset, VariantTextErrorKind::UnterminatedString))?;
-                self.offset += scalar.len_utf8();
-                scalar = match scalar {
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            if b == q { self.offset += 1; return Ok(out); }
+            let mut c = self.text[self.offset..].chars().next().unwrap();
+            self.offset += c.len_utf8();
+            if c == '\\' {
+                c = self.text[self.offset..].chars().next().ok_or_else(|| err(self.offset, VariantTextErrorKind::UnterminatedString))?;
+                self.offset += c.len_utf8();
+                c = match c {
                     'u' | 'U' => {
-                        let digits = if scalar == 'u' {
-                            UNICODE_SHORT_ESCAPE_DIGITS
-                        } else {
-                            UNICODE_LONG_ESCAPE_DIGITS
-                        };
-                        let end = self.offset.checked_add(digits).ok_or_else(|| {
-                            error(self.offset, VariantTextErrorKind::InvalidEscape)
-                        })?;
-                        let text = self
-                            .text
-                            .get(self.offset..end)
-                            .filter(|text| text.bytes().all(|byte| byte.is_ascii_hexdigit()))
-                            .ok_or_else(|| {
-                                error(self.offset, VariantTextErrorKind::InvalidEscape)
-                            })?;
-                        let value = u32::from_str_radix(text, HEX_RADIX)
-                            .map_err(|_| error(self.offset, VariantTextErrorKind::InvalidEscape))?;
+                        let d = if c == 'u' { 4 } else { 8 };
+                        let end = self.offset.checked_add(d).ok_or_else(|| err(self.offset, VariantTextErrorKind::InvalidEscape))?;
+                        let t = self.text.get(self.offset..end).filter(|t| t.bytes().all(|x| x.is_ascii_hexdigit()))
+                            .ok_or_else(|| err(self.offset, VariantTextErrorKind::InvalidEscape))?;
+                        let v = u32::from_str_radix(t, 16).map_err(|_| err(self.offset, VariantTextErrorKind::InvalidEscape))?;
                         self.offset = end;
-                        char::from_u32(value)
-                            .filter(|scalar| *scalar != '\0')
-                            .ok_or_else(|| {
-                                error(end - digits, VariantTextErrorKind::InvalidEscape)
-                            })?
+                        char::from_u32(v).filter(|&x| x != '\0').ok_or_else(|| err(end - d, VariantTextErrorKind::InvalidEscape))?
                     }
-                    'a' => '\u{7}',
-                    'b' => '\u{8}',
-                    'f' => '\u{c}',
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    'v' => '\u{b}',
+                    'a' => '\u{7}', 'b' => '\u{8}', 'f' => '\u{c}', 'n' => '\n', 'r' => '\r', 't' => '\t', 'v' => '\u{b}',
                     '\n' => continue,
-                    scalar => scalar,
+                    c => c,
                 };
             }
-            output.push(scalar);
+            out.push(c);
         }
-        Err(error(start, VariantTextErrorKind::UnterminatedString))
+        Err(err(start, VariantTextErrorKind::UnterminatedString))
     }
 
     fn bytestring(&mut self) -> Result<Vec<u8>, VariantTextError> {
         let start = self.offset;
-        let quote = self
-            .peek()
-            .ok_or_else(|| error(start, VariantTextErrorKind::UnexpectedEnd))?;
+        let q = self.peek().ok_or_else(|| err(start, VariantTextErrorKind::UnexpectedEnd))?;
         self.offset += 1;
-        let mut output = Vec::new();
-        while let Some(mut byte) = self.peek() {
+        let mut out = Vec::new();
+        while let Some(mut b) = self.peek() {
             self.offset += 1;
-            if byte == quote {
-                if let Some(nul) = output.iter().position(|byte| *byte == 0) {
-                    output.truncate(nul);
-                }
-                output.push(0);
-                return Ok(output);
+            if b == q {
+                if let Some(n) = out.iter().position(|&x| x == 0) { out.truncate(n); }
+                out.push(0);
+                return Ok(out);
             }
-            if byte == b'\\' {
-                byte = self
-                    .peek()
-                    .ok_or_else(|| error(self.offset, VariantTextErrorKind::UnterminatedString))?;
+            if b == b'\\' {
+                b = self.peek().ok_or_else(|| err(self.offset, VariantTextErrorKind::UnterminatedString))?;
                 self.offset += 1;
-                byte = match byte {
-                    b'a' => b'\x07',
-                    b'b' => b'\x08',
-                    b'f' => b'\x0c',
-                    b'n' => b'\n',
-                    b'r' => b'\r',
-                    b't' => b'\t',
-                    b'v' => b'\x0b',
-                    b'\n' => continue,
+                b = match b {
+                    b'a' => 7, b'b' => 8, b'f' => 12, b'n' => b'\n', b'r' => b'\r', b't' => b'\t', b'v' => 11, b'\n' => continue,
                     b'0'..=b'7' => {
-                        let mut value = u32::from(byte - b'0');
-                        for _ in 1..BYTE_ESCAPE_DIGITS {
-                            let Some(digit @ b'0'..=b'7') = self.peek() else {
-                                break;
-                            };
+                        let mut v = u32::from(b - b'0');
+                        for _ in 1..3 {
+                            let Some(d @ b'0'..=b'7') = self.peek() else { break; };
                             self.offset += 1;
-                            value = value * OCTAL_RADIX + u32::from(digit - b'0');
+                            v = v * 8 + u32::from(d - b'0');
                         }
-                        (value & u32::from(u8::MAX)) as u8
+                        (v & 0xff) as u8
                     }
-                    byte => byte,
+                    b => b,
                 };
             }
-            output.push(byte);
+            out.push(b);
         }
-        Err(error(start, VariantTextErrorKind::UnterminatedString))
+        Err(err(start, VariantTextErrorKind::UnterminatedString))
     }
 }
 
-fn variant_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
-}
+fn vspace(b: u8) -> bool { matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r') }
+fn num_is_float(t: &str) -> bool { t.contains('.') || (!t.starts_with("0x") && t.contains('e')) || t.contains("inf") || t.contains("nan") }
 
-fn number_is_float(text: &str) -> bool {
-    text.contains('.')
-        || (!text.starts_with("0x") && text.contains('e'))
-        || text.contains("inf")
-        || text.contains("nan")
-}
-
-fn parse_number(
-    text: &str,
-    kind: VariantBasicType,
-    offset: usize,
-) -> Result<VariantValue, VariantTextError> {
+fn parse_number(text: &str, kind: VariantBasicType, off: usize) -> Result<VariantValue, VariantTextError> {
     use VariantBasicType as B;
-    if !kind.numeric() {
-        return Err(error(offset, VariantTextErrorKind::TypeConflict));
-    }
+    if !kind.numeric() { return Err(err(off, VariantTextErrorKind::TypeConflict)); }
     if kind == B::Double {
-        let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
-        if unsigned.starts_with("0x") || unsigned.starts_with("0X") {
-            return parse_hex_double(text, offset).map(VariantValue::Double);
+        let u = text.strip_prefix(['-', '+']).unwrap_or(text);
+        if u.starts_with("0x") || u.starts_with("0X") { return parse_hex_double(text, off).map(VariantValue::Double); }
+        let v = text.parse::<f64>().map_err(|_| err(off, VariantTextErrorKind::InvalidNumber))?;
+        if v.is_infinite() && !u.eq_ignore_ascii_case("inf") && !u.eq_ignore_ascii_case("infinity") {
+            return Err(err(off, VariantTextErrorKind::NumberRange));
         }
-        let value = text
-            .parse::<f64>()
-            .map_err(|_| error(offset, VariantTextErrorKind::InvalidNumber))?;
-        if value.is_infinite()
-            && !unsigned.eq_ignore_ascii_case("inf")
-            && !unsigned.eq_ignore_ascii_case("infinity")
-        {
-            return Err(error(offset, VariantTextErrorKind::NumberRange));
-        }
-        if value.is_subnormal() && !exact_decimal_subnormal(text, value, offset)? {
-            return Err(error(offset, VariantTextErrorKind::NumberRange));
-        }
-        return Ok(VariantValue::Double(value));
+        if v.is_subnormal() && !exact_decimal_subnormal(text, v, off)? { return Err(err(off, VariantTextErrorKind::NumberRange)); }
+        return Ok(VariantValue::Double(v));
     }
-    // The source strips one outer minus before unsigned conversion; an inner sign keeps unsigned
-    // wrapping, an empty outer-minus payload alone is zero, and a lone inner sign is invalid.
-    let negative = text.starts_with('-');
-    let unsigned = text.strip_prefix('-').unwrap_or(text);
-    let inner_negative = unsigned.starts_with('-');
-    let magnitude_text = unsigned.strip_prefix(['-', '+']).unwrap_or(unsigned);
-    let (radix, digits) = if let Some(digits) = magnitude_text
-        .strip_prefix("0x")
-        .or_else(|| magnitude_text.strip_prefix("0X"))
-    {
-        (HEX_RADIX, digits)
-    } else if magnitude_text.len() > 1 && magnitude_text.starts_with('0') {
-        (OCTAL_RADIX, magnitude_text)
-    } else {
-        (DECIMAL_RADIX, magnitude_text)
-    };
-    let mut magnitude = 0_u64;
-    let mut overflow = false;
-    if digits.is_empty() && !unsigned.is_empty() {
-        return Err(error(offset, VariantTextErrorKind::InvalidNumber));
-    }
-    for byte in digits.bytes() {
-        let Some(digit) = char::from(byte).to_digit(radix) else {
-            return Err(error(
-                offset,
-                if overflow {
-                    VariantTextErrorKind::NumberRange
-                } else {
-                    VariantTextErrorKind::InvalidNumber
-                },
-            ));
+    let neg = text.starts_with('-');
+    let u = text.strip_prefix('-').unwrap_or(text);
+    let inner_neg = u.starts_with('-');
+    let mag_t = u.strip_prefix(['-', '+']).unwrap_or(u);
+    let (radix, digits) = if let Some(d) = mag_t.strip_prefix("0x").or_else(|| mag_t.strip_prefix("0X")) { (16, d) }
+        else if mag_t.len() > 1 && mag_t.starts_with('0') { (8, mag_t) }
+        else { (10, mag_t) };
+    if digits.is_empty() && !u.is_empty() { return Err(err(off, VariantTextErrorKind::InvalidNumber)); }
+    let (mut mag, mut ovf) = (0u64, false);
+    for b in digits.bytes() {
+        let Some(d) = char::from(b).to_digit(radix) else {
+            return Err(err(off, if ovf { VariantTextErrorKind::NumberRange } else { VariantTextErrorKind::InvalidNumber }));
         };
-        match magnitude
-            .checked_mul(u64::from(radix))
-            .and_then(|value| value.checked_add(u64::from(digit)))
-        {
-            Some(value) => magnitude = value,
-            None => overflow = true,
+        match mag.checked_mul(u64::from(radix)).and_then(|v| v.checked_add(u64::from(d))) {
+            Some(v) => mag = v, None => ovf = true,
         }
     }
-    if overflow {
-        return Err(error(offset, VariantTextErrorKind::NumberRange));
-    }
-    if inner_negative {
-        magnitude = magnitude.wrapping_neg();
-    }
-    let signed = if negative {
-        -i128::from(magnitude)
-    } else {
-        i128::from(magnitude)
-    };
-    let range = |_| error(offset, VariantTextErrorKind::NumberRange);
+    if ovf { return Err(err(off, VariantTextErrorKind::NumberRange)); }
+    if inner_neg { mag = mag.wrapping_neg(); }
+    let signed = if neg { -i128::from(mag) } else { i128::from(mag) };
+    let rng = |_| err(off, VariantTextErrorKind::NumberRange);
     Ok(match kind {
-        B::Byte => VariantValue::Byte(u8::try_from(signed).map_err(range)?),
-        B::Int16 => VariantValue::Int16(i16::try_from(signed).map_err(range)?),
-        B::Uint16 => VariantValue::Uint16(u16::try_from(signed).map_err(range)?),
-        B::Int32 => VariantValue::Int32(i32::try_from(signed).map_err(range)?),
-        B::Uint32 => VariantValue::Uint32(u32::try_from(signed).map_err(range)?),
-        B::Int64 => VariantValue::Int64(i64::try_from(signed).map_err(range)?),
-        B::Uint64 => VariantValue::Uint64(u64::try_from(signed).map_err(range)?),
-        B::Handle => VariantValue::Handle(i32::try_from(signed).map_err(range)?),
-        _ => return Err(error(offset, VariantTextErrorKind::TypeConflict)),
+        B::Byte => VariantValue::Byte(u8::try_from(signed).map_err(rng)?),
+        B::Int16 => VariantValue::Int16(i16::try_from(signed).map_err(rng)?),
+        B::Uint16 => VariantValue::Uint16(u16::try_from(signed).map_err(rng)?),
+        B::Int32 => VariantValue::Int32(i32::try_from(signed).map_err(rng)?),
+        B::Uint32 => VariantValue::Uint32(u32::try_from(signed).map_err(rng)?),
+        B::Int64 => VariantValue::Int64(i64::try_from(signed).map_err(rng)?),
+        B::Uint64 => VariantValue::Uint64(u64::try_from(signed).map_err(rng)?),
+        B::Handle => VariantValue::Handle(i32::try_from(signed).map_err(rng)?),
+        _ => return Err(err(off, VariantTextErrorKind::TypeConflict)),
     })
 }
 
-fn bounded_numeric_exponent(text: &str, offset: usize) -> Result<i64, VariantTextError> {
-    let negative = text.starts_with('-');
-    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(error(offset, VariantTextErrorKind::InvalidNumber));
-    }
-    let mut magnitude = 0_i64;
-    for digit in digits.bytes() {
-        magnitude = magnitude
-            .saturating_mul(i64::from(DECIMAL_RADIX))
-            .saturating_add(i64::from(digit - b'0'))
-            .min(NUMERIC_EXPONENT_CLAMP);
-    }
-    Ok(if negative { -magnitude } else { magnitude })
+fn bounded_exp(t: &str, off: usize) -> Result<i64, VariantTextError> {
+    let neg = t.starts_with('-');
+    let d = t.strip_prefix(['-', '+']).unwrap_or(t);
+    if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) { return Err(err(off, VariantTextErrorKind::InvalidNumber)); }
+    let mag = d.bytes().fold(0i64, |m, b| m.saturating_mul(10).saturating_add(i64::from(b - b'0')).min(EXP_CLAMP));
+    Ok(if neg { -mag } else { mag })
 }
 
-// Keep destination precision plus guard/sticky bits and round once into IEEE bits (subnormal and
-// signed zero included); converting via f64 first would double-round tiny values.
-fn parse_hex_double(text: &str, offset: usize) -> Result<f64, VariantTextError> {
-    let negative = text.starts_with('-');
-    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
-    let body = unsigned
-        .strip_prefix("0x")
-        .or_else(|| unsigned.strip_prefix("0X"))
-        .ok_or_else(|| error(offset, VariantTextErrorKind::InvalidNumber))?;
-    let prefix = text.len() - body.len();
-    let exponent_at = body.bytes().position(|byte| matches!(byte, b'p' | b'P'));
-    let (mantissa, exponent) = match exponent_at {
-        Some(at) => (
-            &body[..at],
-            bounded_numeric_exponent(&body[at + 1..], offset + prefix + at + 1)?,
-        ),
+fn parse_hex_double(text: &str, off: usize) -> Result<f64, VariantTextError> {
+    let neg = text.starts_with('-');
+    let u = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let body = u.strip_prefix("0x").or_else(|| u.strip_prefix("0X")).ok_or_else(|| err(off, VariantTextErrorKind::InvalidNumber))?;
+    let pfx = text.len() - body.len();
+    let (mant, exp) = match body.bytes().position(|b| matches!(b, b'p' | b'P')) {
+        Some(at) => (&body[..at], bounded_exp(&body[at + 1..], off + pfx + at + 1)?),
         None => (body, 0),
     };
-    let mut digits = 0_usize;
-    let mut integer_digits = None;
-    let mut first = None;
-    for (at, byte) in mantissa.bytes().enumerate() {
-        if byte == b'.' {
-            if integer_digits.replace(digits).is_some() {
-                return Err(error(
-                    offset + prefix + at,
-                    VariantTextErrorKind::InvalidNumber,
-                ));
-            }
+    let (mut digits, mut int_d, mut first) = (0usize, None, None);
+    for (at, b) in mant.bytes().enumerate() {
+        if b == b'.' {
+            if int_d.replace(digits).is_some() { return Err(err(off + pfx + at, VariantTextErrorKind::InvalidNumber)); }
             continue;
         }
-        let value = char::from(byte)
-            .to_digit(HEX_RADIX)
-            .ok_or_else(|| error(offset + prefix + at, VariantTextErrorKind::InvalidNumber))?;
-        if value != 0 && first.is_none() {
-            first = Some((digits, u32::BITS - value.leading_zeros()));
-        }
+        let v = char::from(b).to_digit(16).ok_or_else(|| err(off + pfx + at, VariantTextErrorKind::InvalidNumber))?;
+        if v != 0 && first.is_none() { first = Some((digits, 32 - v.leading_zeros())); }
         digits += 1;
     }
-    if digits == 0 {
-        return Err(error(offset, VariantTextErrorKind::InvalidNumber));
-    }
-    let sign = if negative { DOUBLE_SIGN_MASK } else { 0 };
-    let Some((first_digit, first_bits)) = first else {
-        return Ok(f64::from_bits(sign));
-    };
-    let mut high = exponent
-        + i64::from(HEX_DIGIT_BITS)
-            * (integer_digits.unwrap_or(digits) as i64 - first_digit as i64 - 1)
-        + i64::from(first_bits)
-        - 1;
-    if high > i64::from(DOUBLE_MAX_BINARY_EXPONENT) {
-        return Err(error(offset, VariantTextErrorKind::NumberRange));
-    }
-    if high < i64::from(DOUBLE_MIN_SUBNORMAL_EXPONENT) - 1 {
-        return Ok(f64::from_bits(sign));
-    }
-    let normal = high >= i64::from(DOUBLE_MIN_NORMAL_EXPONENT);
-    let keep = if normal {
-        f64::MANTISSA_DIGITS as usize
-    } else {
-        (high - i64::from(DOUBLE_MIN_SUBNORMAL_EXPONENT) + 1) as usize
-    };
-    let mut significand = 0_u64;
-    let mut seen = 0_usize;
-    let mut started = false;
-    let mut guard = false;
-    let mut sticky = false;
-    for byte in mantissa.bytes().filter(|byte| *byte != b'.') {
-        let digit = char::from(byte)
-            .to_digit(HEX_RADIX)
-            .expect("validated hexadecimal digit");
-        for shift in (0..HEX_DIGIT_BITS).rev() {
-            let bit = digit & (1 << shift) != 0;
-            if !started && !bit {
-                continue;
-            }
+    if digits == 0 { return Err(err(off, VariantTextErrorKind::InvalidNumber)); }
+    let sign = if neg { DOUBLE_SIGN_MASK } else { 0 };
+    let Some((fd, fb)) = first else { return Ok(f64::from_bits(sign)); };
+    let mut high = exp + 4 * (int_d.unwrap_or(digits) as i64 - fd as i64 - 1) + i64::from(fb) - 1;
+    if high > i64::from(DOUBLE_MAX_EXP) { return Err(err(off, VariantTextErrorKind::NumberRange)); }
+    if high < i64::from(DOUBLE_MIN_SUBNORMAL) - 1 { return Ok(f64::from_bits(sign)); }
+    let normal = high >= i64::from(DOUBLE_MIN_NORMAL);
+    let keep = if normal { 53 } else { (high - i64::from(DOUBLE_MIN_SUBNORMAL) + 1) as usize };
+    let (mut sig, mut seen, mut started, mut guard, mut sticky) = (0u64, 0usize, false, false, false);
+    for b in mant.bytes().filter(|&b| b != b'.') {
+        let d = char::from(b).to_digit(16).unwrap();
+        for sh in (0..4).rev() {
+            let bit = d & (1 << sh) != 0;
+            if !started && !bit { continue; }
             started = true;
-            if seen < keep {
-                significand = (significand << 1) | u64::from(bit);
-            } else if seen == keep {
-                guard = bit;
-            } else {
-                sticky |= bit;
-            }
+            if seen < keep { sig = (sig << 1) | u64::from(bit); }
+            else if seen == keep { guard = bit; }
+            else { sticky |= bit; }
             seen += 1;
         }
     }
-    if seen < keep {
-        significand <<= keep - seen;
-    }
-    if guard && (sticky || significand & 1 != 0) {
-        significand += 1;
-    }
+    if seen < keep { sig <<= keep - seen; }
+    if guard && (sticky || sig & 1 != 0) { sig += 1; }
     if !normal {
-        if significand != 0 && significand <= DOUBLE_FRACTION_MASK && (guard || sticky) {
-            return Err(error(offset, VariantTextErrorKind::NumberRange));
-        }
-        return Ok(f64::from_bits(sign | significand));
+        if sig != 0 && sig <= DOUBLE_FRAC_MASK && (guard || sticky) { return Err(err(off, VariantTextErrorKind::NumberRange)); }
+        return Ok(f64::from_bits(sign | sig));
     }
-    if significand == 1_u64 << f64::MANTISSA_DIGITS {
-        significand >>= 1;
-        high += 1;
-    }
-    if high > i64::from(DOUBLE_MAX_BINARY_EXPONENT) {
-        return Err(error(offset, VariantTextErrorKind::NumberRange));
-    }
-    let biased = (high + i64::from(DOUBLE_MAX_BINARY_EXPONENT)) as u64;
-    Ok(f64::from_bits(
-        sign | (biased << DOUBLE_FRACTION_BITS) | (significand & DOUBLE_FRACTION_MASK),
-    ))
+    if sig == 1u64 << 53 { sig >>= 1; high += 1; }
+    if high > i64::from(DOUBLE_MAX_EXP) { return Err(err(off, VariantTextErrorKind::NumberRange)); }
+    Ok(f64::from_bits(sign | (((high + i64::from(DOUBLE_MAX_EXP)) as u64) << DOUBLE_FRAC_BITS) | (sig & DOUBLE_FRAC_MASK)))
 }
 
-// The source rejects nonzero ERANGE but accepts underflow to zero. Compare tiny decimals
-// with the exact expansion of the rounded coefficient.
-fn exact_decimal_subnormal(
-    text: &str,
-    value: f64,
-    offset: usize,
-) -> Result<bool, VariantTextError> {
-    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
-    let sign_bytes = text.len() - unsigned.len();
-    let exponent_at = unsigned
-        .bytes()
-        .position(|byte| matches!(byte, b'e' | b'E'));
-    let (mantissa, exponent) = match exponent_at {
-        Some(at) => (
-            &unsigned[..at],
-            bounded_numeric_exponent(&unsigned[at + 1..], offset + sign_bytes + at + 1)?,
-        ),
-        None => (unsigned, 0),
+fn exact_decimal_subnormal(text: &str, value: f64, off: usize) -> Result<bool, VariantTextError> {
+    let u = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let sb = text.len() - u.len();
+    let (mant, exp) = match u.bytes().position(|b| matches!(b, b'e' | b'E')) {
+        Some(at) => (&u[..at], bounded_exp(&u[at + 1..], off + sb + at + 1)?),
+        None => (u, 0),
     };
-    let mut fractional = 0_i64;
-    let mut after_point = false;
-    let mut leading = 0_usize;
-    let mut significant = 0_usize;
-    let mut trailing = 0_usize;
-    for byte in mantissa.bytes() {
-        if byte == b'.' {
-            after_point = true;
-            continue;
-        }
-        if after_point {
-            fractional += 1;
-        }
-        if significant == 0 && byte == b'0' {
-            leading += 1;
-            continue;
-        }
-        significant += 1;
-        trailing = if byte == b'0' { trailing + 1 } else { 0 };
+    let (mut frac, mut after, mut lead, mut sig, mut trail) = (0i64, false, 0usize, 0usize, 0usize);
+    for b in mant.bytes() {
+        if b == b'.' { after = true; continue; }
+        if after { frac += 1; }
+        if sig == 0 && b == b'0' { lead += 1; continue; }
+        sig += 1;
+        trail = if b == b'0' { trail + 1 } else { 0 };
     }
-    let coefficient = value.to_bits() & DOUBLE_FRACTION_MASK;
-    let twos = coefficient.trailing_zeros();
-    let power = -DOUBLE_MIN_SUBNORMAL_EXPONENT - twos as i32;
-    if exponent - fractional + trailing as i64 != -i64::from(power) {
-        return Ok(false);
-    }
-    let mut coefficient = coefficient >> twos;
-    let mut decimal = Vec::new();
-    while coefficient != 0 {
-        decimal.push((coefficient % u64::from(DECIMAL_RADIX)) as u8);
-        coefficient /= u64::from(DECIMAL_RADIX);
-    }
+    let coeff = value.to_bits() & DOUBLE_FRAC_MASK;
+    let twos = coeff.trailing_zeros();
+    let power = -DOUBLE_MIN_SUBNORMAL - twos as i32;
+    if exp - frac + trail as i64 != -i64::from(power) { return Ok(false); }
+    let (mut c, mut dec) = (coeff >> twos, Vec::new());
+    while c != 0 { dec.push((c % 10) as u8); c /= 10; }
     for _ in 0..power {
-        let mut carry = 0_u16;
-        for digit in &mut decimal {
-            let product = u16::from(*digit) * DECIMAL_BINARY_DENOMINATOR_FACTOR + carry;
-            *digit = (product % DECIMAL_RADIX as u16) as u8;
-            carry = product / DECIMAL_RADIX as u16;
-        }
-        if carry != 0 {
-            decimal.push(carry as u8);
-        }
+        let mut carry = 0u16;
+        for d in &mut dec { let p = u16::from(*d) * 5 + carry; *d = (p % 10) as u8; carry = p / 10; }
+        if carry != 0 { dec.push(carry as u8); }
     }
-    let significant = significant - trailing;
-    if significant != decimal.len() {
-        return Ok(false);
-    }
-    Ok(mantissa
-        .bytes()
-        .filter(|byte| *byte != b'.')
-        .skip(leading)
-        .take(significant)
-        .zip(decimal.iter().rev())
-        .all(|(byte, digit)| byte - b'0' == *digit))
+    let sig = sig - trail;
+    Ok(sig == dec.len() && mant.bytes().filter(|&b| b != b'.').skip(lead).take(sig).zip(dec.iter().rev()).all(|(b, &d)| b - b'0' == d))
 }
 
-fn valid_object_path(text: &str) -> bool {
-    text == "/"
-        || text.strip_prefix('/').is_some_and(|tail| {
-            !tail.is_empty()
-                && tail.split('/').all(|part| {
-                    !part.is_empty()
-                        && part
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                })
-        })
+fn valid_object_path(t: &str) -> bool {
+    t == "/" || t.strip_prefix('/').is_some_and(|tail| !tail.is_empty() && tail.split('/').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')))
 }
 
-// GLib accepts every well-formed definite type over this alphabet, including empty tuples and
-// standalone dict entries; do not tighten to D-Bus placement/length policies.
-fn valid_bus_signature(text: &str) -> bool {
-    if !text
-        .bytes()
-        .all(|byte| b"ybnqiuxthdvasog(){}".contains(&byte))
-    {
-        return false;
-    }
-    let mut offset = 0;
-    while offset < text.len() {
-        if parse_type(text.as_bytes(), &mut offset, 0).is_err() {
-            return false;
-        }
-    }
+fn valid_bus_signature(t: &str) -> bool {
+    if !t.bytes().all(|b| b"ybnqiuxthdvasog(){}".contains(&b)) { return false; }
+    let mut off = 0;
+    while off < t.len() { if parse_type(t.as_bytes(), &mut off, 0).is_err() { return false; } }
     true
 }

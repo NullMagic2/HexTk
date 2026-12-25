@@ -8,29 +8,8 @@
 //! Provenance: GTK 3.24.52 gtktreemodel.c/.h (GTK Team, Peter Mattis, Spencer Kimball, Josh
 //! MacDonald, LGPL-2.0-or-later); independent Rust with checked errors and immutable array access.
 
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use std::cmp::Ordering;
-
-/// Checked input failures, without partial mutation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TreePathError {
-    NegativeIndex,
-    MissingTerminator,
-    /// Next-sibling arithmetic exceeds i32 range.
-    IndexOverflow,
-    EmptyString,
-    /// A string component is not accepted decimal syntax.
-    InvalidString,
-    /// The operation requires a nonempty path, as GTK compare and next do.
-    EmptyPath,
-}
-
-impl std::fmt::Display for TreePathError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "tree path: {self:?}")
-    }
-}
-
-impl std::error::Error for TreePathError {}
 
 /// Owned i32 tree indices; checked construction requires nonnegatives, the GTK vector constructor
 /// keeps signed values. Empty paths are valid: string conversion returns None, compare rejects.
@@ -52,9 +31,9 @@ impl TreePath {
     }
 
     /// Copy nonnegative indices; an empty slice gives an empty path.
-    pub fn from_indices(indices: &[i32]) -> Result<Self, TreePathError> {
+    pub fn from_indices(indices: &[i32]) -> Result<Self, ToolkitError> {
         if indices.iter().any(|index| *index < 0) {
-            return Err(TreePathError::NegativeIndex);
+            return Err(ToolkitError::new(ErrorDomain::Model, ErrorKind::InvalidArgument, "tree path: negative index"));
         }
         Ok(Self {
             indices: indices.to_vec(),
@@ -63,11 +42,11 @@ impl TreePath {
 
     /// GTK's variadic path scans through the first -1, skipping other negatives refused by
     /// append_index. The explicit sentinel must be present; missing termination is an error.
-    pub fn new_from_indices(arguments: &[i32]) -> Result<Self, TreePathError> {
+    pub fn new_from_indices(arguments: &[i32]) -> Result<Self, ToolkitError> {
         let end = arguments
             .iter()
             .position(|index| *index == TREE_PATH_SENTINEL)
-            .ok_or(TreePathError::MissingTerminator)?;
+            .ok_or(ToolkitError::new(ErrorDomain::Model, ErrorKind::NotFound, "tree path: missing terminator"))?;
         Ok(Self {
             indices: arguments[..end]
                 .iter()
@@ -79,9 +58,9 @@ impl TreePath {
 
     /// The nonempty GTK vector form copies all signed values without the append
     /// precondition. Negative components are valid stored values, not model rows.
-    pub fn new_from_indicesv(indices: &[i32]) -> Result<Self, TreePathError> {
+    pub fn new_from_indicesv(indices: &[i32]) -> Result<Self, ToolkitError> {
         if indices.is_empty() {
-            return Err(TreePathError::EmptyPath);
+            return Err(ToolkitError::new(ErrorDomain::Model, ErrorKind::InvalidText, "tree path: empty path"));
         }
         Ok(Self {
             indices: indices.to_vec(),
@@ -90,9 +69,9 @@ impl TreePath {
 
     /// Parses the pinned C-locale LP64 contract: strtol saturates at 64 bits, then narrows to i32
     /// before the negative check. Trailing whitespace, empty components and NUL are rejected.
-    pub fn from_string(text: &str) -> Result<Self, TreePathError> {
+    pub fn from_string(text: &str) -> Result<Self, ToolkitError> {
         if text.is_empty() {
-            return Err(TreePathError::EmptyString);
+            return Err(ToolkitError::new(ErrorDomain::Model, ErrorKind::InvalidText, "tree path: empty string"));
         }
         let mut path = Self::new();
         let mut components = text.split(':').peekable();
@@ -128,9 +107,9 @@ impl TreePath {
     }
 
     /// Append a nonnegative child index; this does not establish that the row exists.
-    pub fn append_index(&mut self, index: i32) -> Result<(), TreePathError> {
+    pub fn append_index(&mut self, index: i32) -> Result<(), ToolkitError> {
         if index < 0 {
-            return Err(TreePathError::NegativeIndex);
+            return Err(ToolkitError::new(ErrorDomain::Model, ErrorKind::InvalidArgument, "tree path: negative index"));
         }
         self.indices.push(index);
         Ok(())
@@ -142,9 +121,9 @@ impl TreePath {
     }
 
     /// Increment the final index for the next sibling; no model existence check is performed.
-    pub fn next(&mut self) -> Result<(), TreePathError> {
-        let index = self.indices.last_mut().ok_or(TreePathError::EmptyPath)?;
-        *index = index.checked_add(1).ok_or(TreePathError::IndexOverflow)?;
+    pub fn next(&mut self) -> Result<(), ToolkitError> {
+        let index = self.indices.last_mut().ok_or(ToolkitError::new(ErrorDomain::Model, ErrorKind::InvalidText, "tree path: empty path"))?;
+        *index = index.checked_add(1).ok_or(ToolkitError::new(ErrorDomain::Model, ErrorKind::Overflow, "tree path: index overflow"))?;
         Ok(())
     }
 
@@ -172,9 +151,9 @@ impl TreePath {
 
     /// Compare nonempty paths lexicographically by index; a proper prefix precedes its descendants,
     /// matching GTK's sign result. GTK warns on empty comparison; Rust returns an error.
-    pub fn compare(&self, other: &Self) -> Result<Ordering, TreePathError> {
+    pub fn compare(&self, other: &Self) -> Result<Ordering, ToolkitError> {
         if self.indices.is_empty() || other.indices.is_empty() {
-            return Err(TreePathError::EmptyPath);
+            return Err(ToolkitError::new(ErrorDomain::Model, ErrorKind::InvalidText, "tree path: empty path"));
         }
         Ok(self.indices.cmp(&other.indices))
     }
@@ -194,12 +173,12 @@ impl TreePath {
 const DECIMAL_RADIX: u64 = 10;
 const TREE_PATH_SENTINEL: i32 = -1;
 
-fn parse_index(component: &str) -> Result<i32, TreePathError> {
+fn parse_index(component: &str) -> Result<i32, ToolkitError> {
     let digits = component.trim_start_matches([' ', '\t', '\n', '\r', '\x0B', '\x0C']);
     let negative = digits.starts_with('-');
     let digits = digits.strip_prefix(['-', '+']).unwrap_or(digits);
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(TreePathError::InvalidString);
+        return Err(ToolkitError::new(ErrorDomain::Model, ErrorKind::InvalidText, "tree path: invalid string"));
     }
     let limit = if negative {
         i64::MIN.unsigned_abs()
@@ -219,7 +198,7 @@ fn parse_index(component: &str) -> Result<i32, TreePathError> {
     };
     let index = signed as i32;
     if index < 0 {
-        return Err(TreePathError::NegativeIndex);
+        return Err(ToolkitError::new(ErrorDomain::Model, ErrorKind::InvalidArgument, "tree path: negative index"));
     }
     Ok(index)
 }

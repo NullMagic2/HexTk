@@ -4,31 +4,12 @@
 //! Architecture: Rendering callers share these integer pixel contracts. This
 //! module owns geometry only and does not allocate pixels or create windows.
 
-use std::error::Error;
-use std::fmt;
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 
 /// Maximum supported width or height, measured in physical pixels.
 pub const MAX_PIXEL_DIMENSION: u32 = 16_384;
 
-/// A rejected geometry representation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GeometryError {
-    EmptyDimensions,
-    DimensionTooLarge,
-    CoordinateOverflow,
-}
-
-impl fmt::Display for GeometryError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::EmptyDimensions => "pixel dimensions must be nonzero",
-            Self::DimensionTooLarge => "pixel dimensions exceed the supported side length",
-            Self::CoordinateOverflow => "pixel coordinate arithmetic overflowed",
-        })
-    }
-}
-
-impl Error for GeometryError {}
+pub(crate) type GeometryError = crate::error::ToolkitError;
 
 /// Nonzero physical pixel dimensions bounded by MAX_PIXEL_DIMENSION per side.
 /// Pixel counts use u64; bounds is the half-open rectangle at the origin.
@@ -41,10 +22,10 @@ pub struct PixelDimensions {
 impl PixelDimensions {
     pub fn new(width: u32, height: u32) -> Result<Self, GeometryError> {
         if width == 0 || height == 0 {
-            return Err(GeometryError::EmptyDimensions);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidGeometry, "geometry: empty dimensions"));
         }
         if width > MAX_PIXEL_DIMENSION || height > MAX_PIXEL_DIMENSION {
-            return Err(GeometryError::DimensionTooLarge);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidGeometry, "geometry: dimension too large"));
         }
         Ok(Self { width, height })
     }
@@ -84,9 +65,9 @@ pub struct PixelRect {
 impl PixelRect {
     pub fn new(x: i64, y: i64, width: u32, height: u32) -> Result<Self, GeometryError> {
         x.checked_add(i64::from(width))
-            .ok_or(GeometryError::CoordinateOverflow)?;
+            .ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "geometry: coordinate overflow"))?;
         y.checked_add(i64::from(height))
-            .ok_or(GeometryError::CoordinateOverflow)?;
+            .ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "geometry: coordinate overflow"))?;
         Ok(Self {
             x,
             y,
@@ -146,11 +127,11 @@ impl PixelRect {
         let x = self
             .x
             .checked_add(offset_x)
-            .ok_or(GeometryError::CoordinateOverflow)?;
+            .ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "geometry: coordinate overflow"))?;
         let y = self
             .y
             .checked_add(offset_y)
-            .ok_or(GeometryError::CoordinateOverflow)?;
+            .ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "geometry: coordinate overflow"))?;
         Self::new(x, y, self.width, self.height)
     }
 }
@@ -180,7 +161,7 @@ impl GdkRectangle {
 
     fn from_edges(x: i32, y: i32, right: i64, bottom: i64) -> Result<Self, GeometryError> {
         let extent = |end: i64, start: i32| {
-            i32::try_from(end - i64::from(start)).map_err(|_| GeometryError::CoordinateOverflow)
+            i32::try_from(end - i64::from(start)).map_err(|_| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "geometry: coordinate overflow"))
         };
         Ok(Self {
             x,
@@ -201,20 +182,6 @@ impl GdkRectangle {
         Self::from_edges(x, y, right, bottom).map(Some)
     }
 
-    pub fn intersect_into(
-        &self,
-        other: &Self,
-        destination: &mut Self,
-    ) -> Result<bool, GeometryError> {
-        if let Some(intersection) = self.intersect(other)? {
-            *destination = intersection;
-            Ok(true)
-        } else {
-            destination.width = 0;
-            destination.height = 0;
-            Ok(false)
-        }
-    }
 
     pub fn union(&self, other: &Self) -> Result<Self, GeometryError> {
         Self::from_edges(

@@ -6,6 +6,7 @@
 //! in a popup tooltip window. Icon loading uses an explicit Rust provider.
 //! Provenance: GTK3.24.52 gtktooltip.c/gtktooltipwindow.c, LGPL-2.0-or-later.
 
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::box_layout::BoxOrientation;
 use crate::geometry::GdkRectangle;
 use crate::icon_set::IconSize;
@@ -18,30 +19,16 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-pub const DEFAULT_TOOLTIP_CONTENT_SPACING: i16 = 6;
+pub(crate) const DEFAULT_TOOLTIP_CONTENT_SPACING: i16 = 6;
 
 /// Natural-width cap of the wrapping tooltip label, in approximate characters.
-pub const TOOLTIP_LABEL_MAX_WIDTH_CHARS: i32 = 70;
+pub(crate) const TOOLTIP_LABEL_MAX_WIDTH_CHARS: i32 = 70;
 
 /// gtktooltipwindow.ui starts the hidden image as this icon name at button size.
 const TOOLTIP_IMAGE_PLACEHOLDER: &str = "image-missing";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum TooltipError {
-    Destroyed,
-    Source(String),
-}
-
-impl std::fmt::Display for TooltipError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "tooltip: {self:?}")
-    }
-}
-
-impl std::error::Error for TooltipError {}
-
-fn source(error: impl std::fmt::Display) -> TooltipError {
-    TooltipError::Source(error.to_string())
+fn source(error: impl std::fmt::Display) -> ToolkitError {
+    ToolkitError::message(ErrorDomain::Widget, ErrorKind::InvalidArgument, format!("tooltip: source: {:?}", error.to_string()))
 }
 
 struct Inner {
@@ -86,13 +73,11 @@ impl Tooltip {
         image.widget().set_no_show_all(true).expect(fresh);
         image
             .widget()
-            .set_alignment(WidgetLayoutAxis::Vertical, WidgetAlignment::Center)
-            .expect(fresh);
+            .set_alignment(WidgetLayoutAxis::Vertical, WidgetAlignment::Center);
         label.widget().set_no_show_all(true).expect(fresh);
         label.set_line_wrap(true).expect(fresh);
         label
-            .set_max_width_chars(TOOLTIP_LABEL_MAX_WIDTH_CHARS)
-            .expect(fresh);
+            .set_max_width_chars(TOOLTIP_LABEL_MAX_WIDTH_CHARS);
         body.pack_start(OwnedWidget::new(image.clone()), false, true, 0)
             .expect("fresh tooltip image admission");
         body.pack_start(OwnedWidget::new(label.clone()), false, true, 0)
@@ -123,15 +108,15 @@ impl Tooltip {
         self.0.image.clone()
     }
 
-    fn live(&self) -> Result<(), TooltipError> {
+    fn live(&self) -> Result<(), ToolkitError> {
         if self.widget().is_destroyed() {
-            return Err(TooltipError::Destroyed);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Destroyed, "tooltip: destroyed"));
         }
         Ok(())
     }
 
     /// Present text replaces the label as plain text and shows it; None only hides the label.
-    pub fn set_text(&self, text: Option<&str>) -> Result<(), TooltipError> {
+    pub fn set_text(&self, text: Option<&str>) -> Result<(), ToolkitError> {
         self.live()?;
         if let Some(text) = text {
             self.0.label.set_text(text).map_err(source)?;
@@ -144,10 +129,13 @@ impl Tooltip {
     }
 
     /// Invalid markup still updates label visibility, as GTK does, before the error returns.
-    pub fn set_markup(&self, markup: Option<&str>) -> Result<(), TooltipError> {
+    pub fn set_markup(&self, markup: Option<&str>) -> Result<(), ToolkitError> {
         self.live()?;
         let parsed = markup.map_or(Ok(()), |markup| self.0.label.set_markup(markup));
-        if !matches!(parsed, Ok(()) | Err(WidgetError::InvalidMarkup)) {
+        if let Err(ref err) = parsed
+            && !err.has_tag("widget: invalid markup")
+            && !err.is(ErrorKind::InvalidText)
+        {
             parsed.clone().map_err(source)?;
         }
         self.0
@@ -166,7 +154,7 @@ impl Tooltip {
             .map(|(object, _)| object.clone())
     }
 
-    pub fn set_custom(&self, custom: Option<&OwnedWidget>) -> Result<(), TooltipError> {
+    pub fn set_custom(&self, custom: Option<&OwnedWidget>) -> Result<(), ToolkitError> {
         self.live()?;
         self.0.custom_was_reset.set(true);
         let unchanged = match (self.custom(), custom) {
@@ -195,12 +183,12 @@ impl Tooltip {
     pub fn set_icon_provider(
         &self,
         provider: Option<Rc<dyn ImageIconProvider>>,
-    ) -> Result<(), TooltipError> {
+    ) -> Result<(), ToolkitError> {
         self.live()?;
         self.0.image.set_icon_provider(provider).map_err(source)
     }
 
-    pub fn set_icon(&self, pixels: Option<Arc<ImagePixels>>) -> Result<(), TooltipError> {
+    pub fn set_icon(&self, pixels: Option<Arc<ImagePixels>>) -> Result<(), ToolkitError> {
         let visible = pixels.is_some();
         self.icon_change(visible, |image| image.set_from_pixels(pixels))
     }
@@ -209,7 +197,7 @@ impl Tooltip {
         &self,
         icon: Option<Arc<ImageGicon>>,
         size: IconSize,
-    ) -> Result<(), TooltipError> {
+    ) -> Result<(), ToolkitError> {
         let visible = icon.is_some();
         self.icon_change(visible, |image| image.set_from_gicon(icon, size))
     }
@@ -218,16 +206,8 @@ impl Tooltip {
         &self,
         name: Option<&str>,
         size: IconSize,
-    ) -> Result<(), TooltipError> {
+    ) -> Result<(), ToolkitError> {
         self.icon_change(name.is_some(), |image| image.set_from_icon_name(name, size))
-    }
-
-    pub fn set_icon_from_stock(
-        &self,
-        stock: Option<&str>,
-        size: IconSize,
-    ) -> Result<(), TooltipError> {
-        self.icon_change(stock.is_some(), |image| image.set_from_stock(stock, size))
     }
 
     // A present icon replaces the image and shows it; an absent one only hides the image.
@@ -235,7 +215,7 @@ impl Tooltip {
         &self,
         visible: bool,
         change: impl FnOnce(&Image) -> Result<(), E>,
-    ) -> Result<(), TooltipError> {
+    ) -> Result<(), ToolkitError> {
         self.live()?;
         if visible {
             change(&self.0.image).map_err(source)?;
@@ -245,7 +225,7 @@ impl Tooltip {
 
     /// gtk_tooltip_reset before a query: no markup, icon or tip area, and the custom widget is
     /// pending confirmation by the query.
-    pub fn reset(&self) -> Result<(), TooltipError> {
+    pub fn reset(&self) -> Result<(), ToolkitError> {
         self.set_markup(None)?;
         self.set_icon(None)?;
         self.set_tip_area(None)?;
@@ -258,7 +238,7 @@ impl Tooltip {
         self.0.custom_was_reset.get()
     }
 
-    pub fn set_tip_area(&self, area: Option<GdkRectangle>) -> Result<(), TooltipError> {
+    pub fn set_tip_area(&self, area: Option<GdkRectangle>) -> Result<(), ToolkitError> {
         self.live()?;
         self.0.tip_area.set(area);
         Ok(())

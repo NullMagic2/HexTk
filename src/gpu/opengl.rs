@@ -9,13 +9,14 @@
 
 #![allow(unsafe_code)]
 
-use super::scene::{GpuDrawList, GpuDrawOp};
+use super::scene::{GpuDrawList, GpuDrawOp, QuadPixels};
 use super::{GpuBackendKind, GpuDeviceInfo, GpuError};
 use crate::geometry::PixelRect;
 use crate::surface::RgbaPixel;
 use libloading::Library;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
+use std::os::fd::AsRawFd;
 use std::ptr;
 
 type EglDisplay = *mut c_void;
@@ -39,12 +40,24 @@ const EGL_OPENGL_ES2_BIT: EglInt = 0x0004;
 const EGL_OPENGL_ES_API: EglEnum = 0x30A0;
 const EGL_CONTEXT_CLIENT_VERSION: EglInt = 0x3098;
 const EGL_PLATFORM_WAYLAND_KHR: EglEnum = 0x31D8;
+const EGL_EXTENSIONS: EglInt = 0x3055;
+const EGL_HEIGHT: EglInt = 0x3056;
+const EGL_WIDTH: EglInt = 0x3057;
+const EGL_LINUX_DMA_BUF_EXT: EglEnum = 0x3270;
+const EGL_LINUX_DRM_FOURCC_EXT: EglInt = 0x3271;
+const EGL_DMA_BUF_PLANE_FD: [EglInt; 4] = [0x3272, 0x3275, 0x3278, 0x3440];
+const EGL_DMA_BUF_PLANE_OFFSET: [EglInt; 4] = [0x3273, 0x3276, 0x3279, 0x3441];
+const EGL_DMA_BUF_PLANE_PITCH: [EglInt; 4] = [0x3274, 0x3277, 0x327A, 0x3442];
+const EGL_DMA_BUF_PLANE_MOD_LO: [EglInt; 4] = [0x3443, 0x3445, 0x3447, 0x3449];
+const EGL_DMA_BUF_PLANE_MOD_HI: [EglInt; 4] = [0x3444, 0x3446, 0x3448, 0x344A];
 
 const GL_TEXTURE_2D: c_uint = 0x0DE1;
+const GL_TEXTURE_EXTERNAL_OES: c_uint = 0x8D65;
 const GL_ALPHA: c_uint = 0x1906;
 const GL_RGBA: c_uint = 0x1908;
 const GL_UNSIGNED_BYTE: c_uint = 0x1401;
 const GL_NEAREST: c_int = 0x2600;
+const GL_LINEAR: c_int = 0x2601;
 const GL_CLAMP_TO_EDGE: c_int = 0x812F;
 const GL_TEXTURE_MIN_FILTER: c_uint = 0x2801;
 const GL_TEXTURE_MAG_FILTER: c_uint = 0x2800;
@@ -96,9 +109,17 @@ type PfnEglDestroyContext = unsafe extern "C" fn(EglDisplay, EglContext) -> EglB
 type PfnEglMakeCurrent =
     unsafe extern "C" fn(EglDisplay, EglSurface, EglSurface, EglContext) -> EglBool;
 type PfnEglSwapBuffers = unsafe extern "C" fn(EglDisplay, EglSurface) -> EglBool;
+type PfnEglSwapBuffersWithDamage =
+    unsafe extern "C" fn(EglDisplay, EglSurface, *const EglInt, EglInt) -> EglBool;
+type PfnEglQueryString = unsafe extern "C" fn(EglDisplay, EglInt) -> *const c_char;
 type PfnEglSwapInterval = unsafe extern "C" fn(EglDisplay, EglInt) -> EglBool;
 type PfnEglGetProcAddress = unsafe extern "C" fn(*const c_char) -> *const c_void;
+type PfnEglCreateImageKHR =
+    unsafe extern "C" fn(EglDisplay, EglContext, EglEnum, *mut c_void, *const EglInt) -> *mut c_void;
+type PfnEglDestroyImageKHR = unsafe extern "C" fn(EglDisplay, *mut c_void) -> EglBool;
+type PfnGlEglImageTargetTexture2DOES = unsafe extern "C" fn(c_uint, *mut c_void);
 
+type PfnGlGetError = unsafe extern "C" fn() -> c_uint;
 type PfnGlGetString = unsafe extern "C" fn(c_uint) -> *const c_char;
 type PfnGlViewport = unsafe extern "C" fn(c_int, c_int, c_int, c_int);
 type PfnGlScissor = unsafe extern "C" fn(c_int, c_int, c_int, c_int);
@@ -149,6 +170,7 @@ type PfnGlVertexAttribPointer =
 type PfnGlDrawArrays = unsafe extern "C" fn(c_uint, c_int, c_int);
 
 struct GlFns {
+    get_error: PfnGlGetError,
     get_string: PfnGlGetString,
     viewport: PfnGlViewport,
     scissor: PfnGlScissor,
@@ -199,6 +221,12 @@ struct EglFns {
     destroy_context: PfnEglDestroyContext,
     make_current: PfnEglMakeCurrent,
     swap_buffers: PfnEglSwapBuffers,
+    swap_with_damage: Option<PfnEglSwapBuffersWithDamage>,
+    create_image: Option<PfnEglCreateImageKHR>,
+    destroy_image: Option<PfnEglDestroyImageKHR>,
+    image_target_tex_2d: Option<PfnGlEglImageTargetTexture2DOES>,
+    has_dmabuf_import: bool,
+    has_dmabuf_modifiers: bool,
 }
 
 unsafe fn load_gl_sym<T: Copy>(
@@ -219,9 +247,28 @@ unsafe fn load_gl_sym<T: Copy>(
     Ok(unsafe { std::mem::transmute_copy(&ptr) })
 }
 
+/// How many windows use each EGL display. On Wayland all windows of a process share one, and
+/// terminating it would take away the surfaces of the others as well.
+fn display_users() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<usize, usize>> {
+    static USERS: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    USERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Terminate `display` with its last window.
+unsafe fn release_display(terminate: PfnEglTerminate, display: *mut c_void) {
+    let mut users = display_users();
+    match users.get_mut(&(display as usize)) {
+        Some(count) if *count > 1 => *count -= 1,
+        _ => {
+            users.remove(&(display as usize));
+            unsafe { terminate(display) };
+        }
+    }
+}
+
 fn is_software_renderer(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("llvmpipe") || lower.contains("softpipe") || lower.contains("swrast")
+    super::is_software_driver_name(name)
 }
 
 pub(super) fn probe() -> Option<GpuDeviceInfo> {
@@ -291,11 +338,55 @@ void main() {
 }\0";
 
 const QUAD_FRAG_SRC: &[u8] = b"\
-precision mediump float;
+precision highp float;
 uniform sampler2D u_tex;
+uniform float u_force_alpha;
+uniform float u_viewport_h;
+uniform vec4 u_rect;
+uniform vec4 u_radii;
 varying vec2 v_uv;
 void main() {
-    gl_FragColor = texture2D(u_tex, v_uv);
+    vec4 c = texture2D(u_tex, v_uv);
+    float a = max(c.a, u_force_alpha);
+    if (u_radii.x > 0.0 || u_radii.y > 0.0 || u_radii.z > 0.0 || u_radii.w > 0.0) {
+        vec2 half_sz = u_rect.zw * 0.5;
+        vec2 px = vec2(gl_FragCoord.x, u_viewport_h - gl_FragCoord.y);
+        vec2 p = px - (u_rect.xy + half_sz);
+        float r = (p.x < 0.0) ? ((p.y < 0.0) ? u_radii.x : u_radii.w)
+                              : ((p.y < 0.0) ? u_radii.y : u_radii.z);
+        vec2 q = abs(p) - (half_sz - vec2(r));
+        float d_out = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+        float cov = clamp(0.5 - d_out, 0.0, 1.0);
+        if (cov <= 0.0) discard;
+        a *= cov;
+    }
+    gl_FragColor = vec4(c.rgb, a);
+}\0";
+const EXT_QUAD_FRAG_SRC: &[u8] = b"\
+#extension GL_OES_EGL_image_external : require
+precision highp float;
+uniform samplerExternalOES u_tex;
+uniform float u_force_alpha;
+uniform float u_viewport_h;
+uniform vec4 u_rect;
+uniform vec4 u_radii;
+varying vec2 v_uv;
+void main() {
+    vec4 c = texture2D(u_tex, v_uv);
+    float a = max(c.a, u_force_alpha);
+    if (u_radii.x > 0.0 || u_radii.y > 0.0 || u_radii.z > 0.0 || u_radii.w > 0.0) {
+        vec2 half_sz = u_rect.zw * 0.5;
+        vec2 px = vec2(gl_FragCoord.x, u_viewport_h - gl_FragCoord.y);
+        vec2 p = px - (u_rect.xy + half_sz);
+        float r = (p.x < 0.0) ? ((p.y < 0.0) ? u_radii.x : u_radii.w)
+                              : ((p.y < 0.0) ? u_radii.y : u_radii.z);
+        vec2 q = abs(p) - (half_sz - vec2(r));
+        float d_out = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+        float cov = clamp(0.5 - d_out, 0.0, 1.0);
+        if (cov <= 0.0) discard;
+        a *= cov;
+    }
+    gl_FragColor = vec4(c.rgb, a);
 }\0";
 
 // 2) Analytical SDF rounded-box & solid-rect shader (pixel-exact top-down coordinates).
@@ -490,10 +581,15 @@ impl GlyphAtlas {
     }
 }
 
+#[derive(Clone, Copy)]
 struct QuadProgram {
     program: c_uint,
     pos_loc: c_uint,
     uv_loc: c_uint,
+    u_force_alpha: c_int,
+    u_viewport_h: c_int,
+    u_rect: c_int,
+    u_radii: c_int,
 }
 
 struct SdfProgram {
@@ -515,6 +611,24 @@ struct GlyphProgram {
     u_viewport: c_int,
 }
 
+/// An image drawn in more than one frame. The first frame uploads only what it shows,
+/// so one-off pictures never occupy texture memory.
+struct CachedImage {
+    image: std::sync::Weak<crate::image::ImagePixels>,
+    texture: c_uint,
+    used: u64,
+}
+
+/// Frames a texture stays without being drawn.
+const IMAGE_LIFETIME: u64 = 600;
+const MAX_IMAGE_SIDE: u32 = 8192;
+const MAX_CACHED_DMABUFS: usize = 32;
+
+struct CachedGlDmabuf {
+    buffer_id: u64, width: u32, height: u32, fourcc: u32, modifier: u64, planes_len: usize,
+    plane0_offset: u32, plane0_stride: u32, egl_image: *mut c_void, texture: c_uint, target: c_uint, used: u64,
+}
+
 pub(super) struct OpenGlWindow {
     _egl_lib: Library,
     _gl_lib: Library,
@@ -532,19 +646,28 @@ pub(super) struct OpenGlWindow {
     surface: EglSurface,
     context: EglContext,
     quad: QuadProgram,
+    ext_quad: Option<QuadProgram>,
     sdf: SdfProgram,
     glyph: GlyphProgram,
     texture: c_uint,
     tex_w: u32,
     tex_h: u32,
+    tex_initialized: bool,
     img_texture: c_uint,
     fbo: c_uint,
     fbo_tex: c_uint,
     fbo_w: u32,
     fbo_h: u32,
     fbo_valid: bool,
+    /// Drawn into the FBO since the last swap; `None` while the window needs all of it.
+    unpresented: Option<PixelRect>,
+    presented: bool,
+    presented_cuts: Vec<PixelRect>,
+    images: Vec<CachedImage>,
+    dmabufs: Vec<CachedGlDmabuf>,
+    frame: u64,
     atlas: GlyphAtlas,
-    scratch: Vec<u8>,
+    rows: Vec<RgbaPixel>,
     glyph_verts: Vec<f32>,
 }
 
@@ -720,10 +843,17 @@ impl OpenGlWindow {
                 destroy_context: *egl_lib.get(b"eglDestroyContext\0").map_err(|e| GpuError(e.to_string()))?,
                 make_current: *egl_lib.get(b"eglMakeCurrent\0").map_err(|e| GpuError(e.to_string()))?,
                 swap_buffers: *egl_lib.get(b"eglSwapBuffers\0").map_err(|e| GpuError(e.to_string()))?,
+                swap_with_damage: None,
+                create_image: None,
+                destroy_image: None,
+                image_target_tex_2d: None,
+                has_dmabuf_import: false,
+                has_dmabuf_modifiers: false,
             }
         };
         let gl = unsafe {
             GlFns {
+                get_error: load_gl_sym(&gl_lib, get_proc, b"glGetError\0")?,
                 get_string: load_gl_sym(&gl_lib, get_proc, b"glGetString\0")?,
                 viewport: load_gl_sym(&gl_lib, get_proc, b"glViewport\0")?,
                 scissor: load_gl_sym(&gl_lib, get_proc, b"glScissor\0")?,
@@ -771,7 +901,7 @@ impl OpenGlWindow {
 
         let cleanup_target = |terminate_egl: bool| unsafe {
             if terminate_egl && !target.egl_display.is_null() {
-                (egl.terminate)(target.egl_display);
+                release_display(egl.terminate, target.egl_display);
             }
             if let Some(destroy) = target.wl_egl_destroy {
                 if !target.wl_egl_window.is_null() {
@@ -793,6 +923,7 @@ impl OpenGlWindow {
             cleanup_target(false);
             return Err(GpuError("eglInitialize failed".into()));
         }
+        *display_users().entry(egl_display as usize).or_insert(0) += 1;
         let _ = unsafe { bind_api(EGL_OPENGL_ES_API) };
         let cfg_attrs = [
             EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
@@ -839,7 +970,16 @@ impl OpenGlWindow {
             egl_display,
             surface,
             context,
-            quad: QuadProgram { program: 0, pos_loc: 0, uv_loc: 0 },
+            quad: QuadProgram {
+                program: 0,
+                pos_loc: 0,
+                uv_loc: 0,
+                u_force_alpha: -1,
+                u_viewport_h: -1,
+                u_rect: -1,
+                u_radii: -1,
+            },
+            ext_quad: None,
             sdf: SdfProgram {
                 program: 0,
                 px_loc: 0,
@@ -860,19 +1000,85 @@ impl OpenGlWindow {
             texture: 0,
             tex_w: 0,
             tex_h: 0,
+            tex_initialized: false,
             img_texture: 0,
             fbo: 0,
             fbo_tex: 0,
             fbo_w: 0,
             fbo_h: 0,
             fbo_valid: false,
+            unpresented: None,
+            presented: false,
+            presented_cuts: Vec::new(),
+            images: Vec::new(),
+            dmabufs: Vec::new(),
+            frame: 0,
             atlas: GlyphAtlas::new(0),
-            scratch: Vec::new(),
+            rows: Vec::new(),
             glyph_verts: Vec::with_capacity(4096),
         };
 
         let info = win.init_gl(swap_interval, width.max(1), height.max(1))?;
         Ok((win, info))
+    }
+
+    /// The variant that tells the display server which part of the window changed.
+    unsafe fn find_swap_with_damage(&self) -> Option<PfnEglSwapBuffersWithDamage> {
+        unsafe {
+            let query: PfnEglQueryString = *self._egl_lib.get(b"eglQueryString\0").ok()?;
+            let get_proc: PfnEglGetProcAddress = *self._egl_lib.get(b"eglGetProcAddress\0").ok()?;
+            let names = query(self.egl_display, EGL_EXTENSIONS);
+            if names.is_null() {
+                return None;
+            }
+            let names = CStr::from_ptr(names).to_string_lossy();
+            for (extension, symbol) in [
+                ("EGL_KHR_swap_buffers_with_damage", c"eglSwapBuffersWithDamageKHR"),
+                ("EGL_EXT_swap_buffers_with_damage", c"eglSwapBuffersWithDamageEXT"),
+            ] {
+                let address = get_proc(symbol.as_ptr());
+                if names.split(' ').any(|name| name == extension) && !address.is_null() {
+                    return Some(std::mem::transmute::<*const c_void, PfnEglSwapBuffersWithDamage>(address));
+                }
+            }
+        }
+        None
+    }
+
+    unsafe fn probe_dmabuf_extensions(&mut self) {
+        unsafe {
+            let (Ok(query), Ok(get_proc)) = (
+                self._egl_lib.get::<PfnEglQueryString>(b"eglQueryString\0"),
+                self._egl_lib.get::<PfnEglGetProcAddress>(b"eglGetProcAddress\0"),
+            ) else { return };
+            let ptr = query(self.egl_display, EGL_EXTENSIONS);
+            if ptr.is_null() { return; }
+            let names = CStr::from_ptr(ptr).to_string_lossy();
+            if !names.split_ascii_whitespace().any(|n| n == "EGL_EXT_image_dma_buf_import") { return; }
+            let (c, d, t) = (get_proc(c"eglCreateImageKHR".as_ptr()), get_proc(c"eglDestroyImageKHR".as_ptr()), get_proc(c"glEGLImageTargetTexture2DOES".as_ptr()));
+            if c.is_null() || d.is_null() || t.is_null() { return; }
+            self.egl.create_image = Some(std::mem::transmute::<*const c_void, PfnEglCreateImageKHR>(c));
+            self.egl.destroy_image = Some(std::mem::transmute::<*const c_void, PfnEglDestroyImageKHR>(d));
+            self.egl.image_target_tex_2d = Some(std::mem::transmute::<*const c_void, PfnGlEglImageTargetTexture2DOES>(t));
+            self.egl.has_dmabuf_import = true;
+            self.egl.has_dmabuf_modifiers = names.split_ascii_whitespace().any(|n| n == "EGL_EXT_image_dma_buf_import_modifiers");
+        }
+    }
+
+    /// Present the whole back buffer; only `changed` differs from the previous frame.
+    unsafe fn swap(&self, changed: Option<PixelRect>, height: u32) -> EglBool {
+        unsafe {
+            if let (Some(swap), Some(r)) = (self.egl.swap_with_damage, changed) {
+                let rect = [
+                    r.x() as EglInt,
+                    (i64::from(height) - r.bottom()) as EglInt,
+                    r.width() as EglInt,
+                    r.height() as EglInt,
+                ];
+                return swap(self.egl_display, self.surface, rect.as_ptr(), 1);
+            }
+            (self.egl.swap_buffers)(self.egl_display, self.surface)
+        }
     }
 
     fn init_gl(
@@ -887,6 +1093,8 @@ impl OpenGlWindow {
                 return Err(GpuError("eglMakeCurrent failed".into()));
             }
             let _ = swap_interval(self.egl_display, 0);
+            self.egl.swap_with_damage = self.find_swap_with_damage();
+            self.probe_dmabuf_extensions();
             let renderer_ptr = (self.gl.get_string)(GL_RENDERER);
             let name = if renderer_ptr.is_null() {
                 "OpenGL ES".to_owned()
@@ -894,17 +1102,26 @@ impl OpenGlWindow {
                 CStr::from_ptr(renderer_ptr).to_string_lossy().into_owned()
             };
 
-            let quad_prog = link_program(&self.gl, QUAD_VERT_SRC, QUAD_FRAG_SRC)?;
-            self.quad = QuadProgram {
-                program: quad_prog,
-                pos_loc: (self.gl.get_attrib_location)(quad_prog, b"a_pos\0".as_ptr().cast()).max(0) as c_uint,
-                uv_loc: (self.gl.get_attrib_location)(quad_prog, b"a_uv\0".as_ptr().cast()).max(0) as c_uint,
+            let build_quad = |frag: &'static [u8]| -> Result<QuadProgram, GpuError> {
+                let p = link_program(&self.gl, QUAD_VERT_SRC, frag)?;
+                let q = QuadProgram {
+                    program: p,
+                    pos_loc: (self.gl.get_attrib_location)(p, b"a_pos\0".as_ptr().cast()).max(0) as c_uint,
+                    uv_loc: (self.gl.get_attrib_location)(p, b"a_uv\0".as_ptr().cast()).max(0) as c_uint,
+                    u_force_alpha: (self.gl.get_uniform_location)(p, b"u_force_alpha\0".as_ptr().cast()),
+                    u_viewport_h: (self.gl.get_uniform_location)(p, b"u_viewport_h\0".as_ptr().cast()),
+                    u_rect: (self.gl.get_uniform_location)(p, b"u_rect\0".as_ptr().cast()),
+                    u_radii: (self.gl.get_uniform_location)(p, b"u_radii\0".as_ptr().cast()),
+                };
+                (self.gl.use_program)(p);
+                let tex_loc = (self.gl.get_uniform_location)(p, b"u_tex\0".as_ptr().cast());
+                if tex_loc >= 0 { (self.gl.uniform_1i)(tex_loc, 0); }
+                if q.u_force_alpha >= 0 { (self.gl.uniform_1f)(q.u_force_alpha, 0.0); }
+                if q.u_radii >= 0 { (self.gl.uniform_4f)(q.u_radii, 0.0, 0.0, 0.0, 0.0); }
+                Ok(q)
             };
-            (self.gl.use_program)(quad_prog);
-            let tex_loc = (self.gl.get_uniform_location)(quad_prog, b"u_tex\0".as_ptr().cast());
-            if tex_loc >= 0 {
-                (self.gl.uniform_1i)(tex_loc, 0);
-            }
+            self.quad = build_quad(QUAD_FRAG_SRC)?;
+            self.ext_quad = build_quad(EXT_QUAD_FRAG_SRC).ok();
 
             let sdf_prog = link_program(&self.gl, SDF_VERT_SRC, SDF_FRAG_SRC)?;
             self.sdf = SdfProgram {
@@ -938,13 +1155,9 @@ impl OpenGlWindow {
             self.img_texture = texs[1];
             self.fbo_tex = texs[2];
             let atlas_tex = texs[3];
+            (self.gl.active_texture)(GL_TEXTURE0);
             for tex in texs {
-                (self.gl.active_texture)(GL_TEXTURE0);
-                (self.gl.bind_texture)(GL_TEXTURE_2D, tex);
-                (self.gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                (self.gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-                (self.gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                (self.gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                self.bind_new_texture(tex);
             }
             self.atlas = GlyphAtlas::new(atlas_tex);
             self.atlas.reset(&self.gl);
@@ -1008,6 +1221,7 @@ impl OpenGlWindow {
         self.fbo_w = width;
         self.fbo_h = height;
         self.fbo_valid = false;
+        self.presented = false;
         Ok(())
     }
 
@@ -1030,11 +1244,23 @@ impl OpenGlWindow {
             }
             let result = (|| -> Result<(), GpuError> {
                 self.ensure_fbo(w, h)?;
+                self.tex_initialized = false;
+                self.frame += 1;
+                self.retire_images();
+                if let Some(clip) = list.clip.intersection(PixelRect::new(0, 0, w, h).expect("window bounds")) {
+                    self.unpresented = Some(self.unpresented
+                        .map_or(clip, |old| super::scene::damage_bounds(old, clip)));
+                }
                 (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
                 (self.gl.viewport)(0, 0, w as c_int, h as c_int);
+                if !self.fbo_valid {
+                    (self.gl.disable)(GL_SCISSOR_TEST);
+                    (self.gl.clear_color)(0.0, 0.0, 0.0, 0.0);
+                    (self.gl.clear)(GL_COLOR_BUFFER_BIT);
+                }
                 (self.gl.enable)(GL_SCISSOR_TEST);
                 set_scissor_top_down(&self.gl, list.clip, h);
-                if list.clear_clip {
+                if list.clear_clip && self.fbo_valid {
                     (self.gl.clear_color)(0.0, 0.0, 0.0, 0.0);
                     (self.gl.clear)(GL_COLOR_BUFFER_BIT);
                 }
@@ -1138,18 +1364,17 @@ impl OpenGlWindow {
                                 }
                             }
                         }
-                        GpuDrawOp::ImageQuad {
-                            rect,
-                            clip,
-                            src_w,
-                            src_h,
-                            pixels,
-                        } => {
-                            if *src_w > 0 && *src_h > 0 && !pixels.is_empty() {
-                                if let Some(sc) = clip.intersection(list.clip) {
-                                    set_scissor_top_down(&self.gl, sc, h);
-                                    self.draw_image_quad(wf, hf, *rect, *src_w, *src_h, pixels);
-                                }
+                        GpuDrawOp::ImageQuad { rect, clip, src_w, src_h, pixels } => {
+                            if *src_w > 0 && *src_h > 0 && pixels.covers(*src_w, *src_h) && let Some(sc) = clip.intersection(list.clip) {
+                                set_scissor_top_down(&self.gl, sc, h);
+                                self.draw_image_quad(wf, hf, *rect, *src_w, *src_h, pixels);
+                            }
+                            i += 1;
+                        }
+                        GpuDrawOp::DmabufQuad { rect, clip, radii, frame, linear_filter } => {
+                            if let Some(sc) = clip.intersection(list.clip) {
+                                set_scissor_top_down(&self.gl, sc, h);
+                                self.draw_dmabuf_quad(wf, hf, *rect, *radii, frame, *linear_filter);
                             }
                             i += 1;
                         }
@@ -1186,7 +1411,11 @@ impl OpenGlWindow {
                     }
                     (self.gl.disable)(GL_SCISSOR_TEST);
                 }
-                let ok = (self.egl.swap_buffers)(self.egl_display, self.surface);
+                let changed = self.unpresented.take()
+                    .filter(|_| self.presented && self.presented_cuts == cuts);
+                let ok = self.swap(changed, h);
+                self.presented = true;
+                self.presented_cuts = cuts.to_vec();
                 if ok == EGL_FALSE {
                     return Err(GpuError("eglSwapBuffers failed".into()));
                 }
@@ -1289,12 +1518,34 @@ impl OpenGlWindow {
         rect: PixelRect,
         src_w: u32,
         src_h: u32,
-        pixels: &[RgbaPixel],
+        pixels: &QuadPixels,
     ) {
-        self.scratch.clear();
-        self.scratch.reserve(pixels.len() * 4);
-        for px in pixels {
-            self.scratch.extend_from_slice(&[px.red, px.green, px.blue, px.alpha]);
+        let (mut rect, mut size) = (rect, (src_w, src_h));
+        let mut texture = self.img_texture;
+        let mut upload = ptr::null();
+        match pixels {
+            QuadPixels::Owned(pixels) => upload = pixels.as_ptr(),
+            QuadPixels::Shared { image, x, y } => match unsafe { self.cached_image(image) } {
+                Some(cached) => {
+                    // The scissor keeps the visible part.
+                    let d = image.dimensions();
+                    texture = cached;
+                    size = (d.width(), d.height());
+                    rect = PixelRect::new(
+                        rect.x() - i64::from(*x), rect.y() - i64::from(*y), size.0, size.1,
+                    ).expect("image bounds");
+                }
+                None if (*x, *y, src_w, src_h)
+                    == (0, 0, image.dimensions().width(), image.dimensions().height()) =>
+                {
+                    upload = image.surface().pixels().as_ptr();
+                }
+                None => {
+                    self.rows.clear();
+                    self.rows.extend(pixels.rows(src_w, src_h).flatten());
+                    upload = self.rows.as_ptr();
+                }
+            },
         }
         let x0 = rect.x() as f32 / wf * 2.0 - 1.0;
         let x1 = rect.right() as f32 / wf * 2.0 - 1.0;
@@ -1308,32 +1559,286 @@ impl OpenGlWindow {
         ];
         unsafe {
             (self.gl.active_texture)(GL_TEXTURE0);
-            (self.gl.bind_texture)(GL_TEXTURE_2D, self.img_texture);
-            (self.gl.tex_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA as c_int,
-                src_w as c_int,
-                src_h as c_int,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                self.scratch.as_ptr().cast(),
-            );
+            (self.gl.bind_texture)(GL_TEXTURE_2D, texture);
+            if !upload.is_null() {
+                self.upload_image(size, upload);
+            }
             self.draw_textured_strip(&verts);
         }
     }
 
+    unsafe fn bind_new_texture(&self, texture: c_uint) {
+        unsafe {
+            (self.gl.bind_texture)(GL_TEXTURE_2D, texture);
+            (self.gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (self.gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            (self.gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (self.gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
+    }
+
+    unsafe fn upload_image(&self, (width, height): (u32, u32), pixels: *const RgbaPixel) {
+        unsafe {
+            (self.gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as c_int,
+                width as c_int,
+                height as c_int,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                pixels.cast(),
+            );
+        }
+    }
+
+    /// The texture of an image drawn before, uploading it on its second frame.
+    unsafe fn cached_image(&mut self, image: &std::sync::Arc<crate::image::ImagePixels>) -> Option<c_uint> {
+        let d = image.dimensions();
+        if d.width().max(d.height()) > MAX_IMAGE_SIDE {
+            return None;
+        }
+        let frame = self.frame;
+        let Some(cached) = self.images.iter_mut()
+            .find(|c| c.image.as_ptr() == std::sync::Arc::as_ptr(image))
+        else {
+            self.images.push(CachedImage {
+                image: std::sync::Arc::downgrade(image), texture: 0, used: frame,
+            });
+            return None;
+        };
+        if cached.texture == 0 && cached.used == frame {
+            return None;
+        }
+        cached.used = frame;
+        if cached.texture != 0 {
+            return Some(cached.texture);
+        }
+        unsafe {
+            (self.gl.gen_textures)(1, &mut cached.texture);
+            let texture = cached.texture;
+            (self.gl.active_texture)(GL_TEXTURE0);
+            self.bind_new_texture(texture);
+            self.upload_image((d.width(), d.height()), image.surface().pixels().as_ptr());
+            Some(texture)
+        }
+    }
+
+    unsafe fn retire_images(&mut self) {
+        let (gl, frame) = (&self.gl, self.frame);
+        self.images.retain(|c| {
+            let keep = c.image.strong_count() > 0 && frame - c.used < IMAGE_LIFETIME;
+            if !keep && c.texture != 0 {
+                unsafe { (gl.delete_textures)(1, &c.texture) };
+            }
+            keep
+        });
+    }
+
+    pub(super) fn dmabuf_capabilities(&self, device_name: &str) -> crate::dmabuf::DmabufCapabilities {
+        crate::dmabuf::DmabufCapabilities {
+            backend: super::GpuBackendKind::OpenGl,
+            zero_copy_supported: self.egl.has_dmabuf_import,
+            modifiers_supported: self.egl.has_dmabuf_modifiers,
+            device_name: Some(device_name.to_owned()),
+            supported_fourccs: crate::dmabuf::SUPPORTED_DRM_FOURCCS,
+        }
+    }
+
+    pub(super) fn try_import_dmabuf(&mut self, dmabuf: &crate::dmabuf::DmabufFrame) -> Result<(), GpuError> {
+        unsafe {
+            if (self.egl.make_current)(self.egl_display, self.surface, self.surface, self.context) == EGL_FALSE {
+                return Err(GpuError("eglMakeCurrent failed".into()));
+            }
+            let res = self.cached_or_import_dmabuf(dmabuf).map(|_| ()).map_err(GpuError);
+            (self.egl.make_current)(self.egl_display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            res
+        }
+    }
+
+    unsafe fn draw_dmabuf_quad(
+        &mut self,
+        wf: f32,
+        hf: f32,
+        rect: PixelRect,
+        radii: [f32; 4],
+        dmabuf: &crate::dmabuf::DmabufFrame,
+        linear_filter: bool,
+    ) {
+        let _ = dmabuf.wait_acquire_fence(50);
+        let (x0, x1) = (rect.x() as f32 / wf * 2.0 - 1.0, rect.right() as f32 / wf * 2.0 - 1.0);
+        let (y0, y1) = (1.0 - rect.y() as f32 / hf * 2.0, 1.0 - rect.bottom() as f32 / hf * 2.0);
+        let filter = if linear_filter { GL_LINEAR } else { GL_NEAREST };
+        let quad_rect = [rect.x() as f32, rect.y() as f32, rect.width() as f32, rect.height() as f32];
+        match unsafe { self.cached_or_import_dmabuf(dmabuf) } {
+            Ok((texture, target)) => {
+                let prog = if target == GL_TEXTURE_EXTERNAL_OES {
+                    let Some(ext) = self.ext_quad else {
+                        dmabuf.record_import_result(Err(crate::error::ToolkitError::new(
+                            crate::error::ErrorDomain::Render,
+                            crate::error::ErrorKind::Unsupported,
+                            "opengl dmabuf import failed: GL_OES_EGL_image_external shader unavailable",
+                        )));
+                        return;
+                    };
+                    ext
+                } else {
+                    self.quad
+                };
+                dmabuf.record_import_result(Ok(()));
+                let [u0, v0, u1, v1] = dmabuf.normalized_uv();
+                let verts = [x0, y0, u0, v0, x1, y0, u1, v0, x0, y1, u0, v1, x1, y1, u1, v1];
+                unsafe {
+                    (self.gl.active_texture)(GL_TEXTURE0);
+                    (self.gl.bind_texture)(target, texture);
+                    (self.gl.tex_parameter_i)(target, GL_TEXTURE_MIN_FILTER, filter);
+                    (self.gl.tex_parameter_i)(target, GL_TEXTURE_MAG_FILTER, filter);
+                    self.draw_textured_strip_with(&prog, &verts, if dmabuf.has_alpha() { 0.0 } else { 1.0 }, hf, quad_rect, radii);
+                }
+                return;
+            }
+            Err(reason) => {
+                dmabuf.record_import_result(Err(crate::error::ToolkitError::message(
+                    crate::error::ErrorDomain::Render,
+                    crate::error::ErrorKind::Unsupported,
+                    format!("opengl dmabuf import failed: {reason}"),
+                )));
+            }
+        }
+        if !dmabuf.requires_zero_copy()
+            && let Ok((cw, ch, pixels)) = crate::dmabuf::read_dmabuf_rgba_cropped(dmabuf)
+            && cw > 0
+            && ch > 0
+        {
+            let verts = [x0, y0, 0.0, 0.0, x1, y0, 1.0, 0.0, x0, y1, 0.0, 1.0, x1, y1, 1.0, 1.0];
+            unsafe {
+                (self.gl.active_texture)(GL_TEXTURE0);
+                (self.gl.bind_texture)(GL_TEXTURE_2D, self.img_texture);
+                (self.gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                (self.gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                self.upload_image((cw, ch), pixels.as_ptr());
+                self.draw_textured_strip_with(&self.quad, &verts, 0.0, hf, quad_rect, radii);
+                (self.gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                (self.gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            }
+        }
+    }
+
+    unsafe fn cached_or_import_dmabuf(&mut self, dmabuf: &crate::dmabuf::DmabufFrame) -> Result<(c_uint, c_uint), String> {
+        if !self.egl.has_dmabuf_import {
+            return Err("EGL_EXT_image_dma_buf_import unavailable on this EGL display".into());
+        }
+        let planes = dmabuf.planes();
+        let Some(p0) = planes.first() else {
+            return Err("DMA-BUF has no planes".into());
+        };
+        let frame_no = self.frame;
+        if let Some(idx) = self.dmabufs.iter().position(|c| c.buffer_id == dmabuf.buffer_id()) {
+            let c = &self.dmabufs[idx];
+            if (c.width, c.height, c.fourcc, c.modifier, c.planes_len, c.plane0_offset, c.plane0_stride)
+                == (dmabuf.width(), dmabuf.height(), dmabuf.fourcc(), dmabuf.modifier(), planes.len(), p0.offset, p0.stride)
+            {
+                let c = &mut self.dmabufs[idx];
+                c.used = frame_no;
+                return Ok((c.texture, c.target));
+            }
+            let old = self.dmabufs.swap_remove(idx);
+            unsafe { self.destroy_cached_dmabuf(old) };
+        }
+        let (Some(create_image), Some(destroy_image), Some(target_tex)) = (self.egl.create_image, self.egl.destroy_image, self.egl.image_target_tex_2d) else {
+            return Err("EGL DMA-BUF entry points unavailable".into());
+        };
+        let modifier = dmabuf.modifier();
+        let use_mod = modifier != crate::dmabuf::DRM_FORMAT_MOD_INVALID;
+        if use_mod && modifier != crate::dmabuf::DRM_FORMAT_MOD_LINEAR && !self.egl.has_dmabuf_modifiers {
+            return Err(format!("DRM modifier 0x{modifier:016x} requires EGL_EXT_image_dma_buf_import_modifiers"));
+        }
+        let mut attrs = Vec::with_capacity(38);
+        attrs.extend_from_slice(&[EGL_WIDTH, dmabuf.width() as EglInt, EGL_HEIGHT, dmabuf.height() as EglInt, EGL_LINUX_DRM_FOURCC_EXT, dmabuf.fourcc() as EglInt]);
+        for (i, p) in planes.iter().take(4).enumerate() {
+            attrs.extend_from_slice(&[EGL_DMA_BUF_PLANE_FD[i], p.fd.as_raw_fd(), EGL_DMA_BUF_PLANE_OFFSET[i], p.offset as EglInt, EGL_DMA_BUF_PLANE_PITCH[i], p.stride as EglInt]);
+            if use_mod && self.egl.has_dmabuf_modifiers {
+                attrs.extend_from_slice(&[EGL_DMA_BUF_PLANE_MOD_LO[i], (modifier & 0xFFFF_FFFF) as u32 as EglInt, EGL_DMA_BUF_PLANE_MOD_HI[i], (modifier >> 32) as u32 as EglInt]);
+            }
+        }
+        attrs.push(EGL_NONE);
+        let egl_image = unsafe { create_image(self.egl_display, ptr::null_mut(), EGL_LINUX_DMA_BUF_EXT, ptr::null_mut(), attrs.as_ptr()) };
+        if egl_image.is_null() {
+            return Err(format!("eglCreateImageKHR rejected DMA-BUF (fourcc=0x{:08x}, modifier=0x{modifier:016x})", dmabuf.fourcc()));
+        }
+        let mut tex = 0u32;
+        unsafe {
+            while (self.gl.get_error)() != 0 {}
+            (self.gl.gen_textures)(1, &mut tex);
+            (self.gl.active_texture)(GL_TEXTURE0);
+        }
+        let bind_target = |tgt: c_uint| unsafe {
+            (self.gl.bind_texture)(tgt, tex);
+            (self.gl.tex_parameter_i)(tgt, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (self.gl.tex_parameter_i)(tgt, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            target_tex(tgt, egl_image);
+            (self.gl.get_error)() == 0
+        };
+        let target = if bind_target(GL_TEXTURE_2D) { GL_TEXTURE_2D }
+            else if self.ext_quad.is_some() && bind_target(GL_TEXTURE_EXTERNAL_OES) { GL_TEXTURE_EXTERNAL_OES }
+            else {
+                unsafe { (self.gl.delete_textures)(1, &tex); destroy_image(self.egl_display, egl_image); }
+                return Err("glEGLImageTargetTexture2DOES rejected imported EGLImage".into());
+            };
+        if self.dmabufs.len() >= MAX_CACHED_DMABUFS && let Some((oldest_idx, _)) = self.dmabufs.iter().enumerate().min_by_key(|(_, c)| c.used) {
+            let evicted = self.dmabufs.swap_remove(oldest_idx);
+            unsafe { self.destroy_cached_dmabuf(evicted) };
+        }
+        self.dmabufs.push(CachedGlDmabuf {
+            buffer_id: dmabuf.buffer_id(), width: dmabuf.width(), height: dmabuf.height(), fourcc: dmabuf.fourcc(),
+            modifier, planes_len: planes.len(), plane0_offset: p0.offset, plane0_stride: p0.stride,
+            egl_image, texture: tex, target, used: frame_no,
+        });
+        Ok((tex, target))
+    }
+
+    unsafe fn destroy_cached_dmabuf(&self, cached: CachedGlDmabuf) {
+        unsafe {
+            if cached.texture != 0 { (self.gl.delete_textures)(1, &cached.texture); }
+            if !cached.egl_image.is_null() && let Some(destroy) = self.egl.destroy_image { destroy(self.egl_display, cached.egl_image); }
+        }
+    }
+
     unsafe fn draw_textured_strip(&self, verts: &[f32; 16]) {
+        unsafe { self.draw_textured_strip_with(&self.quad, verts, 0.0, 0.0, [0.0; 4], [0.0; 4]) };
+    }
+
+    unsafe fn draw_textured_strip_with(
+        &self,
+        prog: &QuadProgram,
+        verts: &[f32; 16],
+        force_alpha: f32,
+        viewport_h: f32,
+        rect: [f32; 4],
+        radii: [f32; 4],
+    ) {
         let stride = (4 * std::mem::size_of::<f32>()) as c_int;
         let base = verts.as_ptr();
         unsafe {
-            (self.gl.use_program)(self.quad.program);
-            (self.gl.enable_vertex_attrib_array)(self.quad.pos_loc);
-            (self.gl.enable_vertex_attrib_array)(self.quad.uv_loc);
-            (self.gl.vertex_attrib_pointer)(self.quad.pos_loc, 2, GL_FLOAT, 0, stride, base.cast());
+            (self.gl.use_program)(prog.program);
+            if prog.u_force_alpha >= 0 {
+                (self.gl.uniform_1f)(prog.u_force_alpha, force_alpha);
+            }
+            if prog.u_viewport_h >= 0 {
+                (self.gl.uniform_1f)(prog.u_viewport_h, viewport_h);
+            }
+            if prog.u_rect >= 0 {
+                (self.gl.uniform_4f)(prog.u_rect, rect[0], rect[1], rect[2], rect[3]);
+            }
+            if prog.u_radii >= 0 {
+                (self.gl.uniform_4f)(prog.u_radii, radii[0], radii[1], radii[2], radii[3]);
+            }
+            (self.gl.enable_vertex_attrib_array)(prog.pos_loc);
+            (self.gl.enable_vertex_attrib_array)(prog.uv_loc);
+            (self.gl.vertex_attrib_pointer)(prog.pos_loc, 2, GL_FLOAT, 0, stride, base.cast());
             (self.gl.vertex_attrib_pointer)(
-                self.quad.uv_loc,
+                prog.uv_loc,
                 2,
                 GL_FLOAT,
                 0,
@@ -1341,8 +1846,8 @@ impl OpenGlWindow {
                 base.add(2).cast(),
             );
             (self.gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
-            (self.gl.disable_vertex_attrib_array)(self.quad.pos_loc);
-            (self.gl.disable_vertex_attrib_array)(self.quad.uv_loc);
+            (self.gl.disable_vertex_attrib_array)(prog.pos_loc);
+            (self.gl.disable_vertex_attrib_array)(prog.uv_loc);
         }
     }
 
@@ -1352,17 +1857,38 @@ impl OpenGlWindow {
         width: u32,
         height: u32,
         alpha: bool,
+        dirty: Option<PixelRect>,
     ) -> Result<(), GpuError> {
-        self.scratch.clear();
-        self.scratch.reserve(pixels.len() * 4);
-        for px in pixels {
-            let p = if alpha || px.alpha == 255 {
-                *px
-            } else {
-                px.source_over(RgbaPixel::BLACK)
-            };
-            self.scratch.extend_from_slice(&[p.red, p.green, p.blue, p.alpha]);
-        }
+        let same_size = self.tex_initialized && self.tex_w == width && self.tex_h == height;
+        let partial = super::clamp_dirty_region(width, height, dirty, same_size);
+        let damage_rect = partial.and_then(|(x0, y0, rw, rh)| {
+            PixelRect::new(i64::from(x0), i64::from(y0), rw, rh).ok()
+        });
+
+        self.rows.clear();
+        let source = if let Some((x0, y0, rw, rh)) = partial {
+            let stride = width as usize;
+            let x0 = x0 as usize;
+            let y0 = y0 as usize;
+            let rw = rw as usize;
+            let rh = rh as usize;
+            self.rows.reserve(rw * rh);
+            for row in 0..rh {
+                let start = (y0 + row) * stride + x0;
+                let slice = &pixels[start..start + rw];
+                if alpha || RgbaPixel::all_opaque(slice) {
+                    self.rows.extend_from_slice(slice);
+                } else {
+                    self.rows.extend(slice.iter().map(|p| p.source_over(RgbaPixel::BLACK)));
+                }
+            }
+            self.rows.as_ptr()
+        } else if !alpha && !RgbaPixel::all_opaque(pixels) {
+            self.rows.extend(pixels.iter().map(|p| p.source_over(RgbaPixel::BLACK)));
+            self.rows.as_ptr()
+        } else {
+            pixels.as_ptr()
+        };
 
         unsafe {
             self.resize_wl_egl_if_needed(width, height);
@@ -1385,10 +1911,23 @@ impl OpenGlWindow {
                     0,
                     GL_RGBA,
                     GL_UNSIGNED_BYTE,
-                    self.scratch.as_ptr().cast(),
+                    source.cast(),
                 );
                 self.tex_w = width;
                 self.tex_h = height;
+                self.tex_initialized = true;
+            } else if let Some((x0, y0, rw, rh)) = partial {
+                (self.gl.tex_sub_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    x0 as c_int,
+                    y0 as c_int,
+                    rw as c_int,
+                    rh as c_int,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    source.cast(),
+                );
             } else {
                 (self.gl.tex_sub_image_2d)(
                     GL_TEXTURE_2D,
@@ -1399,12 +1938,14 @@ impl OpenGlWindow {
                     height as c_int,
                     GL_RGBA,
                     GL_UNSIGNED_BYTE,
-                    self.scratch.as_ptr().cast(),
+                    source.cast(),
                 );
+                self.tex_initialized = true;
             }
             self.draw_textured_strip(&FULLSCREEN_CPU_VERTS);
             self.fbo_valid = false;
-            let ok = (self.egl.swap_buffers)(self.egl_display, self.surface);
+            self.presented = false;
+            let ok = self.swap(damage_rect, height);
             (self.egl.make_current)(self.egl_display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
             if ok == EGL_FALSE {
                 return Err(GpuError("eglSwapBuffers failed".into()));
@@ -1474,8 +2015,11 @@ impl Drop for OpenGlWindow {
             if !self.egl_display.is_null() {
                 if !self.context.is_null() && !self.surface.is_null() {
                     if (self.egl.make_current)(self.egl_display, self.surface, self.surface, self.context) != EGL_FALSE {
+                        for cached in std::mem::take(&mut self.dmabufs) {
+                            self.destroy_cached_dmabuf(cached);
+                        }
                         let texs = [self.texture, self.img_texture, self.fbo_tex, self.atlas.texture];
-                        for tex in texs {
+                        for tex in texs.into_iter().chain(self.images.iter().map(|c| c.texture)) {
                             if tex != 0 {
                                 (self.gl.delete_textures)(1, &tex);
                             }
@@ -1483,7 +2027,8 @@ impl Drop for OpenGlWindow {
                         if self.fbo != 0 {
                             (self.gl.delete_framebuffers)(1, &self.fbo);
                         }
-                        for prog in [self.quad.program, self.sdf.program, self.glyph.program] {
+                        let ext_prog = self.ext_quad.map_or(0, |q| q.program);
+                        for prog in [self.quad.program, ext_prog, self.sdf.program, self.glyph.program] {
                             if prog != 0 {
                                 (self.gl.delete_program)(prog);
                             }
@@ -1502,7 +2047,7 @@ impl Drop for OpenGlWindow {
                         destroy(self.wl_egl_window);
                     }
                 }
-                (self.egl.terminate)(self.egl_display);
+                release_display(self.egl.terminate, self.egl_display);
             }
             if let Some(close) = self.x_close_display {
                 if !self.x_display.is_null() {

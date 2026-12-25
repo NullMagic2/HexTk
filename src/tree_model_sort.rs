@@ -1,159 +1,73 @@
-//! Module: hex_toolkit::tree_model_sort
-//! Purpose: Own a typed hierarchical sibling-sort proxy and immutable path mappings.
-//! Created: 2026-10-06
-//! Architecture: TreeModel owns values and permanent row generations; this proxy retains that
-//! source, observes it weakly, publishes complete historical maps and translates child changes
-//! into per-row signals for its lazily built levels. Comparators run outside borrows.
-//! Provenance: GTK 3.24.52 gtktreemodelsort.c/.h, Jonathan Blandford/Red Hat and
-//! GTK authors, LGPL-2.0-or-later; independently translated sibling sorting, child signal
-//! handlers and child/proxy conversion semantics.
+//! Hierarchical sibling-sort proxy over TreeModel with immutable snapshots and lazy levels.
 
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::identity::OwnerId;
 use crate::signal::{HandlerId, Signal};
-use crate::tree_model::{
-    TreeChange, TreeChangeKind, TreeLevelCache, TreeModel, TreeModelError, TreeRowHandle,
-    TreeRowSignal, TreeRowSnapshot,
-};
-use crate::tree_path::{TreePath, TreePathError};
+use crate::tree_model::{TreeChange, TreeChangeKind, TreeLevelCache, TreeModel, TreeRowHandle, TreeRowSignal, TreeRowSnapshot};
+use crate::tree_path::TreePath;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
-/// Direction applied separately at every sibling level, never across parents.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum TreeSortOrder {
-    #[default]
-    Ascending,
-    Descending,
-}
+pub enum TreeSortOrder { #[default] Ascending, Descending }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TreeSortSelection {
-    Default,
-    Explicit,
-}
+pub enum TreeSortSelection { Default, Explicit }
 
 type Compare<T> = Rc<dyn Fn(&TreeRowSnapshot<T>, &TreeRowSnapshot<T>) -> Ordering>;
 
-/// Comparators receive source rows, must be a strict weak ordering and may reenter toolkit
-/// APIs. Changing source data during a refresh makes it fail; ties keep source order.
 pub enum TreeSortPolicy<T> {
     SourceOrder(TreeSortOrder),
-    Compared {
-        order: TreeSortOrder,
-        compare: Compare<T>,
-    },
+    Compared { order: TreeSortOrder, compare: Compare<T> },
 }
-
 impl<T> Clone for TreeSortPolicy<T> {
     fn clone(&self) -> Self {
         match self {
-            Self::SourceOrder(order) => Self::SourceOrder(*order),
-            Self::Compared { order, compare } => Self::Compared {
-                order: *order,
-                compare: compare.clone(),
-            },
+            Self::SourceOrder(o) => Self::SourceOrder(*o),
+            Self::Compared { order, compare } => Self::Compared { order: *order, compare: compare.clone() },
         }
     }
 }
-
-impl<T> Default for TreeSortPolicy<T> {
-    fn default() -> Self {
-        Self::SourceOrder(TreeSortOrder::Ascending)
-    }
-}
-
+impl<T> Default for TreeSortPolicy<T> { fn default() -> Self { Self::SourceOrder(TreeSortOrder::Ascending) } }
 impl<T> TreeSortPolicy<T> {
-    pub fn compared(
-        order: TreeSortOrder,
-        compare: impl Fn(&TreeRowSnapshot<T>, &TreeRowSnapshot<T>) -> Ordering + 'static,
-    ) -> Self {
-        Self::Compared {
-            order,
-            compare: Rc::new(compare),
-        }
-    }
-
-    pub fn order(&self) -> TreeSortOrder {
-        match self {
-            Self::SourceOrder(order) | Self::Compared { order, .. } => *order,
-        }
-    }
-
+    pub fn order(&self) -> TreeSortOrder { match self { Self::SourceOrder(o) | Self::Compared { order: o, .. } => *o } }
     fn with_order(&self, order: TreeSortOrder) -> Self {
-        match self {
-            Self::SourceOrder(_) => Self::SourceOrder(order),
-            Self::Compared { compare, .. } => Self::Compared {
-                order,
-                compare: compare.clone(),
-            },
-        }
+        match self { Self::SourceOrder(_) => Self::SourceOrder(order), Self::Compared { compare, .. } => Self::Compared { order, compare: compare.clone() } }
     }
-
     fn same_policy(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::SourceOrder(a), Self::SourceOrder(b)) => a == b,
-            (
-                Self::Compared {
-                    order: a,
-                    compare: left,
-                },
-                Self::Compared {
-                    order: b,
-                    compare: right,
-                },
-            ) => a == b && Rc::ptr_eq(left, right),
+            (Self::Compared { order: a, compare: l }, Self::Compared { order: b, compare: r }) => a == b && Rc::ptr_eq(l, r),
             _ => false,
         }
     }
-
     fn sort(&self, rows: &mut [TreeRowSnapshot<T>]) {
         match self {
             Self::SourceOrder(TreeSortOrder::Ascending) => {}
             Self::SourceOrder(TreeSortOrder::Descending) => rows.reverse(),
-            Self::Compared { order, compare } => rows.sort_by(|left, right| {
-                let ordering = compare(left, right);
-                if *order == TreeSortOrder::Descending {
-                    ordering.reverse()
-                } else {
-                    ordering
-                }
+            Self::Compared { order, compare } => rows.sort_by(|l, r| {
+                let ord = compare(l, r);
+                if *order == TreeSortOrder::Descending { ord.reverse() } else { ord }
             }),
         }
     }
 }
 
-/// Stable proxy identity wrapping its source generation. Sorting preserves it;
-/// removal invalidates it permanently, and another proxy cannot consume it.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct TreeSortRowHandle {
-    owner: OwnerId,
-    source: TreeRowHandle,
-}
+pub struct TreeSortRowHandle { owner: OwnerId, source: TreeRowHandle }
 
-/// Row with both positional namespaces; later sorting, source edits and removal do not
-/// rewrite retained rows.
 pub struct TreeSortRowSnapshot<T> {
     pub handle: TreeSortRowHandle,
     pub path: Rc<TreePath>,
     pub source: TreeRowSnapshot<T>,
     pub parent: Option<TreeSortRowHandle>,
 }
-
 impl<T> Clone for TreeSortRowSnapshot<T> {
-    fn clone(&self) -> Self {
-        Self {
-            handle: self.handle,
-            path: self.path.clone(),
-            source: self.source.clone(),
-            parent: self.parent,
-        }
-    }
+    fn clone(&self) -> Self { Self { handle: self.handle, path: self.path.clone(), source: self.source.clone(), parent: self.parent } }
 }
 
-/// Complete sorted image in proxy preorder, rebuilt on every source or policy change; the
-/// proxy's level cache decides which of those changes are announced as row signals.
 pub struct TreeSortSnapshot<T> {
     owner: OwnerId,
     source_revision: u64,
@@ -161,111 +75,31 @@ pub struct TreeSortSnapshot<T> {
     indices: BTreeMap<TreeRowHandle, usize>,
     levels: BTreeMap<Option<TreeRowHandle>, Vec<TreeRowHandle>>,
 }
-
 impl<T> TreeSortSnapshot<T> {
-    pub fn rows(&self) -> &[TreeSortRowSnapshot<T>] {
-        &self.rows
+    fn index(&self, h: TreeSortRowHandle) -> Result<usize, ToolkitError> {
+        if h.owner != self.owner { return Err(ToolkitError::new(ErrorDomain::Model, ErrorKind::ForeignChild, "tree sort: foreign handle")); }
+        self.indices.get(&h.source).copied().ok_or_else(|| ToolkitError::new(ErrorDomain::Model, ErrorKind::Stale, "tree sort: stale handle"))
     }
-
-    pub fn len(&self) -> usize {
-        self.rows.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
-    fn index(&self, handle: TreeSortRowHandle) -> Result<usize, TreeSortError> {
-        if handle.owner != self.owner {
-            return Err(TreeSortError::ForeignHandle);
-        }
-        self.indices
-            .get(&handle.source)
-            .copied()
-            .ok_or(TreeSortError::StaleHandle)
-    }
-
-    pub fn get(&self, handle: TreeSortRowHandle) -> Result<TreeSortRowSnapshot<T>, TreeSortError> {
-        Ok(self.rows[self.index(handle)?].clone())
-    }
-
-    pub fn resolve_path(&self, path: &TreePath) -> Result<TreeSortRowHandle, TreeSortError> {
+    pub fn get(&self, h: TreeSortRowHandle) -> Result<TreeSortRowSnapshot<T>, ToolkitError> { Ok(self.rows[self.index(h)?].clone()) }
+    pub fn resolve_path(&self, path: &TreePath) -> Result<TreeSortRowHandle, ToolkitError> {
+        let inv = || ToolkitError::new(ErrorDomain::Model, ErrorKind::Io, "tree sort: invalid path");
         let mut parent = None;
-        for index in path.indices() {
-            let level = self.levels.get(&parent).ok_or(TreeSortError::InvalidPath)?;
-            let index = usize::try_from(*index).map_err(|_| TreeSortError::InvalidPath)?;
-            parent = Some(*level.get(index).ok_or(TreeSortError::InvalidPath)?);
+        for &i in path.indices() {
+            let level = self.levels.get(&parent).ok_or_else(inv)?;
+            parent = Some(*level.get(usize::try_from(i).map_err(|_| inv())?).ok_or_else(inv)?);
         }
-        Ok(TreeSortRowHandle {
-            owner: self.owner,
-            source: parent.ok_or(TreeSortError::InvalidPath)?,
-        })
+        Ok(TreeSortRowHandle { owner: self.owner, source: parent.ok_or_else(inv)? })
     }
-
-    /// Immediate children; None selects root siblings.
-    pub fn children(
-        &self,
-        parent: Option<TreeSortRowHandle>,
-    ) -> Result<Vec<TreeSortRowSnapshot<T>>, TreeSortError> {
-        let source = parent
-            .map(|handle| self.index(handle).map(|_| handle.source))
-            .transpose()?;
-        let handles = self.levels.get(&source).ok_or(TreeSortError::StaleHandle)?;
-        Ok(handles
-            .iter()
-            .map(|handle| self.rows[self.indices[handle]].clone())
-            .collect())
+    pub fn source_revision(&self) -> u64 { self.source_revision }
+    pub fn len(&self) -> usize { self.rows.len() }
+    pub fn is_empty(&self) -> bool { self.rows.is_empty() }
+    pub fn export_model_snapshot<U>(&self, mut map: impl FnMut(&T) -> U) -> std::sync::Arc<crate::data_models::ModelSnapshot<U>> {
+        let rows: Vec<U> = self.rows.iter().map(|r| map(&r.source.value)).collect();
+        std::sync::Arc::new(crate::data_models::ModelSnapshot::with_generation(rows, self.source_revision))
     }
 }
 
-/// A failed refresh preserves the last image; source-driven failures make live queries
-/// fail until a successful refresh.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TreeSortError {
-    ForeignHandle,
-    /// Source generation is absent from the current image.
-    StaleHandle,
-    InvalidPath,
-    /// A refresh is already running.
-    Busy,
-    /// The source changed while an image was produced.
-    ObsoleteSnapshot,
-    /// The installed image no longer matches the source.
-    Dirty,
-    /// unref_node without a matching ref_node.
-    NotReferenced,
-    Source(TreeModelError),
-    Path(TreePathError),
-    /// A write to a construct-only property ("model").
-    ConstructOnly,
-    UnknownProperty,
-}
-
-/// GtkTreeModelSort's one property, construct-only "model".
-pub enum TreeSortPropertyValue<T> {
-    Model(TreeModel<T>),
-}
-
-impl From<TreeModelError> for TreeSortError {
-    fn from(error: TreeModelError) -> Self {
-        Self::Source(error)
-    }
-}
-
-impl From<TreePathError> for TreeSortError {
-    fn from(error: TreePathError) -> Self {
-        Self::Path(error)
-    }
-}
-
-/// One complete committed replacement; recursive callbacks can already have installed a
-/// newer image when delivery returns.
-pub struct TreeSortChange<T> {
-    /// Whether this commit installs a different comparator policy.
-    pub policy_changed: bool,
-    pub before: Rc<TreeSortSnapshot<T>>,
-    pub after: Rc<TreeSortSnapshot<T>>,
-}
+pub struct TreeSortChange<T> { pub policy_changed: bool, pub before: Rc<TreeSortSnapshot<T>>, pub after: Rc<TreeSortSnapshot<T>> }
 
 struct State<T> {
     dirty: bool,
@@ -276,7 +110,8 @@ struct State<T> {
     image: Rc<TreeSortSnapshot<T>>,
 }
 
-struct Inner<T> {
+#[doc(hidden)]
+pub struct Inner<T> {
     owner: OwnerId,
     source: TreeModel<T>,
     source_handler: Cell<Option<HandlerId>>,
@@ -286,698 +121,297 @@ struct Inner<T> {
     row_signals: Signal<TreeRowSignal<TreeSortRowHandle>>,
     notify: Signal<&'static str>,
 }
-
 impl<T> Drop for Inner<T> {
-    fn drop(&mut self) {
-        if let Some(handler) = self.source_handler.take() {
-            self.source.disconnect_changed(handler);
-        }
-    }
+    fn drop(&mut self) { if let Some(h) = self.source_handler.take() { self.source.disconnect_changed(h); } }
 }
 
-/// Sorted hierarchy with GTK's lazily built levels; child signals become row signals for built
-/// levels only. It retains the source strongly, its forwarding callback the proxy weakly.
-pub struct TreeModelSort<T> {
-    inner: Rc<Inner<T>>,
+pub struct TreeModelSort<T> { inner: Rc<Inner<T>> }
+impl<T> Clone for TreeModelSort<T> { fn clone(&self) -> Self { Self { inner: self.inner.clone() } } }
+impl<T> crate::handle::RcHandle for TreeModelSort<T> {
+    type Inner = Inner<T>;
+    fn as_rc(&self) -> &Rc<Self::Inner> { &self.inner }
+    fn from_rc(inner: Rc<Self::Inner>) -> Self { Self { inner } }
 }
+pub type WeakTreeModelSort<T> = crate::handle::WeakHandle<TreeModelSort<T>>;
 
-impl<T> Clone for TreeModelSort<T> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
-}
-
-pub struct WeakTreeModelSort<T> {
-    inner: Weak<Inner<T>>,
-}
-
-impl<T> Clone for WeakTreeModelSort<T> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
-}
-
-impl<T> WeakTreeModelSort<T> {
-    pub fn upgrade(&self) -> Option<TreeModelSort<T>> {
-        self.inner.upgrade().map(|inner| TreeModelSort { inner })
-    }
-}
-
-// Built comparator levels start from their previous order with the moved row last, so equal
-// rows keep their places and a changed or new row lands after its equals, as in GTK.
-fn build<T>(
-    inner: &Inner<T>,
-    policy: &TreeSortPolicy<T>,
-    previous: &TreeSortSnapshot<T>,
-    moved: Option<TreeRowHandle>,
-) -> Result<TreeSortSnapshot<T>, TreeSortError> {
+fn build<T>(inner: &Inner<T>, policy: &TreeSortPolicy<T>, prev: &TreeSortSnapshot<T>, moved: Option<TreeRowHandle>) -> Result<TreeSortSnapshot<T>, ToolkitError> {
     let source = &inner.source;
     let built = inner.levels.borrow().built();
-    let source_revision = source.revision();
-    let mut pending = vec![None];
-    let mut nodes = BTreeMap::new();
-    let mut levels = BTreeMap::new();
+    let rev = source.revision();
+    let (mut pending, mut nodes, mut levels) = (vec![None], BTreeMap::new(), BTreeMap::new());
     while let Some(parent) = pending.pop() {
         let mut children = source.children(parent)?;
-        for row in &children {
-            pending.push(Some(row.handle));
-            nodes.insert(row.handle, row.clone());
-        }
+        for r in &children { pending.push(Some(r.handle)); nodes.insert(r.handle, r.clone()); }
         let ranked = matches!(policy, TreeSortPolicy::Compared { .. }) && built.contains(&parent);
-        if let Some(old) = previous.levels.get(&parent).filter(|_| ranked) {
-            let rank: BTreeMap<TreeRowHandle, usize> = old
-                .iter()
-                .enumerate()
-                .map(|(index, row)| (*row, index))
-                .collect();
-            children.sort_by_key(|row| match rank.get(&row.handle) {
-                Some(index) if Some(row.handle) != moved => *index,
-                _ => usize::MAX,
-            });
+        if let Some(old) = prev.levels.get(&parent).filter(|_| ranked) {
+            let rank: BTreeMap<_, _> = old.iter().enumerate().map(|(i, r)| (*r, i)).collect();
+            children.sort_by_key(|r| rank.get(&r.handle).filter(|_| Some(r.handle) != moved).copied().unwrap_or(usize::MAX));
         }
         policy.sort(&mut children);
-        if source.revision() != source_revision {
-            return Err(TreeSortError::ObsoleteSnapshot);
+        if source.revision() != rev {
+            return Err(ToolkitError::new(ErrorDomain::Model, ErrorKind::InvalidArgument, "tree sort: obsolete snapshot"));
         }
-        levels.insert(
-            parent,
-            children.iter().map(|row| row.handle).collect::<Vec<_>>(),
-        );
+        levels.insert(parent, children.iter().map(|r| r.handle).collect::<Vec<_>>());
     }
-    let proxy = |source| TreeSortRowHandle {
-        owner: inner.owner,
-        source,
-    };
-    let mut rows = Vec::with_capacity(nodes.len());
-    let mut indices = BTreeMap::new();
-    let mut traversal: Vec<(TreeRowHandle, Vec<i32>)> = Vec::new();
-    for (index, handle) in levels[&None].iter().enumerate().rev() {
-        traversal.push((*handle, vec![index as i32]));
+    let proxy = |source| TreeSortRowHandle { owner: inner.owner, source };
+    let (mut rows, mut indices, mut stack) = (Vec::with_capacity(nodes.len()), BTreeMap::new(), Vec::new());
+    for (i, h) in levels[&None].iter().enumerate().rev() { stack.push((*h, vec![i as i32])); }
+    while let Some((h, path)) = stack.pop() {
+        let sr = &nodes[&h];
+        for (i, c) in levels[&Some(h)].iter().enumerate().rev() { let mut cp = path.clone(); cp.push(i as i32); stack.push((*c, cp)); }
+        indices.insert(h, rows.len());
+        rows.push(TreeSortRowSnapshot { handle: proxy(h), path: Rc::new(TreePath::from_indices(&path)?), source: sr.clone(), parent: sr.parent.map(proxy) });
     }
-    while let Some((handle, path)) = traversal.pop() {
-        let source_row = &nodes[&handle];
-        for (index, child) in levels[&Some(handle)].iter().enumerate().rev() {
-            let mut child_path = path.clone();
-            child_path.push(index as i32);
-            traversal.push((*child, child_path));
-        }
-        indices.insert(handle, rows.len());
-        rows.push(TreeSortRowSnapshot {
-            handle: proxy(handle),
-            path: Rc::new(TreePath::from_indices(&path)?),
-            source: source_row.clone(),
-            parent: source_row.parent.map(proxy),
-        });
-    }
-    Ok(TreeSortSnapshot {
-        owner: inner.owner,
-        source_revision,
-        rows,
-        indices,
-        levels,
-    })
+    Ok(TreeSortSnapshot { owner: inner.owner, source_revision: rev, rows, indices, levels })
 }
 
-// New-to-old positions of one level between two images; None when the level is absent.
-fn level_order<T>(
-    before: &TreeSortSnapshot<T>,
-    after: &TreeSortSnapshot<T>,
-    level: Option<TreeRowHandle>,
-) -> Option<Vec<usize>> {
+fn level_order<T>(before: &TreeSortSnapshot<T>, after: &TreeSortSnapshot<T>, level: Option<TreeRowHandle>) -> Option<Vec<usize>> {
     let old = before.levels.get(&level)?;
-    after
-        .levels
-        .get(&level)?
-        .iter()
-        .map(|row| old.iter().position(|known| known == row))
-        .collect()
+    after.levels.get(&level)?.iter().map(|r| old.iter().position(|k| k == r)).collect()
 }
-
-fn is_identity(order: &[usize]) -> bool {
-    order.iter().enumerate().all(|(new, old)| new == *old)
-}
+fn is_identity(order: &[usize]) -> bool { order.iter().enumerate().all(|(n, o)| n == *o) }
 
 impl<T: 'static> TreeModelSort<T> {
-    /// gtk_tree_model_sort_new_with_model: GTK's unsorted state (default column, no default
-    /// function, so source order), source observed weakly; no level is built before access.
-    pub fn new(source: TreeModel<T>) -> Result<Self, TreeSortError> {
+    pub fn new(source: TreeModel<T>) -> Result<Self, ToolkitError> {
         let owner = OwnerId::new();
-        let image = Rc::new(TreeSortSnapshot {
-            owner,
-            source_revision: source.revision(),
-            rows: Vec::new(),
-            indices: BTreeMap::new(),
-            levels: BTreeMap::new(),
-        });
+        let image = Rc::new(TreeSortSnapshot { owner, source_revision: source.revision(), rows: Vec::new(), indices: BTreeMap::new(), levels: BTreeMap::new() });
         let model = Self {
             inner: Rc::new(Inner {
-                owner,
-                source,
-                source_handler: Cell::new(None),
-                state: RefCell::new(State {
-                    dirty: true,
-                    busy: false,
-                    policy: TreeSortPolicy::default(),
-                    default_policy: TreeSortPolicy::default(),
-                    selection: TreeSortSelection::Default,
-                    image,
-                }),
+                owner, source, source_handler: Cell::new(None),
+                state: RefCell::new(State { dirty: true, busy: false, policy: TreeSortPolicy::default(), default_policy: TreeSortPolicy::default(), selection: TreeSortSelection::Default, image }),
                 levels: RefCell::new(TreeLevelCache::default()),
-                changed: Signal::new(),
-                row_signals: Signal::new(),
-                notify: Signal::new(),
+                changed: Signal::new(), row_signals: Signal::new(), notify: Signal::new(),
             }),
         };
         let weak = model.downgrade();
-        let handler = model.inner.source.connect_changed(move |change| {
-            if let Some(model) = weak.upgrade() {
-                model.source_changed(change);
-            }
-        });
-        model.inner.source_handler.set(Some(handler));
+        let h = model.inner.source.connect_changed(move |c| { if let Some(m) = weak.upgrade() { m.source_changed(c); } });
+        model.inner.source_handler.set(Some(h));
         model.refresh()?;
         Ok(model)
     }
 
-    pub fn new_with_model(source: TreeModel<T>) -> Result<Self, TreeSortError> {
-        Self::new(source)
-    }
+    pub fn new_with_model(source: TreeModel<T>) -> Result<Self, ToolkitError> { Self::new(source) }
+    pub fn source(&self) -> TreeModel<T> { self.inner.source.clone() }
+    pub fn downgrade(&self) -> WeakTreeModelSort<T> { crate::handle::RcHandle::downgrade(self) }
+    pub fn same_proxy(&self, other: &Self) -> bool { Rc::ptr_eq(&self.inner, &other.inner) }
+    pub fn policy(&self) -> TreeSortPolicy<T> { self.inner.state.borrow().policy.clone() }
+    pub fn default_policy(&self) -> TreeSortPolicy<T> { self.inner.state.borrow().default_policy.clone() }
+    pub fn selection(&self) -> TreeSortSelection { self.inner.state.borrow().selection }
 
-    pub fn source(&self) -> TreeModel<T> {
-        self.inner.source.clone()
-    }
-
-    pub fn property(&self, name: &str) -> Result<TreeSortPropertyValue<T>, TreeSortError> {
-        match name {
-            "model" => Ok(TreeSortPropertyValue::Model(self.inner.source.clone())),
-            _ => Err(TreeSortError::UnknownProperty),
+    pub fn snapshot(&self) -> Result<Rc<TreeSortSnapshot<T>>, ToolkitError> {
+        let s = self.inner.state.borrow();
+        if s.dirty || s.image.source_revision != self.inner.source.revision() {
+            return Err(ToolkitError::new(ErrorDomain::Model, ErrorKind::InvalidArgument, "tree sort: dirty"));
         }
+        Ok(s.image.clone())
+    }
+    pub fn export_model_snapshot<U>(&self, map: impl FnMut(&T) -> U) -> Result<std::sync::Arc<crate::data_models::ModelSnapshot<U>>, ToolkitError> {
+        Ok(self.snapshot()?.export_model_snapshot(map))
+    }
+    pub fn install_snapshot(&self, image: Rc<TreeSortSnapshot<T>>) -> Result<bool, ToolkitError> {
+        if image.owner != self.inner.owner { return Err(ToolkitError::new(ErrorDomain::Model, ErrorKind::ForeignChild, "tree sort: foreign snapshot")); }
+        if image.source_revision != self.inner.source.revision() { return Ok(false); }
+        let before = {
+            let mut s = self.inner.state.borrow_mut();
+            if s.busy { return Err(ToolkitError::new(ErrorDomain::Model, ErrorKind::Busy, "tree sort: busy")); }
+            s.dirty = false;
+            std::mem::replace(&mut s.image, image.clone())
+        };
+        let change = TreeSortChange { policy_changed: false, before, after: image };
+        self.emit_level_reorders(&change, false);
+        self.inner.changed.emit(&change);
+        Ok(true)
     }
 
-    /// g_object_set refuses the construct-only "model" after construction: the source stays
-    /// and nothing is notified.
-    pub fn set_property(
-        &self,
-        name: &str,
-        _value: TreeSortPropertyValue<T>,
-    ) -> Result<(), TreeSortError> {
-        match name {
-            "model" => Err(TreeSortError::ConstructOnly),
-            _ => Err(TreeSortError::UnknownProperty),
-        }
-    }
-
-    /// Property notifications by name; the only property is construct-only, so GTK emits none
-    /// after construction.
-    pub fn connect_notify(&self, callback: impl Fn(&&'static str) + 'static) -> HandlerId {
-        self.inner.notify.connect(callback)
-    }
-
-    pub fn disconnect_notify(&self, handler: HandlerId) -> bool {
-        self.inner.notify.disconnect(handler)
-    }
-
-    pub fn downgrade(&self) -> WeakTreeModelSort<T> {
-        WeakTreeModelSort {
-            inner: Rc::downgrade(&self.inner),
-        }
-    }
-
-    pub fn same_proxy(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.inner, &other.inner)
-    }
-
-    pub fn policy(&self) -> TreeSortPolicy<T> {
-        self.inner.state.borrow().policy.clone()
-    }
-
-    pub fn default_policy(&self) -> TreeSortPolicy<T> {
-        self.inner.state.borrow().default_policy.clone()
-    }
-
-    pub fn selection(&self) -> TreeSortSelection {
-        self.inner.state.borrow().selection
-    }
-
-    /// Last installed image, even when it no longer matches the source.
-    pub fn historical_snapshot(&self) -> Rc<TreeSortSnapshot<T>> {
-        self.inner.state.borrow().image.clone()
-    }
-
-    /// Current complete map; stale mappings fail rather than returning false paths.
-    pub fn snapshot(&self) -> Result<Rc<TreeSortSnapshot<T>>, TreeSortError> {
-        let state = self.inner.state.borrow();
-        if state.dirty || state.image.source_revision != self.inner.source.revision() {
-            return Err(TreeSortError::Dirty);
-        }
-        Ok(state.image.clone())
-    }
-
-    // Child signal handlers of gtk_tree_model_sort; a failed refresh leaves the proxy dirty
-    // until the next successful one and emits nothing.
     fn source_changed(&self, change: &TreeChange<T>) {
-        {
-            let mut state = self.inner.state.borrow_mut();
-            state.dirty = true;
-            if state.busy {
-                return;
-            }
-        }
-        let moved = match &change.kind {
-            TreeChangeKind::Updated { after, .. } => Some(after.handle),
-            _ => None,
-        };
-        let Ok(Some(commit)) = self.rebuild(None, None, moved) else {
-            return;
-        };
+        { let mut s = self.inner.state.borrow_mut(); s.dirty = true; if s.busy { return; } }
+        let moved = match &change.kind { TreeChangeKind::Updated { after, .. } => Some(after.handle), _ => None };
+        let Ok(Some(commit)) = self.rebuild(None, None, moved) else { return; };
         self.translate(change, &commit.before, &commit.after);
         self.inner.changed.emit(&commit);
     }
 
-    // Row signals for one child change, using old paths for removed rows and new paths else.
-    fn translate(
-        &self,
-        change: &TreeChange<T>,
-        before: &TreeSortSnapshot<T>,
-        after: &TreeSortSnapshot<T>,
-    ) {
+    fn translate(&self, change: &TreeChange<T>, before: &TreeSortSnapshot<T>, after: &TreeSortSnapshot<T>) {
         match &change.kind {
             TreeChangeKind::Inserted(row) => self.row_inserted(row, after),
             TreeChangeKind::Removed { rows, .. } => self.row_deleted(rows, before),
-            TreeChangeKind::Updated { after: row, .. } => {
-                if !self.is_built(row.parent) {
-                    return;
-                }
-                if let Some(order) = level_order(before, after, row.parent) {
-                    if !is_identity(&order) {
-                        self.emit_reordered(after, row.parent, order);
-                    }
-                }
-                self.emit_row(after, row.handle, |path, row| TreeRowSignal::RowChanged {
-                    path,
-                    row,
-                });
+            TreeChangeKind::Updated { after: row, .. } if self.is_built(row.parent) => {
+                if let Some(o) = level_order(before, after, row.parent).filter(|o| !is_identity(o)) { self.emit_reordered(after, row.parent, o); }
+                self.emit_row(after, row.handle, |path, row| TreeRowSignal::RowChanged { path, row });
             }
-            TreeChangeKind::Reordered { parent, .. } => {
+            TreeChangeKind::Reordered { parent, .. } if self.is_built(*parent) => {
                 let unsorted = matches!(self.policy(), TreeSortPolicy::SourceOrder(_));
-                if !self.is_built(*parent) {
-                    return;
-                }
-                if let Some(order) = level_order(before, after, *parent) {
-                    if !order.is_empty() && (unsorted || !is_identity(&order)) {
-                        self.emit_reordered(after, *parent, order);
-                    }
+                if let Some(o) = level_order(before, after, *parent).filter(|o| !o.is_empty() && (unsorted || !is_identity(o))) {
+                    self.emit_reordered(after, *parent, o);
                 }
             }
+            _ => {}
         }
-        if let Some(parent) = &change.parent_child_toggled {
-            if self.is_built(parent.parent) {
-                self.emit_row(after, parent.handle, |path, row| {
-                    TreeRowSignal::RowHasChildToggled { path, row }
-                });
-            }
+        if let Some(p) = &change.parent_child_toggled {
+            if self.is_built(p.parent) { self.emit_row(after, p.handle, |path, row| TreeRowSignal::RowHasChildToggled { path, row }); }
         }
     }
 
-    // gtk_tree_model_sort_row_inserted: an unbuilt top level is built with the new row in it;
-    // an unreferenced child level is freed instead of updated.
     fn row_inserted(&self, row: &TreeRowSnapshot<T>, after: &TreeSortSnapshot<T>) {
-        if !self.is_built(None) {
-            self.inner.levels.borrow_mut().build(None);
-        } else if row.parent.is_some()
-            && self.is_built(row.parent)
-            && self.inner.levels.borrow().level_refs(row.parent) == 0
-        {
+        if !self.is_built(None) { self.inner.levels.borrow_mut().build(None); }
+        else if row.parent.is_some() && self.is_built(row.parent) && self.inner.levels.borrow().level_refs(row.parent) == 0 {
             self.free_level(row.parent);
             return;
         }
-        if self.is_built(row.parent) {
-            self.emit_row(after, row.handle, |path, row| TreeRowSignal::RowInserted {
-                path,
-                row,
-            });
-        }
+        if self.is_built(row.parent) { self.emit_row(after, row.handle, |path, row| TreeRowSignal::RowInserted { path, row }); }
     }
 
-    // gtk_tree_model_sort_row_deleted at the removed row's old proxy path.
     fn row_deleted(&self, rows: &[TreeRowSnapshot<T>], before: &TreeSortSnapshot<T>) {
-        let Some(removed) = rows.first() else {
-            return;
-        };
+        let Some(removed) = rows.first() else { return; };
         let built = self.is_built(removed.parent);
-        {
-            let mut levels = self.inner.levels.borrow_mut();
-            for row in rows {
-                levels.forget(row.parent, row.handle);
-            }
-        }
-        let path = before
-            .indices
-            .get(&removed.handle)
-            .map(|index| before.rows[*index].path.as_ref().clone());
-        if let Some(path) = path.filter(|_| built) {
-            self.inner
-                .row_signals
-                .emit(&TreeRowSignal::RowDeleted { path });
+        { let mut lv = self.inner.levels.borrow_mut(); for r in rows { lv.forget(r.parent, r.handle); } }
+        if let Some(path) = before.indices.get(&removed.handle).map(|i| before.rows[*i].path.as_ref().clone()).filter(|_| built) {
+            self.inner.row_signals.emit(&TreeRowSignal::RowDeleted { path });
         }
     }
 
     fn free_level(&self, level: Option<TreeRowHandle>) {
-        let Some(parent) = level else {
-            return;
-        };
-        let subtree = self.inner.source.subtree(parent).unwrap_or_default();
-        let mut levels = self.inner.levels.borrow_mut();
-        for row in subtree.iter().skip(1) {
-            levels.forget(row.parent, row.handle);
-        }
-        levels.free(level);
+        let Some(parent) = level else { return; };
+        let sub = self.inner.source.subtree(parent).unwrap_or_default();
+        let mut lv = self.inner.levels.borrow_mut();
+        for r in sub.iter().skip(1) { lv.forget(r.parent, r.handle); }
+        lv.free(level);
     }
 
-    fn is_built(&self, level: Option<TreeRowHandle>) -> bool {
-        self.inner.levels.borrow().is_built(level)
-    }
-
-    // A child level is built together with every level above it.
-    fn build_level(&self, level: Option<TreeRowHandle>) -> Result<(), TreeSortError> {
-        if self.is_built(level) {
-            return Ok(());
-        }
-        if let Some(row) = level {
-            self.build_level(self.inner.source.parent(row)?)?;
-        }
+    fn is_built(&self, level: Option<TreeRowHandle>) -> bool { self.inner.levels.borrow().is_built(level) }
+    fn build_level(&self, level: Option<TreeRowHandle>) -> Result<(), ToolkitError> {
+        if self.is_built(level) { return Ok(()); }
+        if let Some(row) = level { self.build_level(self.inner.source.parent(row)?)?; }
         self.inner.levels.borrow_mut().build(level);
         Ok(())
     }
 
-    fn emit_row(
-        &self,
-        image: &TreeSortSnapshot<T>,
-        source: TreeRowHandle,
-        signal: impl Fn(TreePath, TreeSortRowHandle) -> TreeRowSignal<TreeSortRowHandle>,
-    ) {
-        if let Some(index) = image.indices.get(&source) {
-            let row = &image.rows[*index];
-            let signal = signal(row.path.as_ref().clone(), row.handle);
-            self.inner.row_signals.emit(&signal);
+    fn emit_row(&self, image: &TreeSortSnapshot<T>, src: TreeRowHandle, sig: impl Fn(TreePath, TreeSortRowHandle) -> TreeRowSignal<TreeSortRowHandle>) {
+        if let Some(&i) = image.indices.get(&src) {
+            let r = &image.rows[i];
+            self.inner.row_signals.emit(&sig(r.path.as_ref().clone(), r.handle));
         }
     }
-
-    fn emit_reordered(
-        &self,
-        image: &TreeSortSnapshot<T>,
-        level: Option<TreeRowHandle>,
-        old_positions: Vec<usize>,
-    ) {
-        let (path, parent) = match level.and_then(|row| image.indices.get(&row)) {
-            Some(index) => (
-                image.rows[*index].path.as_ref().clone(),
-                Some(image.rows[*index].handle),
-            ),
+    fn emit_reordered(&self, image: &TreeSortSnapshot<T>, level: Option<TreeRowHandle>, old_positions: Vec<usize>) {
+        let (path, parent) = match level.and_then(|r| image.indices.get(&r)) {
+            Some(&i) => (image.rows[i].path.as_ref().clone(), Some(image.rows[i].handle)),
             None if level.is_none() => (TreePath::new(), None),
             None => return,
         };
-        self.inner.row_signals.emit(&TreeRowSignal::RowsReordered {
-            path,
-            parent,
-            old_positions,
-        });
+        self.inner.row_signals.emit(&TreeRowSignal::RowsReordered { path, parent, old_positions });
     }
-
-    // gtk_tree_model_sort_sort_level over every built level, parents first; with all set even
-    // unchanged levels announce rows-reordered, as a sort column change does in GTK.
     fn emit_level_reorders(&self, change: &TreeSortChange<T>, all: bool) {
         let after = &change.after;
-        let levels =
-            std::iter::once(None).chain(after.rows.iter().map(|row| Some(row.source.handle)));
-        for level in levels {
-            if !self.is_built(level) {
-                continue;
-            }
-            let Some(order) = level_order(&change.before, after, level) else {
-                continue;
-            };
-            if !order.is_empty() && (all || !is_identity(&order)) {
-                self.emit_reordered(after, level, order);
+        for level in std::iter::once(None).chain(after.rows.iter().map(|r| Some(r.source.handle))) {
+            if !self.is_built(level) { continue; }
+            if let Some(o) = level_order(&change.before, after, level).filter(|o| !o.is_empty() && (all || !is_identity(o))) {
+                self.emit_reordered(after, level, o);
             }
         }
     }
 
-    // Rebuild without a policy change; changed built levels announce their new order.
-    pub fn refresh(&self) -> Result<(), TreeSortError> {
-        if let Some(change) = self.rebuild(None, None, None)? {
-            self.emit_level_reorders(&change, false);
-            self.inner.changed.emit(&change);
-        }
+    pub fn refresh(&self) -> Result<(), ToolkitError> {
+        if let Some(c) = self.rebuild(None, None, None)? { self.emit_level_reorders(&c, false); self.inner.changed.emit(&c); }
         Ok(())
     }
-
-    fn resort(
-        &self,
-        candidate: Option<TreeSortPolicy<T>>,
-        selection: Option<TreeSortSelection>,
-    ) -> Result<(), TreeSortError> {
-        if let Some(change) = self.rebuild(candidate, selection, None)? {
-            self.emit_level_reorders(&change, true);
-            self.inner.changed.emit(&change);
-        }
+    fn resort(&self, cand: Option<TreeSortPolicy<T>>, sel: Option<TreeSortSelection>) -> Result<(), ToolkitError> {
+        if let Some(c) = self.rebuild(cand, sel, None)? { self.emit_level_reorders(&c, true); self.inner.changed.emit(&c); }
         Ok(())
     }
-
-    /// Install a policy only after its complete image is produced; the same policy is a no-op
-    /// and a failed candidate never replaces the previous comparator.
-    pub fn set_policy(&self, policy: TreeSortPolicy<T>) -> Result<(), TreeSortError> {
-        self.resort(Some(policy), Some(TreeSortSelection::Explicit))
+    pub fn set_policy(&self, policy: TreeSortPolicy<T>) -> Result<(), ToolkitError> { self.resort(Some(policy), Some(TreeSortSelection::Explicit)) }
+    pub fn reset(&self) -> Result<(), ToolkitError> { self.set_policy(TreeSortPolicy::default()) }
+    pub fn set_default_policy(&self, policy: TreeSortPolicy<T>) -> Result<(), ToolkitError> { self.replace_default(policy, false) }
+    pub fn use_default_policy(&self, order: TreeSortOrder) -> Result<(), ToolkitError> {
+        let p = self.inner.state.borrow().default_policy.with_order(order);
+        self.resort(Some(p), Some(TreeSortSelection::Default))
     }
-
-    /// Restore ascending source sibling order. This intentionally differs from
-    /// GTK's separate default-column and frozen unsorted-column state machine.
-    pub fn reset(&self) -> Result<(), TreeSortError> {
-        self.set_policy(TreeSortPolicy::default())
-    }
-
-    /// Default comparison is separate from the explicit active policy. Replacing
-    /// it only rebuilds the image when the default selection is active.
-    pub fn set_default_policy(&self, policy: TreeSortPolicy<T>) -> Result<(), TreeSortError> {
-        self.replace_default(policy, false)
-    }
-
-    pub fn use_default_policy(&self, order: TreeSortOrder) -> Result<(), TreeSortError> {
-        let policy = self.inner.state.borrow().default_policy.with_order(order);
-        self.resort(Some(policy), Some(TreeSortSelection::Default))
-    }
-
-    /// Preserves the pinned source's asymmetry: an already-default selection reorders now, an
-    /// explicit one keeps its image and compares by source order on the next refresh or change.
-    pub fn reset_default_sort_func(&self) -> Result<(), TreeSortError> {
+    pub fn reset_default_sort_func(&self) -> Result<(), ToolkitError> {
         let order = self.inner.state.borrow().policy.order();
         self.replace_default(TreeSortPolicy::SourceOrder(order), true)
     }
 
-    fn replace_default(
-        &self,
-        policy: TreeSortPolicy<T>,
-        select_default: bool,
-    ) -> Result<(), TreeSortError> {
+    fn replace_default(&self, policy: TreeSortPolicy<T>, select_default: bool) -> Result<(), ToolkitError> {
         let (active, retired) = {
-            let mut state = self.inner.state.borrow_mut();
-            if state.busy {
-                return Err(TreeSortError::Busy);
-            }
-            let active = state.selection == TreeSortSelection::Default;
-            let order = state.policy.order();
-            let retired_default = std::mem::replace(&mut state.default_policy, policy.clone());
-            let retired_active = (active || select_default)
-                .then(|| std::mem::replace(&mut state.policy, policy.with_order(order)));
-            if select_default {
-                state.selection = TreeSortSelection::Default;
-            }
-            state.dirty |= active;
-            (active, (retired_default, retired_active))
+            let mut s = self.inner.state.borrow_mut();
+            if s.busy { return Err(ToolkitError::new(ErrorDomain::Model, ErrorKind::Busy, "tree sort: busy")); }
+            let active = s.selection == TreeSortSelection::Default;
+            let order = s.policy.order();
+            let rd = std::mem::replace(&mut s.default_policy, policy.clone());
+            let ra = (active || select_default).then(|| std::mem::replace(&mut s.policy, policy.with_order(order)));
+            if select_default { s.selection = TreeSortSelection::Default; }
+            s.dirty |= active;
+            (active, (rd, ra))
         };
         drop(retired);
-        if active {
-            self.resort(None, None)
-        } else {
-            Ok(())
-        }
+        if active { self.resort(None, None) } else { Ok(()) }
     }
 
-    // Returns the committed replacement, or None when the same policy needs no new image.
-    fn rebuild(
-        &self,
-        candidate: Option<TreeSortPolicy<T>>,
-        selection: Option<TreeSortSelection>,
-        moved: Option<TreeRowHandle>,
-    ) -> Result<Option<TreeSortChange<T>>, TreeSortError> {
-        let (policy, policy_changed, previous) = {
-            let mut state = self.inner.state.borrow_mut();
-            if state.busy {
-                return Err(TreeSortError::Busy);
-            }
-            let policy_changed = candidate
-                .as_ref()
-                .is_some_and(|policy| !state.policy.same_policy(policy))
-                || selection.is_some_and(|selection| selection != state.selection);
-            if candidate.is_some()
-                && !policy_changed
-                && !state.dirty
-                && state.image.source_revision == self.inner.source.revision()
-            {
-                return Ok(None);
-            }
-            state.busy = true;
-            let policy = candidate.clone().unwrap_or_else(|| state.policy.clone());
-            (policy, policy_changed, state.image.clone())
+    fn rebuild(&self, cand: Option<TreeSortPolicy<T>>, sel: Option<TreeSortSelection>, moved: Option<TreeRowHandle>) -> Result<Option<TreeSortChange<T>>, ToolkitError> {
+        let (policy, policy_changed, prev) = {
+            let mut s = self.inner.state.borrow_mut();
+            if s.busy { return Err(ToolkitError::new(ErrorDomain::Model, ErrorKind::Busy, "tree sort: busy")); }
+            let changed = cand.as_ref().is_some_and(|p| !s.policy.same_policy(p)) || sel.is_some_and(|v| v != s.selection);
+            if cand.is_some() && !changed && !s.dirty && s.image.source_revision == self.inner.source.revision() { return Ok(None); }
+            s.busy = true;
+            (cand.clone().unwrap_or_else(|| s.policy.clone()), changed, s.image.clone())
         };
-        let built = build(&self.inner, &policy, &previous, moved);
-        let mut state = self.inner.state.borrow_mut();
-        state.busy = false;
+        let built = build(&self.inner, &policy, &prev, moved);
+        let mut s = self.inner.state.borrow_mut();
+        s.busy = false;
         let image = Rc::new(built?);
-        let before = std::mem::replace(&mut state.image, image.clone());
-        let old_policy = candidate.map(|policy| std::mem::replace(&mut state.policy, policy));
-        if let Some(selection) = selection {
-            state.selection = selection;
-        }
-        state.dirty = false;
-        drop(state);
+        let before = std::mem::replace(&mut s.image, image.clone());
+        let old_policy = cand.map(|p| std::mem::replace(&mut s.policy, p));
+        if let Some(sel) = sel { s.selection = sel; }
+        s.dirty = false;
+        drop(s);
         drop(old_policy);
-        Ok(Some(TreeSortChange {
-            policy_changed,
-            before,
-            after: image,
-        }))
+        Ok(Some(TreeSortChange { policy_changed, before, after: image }))
     }
 
-    /// Current row; like any GTK iterator it builds the levels above it.
-    pub fn get(&self, handle: TreeSortRowHandle) -> Result<TreeSortRowSnapshot<T>, TreeSortError> {
-        let row = self.snapshot()?.get(handle)?;
-        self.build_level(row.source.parent)?;
-        Ok(row)
+    pub fn get(&self, h: TreeSortRowHandle) -> Result<TreeSortRowSnapshot<T>, ToolkitError> {
+        let r = self.snapshot()?.get(h)?;
+        self.build_level(r.source.parent)?;
+        Ok(r)
     }
-
-    /// Validity check that builds nothing, as gtk_tree_model_sort_iter_is_valid.
-    pub fn iter_is_valid(&self, handle: TreeSortRowHandle) -> bool {
-        self.snapshot()
-            .is_ok_and(|snapshot| snapshot.get(handle).is_ok())
+    pub fn iter_is_valid(&self, h: TreeSortRowHandle) -> bool { self.snapshot().is_ok_and(|s| s.get(h).is_ok()) }
+    pub fn resolve_path(&self, path: &TreePath) -> Result<TreeSortRowHandle, ToolkitError> {
+        let h = self.snapshot()?.resolve_path(path)?;
+        self.get(h)?;
+        Ok(h)
     }
-
-    /// Current immediate siblings in proxy order; the queried level is built.
-    pub fn children(
-        &self,
-        parent: Option<TreeSortRowHandle>,
-    ) -> Result<Vec<TreeSortRowSnapshot<T>>, TreeSortError> {
-        let snapshot = self.snapshot()?;
-        if let Some(parent) = parent {
-            self.get(parent)?;
-        }
-        self.build_level(parent.map(|parent| parent.source))?;
-        snapshot.children(parent)
-    }
-
-    pub fn resolve_path(&self, path: &TreePath) -> Result<TreeSortRowHandle, TreeSortError> {
-        let handle = self.snapshot()?.resolve_path(path)?;
-        self.get(handle)?;
-        Ok(handle)
-    }
-
-    /// Current proxy path for one stable row generation.
-    pub fn path(&self, handle: TreeSortRowHandle) -> Result<TreePath, TreeSortError> {
-        Ok(self.get(handle)?.path.as_ref().clone())
-    }
-
-    /// Convert a live source handle, rejecting foreign or permanently removed rows.
-    pub fn from_source_handle(
-        &self,
-        source: TreeRowHandle,
-    ) -> Result<TreeSortRowHandle, TreeSortError> {
+    pub fn path(&self, h: TreeSortRowHandle) -> Result<TreePath, ToolkitError> { Ok(self.get(h)?.path.as_ref().clone()) }
+    pub fn from_source_handle(&self, source: TreeRowHandle) -> Result<TreeSortRowHandle, ToolkitError> {
         self.inner.source.validate(source)?;
-        let handle = TreeSortRowHandle {
-            owner: self.inner.owner,
-            source,
-        };
-        self.get(handle)?;
-        Ok(handle)
+        let h = TreeSortRowHandle { owner: self.inner.owner, source };
+        self.get(h)?;
+        Ok(h)
     }
-
-    /// Convert a live proxy handle back to the identical source generation.
-    pub fn to_source_handle(
-        &self,
-        handle: TreeSortRowHandle,
-    ) -> Result<TreeRowHandle, TreeSortError> {
-        self.get(handle)?;
-        Ok(handle.source)
-    }
-
-    pub fn convert_child_path_to_path(&self, path: &TreePath) -> Result<TreePath, TreeSortError> {
+    pub fn to_source_handle(&self, h: TreeSortRowHandle) -> Result<TreeRowHandle, ToolkitError> { self.get(h)?; Ok(h.source) }
+    pub fn convert_child_path_to_path(&self, path: &TreePath) -> Result<TreePath, ToolkitError> {
         self.path(self.from_source_handle(self.inner.source.resolve_path(path)?)?)
     }
-
-    pub fn convert_path_to_child_path(&self, path: &TreePath) -> Result<TreePath, TreeSortError> {
-        Ok(self
-            .get(self.resolve_path(path)?)?
-            .source
-            .path
-            .as_ref()
-            .clone())
+    pub fn convert_path_to_child_path(&self, path: &TreePath) -> Result<TreePath, ToolkitError> {
+        Ok(self.get(self.resolve_path(path)?)?.source.path.as_ref().clone())
     }
-
-    /// External reference, as a view takes on every row it shows; referenced levels survive
-    /// clear_cache and receive inserted rows.
-    pub fn ref_node(&self, handle: TreeSortRowHandle) -> Result<(), TreeSortError> {
-        let row = self.get(handle)?;
-        self.inner
-            .levels
-            .borrow_mut()
-            .reference(row.source.parent, handle.source);
+    pub fn ref_node(&self, h: TreeSortRowHandle) -> Result<(), ToolkitError> {
+        let r = self.get(h)?;
+        self.inner.levels.borrow_mut().reference(r.source.parent, h.source);
         Ok(())
     }
-
-    pub fn unref_node(&self, handle: TreeSortRowHandle) -> Result<(), TreeSortError> {
-        let row = self.get(handle)?;
-        if self
-            .inner
-            .levels
-            .borrow_mut()
-            .unreference(row.source.parent, handle.source)
-        {
-            Ok(())
-        } else {
-            Err(TreeSortError::NotReferenced)
-        }
+    pub fn unref_node(&self, h: TreeSortRowHandle) -> Result<(), ToolkitError> {
+        let r = self.get(h)?;
+        if self.inner.levels.borrow_mut().unreference(r.source.parent, h.source) { Ok(()) }
+        else { Err(ToolkitError::new(ErrorDomain::Model, ErrorKind::InvalidArgument, "tree sort: not referenced")) }
     }
+    pub fn clear_cache(&self) { self.inner.levels.borrow_mut().release(&self.inner.source, |_, _| false); }
 
-    /// gtk_tree_model_sort_clear_cache: frees every unreferenced child level; no signals.
-    /// Handles stay valid and later lookups rebuild the levels they need.
-    pub fn clear_cache(&self) {
-        self.inner
-            .levels
-            .borrow_mut()
-            .release(&self.inner.source, |_, _| false);
-    }
+    pub fn connect_notify(&self, cb: impl Fn(&&'static str) + 'static) -> HandlerId { self.inner.notify.connect(cb) }
+    pub fn disconnect_notify(&self, id: HandlerId) -> bool { self.inner.notify.disconnect(id) }
 
-    /// Observe committed images. Weak captures avoid ownership cycles.
-    pub fn connect_changed(&self, callback: impl Fn(&TreeSortChange<T>) + 'static) -> HandlerId {
-        self.inner.changed.connect(callback)
-    }
-
-    pub fn disconnect_changed(&self, handler: HandlerId) -> bool {
-        self.inner.changed.disconnect(handler)
-    }
-
-    /// GtkTreeModel row signals translated from the child model and from re-sorting.
-    pub fn connect_row_signal(
-        &self,
-        callback: impl Fn(&TreeRowSignal<TreeSortRowHandle>) + 'static,
-    ) -> HandlerId {
-        self.inner.row_signals.connect(callback)
-    }
-
-    pub fn disconnect_row_signal(&self, handler: HandlerId) -> bool {
-        self.inner.row_signals.disconnect(handler)
+    crate::signal_methods! {
+        pub connect connect_changed(&TreeSortChange<T>) => [inner.changed];
+        pub disconnect disconnect_changed => [inner.changed];
+        pub connect connect_row_signal(&TreeRowSignal<TreeSortRowHandle>) => [inner.row_signals];
+        pub disconnect disconnect_row_signal => [inner.row_signals];
     }
 }

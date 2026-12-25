@@ -7,100 +7,125 @@
 
 #![deny(unsafe_code)]
 
-pub use action::{ActionProxyType, Activatable};
+#[macro_use]
+pub(crate) mod property_macros;
+pub mod error;
+pub use error::{ErrorDomain, ErrorKind, ToolkitError, ToolkitResult};
+pub mod theme;
+pub use theme::{
+    AccentColor, MIN_ACCESSIBLE_HIT_TARGET_PX, ResolvedAccent, ScaledThemeMetrics, StyleEngine,
+    THEME_PROVIDER_PRIORITY, Theme, ThemeBorders, ThemeChange, ThemeColor, ThemeDensity,
+    ThemeMetrics, ThemePalette, ThemeStatus, ThemeSubscriptionId, ThemeSurfaces, ThemeText,
+    ThemeTypography, ThemeVariant, theme_generation,
+};
+pub mod handle;
+pub use handle::{RcHandle, WeakHandle};
+pub mod concurrency;
+pub use concurrency::{
+    AsTaskScope, CancelToken, DurationExt, OffloadFuture, ParallelBuilder, TaskBuilder, TaskError,
+    TaskHandle, TaskScope, ThreadBuilder, ThreadContext, ThreadPriority, WorkLane,
+    cpu_pool_workers, io, io_ctx, net, net_ctx, offload, offload_ctx, offload_io, offload_io_ctx,
+    offload_net, offload_net_ctx, parallel_map, submit_cpu, submit_io, submit_net, thread, work,
+    work_ctx,
+};
+
+pub mod prelude {
+    pub use crate::concurrency::{
+        AsTaskScope, CancelToken, DurationExt, OffloadFuture, TaskError, TaskHandle, TaskScope,
+        ThreadContext, ThreadPriority, offload, offload_ctx, offload_io, offload_io_ctx,
+        offload_net, offload_net_ctx,
+    };
+    pub use crate::data_models::{
+        ModelIndexFuture, ModelIndexSnapshot, ModelSnapshot, SnapshotStore, StreamClosed,
+        StreamSubscription, TextSnapshot, TextStyleRange, UiStream,
+    };
+    pub use crate::gpu::{CanvasFrame, FrameProducer, GpuCanvas};
+    pub use crate::island::{
+        IslandEventRouter, IslandHandle, IslandId, IslandSurfaceKey, IslandWindowEvent,
+        SurfaceRouteGuard, UiIsland, UiIslandSession,
+    };
+    pub use crate::observable::{
+        BindingHandle, Observable, UiProxy, WidgetGone, WidgetId,
+    };
+    pub use crate::stall_detector::{
+        StallGuard, StallObserver, StallReport, set_stall_observer, set_stall_warn_threshold_ms,
+        stall_warn_threshold_ms,
+    };
+    pub use crate::{io, net, parallel, thread, work};
+}
+pub mod effects;
+pub use effects::*;
+pub mod motion;
+
 pub use image::{
     ImageAnimation, ImageAnimationFrame, ImageGicon, ImageIcon, ImageIconProvider,
-    ImageIconRequest, ImageProperty, ImagePropertyNotification, ImagePropertyValue,
-    ImageResourceNamespace, ImageSourceId,
+    ImageIconRequest, ImageResourceNamespace, ImageSourceId,
 };
-pub use widget::{
-    WidgetChildNotification, WidgetLifecycleKind, WidgetNotifyEvent, WidgetNotifyFreeze,
-    WidgetPropertyError, WidgetPropertyNotification, WidgetPropertyValue,
-    WidgetScreenSettingsError,
-};
-pub use window::{
-    OffscreenDamage, OffscreenWindow, OffscreenWindowError, WindowNativePopup,
-    WindowNativePopupError, WindowPropertyError, WindowPropertyNotification, WindowPropertyValue,
-};
+pub use widget::{WidgetLifecycleKind, WidgetPropertyValue};
+pub use window::{OffscreenDamage, OffscreenWindow, WindowNativePopup};
 
-pub use frame_pacing::{
-    GdkFrameClock, GdkFrameClockError, GdkFramePhase, GdkFramePhases, GdkFrameTimings,
-    GdkRefreshInfo, WeakGdkFrameClock,
-};
-pub use paned::{
-    PanedClass, PanedFocusAction, PanedFocusRequest, PanedMoveRequest, PanedProperty,
-    PanedPropertyNotification, PanedPropertyValue,
-};
+pub use frame_pacing::GdkFrameClock;
 
-pub use accelerator::{
-    AcceleratorGroupClass, AcceleratorLabelFormat, BindingArgument, BindingEntry, BindingError,
-    BindingRegistry, BindingSet, BindingSignal, BindingTarget, KeyboardLabelPlatform,
-    ParsedAccelerator, accel_groups_activate, accel_groups_from_object, accelerator_get_label,
-    accelerator_get_label_with_keycode, accelerator_name_with_keycode,
-    accelerator_parse_with_keycode, bindings_activate, bindings_activate_event,
-};
-pub use color::{HsvColor, hsv_to_rgb, rgb_to_hsv};
-pub use dialog::{MessageButtons, MessageDialog, MessageNotification, MessageType, MessageValue};
-pub use gdk_desktop::{
-    GdkByteOrder, GdkCursorClass, GdkCursorDecodeError, GdkCursorDefaultOrigin,
-    GdkCursorDefaultsError, GdkCursorDefaultsSnapshot, GdkCursorFile, GdkCursorFileError,
-    GdkCursorFrame, GdkCursorNativeError, GdkCursorPolicyError, GdkCursorPolicyResources,
-    GdkCursorResourceError, GdkCursorThemeError, GdkCursorThemeLookup, GdkCursorThemeSearch,
-    GdkCursorThemeSource, GdkDeviceGrabSnapshot, GdkNativeCursor, GdkPixelDetails, GdkVisual,
-    GdkVisualType, GdkVisuals, GdkXResourceValue, GdkXftResources, MAX_GDK_CURSOR_FILE_BYTES,
-    MAX_GDK_CURSOR_FILE_PIXELS, MAX_GDK_CURSOR_FILE_TOC, MAX_GDK_CURSOR_THEME_DEPTH,
-    MAX_GDK_CURSOR_THEME_INDEX_BYTES, MAX_GDK_CURSOR_THEME_LOOKUPS,
-};
-pub use gdk_window::{
-    GdkWindow, GdkWindowAncestrySample, GdkWindowDisplay, GdkWindowError, GdkWindowParent,
-    GdkWindowPeer, WeakGdkWindow,
-};
-pub use icon_set::{StockRegistry, StockTranslate, stock_list_ids};
+pub use accelerator::{accelerator_get_label, bindings_activate, bindings_activate_event};
+pub use dialog::{MessageButtons, MessageDialog, MessageType};
+pub use gdk_desktop::{GdkCursorThemeSearch, GdkCursorThemeSource};
+pub use gdk_window::{GdkWindow, GdkWindowDisplay, GdkWindowError, GdkWindowParent};
 
 pub mod application;
 pub mod clipboard;
-pub mod cursor_blink;
+pub(crate) mod cursor_blink;
 pub mod gdk_cairo;
-pub mod gdk_offscreen;
 pub mod gdk_program;
 pub mod gdk_window;
 pub mod gpu;
+pub mod island;
+pub use island::{
+    IslandEventRouter, IslandHandle, IslandId, IslandSurfaceKey, IslandWindowEvent,
+    SurfaceRouteGuard, UiIsland, UiIslandSession,
+};
 pub mod localization;
 pub use gpu::{
-    GpuBackendKind, GpuDeviceInfo, GpuError, GpuPreference, GpuPresenter, available_gpu_backends,
-    gpu_preference, probe_gpu, reset_gpu_preference, set_gpu_preference,
+    AnimationEvent, AnimationEventKind, AnimationId, CanvasFrame, CanvasStreamBinding,
+    CaretBlinkSpec, CompositorAnimation, CompositorCurve, CssTiming, CursorBlinkPolicy,
+    FrameProducer, GpuBackendKind, GpuCanvas, GpuDeviceInfo, GpuError, GpuPreference,
+    GpuPresenter, KineticAxis, KineticPhase, KineticScroll2D, LayerId, LayerPropsPatch,
+    LayerTransform, PresentedFrame, RenderExecutor, RenderSurfaceHandle, RenderSurfaceId,
+    RenderSurfaceMeta, RenderWorker, RendererDiagnostics, SceneDiff, SceneLayer, SceneTree,
+    TransitionSpec, WeakGpuCanvas, available_gpu_backends, gpu_preference, hardware_acceleration,
+    is_compositor_safe_css_property, probe_gpu, reset_gpu_preference, set_gpu_preference,
+    set_hardware_acceleration,
 };
 pub mod popover;
 pub use application::{
     Application, ApplicationInhibitFlags, ApplicationMenu, ApplicationMenuAttribute,
-    ApplicationMenuChange, ApplicationMenuEntry, ApplicationMenuHideWhen, ApplicationRuntime,
-    ApplicationSessionError, ApplicationSessionFuture, ApplicationSessionPolicy, ApplicationWindow,
-    GtkApiVersion, check_version, get_binary_age, get_interface_age, get_major_version,
-    get_micro_version, get_minor_version,
+    ApplicationMenuEntry, ApplicationMenuHideWhen, ApplicationRuntime, ApplicationSessionPolicy,
+    ApplicationWindow, GtkApiVersion, check_version, get_binary_age, get_interface_age,
+    get_major_version, get_micro_version, get_minor_version,
 };
 pub use clipboard::{
-    Clipboard, ClipboardBackend, ClipboardError, ClipboardOwner, ClipboardRuntime, ClipboardServer,
+    AsyncPipeStream, Clipboard, ClipboardBackend, ClipboardError, ClipboardOwner,
+    ClipboardRuntime, ClipboardServer, ClipboardStreamOpen, PIPE_CHUNK_BYTES,
+    PIPE_CREDIT_WINDOW_CHUNKS, PipeDirection, PriorityPipeScheduler, PriorityPumpReport,
     X11ClipboardBackend,
 };
-pub use dialog::{
-    DialogClass, DialogCloseRequest, DialogWindow, DialogWindowError, NativeDialog,
-    NativeDialogClass,
-};
-pub use popover::{Popover, PopoverError};
+pub use dialog::{DialogWindow, NativeDialog, NativeDialogClass};
+pub use popover::Popover;
 pub mod variant;
-pub use action::{
-    ActionableProperty, ActionablePropertyError, ActionablePropertyValue, DetailedActionName,
-    DetailedActionNameError, parse_detailed_action_name,
-};
-pub use variant::{
-    VariantBasicType, VariantTextError, VariantTextErrorKind, VariantType, VariantValue,
-};
+pub use action::{DetailedActionName, parse_detailed_action_name};
+pub use variant::VariantValue;
 
-pub mod alignment;
-pub mod cell_area;
-pub mod cell_renderer;
+pub(crate) mod alignment;
+pub(crate) mod cell_area;
+pub(crate) mod cell_renderer;
 pub mod column_store;
-pub mod container;
+pub mod data_models;
+pub use data_models::{
+    DEFAULT_STREAM_MAX_BATCH_SIZE, ModelIndexFuture, ModelIndexSnapshot, ModelSnapshot,
+    SnapshotStore, StreamClosed, StreamSubscription, TextSnapshot, TextStyleRange, UiStream,
+    build_filtered_offload, build_filtered_sorted_offload, build_sorted_offload, filter_rows,
+    sort_rows,
+};
+pub(crate) mod container;
 pub mod context;
 pub mod desktop_bus;
 pub mod event_controller;
@@ -115,74 +140,56 @@ pub mod gdk_values;
 pub mod gesture;
 pub mod im_context;
 pub mod menu;
-pub mod style_values;
+pub(crate) mod style_values;
+pub use style_values::{StyleObject, StylePropertyRegistry};
 pub mod text_attributes;
 pub mod text_markup;
 pub mod text_view;
 pub mod tree_view;
-pub mod tree_view_column;
+pub(crate) mod tree_view_column;
 pub mod uri_launcher;
-pub mod widget_path;
+pub(crate) mod widget_path;
 pub mod window_group;
 
 pub use event_controller::{
-    ControllerError, ControllerInputMethod, ControllerKeyEvent, ControllerProperty,
-    ControllerScrollFlags, EventController, EventControllerClass, EventControllerKey,
-    ShortcutInterceptor,
-    EventControllerMotion, EventControllerScroll, PadActionEntry, PadActionType, PadController,
-    PadControllerProperty, PadControllerPropertyValue, PropagationPhase, WeakEventController,
+    ControllerError, ControllerInputMethod, ControllerKeyEvent, EventController,
+    EventControllerClass, EventControllerKey, ShortcutInterceptor, EventControllerMotion,
+    EventControllerScroll, PadController, PropagationPhase, WeakEventController,
 };
 
 pub use gesture::{
-    EventSequenceState, Gesture, GestureAngle, GestureClass, GestureDrag, GestureKind,
-    GestureLongPress, GestureMultiPress, GesturePan, GesturePanDirection, GesturePanEvent,
-    GesturePress, GestureProperty, GestureRotate, GestureSequenceChange, GestureSingle,
-    GestureStylus, GestureSwipe, GestureZoom, WeakGesture,
+    EventSequenceState, Gesture, GestureAngle, GestureDrag, GestureKind, GestureLongPress,
+    GestureMultiPress, GesturePan, GesturePanDirection, GesturePress, GestureRotate,
+    GestureSingle, GestureStylus, GestureSwipe, GestureZoom,
 };
 
-pub use alignment::{Alignment, AlignmentError, AlignmentValue};
+pub use alignment::{Alignment, AlignmentValue};
 pub use file_chooser::{
-    FileChooser, FileChooserButton, FileChooserButtonClass, FileChooserButtonNotification,
-    FileChooserButtonProperty, FileChooserButtonSelection, FileChooserButtonValue,
-    FileChooserClass, FileChooserConfirmation, FileChooserDialog, FileChooserError,
-    FileChooserOverwriteRequest, FileChooserWidget, WeakFileChooserButton,
+    FileChooser, FileChooserButton, FileChooserConfirmation, FileChooserDialog, FileChooserWidget,
 };
-pub use style_values::{Gradient, StyleProperties, SymbolicColor};
 
-pub use widget::WidgetGrabNotifyRequest;
-pub use window_group::{
-    WindowEnvironment, WindowGroup, WindowGroupError, WindowNativeServices, list_toplevels,
-};
+pub use window_group::{WindowEnvironment, WindowGroup, WindowNativeServices, list_toplevels};
 
 pub use cell_area::{
-    CellArea, CellAreaAddEditable, CellAreaBox, CellAreaContext, CellAreaError, CellAreaPacking,
-    CellView, CellViewProperty, CellViewValue, WeakCellArea,
+    CellArea, CellAreaAddEditable, CellAreaBox, CellAreaContext, CellAreaPacking, CellView,
+    WeakCellArea,
 };
 
 pub use cell_renderer::{
     CellEditable, CellLayout, CellPaint, CellRenderContext, CellRenderer, CellRendererClass,
-    CellRendererError, CellRendererFlags, CellRendererMode, CellRendererText, CellRendererToggle,
-    CellValue,
+    CellRendererFlags, CellRendererMode, CellRendererText, CellRendererToggle, CellValue,
 };
 
-pub use tree_view_column::{
-    TreeColumnCellAllocation, TreeColumnError, TreeColumnGeometry, TreeColumnMeasurement,
-    TreeColumnProperty, TreeColumnSizing, TreeColumnValue, TreeViewColumn, TreeViewColumnClass,
-    WeakTreeViewColumn,
-};
+pub use tree_view_column::{TreeColumnProperty, TreeColumnSizing, TreeViewColumn};
 
 pub use menu::{
-    CheckMenuItem, ImageMenuEnvironment, ImageMenuItem, ImageMenuNotification, ImageMenuProperty,
-    ImageMenuValue, Menu, MenuActivateCurrent, MenuBar, MenuBarNotification, MenuBarProperty,
-    MenuChange, MenuCycleFocus, MenuDetach, MenuDetacher, MenuDirection, MenuEnvironment,
-    MenuError, MenuErrorCause, MenuGridAttachment, MenuId, MenuInsert, MenuItem, MenuItemChange,
-    MenuItemClass, MenuItemId, MenuItemKind, MenuItemProperty,
-    MenuItemPropertyValue, MenuMoveCurrent, MenuMoveScroll, MenuMoveSelected, MenuNativePopup,
-    MenuNativePopupAnchor, MenuPackDirection, MenuPoppedUp, MenuPoppedUpGeometry, MenuPopupPolicy,
-    MenuProperty, MenuPropertyValue, MenuRadioChange, MenuScrollArrow, MenuScrollArrowGeometry,
-    MenuShell, MenuShellClass, MenuShellId, MenuToggleSizeAllocation, MenuToggleSizeRequest,
-    RadioMenuItem, SeparatorMenuItem, TearoffMenuItem, WeakMenu, WeakMenuItem, WeakMenuNativePopup,
-    WeakMenuShell,
+    CheckMenuItem, ImageMenuEnvironment, ImageMenuItem, Menu, MenuActivateCurrent, MenuBar,
+    MenuCycleFocus, MenuDetach, MenuDetacher, MenuDirection, MenuEnvironment, MenuErrorCause,
+    MenuGridAttachment, MenuId, MenuInsert, MenuItem, MenuItemClass, MenuItemId, MenuItemKind,
+    MenuMoveCurrent, MenuMoveScroll, MenuMoveSelected, MenuNativePopup, MenuNativePopupAnchor,
+    MenuPackDirection, MenuPoppedUp, MenuPopupPolicy, MenuProperty, MenuPropertyValue,
+    MenuScrollArrow, MenuShell, MenuShellClass, MenuShellId, RadioMenuItem, SeparatorMenuItem,
+    WeakMenu,
 };
 pub mod accelerator;
 pub mod action;
@@ -190,113 +197,120 @@ pub mod adjustment;
 pub mod file_filter;
 
 pub use column_store::{
-    ColumnIter, ColumnListStore, ColumnModel, ColumnModelFilter, ColumnModelSort, ColumnSortColumn,
-    ColumnSortFunc, ColumnSortSelection, ColumnStoreError, ColumnTreeStore, ColumnType,
-    ColumnValue,
+    ColumnIter, ColumnListStore, ColumnModel, ColumnModelFilter, ColumnModelSort,
+    ColumnSortColumn, ColumnSortSelection, ColumnTreeStore, ColumnType, ColumnValue,
 };
 
 pub mod audio;
-pub use audio::{AudioError, AudioFormat, AudioOutput, MAX_AUDIO_BYTES, MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, play_raw_pcm};
+pub use audio::{
+    AudioFormat, AudioOutput, MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, play_raw_pcm,
+};
 pub mod box_layout;
 pub mod color;
 pub mod css;
-pub mod css_paint;
-pub mod css_animation;
-pub mod css_image;
+pub(crate) mod css_paint;
+pub(crate) mod css_animation;
+pub(crate) mod css_image;
 pub mod font;
-pub mod font_kerning;
-pub mod fontconfig;
+pub(crate) mod font_kerning;
+pub(crate) mod fontconfig;
 pub mod icon_set;
 pub mod system_fonts;
 pub mod image;
 pub mod jpeg;
 pub mod png;
 #[cfg(unix)]
-pub mod resource_registry;
+pub(crate) mod resource_registry;
 pub mod style_context;
-pub use resource_registry::ResourceRegistry;
 pub mod svg;
 pub mod text_layout;
 mod text_renderer;
+pub use text_renderer::cached_glyph_mask_count;
 pub mod text_run;
+pub use text_run::cached_glyph_shape_count;
 pub mod widget_box;
-pub mod widget_box_measure;
-pub mod widget_paint;
+pub(crate) mod widget_box_measure;
+pub(crate) mod widget_paint;
 pub mod window;
-pub use icon_set::{
-    IconDataError, IconDirection, IconFactories, IconFactory, IconFileDecoder, IconNameRequest,
-    IconRenderError, IconRenderServices, IconSet, IconSize, IconSizes, IconSource, IconState,
-    StockItem,
-};
+pub use icon_set::IconSize;
 pub mod combo_box;
-pub use combo_box::{
-    ColumnComboError, ComboBox, ComboBoxClass, ComboButtonSensitivity, ComboEntryFormatter,
-    ComboFormatRequest, ComboRowSeparator,
-};
+pub use combo_box::ComboBox;
 pub mod check_button;
 pub mod dialog;
-pub mod dialog_actions;
-pub mod editable;
+pub(crate) mod dialog_actions;
+pub(crate) mod editable;
 pub mod entry;
 pub mod frame_pacing;
 pub mod geometry;
 pub mod icc;
-pub mod input;
+pub(crate) mod input;
 pub mod keysym;
-pub mod kinetic_scroll;
+pub(crate) mod kinetic_scroll;
 pub mod layout;
-pub mod list_model;
+pub mod layout_snapshot;
+pub use layout_snapshot::{
+    GridCell, LayoutKind, LayoutMeasurement, LayoutNode, LayoutNodeId, LayoutRect, LayoutResult,
+    LayoutSnapshot, LayoutSnapshotBuilder, layout_props_with_expand,
+};
+pub(crate) mod list_model;
 pub mod list_selection;
 pub mod overlay;
 pub mod paned;
-pub mod paned_layout;
-pub mod paned_measure;
+pub(crate) mod paned_layout;
+pub(crate) mod paned_measure;
 pub mod radio_button;
-pub mod range;
-pub mod range_input;
+pub(crate) mod range;
+pub(crate) mod range_input;
 pub mod renderer;
-pub use renderer::{FillMode, MAX_RENDER_WORKERS, RenderBackend, RenderError, RenderFill, RenderReport, RenderSettings, RenderTechnique, RenderedFrame, Renderer, VectorRenderReport, VectorRenderedFrame};
+pub use renderer::{
+    FillMode, MAX_RENDER_WORKERS, RenderBackend, RenderFill, RenderSettings, RenderTechnique,
+    Renderer,
+};
 pub mod scaling;
-pub mod scroll_event;
-pub mod scrollbar;
+pub(crate) mod scroll_event;
+pub(crate) mod scrollbar;
 pub mod scrolled_window;
 pub mod selection_data;
-pub mod separator;
+pub(crate) mod separator;
 pub mod signal;
-pub mod surface;
-pub mod text_bidi;
-pub mod text_boundaries;
-pub mod text_buffer;
-pub mod text_buffer_format;
-pub use text_boundaries::{
-    CURSOR_UNICODE_VERSION, CursorBoundary, CursorBoundaryError, DEFAULT_TEXT_LANGUAGE,
-    LINE_BREAK_UNICODE_VERSION, TextCursorMap, TextLineBreak, TextLineBreakBoundary,
-    TextLineBreakClass, TextLineBreakMap, TextThaiDictionary, TextWordDefaults,
-    ThaiDictionaryError, get_default_language, line_break_class,
+pub mod stall_detector;
+pub use stall_detector::{
+    StallGuard, StallObserver, StallReport, set_stall_observer, set_stall_warn_threshold_ms,
+    stall_warn_threshold_ms,
 };
-pub mod text_tag;
-pub mod tree_model;
-pub mod tree_model_filter;
+pub mod surface;
+pub(crate) mod text_bidi;
+pub mod text_boundaries;
+pub(crate) mod text_buffer;
+pub(crate) mod text_buffer_format;
+pub use text_boundaries::TextCursorMap;
+pub(crate) mod text_tag;
+pub(crate) mod tree_model;
+pub(crate) mod tree_model_filter;
 pub mod tree_model_sort;
-pub mod tree_path;
+pub(crate) mod tree_path;
 pub mod vector_cpu;
 pub mod vector_path;
 pub mod vector_render;
-pub mod vector_stroke;
+pub(crate) mod vector_stroke;
 pub mod vector_transform;
-pub mod viewport;
+pub(crate) mod viewport;
 pub mod widget;
 pub mod widget_layout;
 pub mod widget_object;
-pub mod widget_tree;
+pub mod observable;
+pub use observable::{BindingHandle, Observable, UiCommandQueue, UiProxy, WidgetGone, WidgetId};
 #[cfg(target_os = "linux")]
 pub(crate) mod wayland;
 #[cfg(target_os = "linux")]
-pub use wayland::probe_wayland_display;
+pub use wayland::{
+    WL_DND_ACTION_ASK, WL_DND_ACTION_COPY, WL_DND_ACTION_MOVE, WL_DND_ACTION_NONE,
+    WaylandDndEvent, probe_wayland_display,
+};
 #[cfg(unix)]
 pub mod x11;
 #[cfg(unix)]
-pub mod x11_input;
+pub(crate) mod x11_input;
 #[cfg(unix)]
 pub mod x11_keyboard;
 #[cfg(unix)]
@@ -306,1361 +320,557 @@ pub mod x11_selection;
 #[cfg(unix)]
 pub mod x11_worker;
 
-mod identity;
+pub mod identity;
 
 #[cfg(unix)]
 pub use x11_selection::{
-    X11_SELECTION_ANSWER_TIMEOUT, X11_SELECTION_SEND_TIMEOUT, X11SelectionClaimReport,
-    X11SelectionDeferredRequest, X11SelectionError, X11SelectionFuture, X11SelectionLargeTarget,
-    X11SelectionNotice, X11SelectionNotices, X11SelectionOffer, X11SelectionOperation,
-    X11SelectionPayload, X11SelectionReply, X11SelectionSession, X11SelectionStoreOutcome,
-    X11SelectionStoreReport, X11SelectionStoreTargets, X11SelectionSubmissionError,
+    X11SelectionLargeTarget, X11SelectionOffer, X11SelectionOperation, X11SelectionPayload,
+    X11SelectionReply, X11SelectionSession, X11SelectionStoreOutcome, X11SelectionStoreTargets,
     X11SelectionValue, X11SelectionWorker,
 };
 
 pub use text_tag::{
-    TextTag, TextTagBooleanProperty, TextTagBooleanValue, TextTagChange, TextTagEntry,
-    TextTagError, TextTagHandle, TextTagId, TextTagProperties, TextTagPropertyAspect,
-    TextTagSnapshot, TextTagTable, TextTagTableChange, TextTagTableChangeKind,
-    TextTagTableNotification, TextTagTableSnapshot, WeakTextTag, WeakTextTagTable,
+    TextTag, TextTagEntry, TextTagHandle, TextTagId, TextTagProperties, TextTagPropertyAspect,
+    TextTagTable,
 };
 
 pub use image::{
-    IMAGE_DEFAULT_PIXEL_SIZE, Image, ImageAlign, ImageAlignment, ImageApplyError,
-    ImageDecodeFuture, ImageDecodeRequest, ImageDecodeSource, ImageError, ImageGeometry,
-    ImageLoadGuard, ImageLoaded, ImageOrigin, ImagePixelChannels, ImagePixels,
-    ImageResourceProvider, ImageSnapshot, ImageStorage, ImageStorageType, ImageWorker,
-    ImageWorkerError, WeakImage, WeakImageWorker,
+    IMAGE_DEFAULT_PIXEL_SIZE, Image, ImageAlign, ImageAlignment, ImageError, ImageGeometry,
+    ImageOrigin, ImagePixelChannels, ImagePixels, ImageResourceProvider, ImageSnapshot,
+    ImageStorage, ImageStorageType,
 };
 
 pub use png::{
-    DecodedPng, EncodedPng, MAX_PNG_BYTES, PngDecodeError, PngDecodeOptions, PngEmbeddedIcc,
-    PngEncodeError, PngEncodeOptions, decode_png_rgba, encode_png_rgba,
+    DecodedPng, MAX_PNG_BYTES, PngDecodeOptions, PngEncodeOptions, decode_png_rgba,
+    encode_png_rgba,
 };
 
 pub use selection_data::{
-    DisplaySelectionData, SELECTION_COMPOUND_TEXT, SELECTION_PNG, SELECTION_PORTAL_FILES,
-    SELECTION_PORTAL_FILETRANSFER, SELECTION_TEXT, SelectionByteOrder, SelectionData,
-    SelectionDataError, SelectionFormat, SelectionImageError, SelectionTarget,
-    SelectionTargetEntry, SelectionTargetFlags, SelectionTargetList, SelectionTextLocale,
-    SelectionTextLocaleSnapshot, SelectionUriError, SelectionUriFuture, SelectionUriService,
-    SharedTargetList, selection_targets, selection_targets_include, selection_text, selection_uris,
-    targets_include_rich_text, targets_include_text, targets_include_text_for_locale,
-    targets_include_uri,
+    SelectionData, SelectionFormat, SelectionTarget, SelectionTargetEntry, SelectionTargetFlags,
+    SharedTargetList, selection_targets,
 };
 pub use text_buffer::{
-    TextBuffer, TextBufferChange, TextBufferChangeKind, TextBufferError, TextBufferProperty,
-    TextBufferPropertyNotification, TextBufferPropertyValue, TextBufferSnapshot, TextIter,
-    TextIterCoordinates, TextIterMoveKind, TextIterPositionRequest, TextIterRange, TextMarkGravity,
-    TextMarkHandle, TextMarkSnapshot, TextSearchMatch, TextSearchVisibility, TextTagBoundary,
-    TextTagRange, TextUserActionEvent, TextUserActionKind, TextVisibleCoordinates, WeakTextBuffer,
+    TextBuffer, TextIter, TextIterCoordinates, TextIterMoveKind, TextIterRange, TextMarkGravity,
+    TextMarkHandle, TextSearchMatch, TextSearchVisibility, TextTagBoundary, TextTagRange,
+    TextUserActionEvent, TextVisibleCoordinates,
 };
 pub use text_buffer::{
     TextChildAnchor, TextChildAnchorId, TextEmbeddedObject, TextEmbeddedSlot, TextMark,
-    TextMarkNotification, TextMarkNotificationKind, WeakTextMark,
+    TextMarkNotificationKind,
 };
-pub use tree_model_filter::{
-    TreeFilterChange, TreeFilterError, TreeFilterPropertyValue, TreeFilterRowHandle,
-    TreeFilterRowSnapshot, TreeFilterSnapshot, TreeModelFilter, TreeModelFilterClass,
-    WeakTreeModelFilter,
-};
-pub use tree_model_sort::{
-    TreeModelSort, TreeSortChange, TreeSortError, TreeSortOrder, TreeSortPolicy, TreeSortRowHandle,
-    TreeSortRowSnapshot, TreeSortSnapshot, WeakTreeModelSort,
-};
+pub use tree_model_filter::TreeModelFilter;
+pub use tree_model_sort::{TreeModelSort, TreeSortOrder};
 
-pub use desktop_bus::{
-    BusMessage, BusMessageKind, BusValue, DesktopBusConnection, DesktopBusError,
-};
-pub use kinetic_scroll::{
-    DEFAULT_KINETIC_DECAY_FRICTION, DEFAULT_KINETIC_EDGE_FRICTION, DEFAULT_KINETIC_OVERSHOOT,
-    DEFAULT_KINETIC_STOP_TOLERANCE, KineticBounds, KineticEdge, KineticError, KineticParameters,
-    KineticPhase, KineticScroll, MAX_KINETIC_POSITION, MAX_KINETIC_VELOCITY,
-};
-pub use scroll_event::{
-    MAX_SCROLL_EVENT_VELOCITY, SCROLL_EVENT_HISTORY_WINDOW_NS, ScrollDelta, ScrollDirection,
-    ScrollEvent, ScrollEventController, ScrollEventError, ScrollEventFlags, ScrollEventPhase,
-    ScrollInput, ScrollVelocity, WeakScrollEventController,
-};
+pub use desktop_bus::{BusMessage, BusMessageKind, BusValue, DesktopBusConnection, DesktopBusError};
 pub use scrollbar::{
-    SCROLLBAR_STEPPER_COUNT, Scrollbar, ScrollbarChangeKind, ScrollbarError, ScrollbarGeometry,
-    ScrollbarInputAdapter, ScrollbarInputApplicationKind, ScrollbarInputKey, ScrollbarInputOutcome,
-    ScrollbarLayoutInput, ScrollbarLayoutMetrics, ScrollbarSensitivity, ScrollbarSnapshot,
-    ScrollbarStepper, ScrollbarStepperGeometry, ScrollbarSteppers, ScrollbarTroughAction,
-    WeakScrollbar,
+    Scrollbar, ScrollbarInputAdapter, ScrollbarInputApplicationKind, ScrollbarInputKey,
+    ScrollbarSteppers,
 };
 pub use scrolled_window::{
-    MIN_SCROLLED_WINDOW_VIEW_EXTENT, SCROLLED_WINDOW_VISIBILITY_RETRY_THRESHOLD, ScrolledWindow,
-    ScrolledWindowAllocation, ScrolledWindowAxisSizing, ScrolledWindowBody,
-    ScrolledWindowChangeKind, ScrolledWindowError, ScrolledWindowInternalChange,
-    ScrolledWindowPlacement, ScrolledWindowPolicies, ScrolledWindowPolicy,
+    SCROLLED_WINDOW_VISIBILITY_RETRY_THRESHOLD, ScrolledWindow, ScrolledWindowAxisSizing,
+    ScrolledWindowBody, ScrolledWindowPlacement, ScrolledWindowPolicies, ScrolledWindowPolicy,
     ScrolledWindowScrollContext, ScrolledWindowVisibility, UNSET_SCROLLED_WINDOW_CONTENT_SIZE,
-    WeakScrolledWindow,
 };
-pub use separator::{
-    HSeparator, Separator, SeparatorChange, SeparatorError, SeparatorGeometry, VSeparator,
-    WeakSeparator,
-};
-pub use vector_cpu::{CpuIccVectorError, render_vector_cpu, render_vector_cpu_with_icc};
+pub use separator::{HSeparator, Separator, VSeparator};
+pub use vector_cpu::render_vector_cpu_with_icc;
 pub use vector_path::{
-    DEFAULT_PATH_FLATTEN_TOLERANCE, FlattenOptions, FlattenedPath, MAX_PATH_COORDINATE,
-    MAX_PATH_FLATTEN_DEPTH, MIN_PATH_FLATTEN_TOLERANCE, PathBounds, PathBuilder, PathCommand,
-    PathContour, PathEdge, PathEdges, PathError, PathFillRule, PathOrientation, PathPoint,
-    PathPointEvaluation, PathPointLocation, PathSnapshot, exact_orientation,
+    FlattenOptions, FlattenedPath, PathBuilder, PathCommand, PathFillRule, PathPoint,
+    PathSnapshot,
 };
-pub use vector_path::{PathCoverageMask, PathSubpixelOrder};
 pub use vector_render::{
-    MAX_VECTOR_FILL_JOBS, MAX_VECTOR_GPU_COORDINATE, MAX_VECTOR_GPU_EDGES,
-    MAX_VECTOR_GRADIENT_STOPS, MAX_VECTOR_IMAGE_TEXELS, MAX_VECTOR_LINEAR_COMPONENT,
-    MAX_VECTOR_SCENE_GRADIENT_STOPS, MAX_VECTOR_TILE_REFERENCES, MAX_VECTOR_TILES,
-    VECTOR_TILE_SIDE, VectorAffineClip, VectorClipRect, VectorClippedFill, VectorClippedPaintFill,
-    VectorCompositing, VectorCoverage, VectorFill, VectorGradientError,
-    VectorGradientInterpolation, VectorGradientSpread, VectorGradientStop, VectorImageError,
-    VectorImageExtend, VectorImageFilter, VectorImageInterpolation, VectorImagePaint,
-    VectorLinearGradient, VectorPaint, VectorPaintFill, VectorRadialGradient, VectorRenderError,
-    VectorScene, VectorTransformedPaintFill,
+    MAX_VECTOR_IMAGE_TEXELS, VectorClipRect, VectorCompositing, VectorCoverage, VectorFill,
+    VectorImageExtend, VectorImageFilter, VectorImageInterpolation, VectorImagePaint, VectorPaint,
+    VectorPaintFill, VectorScene,
 };
 
-pub use vector_stroke::{
-    MAX_STROKE_LENGTH, MIN_STROKE_ARC_TOLERANCE, MIN_STROKE_LENGTH, MIN_STROKE_SEGMENT_LENGTH,
-    StrokeCap, StrokeDash, StrokeError, StrokeGeometry, StrokeJoin, StrokeOptions,
-};
-pub use vector_transform::{LogicalVectorScene, VectorTransform, VectorTransformError};
+pub use vector_transform::VectorTransform;
 pub use viewport::ScrollablePolicies;
 pub use viewport::{
-    MIN_VIEWPORT_CHILD_ALLOCATION, Scrollable, VIEWPORT_PAGE_FRACTION, VIEWPORT_STEP_FRACTION,
-    Viewport, ViewportAllocation, ViewportAxisChangeKind, ViewportChangeKind,
-    ViewportChildMeasureSpec, ViewportContentSize, ViewportError, ViewportFractionalOffset,
-    ViewportFractionalPoint, ViewportMeasureContext, ViewportMeasureQuery, ViewportPoint,
-    ViewportProperty, ViewportScrollBinding, ViewportScrollEventUnits, ViewportScrollPolicy,
-    ViewportScrollUnit, ViewportValue, WeakViewport,
+    Scrollable, VIEWPORT_PAGE_FRACTION, VIEWPORT_STEP_FRACTION, Viewport, ViewportAllocation,
+    ViewportContentSize, ViewportFractionalOffset, ViewportFractionalPoint, ViewportPoint,
+    ViewportScrollPolicy, ViewportScrollUnit,
 };
 
-pub use paned::{
-    Paned, PanedChange, PanedChangeKind, PanedChildId, PanedChildSnapshot, PanedError,
-    PanedHandleStyleError, PanedMeasuredChild, PanedSlot, PanedSnapshot, WeakPaned,
-};
-pub use paned_layout::{
-    MIN_PANED_EXTENT, PANED_CHILD_SLOTS, PanedAllocation, PanedChildAllocation, PanedChildPolicy,
-    PanedChildRequest, PanedLayout, PanedLayoutError, PanedMeasurement, PanedPosition,
-    PanedPositionHistory, compute_paned_position,
-};
-pub use paned_measure::{
-    PanedChildMeasureSpec, PanedMeasureContext, PanedMeasureError, PanedMeasureQuery,
-    PanedMeasureTarget,
-};
+pub use paned::{Paned, PanedChildId, PanedMeasuredChild, PanedSlot, WeakPaned};
 
 pub use widget_layout::{
-    Border, MIN_WIDGET_SIZE_REQUEST, NO_WIDGET_BASELINE, Requisition, UNSET_WIDGET_SIZE_REQUEST,
-    WidgetAlignment, WidgetAxisAllocation, WidgetAxisSize, WidgetBaselines, WidgetExpansion,
-    WidgetLayoutAxis, WidgetLayoutDirection, WidgetLayoutError, WidgetLayoutProperties,
-    WidgetMargins, WidgetRequestMode, WidgetSizeRequest,
+    Border, WidgetAlignment, WidgetLayoutAxis, WidgetLayoutDirection, WidgetMargins,
+    WidgetSizeRequest,
 };
 #[cfg(unix)]
-pub use x11_input::{
-    X11CoreTextRoutingOutcome, X11InputAdapter, X11InputError, X11InputIgnoreReason,
-    X11InputRoutingOutcome, X11InputWindowId, X11KeyAction, X11ScrollTargetId,
-    X11SyntheticInputPolicy, X11TextRoutingOutcome, X11WheelButtons, X11WheelIgnoreReason,
-    X11WheelRoutingOutcome, X11WindowInputMetadata,
-};
 #[cfg(unix)]
-pub use x11_keyboard::{
-    MAX_X11_KEYCODES, X11_CORE_MODIFIER_SLOTS, X11_GET_KEYBOARD_MAPPING_OPCODE,
-    X11_GET_MODIFIER_MAPPING_OPCODE, X11_LOCK_MASK, X11_OTHER_MODIFIER_MASK, X11_SHIFT_MASK,
-    X11CoreKeyPolicy, X11CoreKeymap, X11CoreLockRole, X11CoreModifierMap, X11CoreModifierSlot,
-    X11CoreTextCommand, X11CoreTextPolicy, X11KeyReleaseDisposition, X11KeyRepeatPolicy,
-    X11KeyboardError, X11KeyboardMapper, X11KeyboardMappingRequest, X11KeyboardRange,
-    X11KeyboardValidity, X11ModifierMappingRequest, X11TextKeyboardMapper,
-};
+pub use x11_keyboard::{X11CoreKeymap, X11CoreModifierMap, X11CoreModifierSlot};
 
-pub use adjustment::{
-    Adjustment, AdjustmentAnimationError, AdjustmentDomain, AdjustmentError, AdjustmentSnapshot,
-    WeakAdjustment,
-};
-pub use context::{ContextError, ContextFutureError, IterationReport, MainContext, TaskId};
-pub use widget_layout::FrameShadowType;
-pub use frame_pacing::{
-    AdaptiveFramePacer, AdaptivePacingConfig, DEFAULT_DISPLAY_MAX_RENDER_LEAD_NS,
-    DEFAULT_DISPLAY_RENDER_LEAD_NS, DEFAULT_DISPLAY_RESPONSE_DIVISOR,
-    DEFAULT_DISPLAY_SAFETY_MARGIN_NS, DisplayFramePlan, DisplayPacingFeedback, FrameCadence,
-    FrameCompletionReport, FrameFeedback, FrameOpportunity, FrameOpportunityId, FramePacer,
-    FramePacingConfig, FramePacingError, FramePacingMetrics, LatencySummary,
-    MAX_DISPLAY_REFRESH_DURATION_NS, NANOSECONDS_PER_SECOND, PacingDecision,
-};
-pub use box_layout::{
-    BOX_PADDING_EDGES, BoxAllocation, BoxChild, BoxLayout, BoxLayoutError, BoxMeasurement,
-    BoxOrientation, ChildAllocation,
-};
-pub use color::{
-    ColorConversion, ColorError, ColorParseError, ColorParseErrorKind, GdkRgba, ProfiledColor,
-    RgbProfile,
-};
-pub use combo_box::{
-    ComboBoxChange, ComboBoxChangeKind, ComboBoxError, ComboBoxModel, ComboBoxText,
-    ComboRemovalPolicy, ComboTextError, ComboTextRow, WeakComboBoxModel,
-};
+pub use adjustment::{Adjustment, AdjustmentDomain};
+pub use context::{MainContext, TaskId};
+pub use frame_pacing::NANOSECONDS_PER_SECOND;
+pub use box_layout::{BOX_PADDING_EDGES, BoxChild, BoxLayout, BoxMeasurement, BoxOrientation};
+pub use color::{GdkRgba, ProfiledColor, RgbProfile};
+pub use combo_box::{ComboBoxModel, ComboBoxText};
 pub use editable::{
     EditableBuffer, EditableBufferDeletedText, EditableBufferInsertedText, EditableBufferProperty,
-    EditableBufferReplacementChange, EditableChange, EditableChangeKind, EditableError,
-    EditableModel, EditableSelectionBounds, EditableSnapshot, MAX_EDITABLE_BYTES,
-    MAX_EDITABLE_CHARACTERS, TextSelection, WeakEditableBuffer, WeakEditableModel,
+    EditableModel, EditableSelectionBounds, MAX_EDITABLE_CHARACTERS, TextSelection,
 };
 pub use entry::{
-    DEFAULT_ENTRY_MASK_CHARACTER, DEFAULT_ENTRY_PROGRESS_PULSE_STEP, DEFAULT_ENTRY_WIDTH,
-    ENTRY_PROGRESS_TIMEOUT_INTERVALS, ENTRY_PROGRESS_TRACKER_DURATION_NS, Entry, EntryActivation,
-    EntryClipboardKind, EntryClipboardRequest, EntryCursorAdjustmentGeometry, EntryCursorMovement,
-    EntryDeleteRequest, EntryDeleteType, EntryDisplayChange, EntryDisplayChangeKind,
-    EntryDisplayKind, EntryDisplayPolicy, EntryDisplaySnapshot, EntryError, EntryHorizontalMetrics,
-    EntryInputHints, EntryInputPolicyChange, EntryInputPolicyChangeKind, EntryInputPolicySnapshot,
-    EntryInputPurpose, EntryInvisibleCharacterChange, EntryInvisibleCharacterChangeKind,
-    EntryInvisibleCharacterSnapshot, EntryLayoutSelection, EntryLayoutSnapshot, EntryMoveRequest,
-    EntryMovementStep, EntryOverwriteRequest, EntryPopupError, EntryPopupKind, EntryPopupProvider,
-    EntryPopupRequest, EntryPopupTrigger, EntryPresentation, EntryProgressActivity,
-    EntryProgressChange, EntryProgressChangeKind, EntryProgressGeometry, EntryProgressLayout,
-    EntryProgressProperty, EntryProgressSnapshot, EntryRenderError, EntryScrollGeometry, WeakEntry,
+    Entry, EntryActivation, EntryDeleteType, EntryDisplayKind, EntryInputHints, EntryInputPurpose,
+    EntryMovementStep, EntryProgressGeometry, EntryScrollGeometry, WeakEntry,
 };
-pub use icc::{
-    IccConversion, IccError, IccInverseWork, IccProfile, MAX_ICC_CURVE_SAMPLES,
-    MAX_ICC_PROFILE_BYTES, MAX_ICC_TAGS,
-};
+pub use icc::{IccError, IccProfile, MAX_ICC_CURVE_SAMPLES, MAX_ICC_PROFILE_BYTES};
 #[cfg(unix)]
 pub use x11::outputs::{
-    MAX_X11_OUTPUT_ICC_BYTES, MAX_X11_OUTPUTS, X11DesktopSettings, X11Output as X11MonitorOutput,
-    X11OutputBinding, X11OutputChange, X11OutputChangeKind, X11OutputDesktopDefault,
-     X11OutputIcc, X11OutputIccState, X11OutputId,
-    X11OutputOptions, X11OutputProfileSource, X11OutputRefreshError, 
-    X11OutputRule, X11OutputScaleSource, X11OutputSnapshot, X11OutputTracker, X11OutputUpdate,
-      X11OutputWatch,
+    MAX_X11_OUTPUTS, X11DesktopSettings, X11Output as X11MonitorOutput, X11OutputOptions,
+    X11OutputRule, X11OutputScaleSource,
 };
 
 pub use check_button::{
-    CheckButton, CheckButtonClass, CheckButtonPresentation, CheckButtonSnapshot,
-    CheckIndicatorDrawError, DEFAULT_CHECK_INDICATOR_GAP, DEFAULT_CHECK_INDICATOR_SIZE,
-    WeakCheckButton,
+    CheckButton, CheckButtonPresentation, DEFAULT_CHECK_INDICATOR_GAP,
+    DEFAULT_CHECK_INDICATOR_SIZE, WeakCheckButton,
 };
-pub use css::{
-    CSS_BORDER_IMAGE_AXES, CssBackgroundPaintStyle, CssBorderImageRepeat, CssBorderImageSlice,
-    CssBorderImageSource, CssBorderImageValues, CssBorderImageWidth, CssBorderRadii,
-    CssBorderStyle, CssBorderStyles, CssBorderWidths, CssBoxShadow, CssBoxShadows,
-    CssComputedStyle, CssCornerRadius, CssError, CssGradientPaintError, CssIconEffect,
-    CssIconImageReference, CssIconShadows, CssIconSource, CssIconTransform, CssImageReference,
-    CssImageSource, CssImageUrl, CssInsets, CssLinearGradient, CssNode, CssOutline,
-    CssRadiusLength, CssSection, CssSectionType, CssShadowExtents, CssState, CssStylesheet,
-    DEFAULT_CSS_FONT_SIZE, MAX_CSS_BOX_SHADOWS, MAX_CSS_LENGTH, resolve_css,
-    resolve_css_scoped, resolve_css_section,
-};
-pub use css_image::{
-    CssBackgroundBox, CssBackgroundBoxes, CssBackgroundImage, CssBackgroundInk, CssBackgroundLayer,
-    CssBackgroundRepeat, CssBackgroundSize, CssBlendMode, CssImage, CssImageInk, CssImageServices,
-    CssImageSize,
-};
-pub use dialog::{
-    Dialog, DialogError, DialogOutcome, DialogResponseRevision, ResponseFuture, ResponseId,
-    WeakDialog,
-};
-pub use dialog_actions::{
-    DEFAULT_DIALOG_ACTION_GAP, DEFAULT_DIALOG_ACTION_PADDING, DEFAULT_DIALOG_BUTTON_HEIGHT,
-    DEFAULT_DIALOG_BUTTON_WIDTH, DialogAction, DialogActionError, DialogActionMetrics,
-    DialogActionPlacement, DialogActionRole, DialogActions,
-};
-pub use font::{
-    FONT_NAME_ID_FAMILY, FONT_NAME_ID_SUBFAMILY, FONT_NAME_ID_TYPOGRAPHIC_FAMILY,
-    FONT_NAME_ID_TYPOGRAPHIC_SUBFAMILY, Font, FontCapabilities, FontError, FontGlyphClass,
-    FontGlyphDefinitions, FontLigatureCaret, FontLigatureCarets, FontMetrics, FontNameLanguage,
-    FontNameRecord, FontPostScriptError, FontStrikethroughMetrics, FontUnderlineMetrics,
-    GlyphDeclaredBounds, GlyphId, GlyphMetrics, GlyphOutline, MAX_FONT_BYTES,
-    MAX_FONT_CFF_DICT_BYTES, MAX_FONT_CFF_PROGRAM_BYTES, MAX_FONT_CMAP_GROUPS,
-    MAX_FONT_CMAP_RECORDS, MAX_FONT_CMAP_SEGMENTS, MAX_FONT_CMAP_UVS_ENTRIES,
-    MAX_FONT_CMAP_UVS_SELECTORS, MAX_FONT_COLLECTION_BYTES, MAX_FONT_COLLECTION_FACES,
-    MAX_FONT_COMPONENT_DEPTH, MAX_FONT_COMPONENTS, MAX_FONT_GLYPH_BYTES, MAX_FONT_GLYPH_CONTOURS,
-    MAX_FONT_GLYPH_POINTS, MAX_FONT_OUTLINE_COORDINATE, MAX_FONT_TABLES,
-};
-pub use font::{FontHintZone, FontHintZones};
-pub use font_kerning::{FontKerningError, LegacyKerning};
-pub use geometry::{GdkRectangle, GeometryError, MAX_PIXEL_DIMENSION, PixelDimensions, PixelRect};
-pub use input::{
-    ActivationKey, FocusDirection, InputError, InputOutcome, InputRouter, InputTargetId,
-    InputTextAction,
-};
+pub use css::CssStylesheet;
+pub use dialog::{Dialog, DialogResponseRevision, ResponseId};
+pub use font::Font;
+pub use geometry::{GdkRectangle, MAX_PIXEL_DIMENSION, PixelDimensions, PixelRect};
 pub use keysym::{
-    KEYVAL_VOID_SYMBOL, KeyvalCase, keyval_case, keyval_from_name, keyval_is_lower,
-    keyval_is_upper, keyval_name, keyval_to_unicode, lower_keyval, unicode_to_keyval, upper_keyval,
+    KEYVAL_VOID_SYMBOL, keyval_case, keyval_from_name, keyval_name, keyval_to_unicode,
+    lower_keyval, unicode_to_keyval,
 };
-pub use layout::{LayoutError, RequestedSize, distribute_natural_allocation};
-pub use list_model::{
-    ListChange, ListChangeKind, ListInsertError, ListModel, ListModelError, ListRowHandle,
-    ListRowSnapshot, ListSetError, WeakListModel,
-};
-pub use list_selection::{
-    ListSelection, ListSelectionChange, ListSelectionChangeKind, ListSelectionError,
-    ListSelectionMode, WeakListSelection,
-};
-pub use overlay::{
-    Overlay, OverlayChangeKind, OverlayChildAllocation, OverlayChildCapability, OverlayChildId,
-    OverlayChildRole, OverlayChildSnapshot, OverlayEdges, OverlayError, OverlayGeometry,
-    OverlayHit, OverlayMeasureQuery, OverlayPositionQuery, OverlaySnapshot, WeakOverlay,
-};
-pub use radio_button::{
-    RadioButton, RadioButtonClass, RadioButtonError, RadioButtonGroup, RadioButtonId,
-    RadioGroupChange, RadioGroupChangeCause, RadioGroupId, RadioGroupSnapshot, RadioMemberSnapshot,
-    WeakRadioButton,
-};
+pub use list_model::{ListModel, ListRowHandle};
+pub use list_selection::{ListSelection, ListSelectionMode};
+pub use overlay::{Overlay, OverlayEdges, OverlayHit, OverlayPositionQuery};
+pub use radio_button::{RadioButton, RadioButtonGroup, WeakRadioButton};
 pub use range::{
-    DEFAULT_RANGE_MIN_SLIDER_SIZE, RANGE_NO_ROUNDING, RangeAction, RangeAutoscroll, RangeBorder,
-    RangeChange, RangeContentsAllocation, RangeError, RangeModel, RangeSensitivity, RangeSnapshot,
-    RangeStyleError, RangeStyleFailure, RangeTextDirection, RangeValueRequest, WeakRangeModel,
+    RangeAction, RangeAutoscroll, RangeBorder, RangeModel, RangeSensitivity, RangeTextDirection,
 };
-pub use scaling::{ScaleFactor, ScalingError};
-pub use signal::{HandledSignal, HandlerId, Signal};
-pub use style_context::{
-    LegacyStyleState, StyleAnimatableRegion, StyleBackgroundError, StyleCapture, StyleChangeCause,
-    StyleContext, StyleContextChange, StyleContextError, StyleContextId, StyleDirection,
-    StyleFontSourceError, StyleJunctionSides, StylePropertyValue, StyleProviderId, StyleWatch,
-    StyleWindowBackground, WeakStyleContext,
-};
-pub use surface::{
-    ALPHA_MASK_ROW_ALIGNMENT, AlphaBlurAxes, AlphaBlurKernel, AlphaMask, AlphaMaskError,
-    CpuSurface, MAX_COLOR_CHANNEL, MAX_SURFACE_PIXELS, RGBA_CHANNEL_COUNT, RgbaPixel, SurfaceError,
-};
-pub use text_run::{GlyphAntialias, GlyphHintStyle, GlyphRasterOptions};
-pub use text_run::{
-    MissingGlyphPolicy, ShapedGlyphInput, ShapedTextGlyph, ShapedTextRun, ShapedTextRunOptions,
-    TextGlyph, TextKerningPolicy, TextLineMetrics, TextRun, TextRunError, TextRunOptions,
-    TextShapeDirection, TextShapeFeature, TextShapingConfig,
-};
-pub use tree_model::{
-    TreeChange, TreeChangeKind, TreeInsertError, TreeModel, TreeModelError, TreeRowHandle,
-    TreeRowReference, TreeRowReferenceProxy, TreeRowSignal, TreeRowSnapshot, TreeSetError,
-    WeakTreeModel,
-};
-pub use tree_path::{TreePath, TreePathError};
+pub use scaling::ScaleFactor;
+pub use signal::{HandlerId, Signal};
+pub use surface::{CpuSurface, MAX_SURFACE_PIXELS, RgbaPixel, SurfaceError};
+pub use text_run::{MissingGlyphPolicy, TextShapingConfig};
+pub use tree_model::{TreeModel, TreeRowHandle, TreeRowSignal};
+pub use tree_path::TreePath;
 pub use widget::{
-    Button, ButtonAlignmentAxis, ButtonAlignmentChange, ButtonAlignmentError,
-    ButtonAlignmentSnapshot, ButtonCaptionSnapshot, ButtonClass, ButtonContentChange,
-    ButtonContentChangeKind, ButtonContentError, ButtonContentPaintSnapshot, ButtonContentSnapshot,
-    ButtonImagePosition, ButtonRelief, ButtonReliefChange, ButtonStockError,
-    DEFAULT_BUTTON_IMAGE_SPACING, Label, LabelChange, LabelJustification, LabelMeasureError,
-    LabelPolicyError, LabelSelection, LabelSelectionAction, LabelSnapshot, LabelWidthMetrics,
-    LabelWrapMode, PropertyChange, ToggleButton, WIDGET_DEFAULT_STYLE_CLASS, WeakButton, WeakLabel,
-    WeakToggleButton, WeakWidgetState, WidgetChange, WidgetError, WidgetParentError,
-    WidgetParentEvent, WidgetParentLifecycleKind, WidgetState,
+    Button, ButtonAlignmentAxis, ButtonClass, ButtonImagePosition, ButtonRelief, Label,
+    LabelJustification, LabelSelection, LabelSelectionAction, LabelWidthMetrics, LabelWrapMode,
+    PropertyChange, ToggleButton, WIDGET_DEFAULT_STYLE_CLASS, WeakButton, WeakLabel,
+    WeakToggleButton, WeakWidgetState, WidgetChange, WidgetError, WidgetParentEvent,
+    WidgetParentLifecycleKind, WidgetState,
 };
 pub use widget_box::{
-    WeakWidgetBox, WidgetBox, WidgetBoxAllocation, WidgetBoxBaselinePosition, WidgetBoxChange,
-    WidgetBoxChangeKind, WidgetBoxChildAllocation, WidgetBoxChildId, WidgetBoxChildRequest,
-    WidgetBoxChildSnapshot, WidgetBoxError, WidgetBoxLayoutCapture, WidgetBoxMeasurement,
-    WidgetBoxPack, WidgetBoxPacking, WidgetBoxProperty, WidgetBoxPropertyNotification,
-    WidgetBoxPropertyValue, WidgetBoxSnapshot,
+    WeakWidgetBox, WidgetBox, WidgetBoxAllocation, WidgetBoxBaselinePosition, WidgetBoxChildId,
+    WidgetBoxMeasurement, WidgetBoxPack, WidgetBoxPacking,
 };
-pub use widget_box_measure::{
-    WidgetBoxAxisMeasurement, WidgetBoxChildMeasureSpec, WidgetBoxChildMeasurement,
-    WidgetBoxMeasureContext, WidgetBoxMeasureError, WidgetBoxMeasureQuery,
-};
-pub use widget_object::{
-    OwnedWidget, WeakOwnedWidget, WidgetActivationConnection, WidgetActivationError,
-    WidgetActivationObserver, WidgetActivationReceipt, WidgetChildAdditionError,
-    WidgetChildClassCause, WidgetChildRemovalError, WidgetChildrenPolicy, WidgetForeachError,
-    WidgetObject,
-};
-pub use widget_paint::{
-    DEFAULT_WIDGET_INDICATOR_MARK_INSET, DEFAULT_WIDGET_INDICATOR_OUTLINE, EntryPaintSnapshot,
-    EntryProgressPaintSnapshot, LabelPaintSnapshot, WidgetBackgroundPaint, WidgetIndicatorKind,
-    WidgetIndicatorMetrics, WidgetLabelSelectionPolicy, WidgetMnemonicPolicy, WidgetPaint,
-    WidgetPaintAlignment, WidgetPaintError, WidgetPaintKind, WidgetPaintPadding,
-    WidgetPaintPalette, WidgetPaintSnapshot, WidgetPaintStyle, WidgetTextSelectionPolicy,
-};
-pub use widget_tree::{
-    WeakWidgetTree, WidgetNodeId, WidgetNodeSnapshot, WidgetTree, WidgetTreeChange, WidgetTreeError,
-};
+pub use widget_object::{OwnedWidget, WidgetObject};
 pub use window::{
-    UNSET_WINDOW_DEFAULT_SIZE, WeakWindow, Window, WindowActivationKind, WindowChange,
-    WindowChangeKind, WindowChildSnapshot, WindowChromeGeometry, WindowControlRequest,
-    WindowDefaultBinding, WindowDefaultButtonBinding, WindowDefaultButtonId, WindowDefaultId,
-    WindowDefaultSize, WindowDefaultTarget, WindowError, WindowFocusBinding, WindowFocusId,
-    WindowFocusRequest, WindowFocusStateError, WindowGeometrySpec, WindowKeyPropagationError,
-    WindowPosition, WindowRelativeResizeError, WindowSlot, WindowSnapshot, WindowType,
-    WindowWmClass,
+    UNSET_WINDOW_DEFAULT_SIZE, WeakWindow, Window, WindowActivationKind, WindowControlRequest,
+    WindowDefaultBinding, WindowDefaultButtonBinding, WindowDefaultId, WindowDefaultSize,
+    WindowDefaultTarget, WindowFocusBinding, WindowFocusId, WindowGeometrySpec, WindowPosition,
+    WindowSlot, WindowType, WindowWmClass,
 };
 #[cfg(unix)]
-pub use x11::X11WmInputModel;
 #[cfg(unix)]
 pub use x11::{
-    MAX_X11_IMAGE_READBACK_BYTES, MAX_X11_IMAGE_REQUEST_BYTES, X11GraphicsContext, X11ImageFormat,
-    X11ImagePosition, X11ImageReadback, X11ImageReadbackError, X11ImageTarget,
+    MAX_X11_IMAGE_READBACK_BYTES, MAX_X11_IMAGE_REQUEST_BYTES, X11ImageFormat, X11ImagePosition,
+    X11ImageReadback, X11ImageReadbackError, X11ImageTarget,
 };
 #[cfg(unix)]
-pub use x11::{
-    X11_NORMAL_SIZE_HINT_WORDS, X11ClientDecoration, X11CloseButtonPolicy, X11NormalSizeHints,
-    X11WindowControl,
-};
+pub use x11::{X11_NORMAL_SIZE_HINT_WORDS, X11WindowControl};
 #[cfg(unix)]
 pub use x11::{
     X11Atom, X11AtomName, X11PeerWindow, X11PropertyData, X11PropertyReply, X11PropertyState,
-    X11ScreenIccState, X11ScreenIccSubscription, X11SelectionNotifyEvent, X11SelectionOwner,
-    X11SelectionRequestEvent, X11WindowClass, X11WindowTitle,
+    X11SelectionNotifyEvent, X11SelectionRequestEvent, X11WindowTitle,
 };
 #[cfg(unix)]
 pub use x11::{
-    X11Connection, X11Cookie, X11Display, X11Dri3Modifiers, X11Error, X11Event, X11EventKind,
-    X11EventMask, X11EventMaskObservation, X11EventSerial, X11GenericEvent, X11GpuProtocol,
-    X11GpuProtocolVersion, X11InputEvent, X11InputKind, X11MappingChange, X11MappingKind,
-    X11ObservedMessage, X11PixmapFormat, X11PresentCapabilities, X11PresentCompleteKind,
-    X11PresentCompleteMode, X11PresentEvent, X11PresentEventMask, X11PresentMscSchedule,
-    X11PresentObservation, X11PresentSelection, X11Reply, X11Request, X11RequestError,
-    X11RequestSerial, X11Screen, X11ServerMessage, X11Setup, X11SyncReport, X11Visual, X11Window,
-    X11WindowGeometry,
+    X11Connection, X11Display, X11Error, X11Event, X11EventKind, X11EventMask, X11InputEvent,
+    X11InputKind, X11PixmapFormat, X11ServerMessage, X11Visual, X11Window, X11WindowGeometry,
 };
 #[cfg(target_os = "linux")]
 #[cfg(unix)]
-pub use x11::{X11FocusDestination, X11FocusRevert, X11FocusState, X11FocusTime, X11ObservedFocus};
+pub use x11::{X11FocusDestination, X11FocusRevert, X11FocusTime, X11ObservedFocus};
 #[cfg(unix)]
-pub use x11_worker::{
-    MAX_X11_WORKER_POLL_MESSAGES, MAX_X11_WORKER_REQUESTS, X11AdmissionError, X11AdmissionFuture,
-    X11MessagePollReport, X11MessagePollStop, X11Operation, X11OperationFuture, X11OperationResult,
-    X11OperationStatus, X11SubmissionError, X11Worker, X11WorkerError,
-};
+pub use x11_worker::{X11Operation, X11OperationResult, X11Worker};
 
 // Continuous notified transport shares the existing explicit native PCM worker.
-pub use text_layout::{
-    ItemizedTextError, ItemizedTextLayout, ItemizedTextLayoutLine, ItemizedTextLine,
-    ItemizedTextLineOptions, ItemizedTextPart, ShapedTextLayout, ShapedTextLayoutLine,
-    ShapedTextLayoutOptions, ShapedTextWrapMode, TEXT_SCRIPT_DATA_VERSION, TextClipError,
-    TextCursorRectangle, TextEllipsisOptions, TextEllipsisSegment, TextEllipsizeMode, TextItem,
-    TextItemization, TextItemizationError, TextLayout, TextLayoutError, TextLayoutLine,
-    TextLayoutOptions, TextLineAlignment, TextLineCursorGeometry, TextLineEllipsis, TextScriptRun,
-    TextUnderlineMark, TextUnderlineMarkKind, TextUnderlineMetrics, TextUnderlinePaint,
-    TextUnderlineReport, TextUnderlineSource, TextUnderlineSpan, TextWrapMode, text_script_runs,
-};
+pub use text_layout::{ItemizedTextLine, ItemizedTextLineOptions, TextEllipsizeMode};
 
-pub use accelerator::{
-    AcceleratorLabel, AcceleratorLabelError, AcceleratorMap, AcceleratorMapEntry,
-    AcceleratorMapError,
-};
-pub use adjustment::{AdjustmentClass, AdjustmentNotification, AdjustmentProperty};
+pub use accelerator::{AcceleratorLabel, AcceleratorMap};
+pub use adjustment::AdjustmentProperty;
 pub use box_layout::Orientable;
-pub use container::{
-    Container, ContainerChildNotification, ContainerChildProperty, ContainerChildType,
-    ContainerChildValue, ContainerClass, ContainerError, ContainerEvent, ContainerProperty,
-    ContainerPropertyNotification, ContainerResizeMode, ContainerValue, WeakContainer,
-};
-pub use im_context::{
-    ImContext, ImContextClass, ImDeleteSurrounding, ImEntryBinding, ImError, ImPreedit,
-    ImPreeditAttribute, ImProperty, ImSurrounding, WeakImContext,
-};
-pub use range::{RangeClass, RangeProperty, RangePropertyNotification, RangePropertyValue};
-pub use text_view::{
-    TextView, TextViewAction, TextViewActionRequest, TextViewClass, TextViewError,
-    TextViewPropertyValue, WeakTextView,
-};
-pub use tree_view::{
-    TreeCellAllocation, TreeRowEvent, TreeSearchDestroyFunction, TreeSearchEqualClosure,
-    TreeSearchEqualFunction, TreeSelection, TreeSelectionChange, TreeSelectionClass, TreeView,
-    TreeViewAction, TreeViewActionRequest, TreeViewAllocation, TreeViewClass, TreeViewError,
-    TreeViewNotificationFreeze, TreeViewProperty, TreeViewPropertyChange, TreeViewValue,
-    WeakTreeView,
-};
-pub use tree_view::{TreeMovementStep, TreePathHit, TreeViewActionArguments};
+pub use container::{Container, ContainerClass, ContainerEvent, ContainerResizeMode, WeakContainer};
+pub use im_context::{ImContext, ImContextClass, ImError};
+pub use text_view::{TextView, TextViewAction, TextViewClass};
+pub use tree_view::{TreeSelection, TreeView, TreeViewAction, WeakTreeView};
 
 pub use widget::{
-    ButtonAction, ButtonInteraction, ButtonPropertyError, ButtonPropertyNotification,
-    ButtonPropertyValue, LabelAction, LabelActionRequest, LabelAttribute, LabelAttributes,
-    LabelClass, LabelClassError, LabelMnemonicTarget, LabelPropertyValue, LabelServices,
+    ButtonAction, ButtonInteraction, LabelAction, LabelAttribute, LabelAttributes,
+    LabelMnemonicTarget, LabelServices,
 };
 pub use widget_object::Bin;
 
-pub use scrolled_window::{
-    ScrolledWindowClass, ScrolledWindowProperty, ScrolledWindowPropertyChange,
-    ScrolledWindowScrollRequest, ScrolledWindowValue,
-};
 
-pub mod tooltip;
+pub(crate) mod tooltip;
 
 pub use action::{
-    Actionable, VariantActionType, WeakWidgetActionGroup, WidgetActionBindingSnapshot,
-    WidgetActionCallback, WidgetActionGroup, WidgetActionInfo, WidgetActionParameter,
-    WidgetActionPresentation, WidgetActionRole, WidgetActionState, WidgetActionSyncError,
-    WidgetActionSyncKind, WidgetActionTarget, WidgetActionUpdate, WidgetActionUpdateKind,
+    Actionable, WidgetActionGroup, WidgetActionParameter, WidgetActionPresentation,
+    WidgetActionRole, WidgetActionState, WidgetActionSyncKind, WidgetActionTarget,
 };
-pub use entry::{
-    EntryIconChange, EntryIconDragRequest, EntryIconError, EntryIconEvent, EntryIconPosition,
-    EntryIconPropertyValue,
-};
+pub use entry::EntryIconPosition;
 pub use text_buffer::{
-    TextBufferClass, TextBufferClipboardError, TextBufferClipboardFuture,
-    TextBufferClipboardRequest, TextBufferDeserializer, TextBufferFormatError, TextBufferOperation,
-    TextBufferOperationKind, TextBufferPasteDone, TextBufferSerializer, TextBufferTargetInfo,
-    TextBufferTargetListProperty,
+    TextBufferDeserializer, TextBufferOperation, TextBufferOperationKind, TextBufferPasteDone,
+    TextBufferSerializer, TextBufferTargetInfo,
 };
-pub use tooltip::{Tooltip, TooltipError};
-pub use widget::WidgetReparentError;
-pub use widget::{WidgetActionChange, WidgetNativeError, WidgetShapeError, WidgetShapeKind};
+pub use tooltip::Tooltip;
 
-pub mod button_box;
-pub mod misc;
-pub use context::{
-    EventRuntime, EventRuntimeError, GdkThreadError, GdkThreadLocks, MainLoop, MainSourceId,
-    RuntimeEvent,
-};
+pub(crate) mod button_box;
+pub(crate) mod misc;
+pub use context::{EventRuntime, MainLoop, MainSourceId};
 
-pub use button_box::{
-    ButtonBox, ButtonBoxError, ButtonBoxMetrics, ButtonBoxNotification, ButtonBoxStyle,
-};
+pub use button_box::{ButtonBox, ButtonBoxStyle};
 pub use gdk_desktop::{
-    GdkClickPolicy, GdkClickSettingsBinding, GdkErrorTrapError, GdkMonitor, GdkMonitorGeometry,
-    GdkMonitorProperty, GdkMonitorSnapshot, GdkMonitorValue, GdkNativeDesktopError,
-    GdkNativeDisplay, GdkNativeDisplayManager, GdkNativeEventPoll, GdkNativeInputDescription,
-    GdkNativeInputPointer, GdkNativeMotionDispatch, GdkNativeScreen, GdkSubpixelLayout,
+    GdkMonitorGeometry, GdkMonitorSnapshot, GdkNativeDesktopError, GdkNativeDisplay,
+    GdkNativeDisplayManager, GdkSubpixelLayout,
 };
-pub use gdk_event::{
-    GdkDeferredMotion, GdkMotionHintAdmission, GdkMotionHintError, GdkNativeMotionHints,
-};
-pub use gdk_window::{GdkAnchorHints, GdkWindowMovedToRect, GdkWindowState, GdkWindowTypeHint};
-pub use misc::{Arrow, ArrowMetrics, ArrowType, ArrowValue, Misc, MiscError, MiscValue};
+pub use gdk_window::{GdkAnchorHints, GdkWindowTypeHint};
+pub use misc::{Arrow, ArrowType, Misc};
 pub use text_buffer::TextBufferSelectionBounds;
-pub use widget::{WidgetActivationCallback, WidgetTooltipError, WidgetTooltipQuery};
-pub use window::{WindowNative, WindowNativeError, WindowNativePropertyChange, WindowNativeValue};
+pub use widget::WidgetTooltipQuery;
+pub use window::WindowNative;
 
 pub use cell_renderer::{
-    CellAccelClass, CellAccelEdited, CellAccelMode, CellAccelSnapshot, CellComboChanged,
-    CellPixbufSnapshot, CellPixbufSource, CellProgressSnapshot, CellRendererAccel,
+    CellAccelEdited, CellAccelMode, CellComboChanged, CellPixbufSource, CellRendererAccel,
     CellRendererCombo, CellRendererPixbuf, CellRendererProgress, CellTextServices,
 };
-pub use style_values::{
-    RcExpected, RcParseError, RcPathPriority, RcScanner, RcToken, StyleFontField, StyleFontValue,
-    StyleObject, StyleParseCallback, StylePropertyParser, rc_parse_color, rc_parse_color_full,
-    rc_parse_priority, rc_parse_state, rc_scanner_new,
-};
 
-pub use widget::{WidgetBellError, WidgetDirectionDefaults};
+pub use widget::WidgetDirectionDefaults;
 
-pub use context::MainLoopHandle;
 
-pub mod gdk_keymap;
+pub(crate) mod gdk_keymap;
 pub mod icon_theme;
-pub mod places_sidebar;
+pub(crate) mod places_sidebar;
 
-pub use places_sidebar::{
-    PlacesDragActionRequest, PlacesDragAsk, PlacesDragDrop, PlacesMountKind,
-    PlacesMountNotification,
-};
 
 pub mod settings;
 pub mod toolkit_init;
 
-pub use identity::{
-    ToolkitErrorDomain,  css_provider_error_quark, file_chooser_error_quark,
-    icon_theme_error_quark,  quark, 
-    
-};
 
-pub use identity::ToolkitDomainError;
 
 pub use editable::EditableClipboard;
-pub use entry::{
-    EntryClipboardCompletion, EntryClipboardError, EntryClipboardOperation,
-    EntryClipboardRequestId, EntryClipboardServices,
-};
-pub use localization::{
-    CharsetAliases, FilenameCharsets, RuntimeCharset, RuntimeCharsetSnapshot, get_locale_direction,
-};
+pub use entry::EntryClipboardServices;
 
-pub use im_context::{
-    ImComposeFileError, ImComposeKeyPolicy, ImComposeRegistry, ImComposeSequence, ImContextSimple,
-    ImModuleFactory, ImModuleInfo, ImModuleRegistry, ImMulticontext,
-};
+pub use im_context::{ImModuleRegistry, ImMulticontext};
 
 pub mod unicode_normalization;
 
 pub use text_buffer::TextSearchFlags;
 
-pub use entry::EntryDirectionControl;
-pub use entry::{EntryEmojiChooser, EntryEmojiRequest};
+pub use entry::EntryEmojiChooser;
 
-pub use selection_data::{
-    CompoundTextError, CompoundTextErrorKind, SelectionTextPropertyConversion,
-    SelectionTextPropertyError, SelectionTextPropertyRejection, compound_text_to_utf8,
-    selection_text_property_to_utf8_list, text_property_to_utf8_list_for_display,
-    utf8_to_compound_text, utf8_to_string_target,
-};
 
 pub use window_group::{device_grab_add, device_grab_remove, grab_get_current};
 
-pub use dialog_actions::{DEFAULT_ALTERNATIVE_BUTTON_ORDER, alternative_dialog_button_order};
 pub use widget::{
     WeakWidgetDragContext, WidgetDragContext, WidgetDragDataContext, WidgetDragDataEvent,
     WidgetDragDataReceived, WidgetDragDefaults, WidgetDragDestinationEvent,
-    WidgetDragDestinationKind, WidgetDragError, WidgetDragFailure, WidgetDragLeave,
-    WidgetDragMotion, WidgetDragRequest, WidgetDragResult, drag_cancel, drag_cancel_at,
-    drag_get_source_widget, drag_set_icon_default, drag_set_icon_gicon, drag_set_icon_name,
-    drag_set_icon_pixbuf, drag_set_icon_stock, drag_set_icon_surface, drag_set_icon_widget,
+    WidgetDragDestinationKind, WidgetDragFailure, WidgetDragLeave, WidgetDragMotion,
+    WidgetDragResult, drag_cancel, drag_cancel_at, drag_get_source_widget, drag_set_icon_gicon,
+    drag_set_icon_name, drag_set_icon_pixbuf, drag_set_icon_surface, drag_set_icon_widget,
 };
 
 pub use widget::{
-    WidgetSelectionCleanup, WidgetSelectionContext, WidgetSelectionError, WidgetSelectionGet,
-    WidgetSelectionOwnership, WidgetSelectionReceived,
+    WidgetSelectionCleanup, WidgetSelectionContext, WidgetSelectionGet, WidgetSelectionOwnership,
+    WidgetSelectionReceived,
 };
 
-pub mod mount_operation;
-pub use mount_operation::{
-    MountCredentials, MountError, MountOperation, MountPasswordFields, MountPasswordFlags,
-    MountPasswordSave, MountProcess, MountPrompt, MountProperty, MountReply, MountRequestFuture,
-    MountValue, WeakMountOperation,
-};
+pub(crate) mod mount_operation;
+pub use mount_operation::{MountOperation, MountProcess, MountPrompt, MountReply};
 
-pub use gdk_drag::{
-    GdkDragPayload, GdkDragSelectionProvider, GdkDragSelectionRequest, WeakGdkDragContext,
-    drag_drop_done, drag_find_window_for_screen, drag_motion,
-};
-pub use gdk_window::{GdkBackgroundPattern, GdkPatternExtend};
+pub use gdk_drag::drag_find_window_for_screen;
+pub use gdk_window::GdkBackgroundPattern;
 pub use widget::{
-    LabelMarkupAttributeOrigin, LabelRenderError, LabelRenderServices, LabelRenderWidthMetrics,
-    WidgetDragDataRequest, WidgetDragSourceEvent, WidgetDragSourceKind, WidgetPreparedTextLayout,
-    WidgetTextContext, WidgetTextContextError, WidgetTextContextSnapshot, WidgetTextLayout,
-    WidgetTextLayoutOptions, WidgetTextLayoutSnapshot, WidgetTextRenderServices,
+    LabelMarkupAttributeOrigin, LabelRenderServices, WidgetDragSourceEvent, WidgetDragSourceKind,
+    WidgetPreparedTextLayout, WidgetTextContext, WidgetTextLayout, WidgetTextLayoutOptions,
+    WidgetTextRenderServices,
 };
 
-pub use gdk_device::{GdkSeatGrabError, GdkSeatGrabPrepare, GdkSeatPrepareFuture, WeakGdkSeat};
 
-pub use gdk_desktop::{GdkDisplayOpening, display_open_default_libgtk_only};
-pub use text_view::{
-    TextViewPopup, TextViewPopupContainer, TextViewPopupFuture, TextViewPopupKind,
-    TextViewPopupRequest,
-};
-pub use widget::{WidgetConstructionContext, WidgetLegacyPath};
+pub use text_view::{TextViewPopup, TextViewPopupContainer};
+pub use widget::WidgetConstructionContext;
 
-pub use selection_data::TargetEntry;
 
-pub use image::{ImageFormat, ImageFormatSaveError};
-pub use selection_data::targets_include_image;
+pub use image::ImageFormat;
 
 pub use event_controller::EventCoordinates;
-pub use gdk_event::{GdkCrossingMode, GdkNotifyType};
-pub use text_boundaries::{TextSentenceFlags, TextSentenceMap};
-pub use x11::X11CrossingEvent;
+pub use gdk_event::GdkNotifyType;
 
-pub use dialog::NativeDialogValue;
 
 pub use gdk_event::GdkEventMask;
 
-pub use widget::{
-    WidgetNativeClassFuture, WidgetNativeLifecycle, WidgetNativeLifecycleKind, WidgetOpacityError,
-};
+pub use widget::WidgetNativeLifecycleKind;
 
-pub use gdk_desktop::WeakGdkNativeDisplay;
-pub use gdk_device::{GdkDeviceQueryError, GdkDeviceWindowPointer};
 pub use text_view::TextViewWindowType;
 
-pub use settings::SettingInput;
 
 pub use gesture::GestureSignalKind;
 
-pub use tree_view::TreeSearchPositionFunction;
 
-pub use gdk_cairo::{
-    GdkRasterContent, GdkRasterContext, GdkRasterError, GdkRasterServices, GdkRasterSurface,
-};
+pub use gdk_cairo::{GdkRasterContent, GdkRasterContext, GdkRasterSurface};
 
-pub use gdk_keymap::{GdkKeymapDirection, GdkKeymapDirectionClass};
 
-pub use gdk_program::{
-    GdkDebugFlag, GdkGlFlags, GdkInitialization, GdkInitializationError, GdkOptionEntry,
-    GdkOptionKind, GdkProgram, GdkProgramError, GdkProgramSnapshot, GdkRenderingMode,
-    GdkStartupEnvironment, GdkStartupPolicy, GdkStartupWarning, GdkTraceRequest,
-    WeakGdkInitialization, add_option_entries_libgtk_only,
-};
+pub use gdk_program::GdkProgram;
 
 pub use cell_renderer::CellRendererClassType;
 
 mod xml;
 
-pub mod invisible;
-pub use gdk_window::GdkNativeWindowCreated;
-pub use invisible::{Invisible, InvisibleError, InvisibleErrorKind, InvisibleScreenChange};
-pub use x11_worker::X11DetachedOperation;
+pub(crate) mod invisible;
 
-pub use container::{
-    ContainerClassMetadata, ContainerNamedChildGetter, ContainerNamedChildSetter,
-    ContainerPropertyFlags, ContainerPropertySpec,
-};
 
-pub use context::WeakMainLoop;
 
-pub use selection_data::SelectionTargetQueryError;
-
-pub use context::WeakMainContext;
-pub use gdk_desktop::{GdkDefaultGroupError, GdkDefaultGroupFailure};
 
 pub use window::{
-    WindowSystemMenu, WindowSystemMenuAction, WindowSystemMenuError, WindowSystemMenuPopup,
-    WindowSystemMenuState, WindowTitlebarAction, WindowTitlebarActionError, WindowTitlebarGesture,
+    WindowSystemMenu, WindowSystemMenuAction, WindowSystemMenuPopup, WindowSystemMenuState,
+    WindowTitlebarAction, WindowTitlebarGesture,
 };
 
-pub use text_markup::{
-    TextMarkup, TextMarkupBaselineShift, TextMarkupError, TextMarkupFontScale,
-    TextMarkupLineHeight, TextMarkupLineHeightAttribute, TextMarkupLink, TextMarkupOptions,
-    TextMarkupRun, TextMarkupScriptAttribute,
-};
+pub use text_markup::TextMarkup;
 pub use widget::LabelLink;
 
-pub use gdk_desktop::{GdkNativeSettingsError, GdkScreenSettingType, GdkScreenSettingValue};
 
-pub use text_buffer::TextBufferMarkupError;
-
-pub use file_chooser::FileChooserNativeMode;
-pub use file_chooser::{
-    FileChooserNative, FileChooserNativeNotification, FileChooserNativeProperty,
-};
-pub use file_chooser::{FileChooserSortColumn, FileChooserViewSettings, FolderComboTarget};
+pub use file_chooser::FileChooserNative;
 pub use file_filter::MimeGlob;
 pub use places_sidebar::{DesktopPlacesMonitor, DesktopVolume, DesktopVolumeMount};
 
-pub use action::ActionPropertyValue;
 
-pub use gdk_cairo::{cairo_should_draw_window, cairo_transform_to_window};
 
-pub use application::{MAX_GTK_DEBUG_DISPLAYS, get_debug_flags, set_debug_flags};
+pub use application::{get_debug_flags, set_debug_flags};
 
-pub use gdk_offscreen::{
-    GdkEffectiveWindow, GdkEmbeddedLocation, GdkEmbeddedPick, GdkEmbedder, GdkEmbeddingClass,
-    GdkOffscreenCoordinates, GdkOffscreenError, GdkOffscreenRootCoordinates,
-    GdkOffscreenSurfaceQuery, GdkOffscreenWindow, WeakGdkOffscreenWindow,
-};
 
-pub use gdk_drag::{
-    GdkDropContext, GdkDropObservation, GdkDropPhase, WeakGdkDropContext, drag_status, drop_finish,
-};
+pub use gdk_drag::{GdkDropContext, GdkDropPhase, WeakGdkDropContext, drag_status, drop_finish};
 
-pub use gdk_drag::{GdkDropSelectionService, drag_finish};
+pub use gdk_drag::drag_finish;
 
-pub mod expander;
+pub(crate) mod expander;
 pub mod fixed;
-pub mod frame;
-pub mod frame_layout;
+pub(crate) mod frame;
+pub(crate) mod frame_layout;
 pub mod grid;
-pub mod grid_layout;
-pub mod grid_measure;
-pub mod handle_box;
-pub mod revealer;
-pub mod revealer_layout;
-pub use expander::{
-    EXPANDER_SLOT_COUNT, Expander, ExpanderActivation, ExpanderArrowMetrics, ExpanderChange,
-    ExpanderChangeKind, ExpanderChildAllocation, ExpanderClass, ExpanderError, ExpanderGeometry,
-    ExpanderMeasureQuery, ExpanderProperty, ExpanderPropertyChange, ExpanderPropertyValue,
-    ExpanderRequest, ExpanderSlot, WeakExpander,
-};
-pub use fixed::{
-    Fixed, FixedChildId, FixedError, WeakFixed,
-    LayoutCanvas, LayoutCanvasChild, LayoutCanvasError, LayoutCanvasProperty,
-    LayoutCanvasPropertyNotification,
-};
+pub(crate) mod grid_layout;
+pub(crate) mod grid_measure;
+pub(crate) mod revealer;
+pub(crate) mod revealer_layout;
+pub use expander::{Expander, ExpanderActivation, ExpanderSlot};
+pub use fixed::{Fixed, FixedChildId, WeakFixed, LayoutCanvas};
 pub use frame::{
-    AspectFrame, AspectFramePolicy, DEFAULT_FRAME_ASPECT_RATIO, FRAME_CENTER_ALIGNMENT,
-    FRAME_CHILD_SLOTS, Frame, FrameBorderError, FrameChangeKind, FrameChildId, FrameChildSnapshot, FrameClass,
-    FrameError, FrameLabelAlignment, FrameSlot, FrameSnapshot,
-    MAX_FRAME_ASPECT_RATIO, MIN_FRAME_ASPECT_RATIO, WeakAspectFrame, WeakFrame,
-};
-pub use frame_layout::{
-    FrameAllocation, FrameBoxMetrics, FrameChildMeasureSpec, FrameComputedChild, FrameInsets,
-    FrameLayout, FrameLayoutError, FrameMeasureContext, FrameMeasureError, FrameMeasureQuery,
-    FrameRectangle,
+    AspectFrame, AspectFramePolicy, DEFAULT_FRAME_ASPECT_RATIO, Frame, FrameChildId,
+    FrameLabelAlignment, FrameSlot, MAX_FRAME_ASPECT_RATIO, MIN_FRAME_ASPECT_RATIO,
 };
 pub use grid::{
-    GridProperty, GridPropertyNotification, GridPropertyValue, Table, TableAttachOptions,
-    TableError, TableNotification, TablePacking, TableProperty, TableValue,
-    Grid, GridAttachment, GridAxis, GridBaselinePosition, GridChange, GridChangeKind, GridChildId,
-    GridChildSnapshot, GridError, GridSide, GridSnapshot, MAX_GRID_SPACING, WeakGrid,
-};
-pub use grid_layout::{
-    GridAllocation, GridChildAllocation, GridChildBaselines, GridChildRequest, GridLayout,
-    GridLayoutDirection, GridLayoutError, GridMeasurement, GridRequestedSize, GridTrackAllocation,
-    GridTrackRequest, MIN_GRID_CHILD_ALLOCATION,
-};
-pub use grid_measure::{
-    GridAxisMeasurement, GridChildMeasureSpec, GridChildMeasurement, GridMeasureContext,
-    GridMeasureError, GridMeasureQuery, GridMeasuredAllocation, GridRequestMode,
-};
-pub use handle_box::{
-    HandleBox, HandleBoxChildEvent, HandleBoxClass, HandleBoxError, HandleBoxNotification,
-    HandleBoxPosition, HandleBoxProperty, HandleBoxValue, WeakHandleBox,
+    Grid, GridAttachment, GridAxis, GridBaselinePosition, GridChildId, GridSide, MAX_GRID_SPACING,
 };
 pub use revealer::{
-    DEFAULT_REVEALER_DURATION_MS, REVEALER_NANOSECONDS_PER_MILLISECOND, REVEALER_OPACITY_STEPS,
-    Revealer, RevealerAnimationSnapshot, RevealerChange, RevealerChangeKind, RevealerChildId,
-    RevealerChildSnapshot, RevealerError, RevealerProperties, RevealerProperty,
-    RevealerPropertyNotification, RevealerPropertyValue, RevealerSnapshot, RevealerTransitionType,
-    WeakRevealer,
-};
-pub use revealer_layout::{
-    MAX_REVEALER_PADDING, RevealerAllocation, RevealerAllocationQuery, RevealerChildMeasureSpec,
-    RevealerLayout, RevealerLayoutError, RevealerLayoutPolicy, RevealerLayoutStyle,
-    RevealerMeasureContext, RevealerMeasureError, RevealerMeasureQuery, RevealerPadding,
+    REVEALER_NANOSECONDS_PER_MILLISECOND, REVEALER_OPACITY_STEPS, Revealer, RevealerChildId,
+    RevealerProperty, RevealerTransitionType, WeakRevealer,
 };
 
 pub mod about_dialog;
 
-pub mod action_bar;
-pub use action_bar::{ActionBar, ActionBarError};
+pub(crate) mod action_bar;
+pub use action_bar::ActionBar;
 
-pub mod app_chooser;
+pub(crate) mod app_chooser;
 pub use app_chooser::{AppChooser, AppChooserButton, AppChooserDialog, AppChooserWidget};
-pub use app_chooser::{AppChooserDialogFlags, AppChooserDialogResponse};
 
-pub mod assistant;
-pub use assistant::{
-    Assistant, AssistantAction, AssistantClass, AssistantError, AssistantEvent, AssistantEventKind,
-    AssistantOptions, AssistantPageId, AssistantPageNotification, AssistantPageProperty,
-    AssistantPageType, WeakAssistant,
-};
+pub(crate) mod assistant;
+pub use assistant::{Assistant, AssistantAction, AssistantEvent, AssistantOptions};
 
 pub mod calendar;
-pub use calendar::{
-    CALENDAR_CELLS, CALENDAR_COLUMNS, CALENDAR_ROWS, Calendar, CalendarChange, CalendarChangeKind,
-    CalendarDate, CalendarDayCell, CalendarDisplayOptions, CalendarError, CalendarEvent,
-    CalendarEventKind, CalendarGeometry, CalendarGridMetrics, CalendarKeyAction,
-    CalendarMonthRelation, CalendarNavigation, CalendarSnapshot, MAX_CALENDAR_YEAR, WeakCalendar,
-};
-pub use calendar::{CalendarClass, CalendarPropertyNotification, CalendarPropertyValue};
+pub use calendar::{Calendar, CalendarDate, CalendarEvent, CalendarNavigation};
 
-pub mod color_chooser;
-pub use color_chooser::{
-    ColorButton, ColorButtonClass, ColorChooser, ColorChooserClass, ColorChooserError,
-    ColorControlValue, ColorPaletteHooks, ColorPaletteWithScreenHook, ColorSelection,
-    ColorSelectionClass, ColorSelectionDialog, ColorSelectionDialogProperty,
-    ColorSelectionDialogValue, Hsv, HsvClass, HsvMetrics, WeakHsv,
-};
-pub use color_chooser::{ColorChooserDialog, WeakColorChooser};
+pub(crate) mod color_chooser;
+pub use color_chooser::{ColorButton, ColorChooser};
+pub use color_chooser::ColorChooserDialog;
 
 pub mod drawing_area;
 pub use drawing_area::{
-    DrawingArea, DrawingAreaCanvas, DrawingAreaCapture, DrawingAreaChange, DrawingAreaChangeKind,
-    DrawingAreaDrawContext, DrawingAreaDrawControl, DrawingAreaDrawHandlerId, DrawingAreaError,
-    DrawingAreaPaint, DrawingAreaSnapshot, DrawingAreaWindowPolicy, WeakDrawingArea,
+    DrawingArea, DrawingAreaCanvas, DrawingAreaDrawControl, DrawingAreaPaint,
+    DrawingAreaWindowPolicy,
 };
 
-pub mod event_box;
-pub use event_box::{
-    EventBox, EventBoxChange, EventBoxChangeKind, EventBoxError, EventBoxHit, WeakEventBox,
-};
+pub(crate) mod event_box;
+pub use event_box::{EventBox, EventBoxHit};
 
-pub mod flow_box;
+pub(crate) mod flow_box;
 pub use flow_box::{FlowBox, FlowBoxChild};
 
-pub mod gl_area;
+pub(crate) mod gl_area;
 
 pub mod header_bar;
-pub use header_bar::{HeaderBarProperty, HeaderBarPropertyNotification, HeaderBarPropertyValue};
 pub use header_bar::{
-    DEFAULT_HEADER_BAR_DECORATION_LAYOUT, DEFAULT_HEADER_BAR_DECORATION_LAYOUT_RTL,
-    DEFAULT_HEADER_BAR_SPACING, HEADER_BAR_MIN_TITLE_CHARACTERS, HeaderBar, HeaderBarBodySnapshot,
-    HeaderBarBuiltinTitle, HeaderBarChange, HeaderBarChangeKind, HeaderBarChildAllocation,
-    HeaderBarChildId, HeaderBarChildSnapshot, HeaderBarDecorationContext, HeaderBarDecorationItem,
-    HeaderBarDecorationKind, HeaderBarDecorationLayoutSource, HeaderBarDecorationPlan,
-    HeaderBarDecorationSide, HeaderBarError, HeaderBarExpand, HeaderBarGeometry,
-    HeaderBarLayoutCapture, HeaderBarMeasureQuery, HeaderBarMeasureTarget, HeaderBarPack,
-    HeaderBarSnapshot, HeaderBarWindowRequest, WeakHeaderBar,
+    HeaderBar, HeaderBarChildId, HeaderBarDecorationContext, HeaderBarExpand, HeaderBarPack,
+    WeakHeaderBar,
 };
 
-pub mod icon_view;
-pub use icon_view::{
-    IconView, IconViewAction, IconViewActionRequest, IconViewAllocation, IconViewClass,
-    IconViewError, IconViewItemAllocation, IconViewItemEvent, IconViewProperty,
-    IconViewPropertyChange, IconViewValue, WeakIconView,
-};
+pub(crate) mod icon_view;
+pub use icon_view::{IconView, IconViewAction, IconViewItemEvent};
 pub use icon_view::IconViewModelDrag;
 
-pub mod info_bar;
-pub use info_bar::{
-    InfoBar, InfoBarActionId, InfoBarClass, InfoBarError, InfoBarMessageType, InfoBarResponse,
-};
+pub(crate) mod info_bar;
+pub use info_bar::{InfoBar, InfoBarActionId, InfoBarMessageType, InfoBarResponse};
 
-pub mod level_bar;
-pub use level_bar::{
-    LEVEL_BAR_DEFAULT_FULL, LEVEL_BAR_DEFAULT_HIGH, LEVEL_BAR_DEFAULT_LOW, LEVEL_BAR_OFFSET_FULL,
-    LEVEL_BAR_OFFSET_HIGH, LEVEL_BAR_OFFSET_LOW, LevelBar, LevelBarBlockAllocation,
-    LevelBarBlockMetrics, LevelBarChange, LevelBarError, LevelBarGeometry, LevelBarInsets,
-    LevelBarLayoutMetrics, LevelBarMode, LevelBarOffset, LevelBarOffsetChange, LevelBarPrimitive,
-    WeakLevelBar,
-};
+pub(crate) mod level_bar;
+pub use level_bar::{LevelBar, LevelBarMode, LevelBarOffset};
 
-pub mod link_button;
-pub use link_button::{
-    LinkButton, LinkButtonClass, LinkButtonError, LinkButtonProperty,
-    LinkButtonPropertyNotification, LinkButtonPropertyValue, WeakLinkButton,
-};
+pub(crate) mod link_button;
+pub use link_button::LinkButton;
 
 pub mod list_box;
 pub use list_box::{ListBox, ListBoxRow};
 
-pub mod lock_button;
+pub(crate) mod lock_button;
 
 pub mod menu_button;
-pub use menu_button::{MenuButton, MenuButtonError};
+pub use menu_button::MenuButton;
 
-pub mod model_button;
-pub use model_button::{ModelButton, ModelButtonError, ModelButtonRole, ModelButtonValue};
+pub(crate) mod model_button;
+pub use model_button::{ModelButton, ModelButtonRole, ModelButtonValue};
 
-pub mod notebook;
-pub use notebook::{
-    Notebook, NotebookActionAllocation, NotebookAllocationReport, NotebookBodySnapshot,
-    NotebookChange, NotebookChangeKind, NotebookCreateWindowRequest, NotebookError,
-    NotebookGeometry, NotebookLayoutCapture, NotebookMeasureQuery, NotebookPageAllocation,
-    NotebookPageId, NotebookPageSnapshot, NotebookPointerOutcome, NotebookSlot, NotebookSnapshot,
-    NotebookTabAllocation, NotebookTabDrag, NotebookTabLabel, NotebookTabPosition, WeakNotebook,
-};
-pub use notebook::{
-    NotebookAction, NotebookClass, NotebookPageEvent, NotebookPageEventKind, NotebookProperty,
-    NotebookPropertyChange, NotebookPropertyValue, NotebookSwitchRequest,
-};
-pub use notebook::NotebookScrollAllocation;
-pub use notebook::{NotebookArrow, NotebookGadgetBox, NotebookGadgetBoxes};
+pub(crate) mod notebook;
+pub use notebook::{Notebook, NotebookPageId, NotebookSlot, NotebookTabLabel, NotebookTabPosition};
+pub use notebook::{NotebookAction, NotebookPageEvent};
+pub use notebook::NotebookArrow;
 
-pub mod progress_bar;
+pub(crate) mod progress_bar;
 pub use progress_bar::{
-    DEFAULT_PROGRESS_BAR_PULSE_STEP, PROGRESS_BAR_ACTIVITY_BLOCKS,
-    PROGRESS_BAR_LEGACY_HORIZONTAL_HEIGHT, PROGRESS_BAR_LEGACY_HORIZONTAL_WIDTH,
-    PROGRESS_BAR_LEGACY_VERTICAL_HEIGHT, PROGRESS_BAR_LEGACY_VERTICAL_WIDTH,
-    PROGRESS_BAR_PULSE_TIMEOUT_INTERVALS, PROGRESS_BAR_TRACKER_DURATION_NS, ProgressBar,
-    ProgressBarActivity, ProgressBarActivityDirection, ProgressBarClassError, ProgressBarEllipsize,
-    ProgressBarError, ProgressBarGeometry, ProgressBarLayoutMetrics, ProgressBarProperty,
-    ProgressBarSnapshot, ProgressBarStyleFlags, WeakProgressBar,
+    ProgressBar, ProgressBarActivityDirection, ProgressBarEllipsize, ProgressBarGeometry,
+    ProgressBarLayoutMetrics,
 };
 
-pub mod recent;
-pub use recent::RecentContentTypeQuery;
+pub(crate) mod recent;
 pub use recent::{
-    RecentApplicationDefaults, RecentChooser, RecentChooserChange, RecentChooserClass,
-    RecentChooserDialog, RecentChooserMenu, RecentChooserProperty, RecentChooserRow,
-    RecentChooserSettings, RecentChooserValue, RecentChooserWidget, RecentControlError,
-    RecentManager, RecentManagerChange, RecentMenuRow, RecentSelectionChange, RecentSortFunc,
-    RecentSortType, WeakRecentChooser, WeakRecentManager,
+    RecentApplicationDefaults, RecentChooser, RecentChooserDialog, RecentChooserMenu,
+    RecentChooserWidget, RecentManager,
 };
-pub use recent::{
-    RecentEnvironment, RecentManagerClass, RecentManagerClassFuture, RecentStorage,
-    RecentStorageError, RecentStorageFuture, RecentStorageOperation, RecentStorageOutcome,
-};
-pub use recent::RecentAction;
+pub use recent::{RecentEnvironment, RecentStorage};
 
 pub mod scale;
-pub use scale::{
-    DEFAULT_SCALE_DIGITS, MAX_SCALE_DIGITS, SCALE_MARK_SEPARATION, SCALE_NO_ROUNDING,
-    SCALE_PAGE_MULTIPLIER, SCALE_RANGE_CONSTRUCTOR_MAX_DIGITS, Scale, ScaleChangeKind, ScaleError,
-    ScaleGeometry, ScaleLayoutInput, ScaleLayoutMetrics, ScaleLayoutOffsets, ScaleMark,
-    ScaleMarkGeometry, ScaleMarkId, ScaleMarkMetrics, ScaleMarkSide, ScalePosition,
-    ScalePresentationSnapshot, ScaleSize, ScaleSnapshot, WeakScale,
-};
-pub use scale::{ScaleClass, ScaleProperty, ScalePropertyNotification, ScalePropertyValue};
+pub use scale::{Scale, ScaleMark, ScaleMarkId, ScaleMarkSide, ScalePosition, ScaleSize};
 
-pub mod scale_button;
-pub use scale_button::{
-    ScaleButton, ScaleButtonClass, ScaleButtonError, ScaleButtonIconRequest, ScaleButtonIcons,
-    ScaleButtonImageIcons, VolumeButton,
-};
+pub(crate) mod scale_button;
+pub use scale_button::{ScaleButton, ScaleButtonIcons, VolumeButton};
 
-pub mod scale_input;
-pub use scale_input::{
-    SCALE_INPUT_MARK_APPROACH_LENGTH, SCALE_INPUT_MARK_SNAP_LENGTH, ScaleInputAdapter,
-    ScaleInputApplicationKind, ScaleInputError, ScaleInputKey, ScaleInputOutcome,
-    ScaleTroughAction,
-};
 
-pub mod search_bar;
-pub use search_bar::{
-    SEARCH_BAR_TEMPLATE_INSET, SearchBar, SearchBarButtonRequest, SearchBarChange,
-    SearchBarChangeKind, SearchBarError, SearchBarGeometry, SearchBarLayoutCapture,
-    SearchBarLayoutRequests, SearchBarMeasurement, SearchBarProperty,
-    SearchBarPropertyNotification, WeakSearchBar,
-};
+pub(crate) mod search_bar;
+pub use search_bar::SearchBar;
 
 pub mod search_entry;
-pub use search_entry::{
-    SEARCH_ENTRY_DELAY_NS, SearchEntry, SearchEntryActionKind, SearchEntryChangeReason,
-    SearchEntryDeadline, SearchEntryError, SearchEventForwarder, WeakSearchEntry,
-};
+pub use search_entry::{SearchEntry, WeakSearchEntry};
 
-pub mod shortcuts_window;
-pub use shortcuts_window::{
-    ShortcutsWindow, ShortcutsWindowClass, ShortcutsWindowError, ShortcutsWindowNotification,
-    ShortcutsWindowProperty, WeakShortcutsWindow,
-};
+pub(crate) mod shortcuts_window;
+pub use shortcuts_window::ShortcutsWindow;
 
-pub mod spin_button;
+pub(crate) mod spin_button;
 pub use spin_button::{
-    MAX_SPIN_BUTTON_DIGITS, SPIN_BUTTON_EPSILON, SPIN_BUTTON_NEGATIVE_ZERO_CAPACITY,
-    SPIN_BUTTON_PAGE_MULTIPLIER, SpinButton, SpinButtonChangeKind, SpinButtonError,
-    SpinButtonInput, SpinButtonInputQuery, SpinButtonOutput, SpinButtonOutputQuery,
-    SpinButtonSnapshot, SpinButtonUpdatePolicy, SpinType, WeakSpinButton,
+    MAX_SPIN_BUTTON_DIGITS, SpinButton, SpinButtonInput, SpinButtonOutput, SpinButtonUpdatePolicy,
+    SpinType,
 };
-pub use spin_button::SpinButtonNumericLocale;
 
 pub mod spinner;
-pub use spinner::{
-    DEFAULT_SPINNER_ICON_SIZE, DEFAULT_SPINNER_PERIOD_NS, SPINNER_INSET_FRACTION,
-    SPINNER_SPOKE_COUNT, SPINNER_SPOKE_WIDTH, Spinner, SpinnerAnimationId, SpinnerChangeKind,
-    SpinnerClassError, SpinnerError, SpinnerGeometry, SpinnerInsets, SpinnerLayoutMetrics,
-    SpinnerPrimitive, SpinnerSnapshot, WeakSpinner,
-};
+pub use spinner::{DEFAULT_SPINNER_PERIOD_NS, Spinner, SpinnerLayoutMetrics};
 
 pub mod stack;
 pub use stack::{
-    DEFAULT_STACK_CHILD_EXTENT, DEFAULT_STACK_DURATION_MS, STACK_APPEND_POSITION,
-    STACK_NANOSECONDS_PER_MILLISECOND, STACK_TRANSITION_TYPES, Stack, StackAnimationSnapshot,
-    StackChangeKind, StackChildId, StackChildProperty, StackChildPropertyNotification,
-    StackChildPropertyValue, StackChildRequest, StackChildSize, StackChildSnapshot,
-    StackComposition, StackCompositionError, StackCompositionReport, StackError, StackGeometry,
-    StackLayoutError, StackPageAllocation, StackPageRaster, StackPageRole, StackPageSurface,
-    StackProperty, StackPropertyNotification, StackPropertyValue, StackSnapshot,
-    StackSurfaceOrigin, StackTransitionGeometry, StackTransitionType, StackTranslation, WeakStack,
+    Stack, StackChildId, StackChildProperty, StackChildPropertyValue, StackProperty,
+    StackTransitionType, StackTranslation, WeakStack,
 };
 
-pub mod stack_sidebar;
-pub use stack_sidebar::{StackSidebar, StackSidebarError};
+pub(crate) mod stack_sidebar;
+pub use stack_sidebar::StackSidebar;
 
 pub mod stack_switcher;
-pub use stack_switcher::{
-    DEFAULT_STACK_SWITCHER_ICON_SIZE, StackSwitcher, StackSwitcherError, StackSwitcherProperty,
-    StackSwitcherPropertyNotification, WeakStackSwitcher,
-};
+pub use stack_switcher::StackSwitcher;
 
-pub mod statusbar;
-pub use statusbar::{
-    Statusbar, StatusbarClass, StatusbarError, StatusbarMessage, StatusbarText, WeakStatusbar,
-};
+pub(crate) mod statusbar;
+pub use statusbar::{Statusbar, StatusbarMessage, StatusbarText};
 
 pub mod switch;
-pub use switch::{
-    SWITCH_ANIMATION_DURATION_NS, Switch, SwitchChange, SwitchChangeKind, SwitchError,
-    SwitchRequestId, SwitchSnapshot, SwitchStateRequest, WeakSwitch,
-};
+pub use switch::Switch;
 
 pub mod tool_item;
 pub use tool_item::{
     MenuToolButton, RadioToolButton, SeparatorToolItem, ToggleToolButton, ToolButton,
-    ToolButtonProperty, ToolButtonValue, ToolDragTarget, ToolEnvironment, ToolError, ToolItem,
-    ToolItemClass, ToolItemGroup, ToolItemKind, ToolPalette, ToolPaletteDragItem,
-    ToolPaletteDragTargets, Toolbar, ToolbarClass, ToolbarFontMetrics, ToolbarStyle, WeakToolItem,
+    ToolEnvironment, ToolItem, ToolItemKind, Toolbar, ToolbarClass, ToolbarStyle, WeakToolItem,
 };
-pub use tool_item::{ToolbarItemPlacement, ToolbarProperty, ToolbarPropertyValue};
+pub use tool_item::ToolbarItemPlacement;
 
 pub mod xembed;
-pub use xembed::{
-    Plug, PlugClass, PlugPropertyValue, Socket, SocketClass, WeakPlug, WeakSocket, XEmbedError,
-    XEmbedErrorKind, XEmbedPlugWindow, XEmbedSocketWindow,
-};
+pub use xembed::{Plug, Socket};
 
-pub mod size_group;
-pub use size_group::{
-    SizeGroup, SizeGroupChangeKind, SizeGroupError, SizeGroupId, SizeGroupMeasureQuery,
-    SizeGroupMeasurement, SizeGroupMode, SizeGroupPeer, SizeGroupPeers, SizeGroupProperties,
-    SizeGroupProperty, SizeGroupPropertyNotification, SizeGroupPropertyValue, SizeGroupRegistry,
-    SizeGroupRequest, SizeGroupWidgetId, WeakSizeGroup, WeakSizeGroupRegistry,
-};
+pub(crate) mod size_group;
+pub use size_group::{SizeGroup, SizeGroupId, SizeGroupMode, SizeGroupProperties, SizeGroupWidgetId};
 
 pub mod local_time;
 
-pub mod gdk_gl;
-
-pub mod printing;
-pub use printing::{
-    PageSetupUnixDialog, PrintCapabilities, PrintUnixDialog, UnixPrinter,
-    PrintAction, PrintBackend, PrintContext, PrintCoordinateUnit, PrintError, PrintFuture,
-    PrintOperation, PrintOperationClass, PrintOperationPreview, PrintOperationPreviewClass,
-    PrintPreviewPage, PrintPreviewPageSizeEvent, PrintPreviewReadyEvent, PrintPreviewRender,
-    PrintProperties, PrintResult, PrintStatus, WeakPrintOperationPreview,
-};
-
-pub mod print_settings;
+pub(crate) mod gdk_gl;
 
 pub mod accessibility;
-pub use accessibility::{
-    AccessiblePlugIdFunction, AccessibleSocketEmbedFunction, PlugAccessible, SocketAccessible,
-};
-pub use accessibility::{
-    AccessibleActiveDescendantChange, AccessibleChildChange, AccessibleChildChangeKind,
-    AccessibleRole, AccessibleSelectedChange, AccessibleType, ContainerAccessible,
-    FlowBoxAccessible,
-};
-pub use accessibility::{CellAccessibleClass, CellAccessibleType};
-pub use accessibility::{CellAccessibleNode, CellAccessibleParentChange, ContainerCellAccessible};
-pub use accessibility::{
-    AccessibleParentChange, NotebookPageAccessible, NotebookPageAccessibleState,
-    ToplevelAccessible, ToplevelAccessibleChildChange, ToplevelAccessibleChildKind, WeakAccessible,
-};
+pub use accessibility::AccessibleRole;
+pub use accessibility::WeakAccessible;
 
-pub mod audio_channel_map;
-pub use audio_channel_map::{
-    AUDIO_CHANNEL_MAP_DRIVER_SPECIFIC, AUDIO_CHANNEL_MAP_PHASE_INVERSE,
-    AUDIO_CHANNEL_MAP_POSITION_MASK, AudioChannelMap, AudioChannelMapCatalog, AudioChannelMapError,
-    AudioChannelMapKind, AudioChannelMapPosition, AudioChannelMapStandardPosition,
-    MAX_AUDIO_CHANNEL_MAP_CHANNELS, MAX_AUDIO_CHANNEL_MAP_TLV_BYTES, MAX_AUDIO_CHANNEL_MAPS,
-};
 
-pub mod audio_process;
-pub use audio_process::{
-    MAX_PCM_MIX_STREAMS, MAX_PCM_RAMP_FRAMES, MAX_PCM_ROUTING_GAIN, PcmMixInput,
-    PcmMixOutputPolicy, PcmMixPlanReplacementError, PcmMixSourcePlan, PcmMixer, PcmMixingError,
-    PcmMixingPlan, PcmProcessingError, PcmProcessingPlan, PcmRampProcessor, PcmRampRetargetError,
-    PcmRampSnapshot, PcmRampTransactionError, PcmRingMixError, PcmRingMixProgress,
-    PcmRingMixSourceProgress, PcmRingMixStep, PcmRingMixUnderrun, PcmRingMixer,
-    PcmRingMixerCreateError, PcmRingMixerParts, PcmRoutingMatrix,
-};
 
-pub mod audio_stream;
-pub use audio_stream::{
-    MAX_PCM_FRAME_POOL_BLOCKS, MAX_PCM_STREAM_CHANNELS, PcmConsumer, PcmConsumerReadiness,
-    PcmConsumerStats, PcmFrameLease, PcmFramePool, PcmFramePoolError, PcmProducer,
-    PcmProducerStats, PcmRead, PcmStreamError, PcmUnderflow, pcm_stream,
-};
 
-pub mod audio_resample;
-pub use audio_resample::{
-    MAX_PCM_RESAMPLE_PHASES, MAX_PCM_RESAMPLE_RATIO, PCM_RESAMPLE_FILTER_TAPS, PcmResampleBlocked,
-    PcmResampleConfig, PcmResampleError, PcmResampleFilterInfo, PcmResampleOutput,
-    PcmResamplePhase, PcmResampleProgress, PcmResampleRateChange, PcmResampleState, PcmResampler,
-};
 
-pub mod audio_device;
-pub use audio_device::{
-    AUDIO_CONTROL_CARD_ID_BYTES, AUDIO_CONTROL_ENUMERATED_NAME_BYTES,
-    AUDIO_CONTROL_EVENT_PAYLOAD_BYTES, AUDIO_CONTROL_EVENT_RECORD_BYTES,
-    AUDIO_CONTROL_ID_NAME_BYTES, AudioControlChannelMap, AudioControlCharacterNode,
-    AudioControlCurrentChannelMap, AudioControlDevice, AudioControlEldObservation,
-    AudioControlEnumeratedItem, AudioControlEvent, AudioControlEventChanges, AudioControlEventRead,
-    AudioControlEventSource, AudioControlId, AudioControlInfo, AudioControlIntegerRange,
-    AudioControlInterface, AudioControlJackObservation, AudioControlLockAction, AudioControlNode,
-    AudioControlOpenMode, AudioControlPcmAssociation, AudioControlPcmEndpointId,
-    AudioControlPcmEndpointInfo, AudioControlPcmProbe, AudioControlProtocol, AudioControlType,
-    AudioControlValues, AudioDeviceCard, AudioDeviceError, MAX_AUDIO_CONTROL_CARD_INDEX,
-    MAX_AUDIO_CONTROL_EVENTS, MAX_AUDIO_CONTROL_VALUES, MAX_AUDIO_ELD_BYTES,
-};
-pub use audio_device::{
-    AUDIO_CONTROL_DB_GAIN_MUTE, AudioControlDbFiniteRange, AudioControlDbFormat,
-    AudioControlDbGain, AudioControlDbMetadata, AudioControlDbRounding, AudioControlTlv,
-    MAX_AUDIO_CONTROL_TLV_BYTES,
-};
 
-pub mod audio_device_worker;
-pub use audio_device_worker::{
-    AudioDeviceFuture, AudioDeviceRejection, AudioDeviceReply, AudioDeviceRequest,
-    AudioDeviceSubmissionError, AudioDeviceWorker, AudioDeviceWorkerError,
-    MAX_AUDIO_DEVICE_REQUESTS, WeakAudioDeviceWorker,
-};
 
-pub mod audio_direct;
-pub use audio_direct::{
-    AudioBackendCommitError, AudioBackendDirectPreparationError, AudioBackendFault,
-    AudioBackendGainPolicy, AudioBackendHealth, AudioBackendKind, AudioBackendMigrationEndpoint,
-    AudioBackendMigrationError, AudioBackendMigrationFailure, AudioBackendMigrationFuture,
-    AudioBackendMigrationMapping, AudioBackendMigrationOptions, AudioBackendResource,
-    AudioBackendRevision, AudioBackendRouteConsent, AudioBackendSwitchboard,
-    DEFAULT_DIRECT_AUDIO_ACTIVITY_MAX_AGE, DirectAudioControlSelector, DirectAudioControls,
-    DirectAudioError, DirectAudioFuture, DirectAudioMapPolicy, DirectAudioModeAvailability,
-    DirectAudioModeCandidate, DirectAudioModeCatalog, DirectAudioModeObservation,
-    DirectAudioModeSelection, DirectAudioOpenRequest, DirectAudioOwnership, DirectAudioPcmResult,
-    DirectAudioPumpReplacementControls, DirectAudioPumpReplacementError, DirectAudioPumpStep,
-    DirectAudioRecovery, DirectAudioRegistry, DirectAudioRouteBinding,
-    DirectAudioRouteConfiguration, DirectAudioRouteEvidence, DirectAudioRouteRequirement,
-    DirectAudioSamplePolicy, DirectAudioServicePump, DirectAudioServicePumpParts,
-    DirectAudioSession, DirectAudioSnapshot, DirectAudioWrite, PreparedAudioBackend,
-    dispatch_audio_on_context, linear_gain_to_pulse, pulse_to_linear_gain,
-};
 
-pub mod audio_inventory;
-pub use audio_inventory::{
-    AudioActivityConflict, AudioActivityPolicy, AudioActivityScope, AudioCardActivity,
-    AudioCardActivityFuture, AudioCardActivityProbe, AudioEndpointActivity,
-    AudioIdentityPersistence, AudioInventory, AudioInventoryAdmission, AudioInventoryCard,
-    AudioInventoryCardToken, AudioInventoryChange, AudioInventoryEndpoint,
-    AudioInventoryEndpointToken, AudioInventoryError, AudioInventoryEvent,
-    AudioInventoryKernelAction, AudioInventoryKernelEvent, AudioInventoryMonitor,
-    AudioInventoryScanIssue, AudioInventorySnapshot, AudioNodeMetadata, AudioOwnedSubstream,
-    AudioPhysicalIdentity, AudioSubstreamActivity, AudioSubstreamActivityState,
-    MAX_AUDIO_ACTIVITY_BYTES, MAX_AUDIO_ACTIVITY_SUBSTREAMS,
-};
 
-pub mod audio_pcm;
-pub use audio_pcm::{
-    AUDIO_PCM_ACCESS_RW_INTERLEAVED, AUDIO_PCM_ACCESS_RW_NONINTERLEAVED, AUDIO_PCM_INTERVAL_EMPTY,
-    AUDIO_PCM_INTERVAL_INTEGER, AUDIO_PCM_INTERVAL_OPEN_MAXIMUM, AUDIO_PCM_INTERVAL_OPEN_MINIMUM,
-    AUDIO_PCM_NATIVE_MASK_BITS, AUDIO_PCM_NATIVE_MASK_WORDS, AUDIO_PCM_PACKED24_SAMPLE_BYTES,
-    AUDIO_PCM_POINTER_UNION_WORDS, AUDIO_PCM_SOFTWARE_RESERVED_BYTES, AUDIO_PCM_SUBFORMAT_STANDARD,
-    AudioPcmAcceptedConfig, AudioPcmAccess, AudioPcmAudioTimestamp, AudioPcmAudioTimestampType,
-    AudioPcmCapabilities, AudioPcmChannelLayoutRecord, AudioPcmChannelMapWriteError,
-    AudioPcmCharacterNode, AudioPcmDelayOutcome, AudioPcmDelayUnavailable, AudioPcmDevice,
-    AudioPcmDirection, AudioPcmDrainOutcome, AudioPcmEndpoint, AudioPcmError, AudioPcmFormat,
-    AudioPcmHardwareParameters, AudioPcmInfo, AudioPcmIntervalParameter, AudioPcmMaskParameter,
-    AudioPcmNativeInterval, AudioPcmNativeMask, AudioPcmPauseOutcome, AudioPcmPointerMoveKind,
-    AudioPcmPointerQuery, AudioPcmPointerSnapshot, AudioPcmProtocol, AudioPcmRateRatio,
-    AudioPcmRawTimestamp, AudioPcmRealtimeTimestamp, AudioPcmRefineRequest, AudioPcmRequest,
-    AudioPcmResumeOutcome, AudioPcmSoftwareParameters, AudioPcmSoftwareThresholds, AudioPcmState,
-    AudioPcmStatus, AudioPcmStream, AudioPcmSystemTimestamp, AudioPcmThreshold,
-    AudioPcmTimestampClock, AudioPcmTimestampOutcome, AudioPcmTimestampRequest,
-    AudioPcmTimestampSnapshot, AudioPcmTimestampUnavailable, AudioPcmTransfer,
-    MAX_AUDIO_PCM_CARD_INDEX, MAX_AUDIO_PCM_DEVICE_INDEX, MAX_AUDIO_PCM_RATE,
-    MIN_AUDIO_PCM_PERIODS,
-};
-pub use audio_pcm::AUDIO_PCM_ACCESS_MMAP_INTERLEAVED;
 
-pub mod audio_pcm_worker;
-pub use audio_pcm_worker::{
-    AudioPcmFuture, AudioPcmRejection, AudioPcmStreamingCancellation, AudioPcmStreamingCompletion,
-    AudioPcmStreamingFailure, AudioPcmStreamingFuture, AudioPcmStreamingProgress,
-    AudioPcmStreamingTermination, AudioPcmSubmissionError, AudioPcmWorker,
-    AudioPcmWorkerCompletionError, AudioPcmWorkerCompletionFuture, AudioPcmWorkerCreateError,
-    AudioPcmWorkerDeviceFactoryError, AudioPcmWorkerDevices, AudioPcmWorkerError,
-    AudioPcmWorkerJoinError, AudioPcmWorkerReply, AudioPcmWorkerRequest, AudioPcmWorkerState,
-    AudioPcmWorkerStatus, MAX_AUDIO_PCM_REQUESTS, WeakAudioPcmWorker,
-};
-pub use audio_pcm_worker::{
-    AudioPcmBridgeCancellation, AudioPcmBridgeCaptureEnd, AudioPcmBridgeCompletion,
-    AudioPcmBridgeCreateError, AudioPcmBridgeCreateReason, AudioPcmBridgeEndpoint,
-    AudioPcmBridgeFailure, AudioPcmBridgeFailureCause, AudioPcmBridgeFuture,
-    AudioPcmBridgeProcessingPlanError, AudioPcmBridgeProcessingPlanReason, AudioPcmBridgeProgress,
-    AudioPcmBridgeRampEnableError, AudioPcmBridgeRecovery, AudioPcmBridgeResampleEnableError,
-    AudioPcmBridgeResampleEnableReason, AudioPcmBridgeResampleRecovery, AudioPcmBridgeStop,
-    AudioPcmBridgeStorage, AudioPcmWorkerClosedError, AudioPcmWorkerClosedFuture,
-    PcmNotifiedConsumer, PcmNotifiedProducer, pcm_notified_stream,
-};
-pub use audio_pcm_worker::{
-    AudioPcmMixAlignment, AudioPcmMixOwnedInput, AudioPcmMixPlaybackCancellation,
-    AudioPcmMixPlaybackCreateError, AudioPcmMixPlaybackCreateReason, AudioPcmMixPlaybackError,
-    AudioPcmMixPlaybackFault, AudioPcmMixPlaybackFuture, AudioPcmMixPlaybackNative,
-    AudioPcmMixPlaybackOutcome, AudioPcmMixResampleReason, AudioPcmMixResampleTail,
-    AudioPcmMixResampledCreateError, AudioPcmMixResampledSource, AudioPcmMixResamplingRecovery,
-    AudioPcmRingPlayback, AudioPcmRingPlaybackBlock, AudioPcmRingPlaybackCause,
-    AudioPcmRingPlaybackContinueError, AudioPcmRingPlaybackControl,
-    AudioPcmRingPlaybackCreateError, AudioPcmRingPlaybackCreateReason, AudioPcmRingPlaybackError,
-    AudioPcmRingPlaybackEvent, AudioPcmRingPlaybackNext, AudioPcmRingPlaybackNotifiedCreateError,
-    AudioPcmRingPlaybackNotifiedCreateReason, AudioPcmRingPlaybackPlanError,
-    AudioPcmRingPlaybackRecovery,
-};
-pub use audio_pcm_worker::{
-    AudioPcmMixerBridge, AudioPcmMixerBridgeBindError, AudioPcmMixerBridgeBinding,
-    AudioPcmMixerBridgeError, AudioPcmMixerBridgeFault, AudioPcmMixerBridgeOutcome,
-};
 
-pub mod audio_policy;
-pub use audio_policy::{
-    AudioPolicyChannel, AudioPolicyDocument, AudioPolicyError, AudioPolicyIdentityConsent,
-    AudioPolicyRecord,
-};
 
-pub mod audio_realtime;
-pub use audio_realtime::{
-    AudioRealtimeConfiguration, AudioRealtimeControlError, AudioRealtimeCounters,
-    AudioRealtimeCreateError, AudioRealtimeCreateReason, AudioRealtimeFault, AudioRealtimeParts,
-    AudioRealtimePhase, AudioRealtimeStep, AudioRealtimeStepKind, AudioRealtimeStream,
-    AudioRealtimeTransport,
-};
 
-pub mod audio_receiver;
-pub use audio_receiver::{
-    AudioEld, AudioEldDescriptor, AudioReceiverConnection, AudioReceiverError, AudioReceiverFormat,
-    AudioReceiverObservation, MAX_AUDIO_ELD_MONITOR_NAME, MAX_AUDIO_RECEIVER_CHANNELS,
-};
 
-pub mod audio_route_executor;
-pub use audio_route_executor::{
-    AudioRouteExecutor, AudioRouteExecutorAdmissionError, AudioRouteExecutorError,
-    AudioRouteExecutorInputs, AudioRouteExecutorProgress, AudioRouteExecutorRecovery,
-    AudioRouteExecutorResources, AudioRoutePcmFactory,
-};
 
-pub mod audio_route_plan;
-pub use audio_route_plan::{
-    AudioRouteChannelMapRequirement, AudioRouteMixerRecipe, AudioRoutePlan,
-    AudioRoutePlanAbandonment, AudioRoutePlanAction, AudioRoutePlanCompletionRejection,
-    AudioRoutePlanError, AudioRoutePlanOutcome, AudioRoutePlanSpecification, AudioRoutePlanStage,
-    AudioRoutePlanState, AudioRoutePlanStopReason, AudioRouteSourceRelease,
-    AudioRouteTargetPreparation,
-};
 
-pub mod audio_service;
-pub use audio_service::{
-    AudioService, AudioServiceBackend, AudioServiceClient, AudioServiceConfig, AudioServiceError,
-    AudioServiceFormat, AudioServiceFuture, AudioServiceMixReport, AudioServiceMixer,
-    AudioServiceReply, AudioServiceRequest, AudioServiceStatus, AudioServiceStreamHandle,
-};
 
-pub mod audio_session;
-pub use audio_session::{
-    AudioSession, AudioSessionConfiguration, AudioSessionError, AudioSessionFuture,
-    AudioSessionPcmFailure, AudioSessionPcmFuture, AudioSessionProposal,
-    AudioSessionRecoveryFuture, AudioSessionRecoveryOutcome, AudioSessionRecoveryPolicy,
-    AudioSessionRecoveryStage, AudioSessionRecoveryWouldBlock,
-};
 
-pub mod pulse_audio;
-pub use pulse_audio::PulseSubscription;
-pub use pulse_audio::{
-    MAX_PACTL_VOLUME_CHANNELS, MAX_PULSE_CHANNELS, MAX_PULSE_COMMAND_STDERR_BYTES,
-    MAX_PULSE_COMMAND_STDOUT_BYTES, MAX_PULSE_ENDPOINTS, MAX_PULSE_EVENT_BUFFER_BYTES,
-    MAX_PULSE_PORTS, MAX_PULSE_SUBSCRIPTION_EVENTS, MAX_PULSE_TEXT_BYTES, MAX_PULSE_VOLUME_PERCENT,
-    MAX_PULSE_WORKER_REQUESTS, PROCESS_NO_EXIT_CODE, PULSE_COMMAND_TIMEOUT_MILLIS,
-    PULSE_NORMAL_VOLUME, PulseApplicationStream, PulseApplicationStreamId, PulseAudioAdapter,
-    PulseAvailability, PulseCard, PulseChannel, PulseCommandOutput, PulseCommandRunner,
-    PulseEndpoint, PulseEndpointCommand, PulseEndpointDirection, PulseEndpointId, PulseError,
-    PulseEvent, PulseEventFacility, PulseEventKind, PulseFuture, PulsePort, PulsePortPolicy,
-    PulseProcessStop, PulseProfile, PulseSelection, PulseServerIdentity, PulseServerSession,
-    PulseSink, PulseSnapshot, PulseSoftwareMute, PulseSubscriptionStatus, PulseVolumePercent,
-    PulseWorkerState, PulseWorkerStatus, SystemPactlRunner,
-};
 
 #[cfg(unix)]
 pub mod pulse_native;
 #[cfg(unix)]
 pub use pulse_native::{
-    PULSE_NATIVE_PROTOCOL_VERSION, PulseNativeBufferAttributes, PulseNativeChange,
-    PulseNativeConnection, PulseNativeCookie, PulseNativeDirection, PulseNativeError,
-    PulseNativeEvent, PulseNativePendingPlayback, PulseNativePendingRequest,
-    PulseNativePlaybackRejection, PulseNativePumpReport, PulseNativeQuery, PulseNativeRetired,
-    PulseNativeSampleFormat, PulseNativeSampleSpec, PulseNativeState, PulseNativeStream,
-    PulseNativeStreamConfig, PulseNativeStreamControl, PulseNativeStreamNotice,
-    PulseNativeStreamState, PulseNativeTagReader, PulseNativeValue,
+    PulseNativeBufferAttributes, PulseNativeConnection, PulseNativeCookie, PulseNativeDirection,
+    PulseNativeError, PulseNativeEvent, PulseNativeQuery, PulseNativeSampleFormat,
+    PulseNativeSampleSpec, PulseNativeState, PulseNativeStream, PulseNativeStreamConfig,
+    PulseNativeStreamControl, PulseNativeTagReader, PulseNativeValue,
 };
 
-pub mod native_mixer;
-pub use native_mixer::{
-    NativeMixer, NativeMixerApplyReport, NativeMixerBinding, NativeMixerChannelState,
-    NativeMixerControlCommit, NativeMixerControlRole, NativeMixerError, NativeMixerFailure,
-    NativeMixerFuture, NativeMixerGain, NativeMixerMuteCapability, NativeMixerMuteObservation,
-    NativeMixerMuteScope, NativeMixerSnapshot, NativeMixerUpdate, NativeMixerVolumeObservation,
-};
 
-pub mod native_routes;
-pub use native_routes::{
-    NativeRouteBinding, NativeRouteChoice, NativeRouteError, NativeRouteFailure, NativeRouteFuture,
-    NativeRouteObservation, NativeRouteSelection, NativeRoutes,
-};
 pub use font_chooser::{
-    FontButton, FontButtonClass, FontButtonProperty, FontButtonValue, FontChooser,
-    FontChooserBodyError, FontChooserClass, FontChooserDialog, FontChooserError, FontChooserLevel,
-    FontChooserProperty, FontChooserTweakAction, FontChooserValue, FontChooserWidget, FontFace,
-    FontFamily, FontMap, FontPreviewPolicy, FontSelection, FontSelectionDialog, WeakFontButton,
-    WeakFontChooser,
+    FontButton, FontChooser, FontChooserDialog, FontChooserLevel, FontChooserWidget, FontFace,
+    FontFamily, FontMap,
 };
-pub use popover::{PopoverMenu, PopoverMenuChange, PopoverMenuError, PopoverMenuValue};
+pub use popover::PopoverMenu;
 
 pub use audio::{
-    AudioBackend, AudioCard, AudioCardId, AudioChange, AudioCommand, AudioController, MixerError,
-    AudioFuture, AudioOutcome, AudioSelection, AudioSnapshot, ChannelControl, ChannelPosition,
-    HDA_SURROUND_51_CHANNELS, HDA_SURROUND_71_CHANNELS, MAX_PCM_FRAMES, SoundMode, VirtualMixer,
-    Volume, WeakAudioController,
+    AudioBackend, AudioCard, AudioCardId, AudioCommand, AudioController, MixerError,
+    AudioSelection, AudioSnapshot, ChannelControl, ChannelPosition, MAX_PCM_FRAMES, SoundMode,
+    VirtualMixer, Volume, WeakAudioController,
 };
 
 #[cfg(target_os = "linux")]
-mod linux_poll;
+pub mod linux_poll;
 
-pub mod dialog_buttons;
-pub use dialog_buttons::{DialogButtons, DialogButtonsError, DialogButtonsKey, WeakDialogButtons};
-pub mod magnifier;
-pub use magnifier::{Magnifier, MagnifierError};
-pub use accelerator::{
-    ShortcutLabel, ShortcutLabelError, ShortcutLabelPart, ShortcutLabelRole, ShortcutsShortcut,
-    ShortcutsShortcutValue, ShortcutDirection, ShortcutType, ShortcutsGroup, ShortcutsGroupValue,
-    ShortcutsSection, ShortcutsSectionValue, ShortcutsSectionPageRequest, WeakShortcutsSection,
+pub mod dmabuf;
+pub use dmabuf::{
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_BGRA8888, DRM_FORMAT_BGRX8888,
+    DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_RGBA8888, DRM_FORMAT_RGBX8888,
+    DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, DmabufCapabilities, DmabufContentFit, DmabufFrame,
+    DmabufPlane, DmabufSurface, DmabufView, SUPPORTED_DRM_FOURCCS, WeakDmabufSurface,
+    clamp_corner_radii, fourcc_code,
 };
-pub use cell_renderer::{CellRendererSpin, CellRendererSpinner, CellSpinnerSnapshot};
-pub use widget_paint::WidgetPaintBatch;
 
-#[cfg(test)]
-mod restored_widgets;
+pub use cell_renderer::{CellRendererSpin, CellRendererSpinner};
+
+pub use gl_area::GlArea;
+pub use lock_button::{LockButton, Permission};
+pub use invisible::Invisible;
+pub use places_sidebar::PlacesSidebar;

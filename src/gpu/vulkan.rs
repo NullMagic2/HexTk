@@ -54,6 +54,7 @@ const VK_STYPE_XLIB_SURFACE_CREATE_INFO_KHR: u32 = 1_000_004_000;
 const VK_STYPE_WAYLAND_SURFACE_CREATE_INFO_KHR: u32 = 1_000_006_000;
 
 const VK_API_VERSION_1_0: u32 = 1 << 22;
+const VK_API_VERSION_1_1: u32 = (1 << 22) | (1 << 12);
 const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
 const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
 const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
@@ -80,6 +81,8 @@ const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x1;
 const VK_FENCE_CREATE_SIGNALED_BIT: u32 = 0x1;
 const VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: u32 = 0x1;
 const VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR: u32 = 0x2;
+const VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR: u32 = 0x4;
+const VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR: u32 = 0x8;
 const VK_PRESENT_MODE_MAILBOX_KHR: u32 = 1;
 const VK_PRESENT_MODE_FIFO_KHR: u32 = 2;
 const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
@@ -158,7 +161,10 @@ struct VkPhysicalDevicePropertiesRaw {
     device_id: u32,
     device_type: u32,
     device_name: [c_char; 256],
-    _rest: [u8; 824 - 276],
+    _cache_uuid: [u8; 20],
+    _max_image_1d: u32,
+    max_image_2d: u32,
+    _rest: [u8; 824 - 304],
 }
 const _: () = assert!(size_of::<VkPhysicalDevicePropertiesRaw>() == 824);
 
@@ -443,6 +449,34 @@ struct VkPresentRegionsKHR {
     regions: *const VkPresentRegionKHR,
 }
 
+#[repr(C)]
+pub(super) struct VkMemoryFdPropertiesKHR { pub(super) s_type: u32, pub(super) p_next: *mut c_void, pub(super) memory_type_bits: u32 }
+#[repr(C)]
+pub(super) struct VkImageMemoryRequirementsInfo2 { pub(super) s_type: u32, pub(super) p_next: *const c_void, pub(super) image: VkImage }
+#[repr(C)]
+pub(super) struct VkMemoryDedicatedRequirements { pub(super) s_type: u32, pub(super) p_next: *mut c_void, pub(super) prefers_dedicated_allocation: u32, pub(super) requires_dedicated_allocation: u32 }
+#[repr(C)]
+pub(super) struct VkMemoryRequirements2 { pub(super) s_type: u32, pub(super) p_next: *mut c_void, pub(super) memory_requirements: VkMemoryRequirements }
+#[repr(C)]
+pub(super) struct VkImageSubresource { pub(super) aspect_mask: VkFlags, pub(super) mip_level: u32, pub(super) array_layer: u32 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct VkSubresourceLayout { pub(super) offset: VkDeviceSize, pub(super) size: VkDeviceSize, pub(super) row_pitch: VkDeviceSize, pub(super) array_pitch: VkDeviceSize, pub(super) depth_pitch: VkDeviceSize }
+
+pub(super) type PfnGetDeviceProcAddr = unsafe extern "C" fn(VkDevice, *const c_char) -> *const c_void;
+pub(super) type PfnGetMemoryFdPropertiesKHR = unsafe extern "C" fn(VkDevice, u32, c_int, *mut VkMemoryFdPropertiesKHR) -> VkResult;
+pub(super) type PfnGetImageMemoryRequirements2 = unsafe extern "C" fn(VkDevice, *const VkImageMemoryRequirementsInfo2, *mut VkMemoryRequirements2);
+pub(super) type PfnGetImageSubresourceLayout = unsafe extern "C" fn(VkDevice, VkImage, *const VkImageSubresource, *mut VkSubresourceLayout);
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct VkDmabufCaps {
+    pub(super) external_memory_dmabuf: bool,
+    pub(super) drm_format_modifier: bool,
+    pub(super) get_mem_fd_props: Option<PfnGetMemoryFdPropertiesKHR>,
+    pub(super) get_image_mem_req2: Option<PfnGetImageMemoryRequirements2>,
+    pub(super) get_image_subres_layout: Option<PfnGetImageSubresourceLayout>,
+}
+
 pub(super) type PfnVkGetInstanceProcAddr =
     unsafe extern "C" fn(VkInstance, *const c_char) -> *const c_void;
 type PfnGetInstanceProcAddr = PfnVkGetInstanceProcAddr;
@@ -673,7 +707,10 @@ unsafe fn load_proc<T: Copy>(
     Ok(unsafe { std::mem::transmute_copy(&ptr) })
 }
 
-fn device_rank(device_type: u32) -> u8 {
+fn device_rank(device_type: u32, name: &str) -> u8 {
+    if super::is_software_driver_name(name) {
+        return 1;
+    }
     match device_type {
         VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => 4,
         VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => 3,
@@ -682,13 +719,13 @@ fn device_rank(device_type: u32) -> u8 {
     }
 }
 
-fn device_is_hardware(device_type: u32) -> bool {
+fn device_is_hardware(device_type: u32, name: &str) -> bool {
     matches!(
         device_type,
         VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
             | VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
             | VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU
-    )
+    ) && !super::is_software_driver_name(name)
 }
 
 fn device_name(props: &VkPhysicalDevicePropertiesRaw) -> String {
@@ -700,6 +737,16 @@ fn device_name(props: &VkPhysicalDevicePropertiesRaw) -> String {
 fn create_instance_raw(
     surface_ext: Option<&'static [u8]>,
 ) -> Result<(Library, VkInstance, PfnGetInstanceProcAddr), GpuError> {
+    #[repr(C)]
+    #[derive(Clone)]
+    struct ExtProp {
+        name: [u8; 256],
+        version: u32,
+    }
+    type EnumInstanceVer = unsafe extern "C" fn(*mut u32) -> VkResult;
+    type EnumInstanceExts =
+        unsafe extern "C" fn(*const c_char, *mut u32, *mut ExtProp) -> VkResult;
+
     let lib = unsafe { Library::new("libvulkan.so.1") }
         .map_err(|e| GpuError(format!("libvulkan.so.1 unavailable: {e}")))?;
     let get_proc: PfnGetInstanceProcAddr = unsafe {
@@ -709,6 +756,16 @@ fn create_instance_raw(
     let create_instance: PfnCreateInstance =
         unsafe { load_proc(get_proc, ptr::null_mut(), b"vkCreateInstance\0") }?;
 
+    let mut api_version = VK_API_VERSION_1_0;
+    if let Ok(enum_ver) =
+        unsafe { load_proc::<EnumInstanceVer>(get_proc, ptr::null_mut(), b"vkEnumerateInstanceVersion\0") }
+    {
+        let mut ver = 0u32;
+        if unsafe { enum_ver(&mut ver) } == VK_SUCCESS && ver >= VK_API_VERSION_1_1 {
+            api_version = VK_API_VERSION_1_1;
+        }
+    }
+
     let app_name = b"HexTk\0";
     let app_info = VkApplicationInfo {
         s_type: VK_STYPE_APPLICATION_INFO,
@@ -717,15 +774,24 @@ fn create_instance_raw(
         application_version: 1,
         p_engine_name: app_name.as_ptr().cast(),
         engine_version: 1,
-        api_version: VK_API_VERSION_1_0,
+        api_version,
     };
-    let exts = [
-        b"VK_KHR_surface\0".as_ptr().cast::<c_char>(),
-        surface_ext
-            .unwrap_or(b"VK_KHR_xlib_surface\0")
-            .as_ptr()
-            .cast::<c_char>(),
-    ];
+    let mut exts = Vec::with_capacity(4);
+    if let Some(sext) = surface_ext {
+        exts.push(b"VK_KHR_surface\0".as_ptr().cast::<c_char>());
+        exts.push(sext.as_ptr().cast::<c_char>());
+        if let Ok(enum_exts) = unsafe { load_proc::<EnumInstanceExts>(get_proc, ptr::null_mut(), b"vkEnumerateInstanceExtensionProperties\0") } {
+            let mut count = 0u32;
+            if unsafe { enum_exts(ptr::null(), &mut count, ptr::null_mut()) } == VK_SUCCESS && count > 0 {
+                let mut avail = vec![ExtProp { name: [0; 256], version: 0 }; count as usize];
+                if unsafe { enum_exts(ptr::null(), &mut count, avail.as_mut_ptr()) } == VK_SUCCESS {
+                    for opt in [&b"VK_KHR_get_physical_device_properties2\0"[..], b"VK_KHR_external_memory_capabilities\0"] {
+                        if avail.iter().any(|e| e.name.starts_with(opt)) { exts.push(opt.as_ptr().cast::<c_char>()); }
+                    }
+                }
+            }
+        }
+    }
     let create_info = VkInstanceCreateInfo {
         s_type: VK_STYPE_INSTANCE_CREATE_INFO,
         p_next: ptr::null(),
@@ -733,12 +799,8 @@ fn create_instance_raw(
         p_application_info: &app_info,
         enabled_layer_count: 0,
         pp_enabled_layer_names: ptr::null(),
-        enabled_extension_count: if surface_ext.is_some() { exts.len() as u32 } else { 0 },
-        pp_enabled_extension_names: if surface_ext.is_some() {
-            exts.as_ptr()
-        } else {
-            ptr::null()
-        },
+        enabled_extension_count: exts.len() as u32,
+        pp_enabled_extension_names: if exts.is_empty() { ptr::null() } else { exts.as_ptr() },
     };
     let mut instance = ptr::null_mut();
     let res = unsafe { create_instance(&create_info, ptr::null(), &mut instance) };
@@ -766,11 +828,13 @@ pub(super) fn probe() -> Option<GpuDeviceInfo> {
             for dev in devs {
                 let mut props: VkPhysicalDevicePropertiesRaw = unsafe { zeroed() };
                 unsafe { get_props(dev, &mut props) };
-                let rank = device_rank(props.device_type);
+                let name = device_name(&props);
+                let rank = device_rank(props.device_type, &name);
+                let hardware = device_is_hardware(props.device_type, &name);
                 let info = GpuDeviceInfo {
                     backend: GpuBackendKind::Vulkan,
-                    name: device_name(&props),
-                    hardware: device_is_hardware(props.device_type),
+                    name,
+                    hardware,
                 };
                 if best.as_ref().is_none_or(|(r, _)| rank > *r) {
                     best = Some((rank, info));
@@ -782,33 +846,41 @@ pub(super) fn probe() -> Option<GpuDeviceInfo> {
     best.map(|(_, info)| info)
 }
 
-fn supports_incremental_present(
-    get_proc: PfnGetInstanceProcAddr, instance: VkInstance, physical: VkPhysicalDevice,
-) -> bool {
+fn enumerate_device_extensions(
+    get_proc: PfnGetInstanceProcAddr,
+    instance: VkInstance,
+    physical: VkPhysicalDevice,
+) -> Vec<[u8; 256]> {
     #[repr(C)]
     #[derive(Clone)]
-    struct Extension { name: [u8; 256], version: u32 }
-    type Enumerate = unsafe extern "C" fn(
-        VkPhysicalDevice, *const c_char, *mut u32, *mut Extension,
-    ) -> VkResult;
-    // Query the selected device. Ordinary presentation remains available
-    // when the window system does not support incremental presentation.
+    struct Extension {
+        name: [u8; 256],
+        version: u32,
+    }
+    type Enumerate =
+        unsafe extern "C" fn(VkPhysicalDevice, *const c_char, *mut u32, *mut Extension) -> VkResult;
     unsafe {
-        let Ok(enumerate) = load_proc::<Enumerate>(
-            get_proc, instance, b"vkEnumerateDeviceExtensionProperties\0",
-        ) else { return false };
+        let Ok(enumerate) =
+            load_proc::<Enumerate>(get_proc, instance, b"vkEnumerateDeviceExtensionProperties\0")
+        else {
+            return Vec::new();
+        };
         let mut count = 0;
-        if enumerate(physical, ptr::null(), &mut count, ptr::null_mut()) != VK_SUCCESS {
-            return false;
+        if enumerate(physical, ptr::null(), &mut count, ptr::null_mut()) != VK_SUCCESS || count == 0 {
+            return Vec::new();
         }
         let mut extensions = vec![Extension { name: [0; 256], version: 0 }; count as usize];
-        enumerate(physical, ptr::null(), &mut count, extensions.as_mut_ptr()) == VK_SUCCESS
-            && extensions.iter().any(|ext| ext.name.starts_with(b"VK_KHR_incremental_present\0"))
+        if enumerate(physical, ptr::null(), &mut count, extensions.as_mut_ptr()) != VK_SUCCESS {
+            return Vec::new();
+        }
+        extensions.truncate(count as usize);
+        extensions.into_iter().map(|e| e.name).collect()
     }
 }
 
 struct VulkanSharedDevice {
     incremental_present: bool,
+    dmabuf_caps: VkDmabufCaps,
     _vk_lib: Library,
     _x11_lib: Option<Library>,
     x_close_display: Option<PfnXCloseDisplay>,
@@ -844,9 +916,15 @@ impl Drop for VulkanSharedDevice {
     }
 }
 
-std::thread_local! {
-    static SHARED_VULKAN: std::cell::RefCell<Option<std::rc::Rc<VulkanSharedDevice>>> =
-        const { std::cell::RefCell::new(None) };
+unsafe impl Send for VulkanSharedDevice {}
+unsafe impl Sync for VulkanSharedDevice {}
+
+static SHARED_VULKAN: std::sync::OnceLock<
+    std::sync::Mutex<Option<std::sync::Arc<VulkanSharedDevice>>>,
+> = std::sync::OnceLock::new();
+
+fn shared_vulkan_slot() -> &'static std::sync::Mutex<Option<std::sync::Arc<VulkanSharedDevice>>> {
+    SHARED_VULKAN.get_or_init(|| std::sync::Mutex::new(None))
 }
 
 impl VulkanSharedDevice {
@@ -928,7 +1006,7 @@ impl VulkanSharedDevice {
         instance: VkInstance,
         fns: VkFns,
         surface: VkSurfaceKHR,
-    ) -> Result<(std::rc::Rc<Self>, VkSurfaceKHR), GpuError> {
+    ) -> Result<(std::sync::Arc<Self>, VkSurfaceKHR), GpuError> {
         let cleanup = |destroy_surf: bool| unsafe {
             if destroy_surf && surface != 0 {
                 (fns.destroy_surface)(instance, surface, ptr::null());
@@ -952,6 +1030,12 @@ impl VulkanSharedDevice {
         let mut mem_props: VkPhysicalDeviceMemoryPropertiesRaw = unsafe { zeroed() };
         unsafe { (fns.get_physical_device_memory_properties)(physical, &mut mem_props) };
 
+        let mut dev_props: VkPhysicalDevicePropertiesRaw = unsafe { zeroed() };
+        unsafe { (fns.get_physical_device_properties)(physical, &mut dev_props) };
+        let dev_api = dev_props.api_version;
+        let avail_exts = enumerate_device_extensions(get_proc, instance, physical);
+        let has_ext = |needle: &[u8]| avail_exts.iter().any(|n| n.starts_with(needle));
+
         let priority = 1.0f32;
         let qci = VkDeviceQueueCreateInfo {
             s_type: VK_STYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -962,32 +1046,74 @@ impl VulkanSharedDevice {
             p_queue_priorities: &priority,
         };
         let swapchain_ext = b"VK_KHR_swapchain\0".as_ptr().cast::<c_char>();
-        let incremental_present = supports_incremental_present(get_proc, instance, physical);
-        let extensions = [swapchain_ext, c"VK_KHR_incremental_present".as_ptr()];
-        let dci = VkDeviceCreateInfo {
-            s_type: VK_STYPE_DEVICE_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            queue_create_info_count: 1,
-            p_queue_create_infos: &qci,
-            enabled_layer_count: 0,
-            pp_enabled_layer_names: ptr::null(),
-            enabled_extension_count: if incremental_present { 2 } else { 1 },
-            pp_enabled_extension_names: extensions.as_ptr(),
-            p_enabled_features: ptr::null(),
+        let incremental_present = has_ext(b"VK_KHR_incremental_present\0");
+        let mut base_exts = vec![swapchain_ext];
+        if incremental_present {
+            base_exts.push(c"VK_KHR_incremental_present".as_ptr());
+        }
+
+        let want_dmabuf = has_ext(b"VK_KHR_external_memory_fd\0")
+            && has_ext(b"VK_EXT_external_memory_dma_buf\0")
+            && (dev_api >= VK_API_VERSION_1_1 || has_ext(b"VK_KHR_external_memory\0"));
+        let want_modifiers = want_dmabuf && has_ext(b"VK_EXT_image_drm_format_modifier\0")
+            && ((dev_api >= ((1 << 22) | (2 << 12))) || has_ext(b"VK_KHR_image_format_list\0"))
+            && (dev_api >= VK_API_VERSION_1_1 || (has_ext(b"VK_KHR_bind_memory2\0") && has_ext(b"VK_KHR_sampler_ycbcr_conversion\0") && has_ext(b"VK_KHR_maintenance1\0")));
+        let mut full_exts = base_exts.clone();
+        if want_dmabuf {
+            for opt in [&b"VK_KHR_external_memory\0"[..], b"VK_KHR_external_memory_fd\0", b"VK_EXT_external_memory_dma_buf\0", b"VK_KHR_get_memory_requirements2\0", b"VK_KHR_dedicated_allocation\0"] {
+                if has_ext(opt) { full_exts.push(opt.as_ptr().cast::<c_char>()); }
+            }
+        }
+        if want_modifiers {
+            for opt in [&b"VK_KHR_maintenance1\0"[..], b"VK_KHR_bind_memory2\0", b"VK_KHR_sampler_ycbcr_conversion\0", b"VK_KHR_image_format_list\0", b"VK_EXT_image_drm_format_modifier\0"] {
+                if has_ext(opt) { full_exts.push(opt.as_ptr().cast::<c_char>()); }
+            }
+        }
+        let mut dci = VkDeviceCreateInfo {
+            s_type: VK_STYPE_DEVICE_CREATE_INFO, p_next: ptr::null(), flags: 0,
+            queue_create_info_count: 1, p_queue_create_infos: &qci, enabled_layer_count: 0, pp_enabled_layer_names: ptr::null(),
+            enabled_extension_count: full_exts.len() as u32, pp_enabled_extension_names: full_exts.as_ptr(), p_enabled_features: ptr::null(),
         };
-        let mut device = ptr::null_mut();
-        let res = unsafe { (fns.create_device)(physical, &dci, ptr::null(), &mut device) };
+        let (mut device, mut dmabuf_enabled, mut modifiers_enabled) = (ptr::null_mut(), want_dmabuf, want_modifiers);
+        let mut res = unsafe { (fns.create_device)(physical, &dci, ptr::null(), &mut device) };
+        if (res != VK_SUCCESS || device.is_null()) && full_exts.len() > base_exts.len() {
+            (dmabuf_enabled, modifiers_enabled, device) = (false, false, ptr::null_mut());
+            dci.enabled_extension_count = base_exts.len() as u32;
+            dci.pp_enabled_extension_names = base_exts.as_ptr();
+            res = unsafe { (fns.create_device)(physical, &dci, ptr::null(), &mut device) };
+        }
         if res != VK_SUCCESS || device.is_null() {
             cleanup(true);
             return Err(GpuError(format!("vkCreateDevice failed ({res})")));
         }
         let mut queue = ptr::null_mut();
         unsafe { (fns.get_device_queue)(device, queue_family, 0, &mut queue) };
+        let dev_proc = unsafe { load_proc::<PfnGetDeviceProcAddr>(get_proc, instance, b"vkGetDeviceProcAddr\0").ok() };
+        let load_dev = |name: &'static [u8]| -> *const c_void {
+            if let Some(gdpa) = dev_proc {
+                let p = unsafe { gdpa(device, name.as_ptr().cast()) };
+                if !p.is_null() { return p; }
+            }
+            unsafe { get_proc(instance, name.as_ptr().cast()) }
+        };
+        let mut dmabuf_caps = VkDmabufCaps::default();
+        if dmabuf_enabled {
+            let fp = load_dev(b"vkGetMemoryFdPropertiesKHR\0");
+            let r2 = { let p = load_dev(b"vkGetImageMemoryRequirements2\0"); if !p.is_null() { p } else { load_dev(b"vkGetImageMemoryRequirements2KHR\0") } };
+            let sl = load_dev(b"vkGetImageSubresourceLayout\0");
+            dmabuf_caps = VkDmabufCaps {
+                external_memory_dmabuf: !fp.is_null(),
+                drm_format_modifier: modifiers_enabled && !fp.is_null(),
+                get_mem_fd_props: (!fp.is_null()).then(|| unsafe { std::mem::transmute_copy(&fp) }),
+                get_image_mem_req2: (!r2.is_null()).then(|| unsafe { std::mem::transmute_copy(&r2) }),
+                get_image_subres_layout: (!sl.is_null()).then(|| unsafe { std::mem::transmute_copy(&sl) }),
+            };
+        }
 
         let vk2d_fns = unsafe { super::vulkan_2d::Vk2dFns::load_all(get_proc, instance).ok() };
-        let shared = std::rc::Rc::new(Self {
+        let shared = std::sync::Arc::new(Self {
             incremental_present,
+            dmabuf_caps,
             _vk_lib: vk_lib,
             _x11_lib: x11_lib,
             x_close_display,
@@ -1003,12 +1129,32 @@ impl VulkanSharedDevice {
             queue_family,
             info,
         });
-        SHARED_VULKAN.with(|slot| *slot.borrow_mut() = Some(shared.clone()));
+        *shared_vulkan_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(shared.clone());
         Ok((shared, surface))
     }
 
+    /// The device other windows on this display use. Sleep and graphics resets end a device for
+    /// good, so one that no longer answers is left to its old windows and a new one is made.
+    fn existing(key: &str) -> Option<std::sync::Arc<Self>> {
+        let shared = shared_vulkan_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        if shared.display_key != key {
+            return None;
+        }
+        if unsafe { (shared.fns.device_wait_idle)(shared.device) } == VK_SUCCESS {
+            return Some(shared);
+        }
+        shared_vulkan_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        None
+    }
+
     fn verify_existing_surface(
-        existing: &std::rc::Rc<Self>,
+        existing: &std::sync::Arc<Self>,
         surface: VkSurfaceKHR,
     ) -> Result<(), GpuError> {
         let mut supported = 0u32;
@@ -1032,14 +1178,9 @@ impl VulkanSharedDevice {
     fn acquire(
         display_name: Option<&str>,
         first_window_id: u32,
-    ) -> Result<(std::rc::Rc<Self>, VkSurfaceKHR), GpuError> {
+    ) -> Result<(std::sync::Arc<Self>, VkSurfaceKHR), GpuError> {
         let key = format!("x11:{}", display_name.unwrap_or(""));
-        if let Some(existing) = SHARED_VULKAN.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .filter(|s| s.display_key == key)
-                .cloned()
-        }) {
+        if let Some(existing) = Self::existing(&key) {
             let create_xlib = existing
                 .fns
                 .create_xlib_surface
@@ -1126,17 +1267,12 @@ impl VulkanSharedDevice {
     fn acquire_wayland(
         wl_display: *mut c_void,
         wl_surface: *mut c_void,
-    ) -> Result<(std::rc::Rc<Self>, VkSurfaceKHR), GpuError> {
+    ) -> Result<(std::sync::Arc<Self>, VkSurfaceKHR), GpuError> {
         if wl_display.is_null() || wl_surface.is_null() {
             return Err(GpuError("null Wayland display or surface".into()));
         }
         let key = format!("wayland:{wl_display:p}");
-        if let Some(existing) = SHARED_VULKAN.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .filter(|s| s.display_key == key)
-                .cloned()
-        }) {
+        if let Some(existing) = Self::existing(&key) {
             let create_wl = existing
                 .fns
                 .create_wayland_surface
@@ -1212,8 +1348,9 @@ impl SwapDamage {
 }
 
 pub(super) struct VulkanWindow {
-    _shared: std::rc::Rc<VulkanSharedDevice>,
+    _shared: std::sync::Arc<VulkanSharedDevice>,
     pub(super) fns: VkFns,
+    pub(super) dmabuf_caps: VkDmabufCaps,
     instance: VkInstance,
     surface: VkSurfaceKHR,
     physical: VkPhysicalDevice,
@@ -1247,7 +1384,7 @@ pub(super) struct VulkanWindow {
 
 impl VulkanWindow {
     fn from_shared(
-        shared: std::rc::Rc<VulkanSharedDevice>,
+        shared: std::sync::Arc<VulkanSharedDevice>,
         surface: VkSurfaceKHR,
         width: u32,
         height: u32,
@@ -1257,6 +1394,7 @@ impl VulkanWindow {
         let vk2d_fns = shared.vk2d_fns;
         let mut win = Self {
             fns: shared.fns,
+            dmabuf_caps: shared.dmabuf_caps,
             instance: shared.instance,
             surface,
             physical: shared.physical,
@@ -1328,10 +1466,24 @@ impl VulkanWindow {
         &mut self,
         list: &super::scene::GpuDrawList,
         present: bool,
-        cuts: &[crate::geometry::PixelRect],
+        cuts: Option<&[crate::geometry::PixelRect]>,
         damage: &[PixelRect],
     ) -> Result<(), GpuError> {
         super::vulkan_2d::Vulkan2dState::render(self, list, present, cuts, damage)
+    }
+
+    pub(super) fn try_import_dmabuf(&mut self, frame: &crate::dmabuf::DmabufFrame) -> Result<(), GpuError> {
+        super::vulkan_2d::Vulkan2dState::try_import_dmabuf(self, frame)
+    }
+
+    pub(super) fn dmabuf_capabilities(&self, device_name: &str) -> crate::dmabuf::DmabufCapabilities {
+        crate::dmabuf::DmabufCapabilities {
+            backend: super::GpuBackendKind::Vulkan,
+            zero_copy_supported: self.vk2d.is_some() && self.dmabuf_caps.external_memory_dmabuf,
+            modifiers_supported: self.vk2d.is_some() && self.dmabuf_caps.drm_format_modifier,
+            device_name: Some(device_name.to_owned()),
+            supported_fourccs: crate::dmabuf::SUPPORTED_DRM_FOURCCS,
+        }
     }
 
     // An intermediate pass writes only to the persistent image. Reuse the
@@ -1359,6 +1511,13 @@ impl VulkanWindow {
             }
         }
         Ok(())
+    }
+
+    /// The longest side the device allows for a two-dimensional image.
+    pub(super) fn max_image_side(&self) -> u32 {
+        let mut props: VkPhysicalDevicePropertiesRaw = unsafe { zeroed() };
+        unsafe { (self.fns.get_physical_device_properties)(self.physical, &mut props) };
+        props.max_image_2d
     }
 
     pub(super) fn wait_previous_frame(&self) {
@@ -1877,6 +2036,10 @@ impl VulkanWindow {
         }
         let composite_alpha = if alpha && (caps.supported_composite_alpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0 {
             VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR
+        } else if alpha && (caps.supported_composite_alpha & VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != 0 {
+            VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR
+        } else if alpha && (caps.supported_composite_alpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) != 0 {
+            VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR
         } else if (caps.supported_composite_alpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0 {
             VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
         } else {
@@ -1969,15 +2132,7 @@ impl VulkanWindow {
         self.damage.fill(SwapDamage::default());
         // Clamp optional dirty region to frame bounds; use partial upload only when the
         // persistent device-local rgba_image already holds the previous frame.
-        let region = dirty.filter(|_| self.rgba_image_initialized).and_then(|r| {
-            let x0 = r.x().clamp(0, i64::from(width)) as u32;
-            let y0 = r.y().clamp(0, i64::from(height)) as u32;
-            let x1 = (r.x() + i64::from(r.width())).clamp(0, i64::from(width)) as u32;
-            let y1 = (r.y() + i64::from(r.height())).clamp(0, i64::from(height)) as u32;
-            let rw = x1.saturating_sub(x0);
-            let rh = y1.saturating_sub(y0);
-            (rw > 0 && rh > 0 && (rw < width || rh < height)).then_some((x0, y0, rw, rh))
-        });
+        let region = super::clamp_dirty_region(width, height, dirty, self.rgba_image_initialized);
 
         let (upload_x, upload_y, upload_w, upload_h, partial) = match region {
             Some((x, y, w, h)) => (x, y, w, h, true),
@@ -2370,11 +2525,13 @@ fn select_physical_device(
         let Some(qfam) = family else { continue };
         let mut props: VkPhysicalDevicePropertiesRaw = unsafe { zeroed() };
         unsafe { (fns.get_physical_device_properties)(dev, &mut props) };
-        let rank = device_rank(props.device_type);
+        let name = device_name(&props);
+        let rank = device_rank(props.device_type, &name);
+        let hardware = device_is_hardware(props.device_type, &name);
         let info = GpuDeviceInfo {
             backend: GpuBackendKind::Vulkan,
-            name: device_name(&props),
-            hardware: device_is_hardware(props.device_type),
+            name,
+            hardware,
         };
         if best.as_ref().is_none_or(|(r, _, _, _)| rank > *r) {
             best = Some((rank, dev, qfam, info));

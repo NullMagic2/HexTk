@@ -9,8 +9,10 @@ use super::scene::{GpuDrawList, GpuDrawOp};
 use super::vulkan::{
     PfnVkGetInstanceProcAddr, VkBufferImageCopy, VkCommandBuffer, VkDevice, VkDeviceMemory,
     VkDeviceSize, VkExtent2D, VkExtent3D, VkFlags, VkImage, VkImageCreateInfo,
-    VkImageSubresourceLayers, VkImageSubresourceRange, VkInstance, VkMemoryAllocateInfo,
-    VkMemoryRequirements, VkOffset3D, VkResult, VulkanWindow,
+    VkImageMemoryRequirementsInfo2, VkImageSubresource, VkImageSubresourceLayers,
+    VkImageSubresourceRange, VkInstance, VkMemoryAllocateInfo, VkMemoryDedicatedRequirements,
+    VkMemoryFdPropertiesKHR, VkMemoryRequirements, VkMemoryRequirements2, VkOffset3D, VkResult,
+    VkSubresourceLayout, VulkanWindow,
 };
 use super::vulkan_shaders::{VK2D_FRAG_SPV, VK2D_VERT_SPV};
 use super::GpuError;
@@ -18,6 +20,7 @@ use crate::geometry::PixelRect;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::mem::{size_of, zeroed};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::ptr;
 
 type VkImageView = u64;
@@ -35,6 +38,7 @@ type VkSampler = u64;
 const VK_SUCCESS: VkResult = 0;
 const VK_FORMAT_R8_UNORM: u32 = 9;
 const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
+const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
 const VK_IMAGE_ASPECT_COLOR_BIT: VkFlags = 1;
 const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x1;
 const VK_IMAGE_USAGE_TRANSFER_DST_BIT: VkFlags = 0x2;
@@ -46,6 +50,12 @@ const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
 const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
 const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
 const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
+const VK_IMAGE_LAYOUT_PREINITIALIZED: u32 = 8;
+
+const VK_IMAGE_TILING_LINEAR: u32 = 1;
+const VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT: u32 = 1_000_158_000;
+const VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT: u32 = 0x0000_0200;
+const VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT: VkFlags = 0x1;
 
 const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x20;
 const VK_ACCESS_COLOR_ATTACHMENT_READ_BIT: VkFlags = 0x80;
@@ -89,18 +99,30 @@ const VK_STYPE_FRAMEBUFFER_CREATE_INFO: u32 = 37;
 const VK_STYPE_RENDER_PASS_CREATE_INFO: u32 = 38;
 const VK_STYPE_RENDER_PASS_BEGIN_INFO: u32 = 43;
 const VK_STYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
+const VK_STYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: u32 = 1_000_072_001;
+const VK_STYPE_IMPORT_MEMORY_FD_INFO_KHR: u32 = 1_000_074_000;
+const VK_STYPE_MEMORY_FD_PROPERTIES_KHR: u32 = 1_000_074_001;
+const VK_STYPE_MEMORY_DEDICATED_REQUIREMENTS: u32 = 1_000_127_000;
+const VK_STYPE_MEMORY_DEDICATED_ALLOCATE_INFO: u32 = 1_000_127_001;
+const VK_STYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2: u32 = 1_000_146_001;
+const VK_STYPE_MEMORY_REQUIREMENTS_2: u32 = 1_000_146_003;
+const VK_STYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT: u32 = 1_000_158_004;
 
 const GLYPH_ATLAS_DIM: u32 = 2048;
 const IMAGE_ATLAS_DIM: u32 = 2048;
+const MAX_CACHED_DMABUFS: usize = 32;
 
 #[repr(C)]
+struct VkExternalMemoryImageCreateInfo { s_type: u32, p_next: *const c_void, handle_types: VkFlags }
+#[repr(C)]
+struct VkImportMemoryFdInfoKHR { s_type: u32, p_next: *const c_void, handle_type: u32, fd: i32 }
+#[repr(C)]
+struct VkMemoryDedicatedAllocateInfo { s_type: u32, p_next: *const c_void, image: VkImage, buffer: u64 }
+#[repr(C)]
+struct VkImageDrmFormatModifierExplicitCreateInfoEXT { s_type: u32, p_next: *const c_void, drm_format_modifier: u64, drm_format_modifier_plane_count: u32, p_plane_layouts: *const VkSubresourceLayout }
+#[repr(C)]
 #[derive(Clone, Copy)]
-struct VkComponentMapping {
-    r: u32,
-    g: u32,
-    b: u32,
-    a: u32,
-}
+struct VkComponentMapping { r: u32, g: u32, b: u32, a: u32 }
 
 #[repr(C)]
 struct VkImageViewCreateInfo {
@@ -539,6 +561,8 @@ type PfnCreateDescriptorPool =
 type PfnDestroyDescriptorPool = unsafe extern "C" fn(VkDevice, VkDescriptorPool, *const c_void);
 type PfnAllocateDescriptorSets =
     unsafe extern "C" fn(VkDevice, *const VkDescriptorSetAllocateInfo, *mut VkDescriptorSet) -> VkResult;
+type PfnFreeDescriptorSets =
+    unsafe extern "C" fn(VkDevice, VkDescriptorPool, u32, *const VkDescriptorSet) -> VkResult;
 type PfnUpdateDescriptorSets =
     unsafe extern "C" fn(VkDevice, u32, *const VkWriteDescriptorSet, u32, *const c_void);
 type PfnCmdBeginRenderPass =
@@ -597,6 +621,7 @@ pub(super) struct Vk2dFns {
     create_desc_pool: PfnCreateDescriptorPool,
     destroy_desc_pool: PfnDestroyDescriptorPool,
     allocate_desc_sets: PfnAllocateDescriptorSets,
+    free_desc_sets: PfnFreeDescriptorSets,
     update_desc_sets: PfnUpdateDescriptorSets,
     cmd_begin_render_pass: PfnCmdBeginRenderPass,
     cmd_clear_attachments: PfnCmdClearAttachments,
@@ -647,6 +672,7 @@ impl Vk2dFns {
                 create_desc_pool: load(get_proc, instance, b"vkCreateDescriptorPool\0")?,
                 destroy_desc_pool: load(get_proc, instance, b"vkDestroyDescriptorPool\0")?,
                 allocate_desc_sets: load(get_proc, instance, b"vkAllocateDescriptorSets\0")?,
+                free_desc_sets: load(get_proc, instance, b"vkFreeDescriptorSets\0")?,
                 update_desc_sets: load(get_proc, instance, b"vkUpdateDescriptorSets\0")?,
                 cmd_begin_render_pass: load(get_proc, instance, b"vkCmdBeginRenderPass\0")?,
                 cmd_clear_attachments: load(get_proc, instance, b"vkCmdClearAttachments\0")?,
@@ -662,7 +688,7 @@ impl Vk2dFns {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct AtlasSlot {
     x: u32,
     y: u32,
@@ -670,15 +696,88 @@ struct AtlasSlot {
     h: u32,
 }
 
+/// Places pictures in rows, one pixel apart, and returns the size that holds them.
+/// A picture that does not fit within `limit` gets no place.
+fn pack_images(sizes: &[(u32, u32)], start: (u32, u32), limit: u32) -> (Vec<Option<AtlasSlot>>, (u32, u32)) {
+    let fits = |side: u32| side > 0 && side <= limit.saturating_sub(2);
+    let widest = sizes.iter().filter(|(w, h)| fits(*w) && fits(*h)).map(|(w, _)| w + 2).max();
+    let width = start.0.max(widest.unwrap_or(0));
+    let (mut x, mut y, mut row, mut height) = (1, 1, 0, start.1);
+    let slots = sizes.iter().map(|&(w, h)| {
+        if !fits(w) || !fits(h) {
+            return None;
+        }
+        if x + w + 1 > width {
+            (x, y, row) = (1, y + row + 1, 0);
+        }
+        if y + h + 1 > limit {
+            return None;
+        }
+        let slot = AtlasSlot { x, y, w, h };
+        x += w + 1;
+        row = row.max(h);
+        height = height.max(y + h + 1);
+        Some(slot)
+    }).collect();
+    (slots, (width, height))
+}
+
+struct CachedVkDmabuf {
+    buffer_id: u64,
+    width: u32,
+    height: u32,
+    fourcc: u32,
+    modifier: u64,
+    planes_len: usize,
+    plane0_offset: u32,
+    plane0_stride: u32,
+    image: VkImage,
+    memory: VkDeviceMemory,
+    view: VkImageView,
+    desc_nearest: VkDescriptorSet,
+    desc_linear: VkDescriptorSet,
+    initial_layout: u32,
+    transitioned: bool,
+    used: u64,
+}
+
+fn drm_fourcc_to_vk(fourcc: u32) -> Option<(u32, VkComponentMapping)> {
+    use crate::dmabuf::{
+        DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_BGRA8888, DRM_FORMAT_BGRX8888,
+        DRM_FORMAT_RGBA8888, DRM_FORMAT_RGBX8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
+    };
+    const ID: u32 = 0;
+    const ONE: u32 = 2;
+    const R: u32 = 3;
+    const G: u32 = 4;
+    const B: u32 = 5;
+    const A: u32 = 6;
+    match fourcc {
+        DRM_FORMAT_ARGB8888 => Some((VK_FORMAT_B8G8R8A8_UNORM, VkComponentMapping { r: ID, g: ID, b: ID, a: ID })),
+        DRM_FORMAT_XRGB8888 => Some((VK_FORMAT_B8G8R8A8_UNORM, VkComponentMapping { r: ID, g: ID, b: ID, a: ONE })),
+        DRM_FORMAT_ABGR8888 => Some((VK_FORMAT_R8G8B8A8_UNORM, VkComponentMapping { r: ID, g: ID, b: ID, a: ID })),
+        DRM_FORMAT_XBGR8888 => Some((VK_FORMAT_R8G8B8A8_UNORM, VkComponentMapping { r: ID, g: ID, b: ID, a: ONE })),
+        DRM_FORMAT_RGBA8888 => Some((VK_FORMAT_R8G8B8A8_UNORM, VkComponentMapping { r: A, g: B, b: G, a: R })),
+        DRM_FORMAT_RGBX8888 => Some((VK_FORMAT_R8G8B8A8_UNORM, VkComponentMapping { r: A, g: B, b: G, a: ONE })),
+        DRM_FORMAT_BGRA8888 => Some((VK_FORMAT_R8G8B8A8_UNORM, VkComponentMapping { r: G, g: B, b: A, a: R })),
+        DRM_FORMAT_BGRX8888 => Some((VK_FORMAT_R8G8B8A8_UNORM, VkComponentMapping { r: G, g: B, b: A, a: ONE })),
+        _ => None,
+    }
+}
+
 pub(super) struct Vulkan2dState {
     fns: Vk2dFns,
     sampler: VkSampler,
+    linear_sampler: VkSampler,
     render_pass: VkRenderPass,
     desc_set_layout: VkDescriptorSetLayout,
     pipeline_layout: VkPipelineLayout,
     pipeline: VkPipeline,
     desc_pool: VkDescriptorPool,
     desc_set: VkDescriptorSet,
+    dmabuf_desc_pool: VkDescriptorPool,
+    dmabufs: Vec<CachedVkDmabuf>,
+    frame: u64,
     glyph_image: VkImage,
     glyph_mem: VkDeviceMemory,
     glyph_view: VkImageView,
@@ -690,6 +789,7 @@ pub(super) struct Vulkan2dState {
     img_image: VkImage,
     img_mem: VkDeviceMemory,
     img_view: VkImageView,
+    img_size: (u32, u32),
     img_initialized: bool,
     rgba_view: VkImageView,
     rgba_fb: VkFramebuffer,
@@ -760,6 +860,22 @@ fn create_2d_view(
     image: VkImage,
     format: u32,
 ) -> Result<VkImageView, GpuError> {
+    create_2d_view_swizzled(
+        device,
+        fns2d,
+        image,
+        format,
+        VkComponentMapping { r: 0, g: 0, b: 0, a: 0 },
+    )
+}
+
+fn create_2d_view_swizzled(
+    device: VkDevice,
+    fns2d: &Vk2dFns,
+    image: VkImage,
+    format: u32,
+    components: VkComponentMapping,
+) -> Result<VkImageView, GpuError> {
     let ci = VkImageViewCreateInfo {
         s_type: VK_STYPE_IMAGE_VIEW_CREATE_INFO,
         p_next: ptr::null(),
@@ -767,7 +883,7 @@ fn create_2d_view(
         image,
         view_type: 1, // VK_IMAGE_VIEW_TYPE_2D
         format,
-        components: VkComponentMapping { r: 0, g: 0, b: 0, a: 0 },
+        components,
         subresource_range: VkImageSubresourceRange {
             aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
             base_mip_level: 0,
@@ -782,6 +898,14 @@ fn create_2d_view(
         return Err(GpuError(format!("vkCreateImageView failed ({res})")));
     }
     Ok(view)
+}
+
+fn write_img_desc(dst_set: VkDescriptorSet, dst_binding: u32, info: &VkDescriptorImageInfo) -> VkWriteDescriptorSet {
+    VkWriteDescriptorSet {
+        s_type: VK_STYPE_WRITE_DESCRIPTOR_SET, p_next: ptr::null(), dst_set, dst_binding, dst_array_element: 0,
+        descriptor_count: 1, descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        p_image_info: info, p_buffer_info: ptr::null(), p_texel_buffer_view: ptr::null(),
+    }
 }
 
 impl Vulkan2dState {
@@ -810,6 +934,16 @@ impl Vulkan2dState {
         let mut sampler = 0u64;
         if unsafe { (fns.create_sampler)(device, &sampler_ci, ptr::null(), &mut sampler) } != VK_SUCCESS {
             return Err(GpuError("vkCreateSampler failed".into()));
+        }
+        let linear_ci = VkSamplerCreateInfo {
+            mag_filter: 1, // VK_FILTER_LINEAR
+            min_filter: 1,
+            ..sampler_ci
+        };
+        let mut linear_sampler = 0u64;
+        if unsafe { (fns.create_sampler)(device, &linear_ci, ptr::null(), &mut linear_sampler) } != VK_SUCCESS {
+            unsafe { (fns.destroy_sampler)(device, sampler, ptr::null()) };
+            return Err(GpuError("vkCreateSampler (linear) failed".into()));
         }
 
         let att = VkAttachmentDescription {
@@ -1106,53 +1240,33 @@ impl Vulkan2dState {
         if unsafe { (fns.allocate_desc_sets)(device, &dsa, &mut desc_set) } != VK_SUCCESS {
             return Err(GpuError("vkAllocateDescriptorSets failed".into()));
         }
-        let glyph_info = VkDescriptorImageInfo {
-            sampler,
-            image_view: glyph_view,
-            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        };
-        let img_info = VkDescriptorImageInfo {
-            sampler,
-            image_view: img_view,
-            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        };
-        let writes = [
-            VkWriteDescriptorSet {
-                s_type: VK_STYPE_WRITE_DESCRIPTOR_SET,
-                p_next: ptr::null(),
-                dst_set: desc_set,
-                dst_binding: 0,
-                dst_array_element: 0,
-                descriptor_count: 1,
-                descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                p_image_info: &glyph_info,
-                p_buffer_info: ptr::null(),
-                p_texel_buffer_view: ptr::null(),
-            },
-            VkWriteDescriptorSet {
-                s_type: VK_STYPE_WRITE_DESCRIPTOR_SET,
-                p_next: ptr::null(),
-                dst_set: desc_set,
-                dst_binding: 1,
-                dst_array_element: 0,
-                descriptor_count: 1,
-                descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                p_image_info: &img_info,
-                p_buffer_info: ptr::null(),
-                p_texel_buffer_view: ptr::null(),
-            },
-        ];
+        let glyph_info = VkDescriptorImageInfo { sampler, image_view: glyph_view, image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        let img_info = VkDescriptorImageInfo { sampler, image_view: img_view, image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        let writes = [write_img_desc(desc_set, 0, &glyph_info), write_img_desc(desc_set, 1, &img_info)];
         unsafe { (fns.update_desc_sets)(device, 2, writes.as_ptr(), 0, ptr::null()) };
+
+        let dmabuf_pool_size = VkDescriptorPoolSize { ty: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: (MAX_CACHED_DMABUFS * 4) as u32 };
+        let dmabuf_dp_ci = VkDescriptorPoolCreateInfo {
+            s_type: VK_STYPE_DESCRIPTOR_POOL_CREATE_INFO, p_next: ptr::null(),
+            flags: VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, max_sets: (MAX_CACHED_DMABUFS * 2) as u32,
+            pool_size_count: 1, p_pool_sizes: &dmabuf_pool_size,
+        };
+        let mut dmabuf_desc_pool = 0u64;
+        let _ = unsafe { (fns.create_desc_pool)(device, &dmabuf_dp_ci, ptr::null(), &mut dmabuf_desc_pool) };
 
         Ok(Self {
             fns,
             sampler,
+            linear_sampler,
             render_pass,
             desc_set_layout,
             pipeline_layout,
             pipeline,
             desc_pool,
             desc_set,
+            dmabuf_desc_pool,
+            dmabufs: Vec::new(),
+            frame: 0,
             glyph_image,
             glyph_mem,
             glyph_view,
@@ -1164,6 +1278,7 @@ impl Vulkan2dState {
             img_image,
             img_mem,
             img_view,
+            img_size: (IMAGE_ATLAS_DIM, IMAGE_ATLAS_DIM),
             img_initialized: false,
             rgba_view: 0,
             rgba_fb: 0,
@@ -1174,7 +1289,14 @@ impl Vulkan2dState {
     pub(super) fn destroy(&mut self, win: &VulkanWindow) {
         let device = win.device;
         self.release_framebuffer(device);
+        for cached in std::mem::take(&mut self.dmabufs) {
+            self.destroy_cached_dmabuf(win, cached);
+        }
         unsafe {
+            if self.dmabuf_desc_pool != 0 {
+                (self.fns.destroy_desc_pool)(device, self.dmabuf_desc_pool, ptr::null());
+                self.dmabuf_desc_pool = 0;
+            }
             if self.desc_pool != 0 {
                 (self.fns.destroy_desc_pool)(device, self.desc_pool, ptr::null());
                 self.desc_pool = 0;
@@ -1209,10 +1331,209 @@ impl Vulkan2dState {
             if self.render_pass != 0 {
                 (self.fns.destroy_render_pass)(device, self.render_pass, ptr::null());
             }
+            if self.linear_sampler != 0 {
+                (self.fns.destroy_sampler)(device, self.linear_sampler, ptr::null());
+            }
             if self.sampler != 0 {
                 (self.fns.destroy_sampler)(device, self.sampler, ptr::null());
             }
         }
+    }
+
+    fn destroy_cached_dmabuf(&self, win: &VulkanWindow, c: CachedVkDmabuf) {
+        let d = win.device;
+        unsafe {
+            if self.dmabuf_desc_pool != 0 && c.desc_nearest != 0 && c.desc_linear != 0 {
+                let sets = [c.desc_nearest, c.desc_linear];
+                let _ = (self.fns.free_desc_sets)(d, self.dmabuf_desc_pool, 2, sets.as_ptr());
+            }
+            if c.view != 0 { (self.fns.destroy_image_view)(d, c.view, ptr::null()); }
+            if c.image != 0 { (win.fns.destroy_image)(d, c.image, ptr::null()); }
+            if c.memory != 0 { (win.fns.free_memory)(d, c.memory, ptr::null()); }
+        }
+    }
+
+    pub(super) fn try_import_dmabuf(win: &mut VulkanWindow, dmabuf: &crate::dmabuf::DmabufFrame) -> Result<(), GpuError> {
+        let mut state = win
+            .vk2d
+            .take()
+            .ok_or_else(|| GpuError("Vulkan 2D renderer unavailable".into()))?;
+        win.wait_previous_frame();
+        let res = state.cached_or_import_dmabuf(win, dmabuf, true).map(|_| ()).map_err(GpuError);
+        win.vk2d = Some(state);
+        res
+    }
+
+    fn cached_or_import_dmabuf(&mut self, win: &VulkanWindow, dmabuf: &crate::dmabuf::DmabufFrame, linear_filter: bool) -> Result<VkDescriptorSet, String> {
+        if !win.dmabuf_caps.external_memory_dmabuf || self.dmabuf_desc_pool == 0 {
+            return Err("VK_EXT_external_memory_dma_buf unavailable on this Vulkan device".into());
+        }
+        let planes = dmabuf.planes();
+        let Some(p0) = planes.first() else {
+            return Err("DMA-BUF has no planes".into());
+        };
+        let Some((vk_format, swizzle)) = drm_fourcc_to_vk(dmabuf.fourcc()) else {
+            return Err(format!("unsupported DRM FourCC 0x{:08x}", dmabuf.fourcc()));
+        };
+        let frame_no = self.frame;
+        if let Some(idx) = self.dmabufs.iter().position(|c| c.buffer_id == dmabuf.buffer_id()) {
+            let c = &self.dmabufs[idx];
+            if (c.width, c.height, c.fourcc, c.modifier, c.planes_len, c.plane0_offset, c.plane0_stride)
+                == (dmabuf.width(), dmabuf.height(), dmabuf.fourcc(), dmabuf.modifier(), planes.len(), p0.offset, p0.stride)
+            {
+                let c = &mut self.dmabufs[idx];
+                c.used = frame_no;
+                return Ok(if linear_filter { c.desc_linear } else { c.desc_nearest });
+            }
+            let old = self.dmabufs.swap_remove(idx);
+            self.destroy_cached_dmabuf(win, old);
+        }
+        if self.dmabufs.len() >= MAX_CACHED_DMABUFS && let Some((oldest, _)) = self.dmabufs.iter().enumerate().min_by_key(|(_, c)| c.used) {
+            let evicted = self.dmabufs.swap_remove(oldest);
+            self.destroy_cached_dmabuf(win, evicted);
+        }
+        let modifier = dmabuf.modifier();
+        let use_mod = win.dmabuf_caps.drm_format_modifier && modifier != crate::dmabuf::DRM_FORMAT_MOD_INVALID;
+        if !use_mod && ((modifier != crate::dmabuf::DRM_FORMAT_MOD_LINEAR && modifier != crate::dmabuf::DRM_FORMAT_MOD_INVALID) || planes.len() != 1 || p0.offset != 0) {
+            return Err(format!("DRM modifier 0x{modifier:016x} / {} planes requires VK_EXT_image_drm_format_modifier", planes.len()));
+        }
+        let mut plane_layouts = [VkSubresourceLayout { offset: 0, size: 0, row_pitch: 0, array_pitch: 0, depth_pitch: 0 }; 4];
+        for (i, p) in planes.iter().take(4).enumerate() {
+            plane_layouts[i].offset = u64::from(p.offset);
+            plane_layouts[i].row_pitch = u64::from(p.stride);
+        }
+        let ext_ci = VkExternalMemoryImageCreateInfo { s_type: VK_STYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, p_next: ptr::null(), handle_types: VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+        let mod_ci = VkImageDrmFormatModifierExplicitCreateInfoEXT {
+            s_type: VK_STYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, p_next: ptr::from_ref(&ext_ci).cast(),
+            drm_format_modifier: modifier, drm_format_modifier_plane_count: planes.len() as u32, p_plane_layouts: plane_layouts.as_ptr(),
+        };
+        let (tiling, initial_layout, p_next) = if use_mod {
+            (VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, VK_IMAGE_LAYOUT_UNDEFINED, ptr::from_ref(&mod_ci).cast::<c_void>())
+        } else {
+            (VK_IMAGE_TILING_LINEAR, VK_IMAGE_LAYOUT_PREINITIALIZED, ptr::from_ref(&ext_ci).cast::<c_void>())
+        };
+        let ici = VkImageCreateInfo {
+            s_type: VK_STYPE_IMAGE_CREATE_INFO, p_next, flags: 0, image_type: 1, format: vk_format,
+            extent: VkExtent3D { width: dmabuf.width(), height: dmabuf.height(), depth: 1 },
+            mip_levels: 1, array_layers: 1, samples: 1, tiling, usage: VK_IMAGE_USAGE_SAMPLED_BIT,
+            sharing_mode: 0, queue_family_index_count: 0, p_queue_family_indices: ptr::null(), initial_layout,
+        };
+        let mut image = 0u64;
+        let create_res = unsafe { (win.fns.create_image)(win.device, &ici, ptr::null(), &mut image) };
+        if create_res != VK_SUCCESS || image == 0 {
+            return Err(format!("vkCreateImage rejected DMA-BUF format/modifier (VkResult={create_res})"));
+        }
+        if !use_mod && let Some(get_subres) = win.dmabuf_caps.get_image_subres_layout {
+            let sub = VkImageSubresource { aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT, mip_level: 0, array_layer: 0 };
+            let mut layout: VkSubresourceLayout = unsafe { zeroed() };
+            unsafe { get_subres(win.device, image, &sub, &mut layout) };
+            if layout.row_pitch != u64::from(p0.stride) || layout.offset != 0 {
+                unsafe { (win.fns.destroy_image)(win.device, image, ptr::null()) };
+                return Err(format!("linear VkImage stride mismatch (driver={}, dmabuf={})", layout.row_pitch, p0.stride));
+            }
+        }
+        let (mut req, mut use_dedicated): (VkMemoryRequirements, bool) = (unsafe { zeroed() }, true);
+        if let Some(get_req2) = win.dmabuf_caps.get_image_mem_req2 {
+            let info2 = VkImageMemoryRequirementsInfo2 { s_type: VK_STYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, p_next: ptr::null(), image };
+            let mut ded = VkMemoryDedicatedRequirements { s_type: VK_STYPE_MEMORY_DEDICATED_REQUIREMENTS, p_next: ptr::null_mut(), prefers_dedicated_allocation: 0, requires_dedicated_allocation: 0 };
+            let mut req2 = VkMemoryRequirements2 { s_type: VK_STYPE_MEMORY_REQUIREMENTS_2, p_next: ptr::from_mut(&mut ded).cast(), memory_requirements: unsafe { zeroed() } };
+            unsafe { get_req2(win.device, &info2, &mut req2) };
+            req = req2.memory_requirements;
+            use_dedicated = ded.prefers_dedicated_allocation != 0 || ded.requires_dedicated_allocation != 0;
+        } else {
+            unsafe { (win.fns.get_image_mem_req)(win.device, image, &mut req) };
+        }
+        let mut type_bits = req.memory_type_bits;
+        if let Some(get_fd_props) = win.dmabuf_caps.get_mem_fd_props {
+            let mut fd_props = VkMemoryFdPropertiesKHR { s_type: VK_STYPE_MEMORY_FD_PROPERTIES_KHR, p_next: ptr::null_mut(), memory_type_bits: 0 };
+            let fd_res = unsafe { get_fd_props(win.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, p0.fd.as_raw_fd(), &mut fd_props) };
+            if fd_res != VK_SUCCESS {
+                unsafe { (win.fns.destroy_image)(win.device, image, ptr::null()) };
+                return Err(format!("vkGetMemoryFdPropertiesKHR rejected DMA-BUF fd (VkResult={fd_res})"));
+            }
+            if (type_bits & fd_props.memory_type_bits) == 0 {
+                unsafe { (win.fns.destroy_image)(win.device, image, ptr::null()) };
+                return Err("no compatible Vulkan memory type between VkImage and imported DMA-BUF fd".into());
+            }
+            type_bits &= fd_props.memory_type_bits;
+        }
+        let Ok(mem_type) = win.find_memory_type(type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT).or_else(|_| win.find_memory_type(type_bits, 0)) else {
+            unsafe { (win.fns.destroy_image)(win.device, image, ptr::null()) };
+            return Err("no matching Vulkan memory heap for DMA-BUF".into());
+        };
+        let cloned_fd = match p0.fd.try_clone() {
+            Ok(fd) => fd,
+            Err(err) => {
+                unsafe { (win.fns.destroy_image)(win.device, image, ptr::null()) };
+                return Err(format!("failed to duplicate DMA-BUF fd: {err}"));
+            }
+        };
+        let raw_dup = cloned_fd.into_raw_fd();
+        let dedicated = VkMemoryDedicatedAllocateInfo { s_type: VK_STYPE_MEMORY_DEDICATED_ALLOCATE_INFO, p_next: ptr::null(), image, buffer: 0 };
+        let import_fd = VkImportMemoryFdInfoKHR {
+            s_type: VK_STYPE_IMPORT_MEMORY_FD_INFO_KHR,
+            p_next: if use_dedicated { ptr::from_ref(&dedicated).cast() } else { ptr::null() },
+            handle_type: VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd: raw_dup,
+        };
+        let mai = VkMemoryAllocateInfo { s_type: VK_STYPE_MEMORY_ALLOCATE_INFO, p_next: ptr::from_ref(&import_fd).cast(), allocation_size: req.size, memory_type_index: mem_type };
+        let mut memory = 0u64;
+        let alloc_res = unsafe { (win.fns.allocate_memory)(win.device, &mai, ptr::null(), &mut memory) };
+        if alloc_res != VK_SUCCESS || memory == 0 {
+            drop(unsafe { OwnedFd::from_raw_fd(raw_dup) });
+            unsafe { (win.fns.destroy_image)(win.device, image, ptr::null()) };
+            return Err(format!("vkAllocateMemory DMA-BUF import failed (VkResult={alloc_res})"));
+        }
+        let bind_res = unsafe { (win.fns.bind_image_mem)(win.device, image, memory, 0) };
+        if bind_res != VK_SUCCESS {
+            unsafe { (win.fns.free_memory)(win.device, memory, ptr::null()); (win.fns.destroy_image)(win.device, image, ptr::null()); }
+            return Err(format!("vkBindImageMemory failed for imported DMA-BUF (VkResult={bind_res})"));
+        }
+        let view = match create_2d_view_swizzled(win.device, &self.fns, image, vk_format, swizzle) {
+            Ok(v) => v,
+            Err(err) => {
+                unsafe { (win.fns.free_memory)(win.device, memory, ptr::null()); (win.fns.destroy_image)(win.device, image, ptr::null()); }
+                return Err(format!("vkCreateImageView failed for DMA-BUF: {err}"));
+            }
+        };
+        let layouts = [self.desc_set_layout, self.desc_set_layout];
+        let dsa = VkDescriptorSetAllocateInfo { s_type: VK_STYPE_DESCRIPTOR_SET_ALLOCATE_INFO, p_next: ptr::null(), descriptor_pool: self.dmabuf_desc_pool, descriptor_set_count: 2, p_set_layouts: layouts.as_ptr() };
+        let mut sets = [0u64; 2];
+        let desc_res = unsafe { (self.fns.allocate_desc_sets)(win.device, &dsa, sets.as_mut_ptr()) };
+        if desc_res != VK_SUCCESS {
+            unsafe { (self.fns.destroy_image_view)(win.device, view, ptr::null()); (win.fns.free_memory)(win.device, memory, ptr::null()); (win.fns.destroy_image)(win.device, image, ptr::null()); }
+            return Err(format!("vkAllocateDescriptorSets failed for DMA-BUF (VkResult={desc_res})"));
+        }
+        let glyph_info = VkDescriptorImageInfo { sampler: self.sampler, image_view: self.glyph_view, image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        let nearest_info = VkDescriptorImageInfo { sampler: self.sampler, image_view: view, image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        let linear_info = VkDescriptorImageInfo { sampler: self.linear_sampler, image_view: view, image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        let writes = [
+            write_img_desc(sets[0], 0, &glyph_info), write_img_desc(sets[0], 1, &nearest_info),
+            write_img_desc(sets[1], 0, &glyph_info), write_img_desc(sets[1], 1, &linear_info),
+        ];
+        unsafe { (self.fns.update_desc_sets)(win.device, 4, writes.as_ptr(), 0, ptr::null()) };
+        self.dmabufs.push(CachedVkDmabuf {
+            buffer_id: dmabuf.buffer_id(), width: dmabuf.width(), height: dmabuf.height(), fourcc: dmabuf.fourcc(),
+            modifier, planes_len: planes.len(), plane0_offset: p0.offset, plane0_stride: p0.stride,
+            image, memory, view, desc_nearest: sets[0], desc_linear: sets[1], initial_layout, transitioned: false, used: frame_no,
+        });
+        Ok(if linear_filter { sets[1] } else { sets[0] })
+    }
+
+    /// Replaces the picture atlas with a larger one. No frame may be in flight.
+    fn grow_images(&mut self, win: &VulkanWindow, size: (u32, u32)) -> Result<(), GpuError> {
+        let (image, mem, view) = create_atlas_image(win, &self.fns, size.0, size.1, VK_FORMAT_R8G8B8A8_UNORM)?;
+        let info = VkDescriptorImageInfo { sampler: self.sampler, image_view: view, image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        let write = write_img_desc(self.desc_set, 1, &info);
+        unsafe {
+            (self.fns.update_desc_sets)(win.device, 1, &write, 0, ptr::null());
+            (self.fns.destroy_image_view)(win.device, self.img_view, ptr::null());
+            (win.fns.destroy_image)(win.device, self.img_image, ptr::null());
+            (win.fns.free_memory)(win.device, self.img_mem, ptr::null());
+        }
+        (self.img_image, self.img_mem, self.img_view) = (image, mem, view);
+        self.img_size = size;
+        self.img_initialized = false;
+        Ok(())
     }
 
     pub(super) fn release_framebuffer(&mut self, device: VkDevice) {
@@ -1266,8 +1587,10 @@ impl Vulkan2dState {
 
     pub(super) fn render(
         win: &mut VulkanWindow, list: &GpuDrawList, present: bool,
-        cuts: &[PixelRect], damage: &[PixelRect],
+        cuts: Option<&[PixelRect]>, damage: &[PixelRect],
     ) -> Result<(), GpuError> {
+        let alpha = cuts.is_some();
+        let cuts = cuts.unwrap_or_default();
         let w = list.width.max(1);
         let h = list.height.max(1);
         let wf = w as f32;
@@ -1279,7 +1602,11 @@ impl Vulkan2dState {
             .take()
             .ok_or_else(|| GpuError("Vulkan 2D pipeline unavailable".into()))?;
         let res = (|| -> Result<(), GpuError> {
+            state.frame += 1;
             state.ensure_framebuffer(win.device, win.rgba_image, w, h)?;
+
+            // Wait for any previous frame BEFORE evicting cached DMA-BUFs or writing staging!
+            win.wait_previous_frame();
 
             // Reset glyph atlas between frames (never mid-frame) if it is nearly full.
             if state.glyph_cursor_y > GLYPH_ATLAS_DIM * 3 / 4 {
@@ -1289,278 +1616,150 @@ impl Vulkan2dState {
                 state.glyph_row_h = 0;
             }
 
-            // Collect glyph uploads (only cache misses) and per-frame ImageQuad uploads.
+            // Collect glyph uploads, per-frame ImageQuad uploads, and zero-copy DMA-BUF imports.
             let mut staging_bytes: usize = 0;
             let mut glyph_copies: Vec<(usize, AtlasSlot, &[u8])> = Vec::new();
             let mut img_copies: Vec<(usize, AtlasSlot, usize)> = Vec::new();
             let mut op_slots: Vec<Option<AtlasSlot>> = vec![None; list.ops.len()];
-            let (mut img_cx, mut img_cy, mut img_rh) = (1u32, 1u32, 0u32);
+            let mut op_dmabuf_sets: Vec<Option<VkDescriptorSet>> = vec![None; list.ops.len()];
+            let mut dmabuf_fallbacks: HashMap<usize, Vec<crate::surface::RgbaPixel>> = HashMap::new();
+            let mut images: Vec<(usize, (u32, u32))> = Vec::new();
 
             for (idx, op) in list.ops.iter().enumerate() {
                 match op {
-                    GpuDrawOp::GlyphQuad {
-                        key,
-                        mask_w,
-                        mask_h,
-                        coverage,
-                        ..
-                    } => {
-                        if let Some(&slot) = state.glyph_slots.get(key) {
-                            if slot.w == *mask_w && slot.h == *mask_h {
-                                op_slots[idx] = Some(slot);
-                                continue;
-                            }
-                        }
-                        if *mask_w == 0
-                            || *mask_h == 0
-                            || *mask_w + 2 > GLYPH_ATLAS_DIM
-                            || *mask_h + 2 > GLYPH_ATLAS_DIM
-                        {
+                    GpuDrawOp::GlyphQuad { key, mask_w, mask_h, coverage, .. } => {
+                        if let Some(&slot) = state.glyph_slots.get(key) && slot.w == *mask_w && slot.h == *mask_h {
+                            op_slots[idx] = Some(slot);
                             continue;
                         }
+                        if *mask_w == 0 || *mask_h == 0 || *mask_w + 2 > GLYPH_ATLAS_DIM || *mask_h + 2 > GLYPH_ATLAS_DIM { continue; }
                         if state.glyph_cursor_x + *mask_w + 1 > GLYPH_ATLAS_DIM {
-                            state.glyph_cursor_x = 1;
-                            state.glyph_cursor_y += state.glyph_row_h + 1;
-                            state.glyph_row_h = 0;
+                            (state.glyph_cursor_x, state.glyph_cursor_y, state.glyph_row_h) = (1, state.glyph_cursor_y + state.glyph_row_h + 1, 0);
                         }
                         if state.glyph_cursor_y + *mask_h + 1 > GLYPH_ATLAS_DIM {
                             state.glyph_slots.clear();
-                            state.glyph_cursor_x = 1;
-                            state.glyph_cursor_y = 1;
-                            state.glyph_row_h = 0;
+                            (state.glyph_cursor_x, state.glyph_cursor_y, state.glyph_row_h) = (1, 1, 0);
                         }
-                        let slot = AtlasSlot {
-                            x: state.glyph_cursor_x,
-                            y: state.glyph_cursor_y,
-                            w: *mask_w,
-                            h: *mask_h,
-                        };
+                        let slot = AtlasSlot { x: state.glyph_cursor_x, y: state.glyph_cursor_y, w: *mask_w, h: *mask_h };
                         state.glyph_cursor_x += *mask_w + 1;
                         state.glyph_row_h = state.glyph_row_h.max(*mask_h);
                         state.glyph_slots.insert(*key, slot);
                         staging_bytes = (staging_bytes + 3) & !3;
-                        let off = staging_bytes;
-                        let len = (*mask_w as usize) * (*mask_h as usize);
+                        let (off, len) = (staging_bytes, (*mask_w as usize) * (*mask_h as usize));
                         if coverage.len() >= len {
                             staging_bytes += len;
                             glyph_copies.push((off, slot, &coverage[..len]));
                             op_slots[idx] = Some(slot);
                         }
                     }
-                    GpuDrawOp::ImageQuad {
-                        src_w,
-                        src_h,
-                        pixels,
-                        ..
-                    } => {
-                        if *src_w == 0
-                            || *src_h == 0
-                            || *src_w + 2 > IMAGE_ATLAS_DIM
-                            || *src_h + 2 > IMAGE_ATLAS_DIM
-                            || pixels.len() < (*src_w as usize) * (*src_h as usize)
-                        {
-                            continue;
+                    GpuDrawOp::ImageQuad { src_w, src_h, pixels, .. } => {
+                        if pixels.covers(*src_w, *src_h) { images.push((idx, (*src_w, *src_h))); }
+                    }
+                    GpuDrawOp::DmabufQuad { frame, linear_filter, .. } => {
+                        let _ = frame.wait_acquire_fence(50);
+                        match state.cached_or_import_dmabuf(win, frame, *linear_filter) {
+                            Ok(ds) => {
+                                frame.record_import_result(Ok(()));
+                                op_dmabuf_sets[idx] = Some(ds);
+                            }
+                            Err(reason) => {
+                                frame.record_import_result(Err(crate::error::ToolkitError::message(
+                                    crate::error::ErrorDomain::Render,
+                                    crate::error::ErrorKind::Unsupported,
+                                    format!("vulkan dmabuf import failed: {reason}"),
+                                )));
+                                if !frame.requires_zero_copy()
+                                    && let Ok((cw, ch, px)) = crate::dmabuf::read_dmabuf_rgba_cropped(frame)
+                                    && cw > 0
+                                    && ch > 0
+                                {
+                                    images.push((idx, (cw, ch)));
+                                    dmabuf_fallbacks.insert(idx, px);
+                                }
+                            }
                         }
-                        if img_cx + *src_w + 1 > IMAGE_ATLAS_DIM {
-                            img_cx = 1;
-                            img_cy += img_rh + 1;
-                            img_rh = 0;
-                        }
-                        if img_cy + *src_h + 1 > IMAGE_ATLAS_DIM {
-                            continue;
-                        }
-                        let slot = AtlasSlot {
-                            x: img_cx,
-                            y: img_cy,
-                            w: *src_w,
-                            h: *src_h,
-                        };
-                        img_cx += *src_w + 1;
-                        img_rh = img_rh.max(*src_h);
-                        staging_bytes = (staging_bytes + 3) & !3;
-                        let off = staging_bytes;
-                        staging_bytes += (*src_w as usize) * (*src_h as usize) * 4;
-                        img_copies.push((off, slot, idx));
-                        op_slots[idx] = Some(slot);
                     }
                     _ => {}
                 }
             }
 
-            // Wait for any previous frame BEFORE writing staging buffer!
-            win.wait_previous_frame();
+            let sizes: Vec<_> = images.iter().map(|(_, size)| *size).collect();
+            let (slots, size) = pack_images(&sizes, state.img_size, win.max_image_side());
+            if size != state.img_size { state.grow_images(win, size)?; }
+            for ((idx, (w, h)), slot) in images.into_iter().zip(slots) {
+                let Some(slot) = slot else { continue };
+                staging_bytes = (staging_bytes + 3) & !3;
+                img_copies.push((staging_bytes, slot, idx));
+                staging_bytes += w as usize * h as usize * 4;
+                op_slots[idx] = Some(slot);
+            }
             if staging_bytes > 0 {
                 win.ensure_staging(staging_bytes as VkDeviceSize)?;
                 unsafe {
                     for (off, _, bytes) in &glyph_copies {
-                        ptr::copy_nonoverlapping(
-                            bytes.as_ptr(),
-                            win.staging_ptr.add(*off),
-                            bytes.len(),
-                        );
+                        ptr::copy_nonoverlapping(bytes.as_ptr(), win.staging_ptr.add(*off), bytes.len());
                     }
-                    for (off, _, op_idx) in &img_copies {
-                        if let GpuDrawOp::ImageQuad {
-                            src_w,
-                            src_h,
-                            pixels,
-                            ..
-                        } = &list.ops[*op_idx]
-                        {
-                            let count = (*src_w as usize) * (*src_h as usize);
-                            let dst = std::slice::from_raw_parts_mut(
-                                win.staging_ptr.add(*off).cast::<u32>(),
-                                count,
-                            );
-                            for (word, px) in dst.iter_mut().zip(pixels[..count].iter()) {
-                                *word = u32::from_ne_bytes([px.red, px.green, px.blue, px.alpha]);
+                    for (off, slot, op_idx) in &img_copies {
+                        let dst = std::slice::from_raw_parts_mut(win.staging_ptr.add(*off).cast::<u32>(), (slot.w as usize) * (slot.h as usize));
+                        match &list.ops[*op_idx] {
+                            GpuDrawOp::ImageQuad { src_w, src_h, pixels, .. } => {
+                                for (word, px) in dst.iter_mut().zip(pixels.rows(*src_w, *src_h).flatten()) {
+                                    *word = u32::from_ne_bytes([px.red, px.green, px.blue, px.alpha]);
+                                }
                             }
+                            GpuDrawOp::DmabufQuad { .. } => if let Some(fb_px) = dmabuf_fallbacks.get(op_idx) {
+                                for (word, px) in dst.iter_mut().zip(fb_px.iter()) {
+                                    *word = u32::from_ne_bytes([px.red, px.green, px.blue, px.alpha]);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
             }
 
-            let swap = present.then(|| win.acquire_swap_image(w, h, !cuts.is_empty())).transpose()?;
+            let swap = present.then(|| win.acquire_swap_image(w, h, alpha)).transpose()?;
             let cmd = win.begin_one_time_command();
-            let subres = VkImageSubresourceRange {
-                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
-            let layers = VkImageSubresourceLayers {
-                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
+            let subres = VkImageSubresourceRange { aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+            let layers = VkImageSubresourceLayers { aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+            let mk_copy = |off: usize, slot: AtlasSlot| VkBufferImageCopy {
+                buffer_offset: off as VkDeviceSize, buffer_row_length: 0, buffer_image_height: 0, image_subresource: layers,
+                image_offset: VkOffset3D { x: slot.x as i32, y: slot.y as i32, z: 0 },
+                image_extent: VkExtent3D { width: slot.w, height: slot.h, depth: 1 },
             };
 
-            // 1) Upload new glyph masks into persistent glyph atlas.
             if !glyph_copies.is_empty() || !state.glyph_initialized {
                 let (old, src_acc, src_stg) = if state.glyph_initialized {
-                    (
-                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                        VK_ACCESS_SHADER_READ_BIT,
-                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                    )
-                } else {
-                    (VK_IMAGE_LAYOUT_UNDEFINED, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)
-                };
-                win.barrier(
-                    state.glyph_image,
-                    subres,
-                    old,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    src_acc,
-                    VK_ACCESS_TRANSFER_WRITE_BIT,
-                    src_stg,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                );
+                    (VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
+                } else { (VK_IMAGE_LAYOUT_UNDEFINED, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT) };
+                win.barrier(state.glyph_image, subres, old, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, src_acc, VK_ACCESS_TRANSFER_WRITE_BIT, src_stg, VK_PIPELINE_STAGE_TRANSFER_BIT);
                 for (off, slot, _) in &glyph_copies {
-                    let copy = VkBufferImageCopy {
-                        buffer_offset: *off as VkDeviceSize,
-                        buffer_row_length: 0,
-                        buffer_image_height: 0,
-                        image_subresource: layers,
-                        image_offset: VkOffset3D {
-                            x: slot.x as i32,
-                            y: slot.y as i32,
-                            z: 0,
-                        },
-                        image_extent: VkExtent3D {
-                            width: slot.w,
-                            height: slot.h,
-                            depth: 1,
-                        },
-                    };
-                    unsafe {
-                        (win.fns.cmd_copy_buffer_to_image)(
-                            cmd,
-                            win.staging_buf,
-                            state.glyph_image,
-                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            1,
-                            &copy,
-                        );
-                    }
+                    let copy = mk_copy(*off, *slot);
+                    unsafe { (win.fns.cmd_copy_buffer_to_image)(cmd, win.staging_buf, state.glyph_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy); }
                 }
-                win.barrier(
-                    state.glyph_image,
-                    subres,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_ACCESS_SHADER_READ_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                );
+                win.barrier(state.glyph_image, subres, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
                 state.glyph_initialized = true;
             }
 
-            // 2) Upload per-frame ImageQuads into image atlas.
             if !img_copies.is_empty() || !state.img_initialized || !list.scrolls.is_empty() {
                 let (old, src_acc, src_stg) = if state.img_initialized {
-                    (
-                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                        VK_ACCESS_SHADER_READ_BIT,
-                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                    )
-                } else {
-                    (VK_IMAGE_LAYOUT_UNDEFINED, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)
-                };
-                win.barrier(
-                    state.img_image,
-                    subres,
-                    old,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    src_acc,
-                    VK_ACCESS_TRANSFER_WRITE_BIT,
-                    src_stg,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                );
-                for &(rect, dy) in &list.scrolls {
-                    win.scroll_rgba(state.img_image, IMAGE_ATLAS_DIM, rect, dy);
-                }
+                    (VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
+                } else { (VK_IMAGE_LAYOUT_UNDEFINED, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT) };
+                win.barrier(state.img_image, subres, old, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, src_acc, VK_ACCESS_TRANSFER_WRITE_BIT, src_stg, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                for &(rect, dy) in &list.scrolls { win.scroll_rgba(state.img_image, IMAGE_ATLAS_DIM, rect, dy); }
                 for (off, slot, _) in &img_copies {
-                    let copy = VkBufferImageCopy {
-                        buffer_offset: *off as VkDeviceSize,
-                        buffer_row_length: 0,
-                        buffer_image_height: 0,
-                        image_subresource: layers,
-                        image_offset: VkOffset3D {
-                            x: slot.x as i32,
-                            y: slot.y as i32,
-                            z: 0,
-                        },
-                        image_extent: VkExtent3D {
-                            width: slot.w,
-                            height: slot.h,
-                            depth: 1,
-                        },
-                    };
-                    unsafe {
-                        (win.fns.cmd_copy_buffer_to_image)(
-                            cmd,
-                            win.staging_buf,
-                            state.img_image,
-                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            1,
-                            &copy,
-                        );
-                    }
+                    let copy = mk_copy(*off, *slot);
+                    unsafe { (win.fns.cmd_copy_buffer_to_image)(cmd, win.staging_buf, state.img_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy); }
                 }
-                win.barrier(
-                    state.img_image,
-                    subres,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_ACCESS_SHADER_READ_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                );
+                win.barrier(state.img_image, subres, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
                 state.img_initialized = true;
+            }
+
+            for entry in &mut state.dmabufs {
+                if !entry.transitioned {
+                    win.barrier(entry.image, subres, entry.initial_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                    entry.transitioned = true;
+                }
             }
 
             // 3) Transition persistent rgba_image -> COLOR_ATTACHMENT_OPTIMAL (preserving pixels!).
@@ -1616,7 +1815,7 @@ impl Vulkan2dState {
                 },
             };
             let inv_glyph = 1.0 / GLYPH_ATLAS_DIM as f32;
-            let inv_img = 1.0 / IMAGE_ATLAS_DIM as f32;
+            let inv_img = [state.img_size.0, state.img_size.1].map(|side| 1.0 / side as f32);
             let rgba_f = |c: crate::surface::RgbaPixel| {
                 [
                     f32::from(c.red) / 255.0,
@@ -1626,8 +1825,29 @@ impl Vulkan2dState {
                 ]
             };
 
+            let list_bounds = PixelRect::new(0, 0, w, h).unwrap();
             unsafe {
                 (state.fns.cmd_begin_render_pass)(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+                if list.clear_clip || !win.rgba_image_initialized {
+                    let clear_area = if !win.rgba_image_initialized {
+                        Some(list_bounds)
+                    } else {
+                        list.clip.intersection(list_bounds)
+                    };
+                    if let Some(area) = clear_area {
+                        let clear = VkClearAttachment {
+                            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                            color_attachment: 0,
+                            clear_value: [0.0; 4],
+                        };
+                        let rect = VkClearRect {
+                            rect: to_scissor(area),
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        };
+                        (state.fns.cmd_clear_attachments)(cmd, 1, &clear, 1, &rect);
+                    }
+                }
                 (state.fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, state.pipeline);
                 (state.fns.cmd_bind_desc_sets)(
                     cmd,
@@ -1640,112 +1860,40 @@ impl Vulkan2dState {
                     ptr::null(),
                 );
                 (state.fns.cmd_set_viewport)(cmd, 0, 1, &viewport);
+                let rect_f = |r: PixelRect| [r.x() as f32, r.y() as f32, r.width() as f32, r.height() as f32];
+                let slot_uv = |s: AtlasSlot, inv: [f32; 2]| [s.x as f32 * inv[0], s.y as f32 * inv[1], (s.x + s.w) as f32 * inv[0], (s.y + s.h) as f32 * inv[1]];
+                let mut current_desc_set = state.desc_set;
 
                 for (idx, op) in list.ops.iter().enumerate() {
-                    let (sc, pc) = match op {
+                    let (target_set, sc, pc) = match op {
                         GpuDrawOp::FillRect { rect, color } => (
-                            to_scissor(list.clip),
-                            PushConstants2D {
-                                rect: [
-                                    rect.x() as f32,
-                                    rect.y() as f32,
-                                    rect.width() as f32,
-                                    rect.height() as f32,
-                                ],
-                                radii: [0.0; 4],
-                                fill: rgba_f(*color),
-                                border: [0.0; 4],
-                                uv: [0.0; 4],
-                                params: [wf, hf, 0.0, 0.0],
-                            },
+                            None, to_scissor(list.clip),
+                            PushConstants2D { rect: rect_f(*rect), radii: [0.0; 4], fill: rgba_f(*color), border: [0.0; 4], uv: [0.0; 4], params: [wf, hf, 0.0, 0.0] },
                         ),
-                        GpuDrawOp::RoundedBox {
-                            rect,
-                            clip,
-                            radii,
-                            fill,
-                            border_width,
-                            border_color,
-                        } => {
-                            let Some(sc) = clip.intersection(list.clip) else {
-                                continue;
-                            };
-                            (
-                                to_scissor(sc),
-                                PushConstants2D {
-                                    rect: [
-                                        rect.x() as f32,
-                                        rect.y() as f32,
-                                        rect.width() as f32,
-                                        rect.height() as f32,
-                                    ],
-                                    radii: *radii,
-                                    fill: rgba_f(*fill),
-                                    border: rgba_f(*border_color),
-                                    uv: [0.0; 4],
-                                    params: [wf, hf, *border_width, 0.0],
-                                },
-                            )
+                        GpuDrawOp::RoundedBox { rect, clip, radii, fill, border_width, border_color } => {
+                            let Some(sc) = clip.intersection(list.clip) else { continue };
+                            (None, to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: *radii, fill: rgba_f(*fill), border: rgba_f(*border_color), uv: [0.0; 4], params: [wf, hf, *border_width, 0.0] })
                         }
-                        GpuDrawOp::GlyphQuad {
-                            rect, clip, color, ..
-                        } => {
-                            let (Some(slot), Some(sc)) =
-                                (op_slots[idx], clip.intersection(list.clip))
-                            else {
-                                continue;
-                            };
-                            (
-                                to_scissor(sc),
-                                PushConstants2D {
-                                    rect: [
-                                        rect.x() as f32,
-                                        rect.y() as f32,
-                                        rect.width() as f32,
-                                        rect.height() as f32,
-                                    ],
-                                    radii: [0.0; 4],
-                                    fill: rgba_f(*color),
-                                    border: [0.0; 4],
-                                    uv: [
-                                        slot.x as f32 * inv_glyph,
-                                        slot.y as f32 * inv_glyph,
-                                        (slot.x + slot.w) as f32 * inv_glyph,
-                                        (slot.y + slot.h) as f32 * inv_glyph,
-                                    ],
-                                    params: [wf, hf, 0.0, 1.0],
-                                },
-                            )
+                        GpuDrawOp::GlyphQuad { rect, clip, color, .. } => {
+                            let (Some(slot), Some(sc)) = (op_slots[idx], clip.intersection(list.clip)) else { continue };
+                            (Some(state.desc_set), to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: [0.0; 4], fill: rgba_f(*color), border: [0.0; 4], uv: slot_uv(slot, [inv_glyph; 2]), params: [wf, hf, 0.0, 1.0] })
                         }
                         GpuDrawOp::ImageQuad { rect, clip, .. } => {
-                            let (Some(slot), Some(sc)) =
-                                (op_slots[idx], clip.intersection(list.clip))
-                            else {
-                                continue;
-                            };
-                            (
-                                to_scissor(sc),
-                                PushConstants2D {
-                                    rect: [
-                                        rect.x() as f32,
-                                        rect.y() as f32,
-                                        rect.width() as f32,
-                                        rect.height() as f32,
-                                    ],
-                                    radii: [0.0; 4],
-                                    fill: [1.0; 4],
-                                    border: [0.0; 4],
-                                    uv: [
-                                        slot.x as f32 * inv_img,
-                                        slot.y as f32 * inv_img,
-                                        (slot.x + slot.w) as f32 * inv_img,
-                                        (slot.y + slot.h) as f32 * inv_img,
-                                    ],
-                                    params: [wf, hf, 0.0, 2.0],
-                                },
-                            )
+                            let (Some(slot), Some(sc)) = (op_slots[idx], clip.intersection(list.clip)) else { continue };
+                            (Some(state.desc_set), to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: [0.0; 4], fill: [1.0; 4], border: [0.0; 4], uv: slot_uv(slot, inv_img), params: [wf, hf, 0.0, 2.0] })
+                        }
+                        GpuDrawOp::DmabufQuad { rect, clip, radii, frame, .. } => {
+                            let Some(sc) = clip.intersection(list.clip) else { continue };
+                            let (ds, uv) = if let Some(ds) = op_dmabuf_sets[idx] { (ds, frame.normalized_uv()) }
+                                else if let Some(slot) = op_slots[idx] { (state.desc_set, slot_uv(slot, inv_img)) }
+                                else { continue };
+                            (Some(ds), to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: *radii, fill: [1.0; 4], border: [0.0; 4], uv, params: [wf, hf, 0.0, 2.0] })
                         }
                     };
+                    if let Some(ds) = target_set && ds != current_desc_set {
+                        (state.fns.cmd_bind_desc_sets)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, state.pipeline_layout, 0, 1, &ds, 0, ptr::null());
+                        current_desc_set = ds;
+                    }
                     (state.fns.cmd_set_scissor)(cmd, 0, 1, &sc);
                     (state.fns.cmd_push_constants)(
                         cmd,
@@ -1786,7 +1934,7 @@ impl Vulkan2dState {
 
             win.record_damage(damage, cuts);
             if let Some((image_index, swap_image)) = swap {
-                win.blit_rgba_and_present(swap_image, image_index, w, h, !cuts.is_empty())
+                win.blit_rgba_and_present(swap_image, image_index, w, h, alpha)
             } else {
                 win.submit_offscreen()
             }
@@ -1794,4 +1942,23 @@ impl Vulkan2dState {
         win.vk2d = Some(state);
         res
     }
+}
+
+#[test]
+fn image_atlas_grows_for_pictures_larger_than_its_first_size() {
+    let first = (IMAGE_ATLAS_DIM, IMAGE_ATLAS_DIM);
+    let (slots, size) = pack_images(&[(48, 48), (100, 20)], first, 16384);
+    assert!(slots.iter().all(Option::is_some));
+    assert_eq!(size, first);
+
+    // Two full-screen pictures of a 4K monitor.
+    let (slots, size) = pack_images(&[(3840, 2160), (3840, 2160)], first, 16384);
+    assert_eq!(slots[0], Some(AtlasSlot { x: 1, y: 1, w: 3840, h: 2160 }));
+    assert_eq!(slots[1], Some(AtlasSlot { x: 1, y: 2162, w: 3840, h: 2160 }));
+    assert_eq!(size, (3842, 4323));
+
+    // The device limit is never exceeded, and an empty picture has no place.
+    let (slots, size) = pack_images(&[(3840, 2160), (5000, 10), (0, 4), (3840, 2160)], first, 4096);
+    assert!(slots[0].is_some() && slots[1..].iter().all(Option::is_none));
+    assert_eq!(size, (3842, 2162));
 }

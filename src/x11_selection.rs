@@ -11,20 +11,19 @@
 
 #![deny(unsafe_code)]
 
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 mod multiple;
 mod typed;
 
-pub use multiple::*;
-pub use typed::*;
+pub(crate) use multiple::*;
 
 use crate::selection_data::SelectionFormat;
 use crate::x11::{
     MAX_X11_PROPERTY_BYTES, X11Atom, X11AtomName, X11Connection, X11Error, X11EventKind,
-    X11EventMask, X11PeerWindow, X11PropertyData, X11PropertyState, X11Request, X11RequestError,
+    X11EventMask, X11PeerWindow, X11PropertyData, X11PropertyState, X11Request,
     X11SelectionNotifyEvent, X11SelectionRequestEvent, X11ServerMessage, X11Window,
 };
 use std::collections::VecDeque;
-use std::fmt;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
@@ -36,13 +35,13 @@ use std::time::{Duration, Instant};
 /// Largest value accepted from an untrusted owner, including all INCR chunks.
 pub const MAX_X11_SELECTION_BYTES: usize = 1024 * 1024;
 /// Outgoing INCR transfers still running after this are abandoned.
-pub const X11_SELECTION_SEND_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const X11_SELECTION_SEND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Queued jobs a checked submission may find before it is refused with Backpressure.
-pub const X11_SELECTION_QUEUE_LIMIT: usize = 32;
+pub(crate) const X11_SELECTION_QUEUE_LIMIT: usize = 32;
 /// Outgoing INCR slots: active transfers plus terminal reports not yet collected.
-pub const X11_SELECTION_SEND_SLOTS: usize = 8;
+pub(crate) const X11_SELECTION_SEND_SLOTS: usize = 8;
 /// Data chunks one outgoing INCR transfer may need; larger values are refused.
-pub const X11_SELECTION_SEND_MAX_CHUNKS: usize = 256;
+pub(crate) const X11_SELECTION_SEND_MAX_CHUNKS: usize = 256;
 const PUMP_INTERVAL: Duration = Duration::from_millis(20);
 const STORE_OWNER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const WORD_BYTES: usize = std::mem::size_of::<u32>();
@@ -58,58 +57,7 @@ const STORE_SIDE_EFFECT_SIZE: u32 = u32::MAX;
 /// TARGET_SIZES entry (-1) for a deferred target whose size is known only once converted.
 const UNKNOWN_TARGET_SIZE: u32 = u32::MAX;
 /// A deferred request still unanswered by the UI thread after this is refused.
-pub const X11_SELECTION_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Clone, Debug)]
-pub enum X11SelectionError {
-    Native(Arc<X11Error>),
-    /// Failure after the identified conversion request was sent.
-    TransferFailed {
-        request: X11Request,
-        cause: Arc<X11SelectionError>,
-    },
-    /// Unsupported caller input or malformed peer transfer.
-    Invalid(&'static str),
-    /// A received value exceeded MAX_X11_SELECTION_BYTES.
-    Limit(&'static str),
-    ServerRejected(X11RequestError),
-    /// The owner refused the conversion.
-    Refused,
-    TimedOut,
-    /// The worker has shut down or its connection closed.
-    Closed,
-    /// The worker thread could not be spawned.
-    Spawn(Arc<std::io::Error>),
-    /// A queued job was withdrawn before it started, or the active receive was cancelled.
-    Cancelled,
-    /// A checked submission found X11_SELECTION_QUEUE_LIMIT jobs already queued.
-    Backpressure,
-    /// A requestor MULTIPLE was refused before any native effect.
-    Preflight(X11MultiplePreflight),
-}
-
-impl fmt::Display for X11SelectionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "X11 selection: {self:?}")
-    }
-}
-
-impl std::error::Error for X11SelectionError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Native(error) => Some(error.as_ref()),
-            Self::TransferFailed { cause, .. } => Some(cause.as_ref()),
-            Self::Spawn(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
-}
-
-impl From<X11Error> for X11SelectionError {
-    fn from(error: X11Error) -> Self {
-        Self::Native(Arc::new(error))
-    }
-}
+pub(crate) const X11_SELECTION_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Offered format8/16/32 bytes; numeric units are little-endian.
 #[derive(Debug)]
@@ -120,12 +68,12 @@ pub struct X11SelectionPayload {
 
 impl X11SelectionPayload {
     /// Copy whole format units; the INCR length marker limits a payload to u32::MAX bytes.
-    pub fn new(format: SelectionFormat, bytes: &[u8]) -> Result<Self, X11SelectionError> {
+    pub fn new(format: SelectionFormat, bytes: &[u8]) -> Result<Self, ToolkitError> {
         if bytes.len() % format.bytes() != 0 {
-            return Err(X11SelectionError::Invalid("offered payload alignment"));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "offered payload alignment"));
         }
         if u32::try_from(bytes.len()).is_err() {
-            return Err(X11SelectionError::Limit("offered payload bytes"));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Overflow, "offered payload bytes"));
         }
         Ok(Self {
             format,
@@ -177,7 +125,7 @@ pub struct X11SelectionOffer {
 }
 
 impl X11SelectionOffer {
-    pub fn new_large(targets: Vec<X11SelectionLargeTarget>) -> Result<Self, X11SelectionError> {
+    pub fn new_large(targets: Vec<X11SelectionLargeTarget>) -> Result<Self, ToolkitError> {
         let atoms: Vec<X11Atom> = targets.iter().map(|entry| entry.target).collect();
         reject_duplicates(&atoms)?;
         Ok(Self {
@@ -189,7 +137,7 @@ impl X11SelectionOffer {
 
     /// Offer whose payloads are produced on request through X11SelectionNotice::Request.
     /// Repeated targets stay listed, as GTK advertises every entry of a clipboard target table.
-    pub fn new_deferred(targets: Vec<X11Atom>) -> Result<Self, X11SelectionError> {
+    pub fn new_deferred(targets: Vec<X11Atom>) -> Result<Self, ToolkitError> {
         Ok(Self {
             targets: Vec::new(),
             deferred: targets,
@@ -197,13 +145,7 @@ impl X11SelectionOffer {
         })
     }
 
-    pub fn deferred_targets(&self) -> &[X11Atom] {
-        &self.deferred
-    }
 
-    pub fn ready_targets(&self) -> &[X11SelectionLargeTarget] {
-        &self.targets
-    }
 
     fn offers(&self, target: X11Atom) -> bool {
         self.deferred.contains(&target) || self.targets.iter().any(|entry| entry.target == target)
@@ -213,13 +155,11 @@ impl X11SelectionOffer {
     pub fn with_store_targets(
         mut self,
         policy: X11SelectionStoreTargets,
-    ) -> Result<Self, X11SelectionError> {
+    ) -> Result<Self, ToolkitError> {
         if let X11SelectionStoreTargets::Selected(targets) = &policy {
             for (index, target) in targets.iter().enumerate() {
                 if targets[..index].contains(target) || !self.offers(*target) {
-                    return Err(X11SelectionError::Invalid(
-                        "store target absent or repeated",
-                    ));
+                    return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "store target absent or repeated"));
                 }
             }
         }
@@ -228,10 +168,10 @@ impl X11SelectionOffer {
     }
 }
 
-fn reject_duplicates(targets: &[X11Atom]) -> Result<(), X11SelectionError> {
+fn reject_duplicates(targets: &[X11Atom]) -> Result<(), ToolkitError> {
     for (index, target) in targets.iter().enumerate() {
         if targets[..index].contains(target) {
-            return Err(X11SelectionError::Invalid("duplicate target"));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "duplicate target"));
         }
     }
     Ok(())
@@ -376,6 +316,8 @@ struct Read {
     /// Type and format of the first INCR chunk.
     kind: Option<(X11Atom, u8)>,
     bytes: Vec<u8>,
+    stream: Option<crate::clipboard::AsyncPipeStream>,
+    streamed_bytes: u64,
 }
 
 struct Outgoing {
@@ -410,7 +352,7 @@ pub struct X11SelectionSession {
     atoms: Atoms,
     owned: Vec<Owned>,
     read: Option<Read>,
-    read_result: Option<Result<X11SelectionValue, X11SelectionError>>,
+    read_result: Option<Result<X11SelectionValue, ToolkitError>>,
     sends: Vec<Outgoing>,
     store: Option<Store>,
     store_outcome: Option<X11SelectionStoreOutcome>,
@@ -437,12 +379,12 @@ impl X11SelectionSession {
     pub fn new(
         mut connection: X11Connection,
         window: X11Window,
-    ) -> Result<Self, X11SelectionError> {
+    ) -> Result<Self, ToolkitError> {
         connection.validate_owned_window(window)?;
-        let mut intern = |name: &[u8]| -> Result<X11Atom, X11SelectionError> {
+        let mut intern = |name: &[u8]| -> Result<X11Atom, ToolkitError> {
             connection
                 .intern_atom(&X11AtomName::new(name.to_vec())?, false)?
-                .ok_or(X11SelectionError::Invalid("missing interned atom"))
+                .ok_or(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "missing interned atom"))
         };
         let atoms = Atoms {
             clipboard: intern(b"CLIPBOARD")?,
@@ -490,13 +432,13 @@ impl X11SelectionSession {
             .connection
             .set_window_event_mask(window, X11EventMask::PROPERTY_CHANGED)?;
         if !session.accepted(&[mask])? {
-            return Err(X11SelectionError::Invalid("requestor event mask rejected"));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "requestor event mask rejected"));
         }
         Ok(session)
     }
 
     /// Synchronize; false when the server rejected one of the requests.
-    fn accepted(&mut self, requests: &[X11Request]) -> Result<bool, X11SelectionError> {
+    fn accepted(&mut self, requests: &[X11Request]) -> Result<bool, ToolkitError> {
         let barrier = self.connection.synchronize()?;
         Ok(!barrier
             .errors
@@ -505,14 +447,14 @@ impl X11SelectionSession {
     }
 
     /// Synchronize, failing with the server rejection of one of the requests.
-    fn confirm(&mut self, requests: &[X11Request]) -> Result<(), X11SelectionError> {
+    fn confirm(&mut self, requests: &[X11Request]) -> Result<(), ToolkitError> {
         let barrier = self.connection.synchronize()?;
         match barrier
             .errors
             .into_iter()
             .find(|error| requests.iter().any(|request| error.is_for(*request)))
         {
-            Some(error) => Err(X11SelectionError::ServerRejected(error)),
+            Some(error) => Err(ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 selection: server rejected: {:?}", error))),
             None => Ok(()),
         }
     }
@@ -520,12 +462,12 @@ impl X11SelectionSession {
     fn execute(
         &mut self,
         operation: X11SelectionOperation,
-    ) -> Result<Option<X11SelectionReply>, X11SelectionError> {
+    ) -> Result<Option<X11SelectionReply>, ToolkitError> {
         let reply = match operation {
             X11SelectionOperation::InternAtom(name) => X11SelectionReply::Atom(
                 self.connection
                     .intern_atom(&name, false)?
-                    .ok_or(X11SelectionError::Invalid("missing interned atom"))?,
+                    .ok_or(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "missing interned atom"))?,
             ),
             X11SelectionOperation::AtomName(atom) => {
                 X11SelectionReply::AtomName(self.connection.get_atom_name(atom)?)
@@ -554,7 +496,17 @@ impl X11SelectionSession {
                 time_ms,
                 timeout,
             } => {
-                self.begin_read(selection, target, time_ms, timeout)?;
+                self.begin_read(selection, target, time_ms, timeout, None)?;
+                return Ok(None);
+            }
+            X11SelectionOperation::ReadStream {
+                selection,
+                target,
+                time_ms,
+                timeout,
+                writer,
+            } => {
+                self.begin_read(selection, target, time_ms, timeout, Some(writer))?;
                 return Ok(None);
             }
             X11SelectionOperation::Store {
@@ -594,7 +546,7 @@ impl X11SelectionSession {
     /// Stop the active Read with Cancelled, or retire the active MULTIPLE keeping its partials.
     fn cancel_receive(&mut self) -> bool {
         if self.read.is_some() {
-            self.finish_read(Err(X11SelectionError::Cancelled));
+            self.finish_read(Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "x11 selection: cancelled")));
             return true;
         }
         if self.multiple.is_some() {
@@ -624,7 +576,7 @@ impl X11SelectionSession {
 
     /// Terminal Close: retire the receive, refuse unanswered deferred requests and interrupt
     /// sends, keeping every report. The worker stops after answering.
-    fn close(&mut self) -> Result<X11SelectionCloseReport, X11SelectionError> {
+    fn close(&mut self) -> Result<X11SelectionCloseReport, ToolkitError> {
         let receive = match (&self.read, self.multiple.is_some()) {
             (Some(read), _) => Some(X11SelectionPendingReceive::Read {
                 selection: read.selection,
@@ -642,7 +594,7 @@ impl X11SelectionSession {
             (None, false) => None,
         };
         if self.read.is_some() {
-            self.finish_read(Err(X11SelectionError::Closed));
+            self.finish_read(Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "x11 selection: closed")));
         }
         let deferred = std::mem::take(&mut self.deferred);
         let refused = deferred.len();
@@ -661,11 +613,11 @@ impl X11SelectionSession {
         })
     }
 
-    fn owner(&mut self, selection: X11Atom) -> Result<Option<X11PeerWindow>, X11SelectionError> {
+    fn owner(&mut self, selection: X11Atom) -> Result<Option<X11PeerWindow>, ToolkitError> {
         Ok(self.connection.get_selection_owner(selection)?.window)
     }
 
-    fn is_owner(&mut self, selection: X11Atom) -> Result<bool, X11SelectionError> {
+    fn is_owner(&mut self, selection: X11Atom) -> Result<bool, ToolkitError> {
         let window = self.window.id();
         Ok(self
             .owner(selection)?
@@ -678,25 +630,19 @@ impl X11SelectionSession {
         selection: X11Atom,
         offer: Arc<X11SelectionOffer>,
         time_ms: u32,
-    ) -> Result<bool, X11SelectionError> {
+    ) -> Result<bool, ToolkitError> {
         if time_ms == 0 {
-            return Err(X11SelectionError::Invalid(
-                "acquisition needs a native event timestamp",
-            ));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "acquisition needs a native event timestamp"));
         }
         if offer.store.is_some() && selection != self.atoms.clipboard {
-            return Err(X11SelectionError::Invalid(
-                "store policy requires CLIPBOARD",
-            ));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "store policy requires CLIPBOARD"));
         }
         if self
             .owned
             .iter()
             .any(|owned| owned.selection == selection && !time_at_or_after(time_ms, owned.time_ms))
         {
-            return Err(X11SelectionError::Invalid(
-                "acquisition predates current ownership",
-            ));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "acquisition predates current ownership"));
         }
         let request = self
             .connection
@@ -721,11 +667,9 @@ impl X11SelectionSession {
         &mut self,
         selection: X11Atom,
         targets: Option<X11SelectionStoreTargets>,
-    ) -> Result<bool, X11SelectionError> {
+    ) -> Result<bool, ToolkitError> {
         if targets.is_some() && selection != self.atoms.clipboard {
-            return Err(X11SelectionError::Invalid(
-                "store policy requires CLIPBOARD",
-            ));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "store policy requires CLIPBOARD"));
         }
         let Some(owned) = self
             .owned
@@ -739,7 +683,7 @@ impl X11SelectionSession {
     }
 
     /// Release with the original acquisition time; false when nothing owned was released.
-    fn release(&mut self, selection: X11Atom) -> Result<bool, X11SelectionError> {
+    fn release(&mut self, selection: X11Atom) -> Result<bool, ToolkitError> {
         let Some(time_ms) = self
             .owned
             .iter()
@@ -771,10 +715,11 @@ impl X11SelectionSession {
         target: X11Atom,
         time_ms: u32,
         timeout: Duration,
-    ) -> Result<(), X11SelectionError> {
+        stream: Option<crate::clipboard::AsyncPipeStream>,
+    ) -> Result<(), ToolkitError> {
         let deadline = Instant::now()
             .checked_add(timeout)
-            .ok_or(X11SelectionError::Invalid("conversion timeout"))?;
+            .ok_or(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "conversion timeout"))?;
         let peer = self.connection.peer_window(self.window.id())?;
         self.connection.delete_property(peer, self.atoms.property)?;
         let request = self.connection.convert_selection(
@@ -794,11 +739,13 @@ impl X11SelectionSession {
             lower_bound: None,
             kind: None,
             bytes: Vec::new(),
+            stream,
+            streamed_bytes: 0,
         });
         Ok(())
     }
 
-    fn finish_read(&mut self, result: Result<X11SelectionValue, X11SelectionError>) {
+    fn finish_read(&mut self, result: Result<X11SelectionValue, ToolkitError>) {
         self.read = None;
         self.read_result = Some(result);
     }
@@ -806,17 +753,14 @@ impl X11SelectionSession {
     /// Fail the active read with a receive error; only a closed connection stops the session.
     fn settle_read(
         &mut self,
-        result: Result<(), X11SelectionError>,
-    ) -> Result<(), X11SelectionError> {
+        result: Result<(), ToolkitError>,
+    ) -> Result<(), ToolkitError> {
         let Err(cause) = result else {
             return Ok(());
         };
         if let Some(read) = &self.read {
             let request = read.request;
-            self.finish_read(Err(X11SelectionError::TransferFailed {
-                request,
-                cause: Arc::new(cause.clone()),
-            }));
+            self.finish_read(Err(ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 selection: transfer failed (request={:?}, cause={:?})", request, Arc::new(cause.clone())))));
         }
         if self.connection.is_closed() {
             return Err(cause);
@@ -825,7 +769,7 @@ impl X11SelectionSession {
     }
 
     /// Read and delete the whole requestor property, at most MAX_X11_SELECTION_BYTES.
-    fn take_property(&mut self) -> Result<(X11Atom, u8, Vec<u8>), X11SelectionError> {
+    fn take_property(&mut self) -> Result<(X11Atom, u8, Vec<u8>), ToolkitError> {
         let property = self.atoms.property;
         self.take_property_at(property, MAX_X11_SELECTION_BYTES, &mut 0)
     }
@@ -836,7 +780,7 @@ impl X11SelectionSession {
         property: X11Atom,
         limit: usize,
         reads: &mut usize,
-    ) -> Result<(X11Atom, u8, Vec<u8>), X11SelectionError> {
+    ) -> Result<(X11Atom, u8, Vec<u8>), ToolkitError> {
         let peer = self.connection.peer_window(self.window.id())?;
         let mut offset = 0u32;
         let mut value: Option<(X11Atom, u8, Vec<u8>)> = None;
@@ -851,33 +795,31 @@ impl X11SelectionSession {
                 true,
             )?;
             let (Some(kind), Some(data)) = (reply.property_type, reply.data) else {
-                return Err(X11SelectionError::Invalid("missing selection property"));
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "missing selection property"));
             };
             let (prior_kind, prior_format, bytes) =
                 value.get_or_insert_with(|| (kind, data.format(), Vec::new()));
             if *prior_kind != kind || *prior_format != data.format() {
-                return Err(X11SelectionError::Invalid(
-                    "property type/format changed during read",
-                ));
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "property type/format changed during read"));
             }
             let length = data.encoded().len();
             if bytes.len() + length + reply.bytes_after as usize > limit {
-                return Err(X11SelectionError::Limit("received bytes"));
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Overflow, "received bytes"));
             }
             bytes.extend_from_slice(data.encoded());
             if reply.bytes_after == 0 {
                 break;
             }
             if length == 0 || length % WORD_BYTES != 0 {
-                return Err(X11SelectionError::Invalid("property progress alignment"));
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "property progress alignment"));
             }
             offset += (length / WORD_BYTES) as u32;
         }
-        value.ok_or(X11SelectionError::Invalid("missing selection property"))
+        value.ok_or(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "missing selection property"))
     }
 
     /// Consume the reply property: a direct value, the INCR marker or one INCR chunk.
-    fn receive(&mut self) -> Result<(), X11SelectionError> {
+    fn receive(&mut self) -> Result<(), ToolkitError> {
         let (kind, format, mut bytes) = self.take_property()?;
         let incr = self.atoms.incr;
         let Some(read) = self.read.as_mut() else {
@@ -885,6 +827,17 @@ impl X11SelectionSession {
         };
         let Some(lower_bound) = read.lower_bound else {
             if kind != incr {
+                if let Some(writer) = read.stream.as_mut() {
+                    let rem = read.deadline.saturating_duration_since(Instant::now());
+                    write_all_pipe_bytes(writer, &bytes, rem)?;
+                    read.streamed_bytes += bytes.len() as u64;
+                    self.finish_read(Ok(X11SelectionValue {
+                        property_type: kind,
+                        format,
+                        bytes: Vec::new(),
+                    }));
+                    return Ok(());
+                }
                 self.finish_read(Ok(X11SelectionValue {
                     property_type: kind,
                     format,
@@ -893,28 +846,45 @@ impl X11SelectionSession {
                 return Ok(());
             }
             if format != FORMAT_WORDS || bytes.len() != WORD_BYTES {
-                return Err(X11SelectionError::Invalid("INCR lower-bound property"));
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "INCR lower-bound property"));
             }
             let lower_bound = le_word(&bytes) as usize;
-            if lower_bound > MAX_X11_SELECTION_BYTES {
-                return Err(X11SelectionError::Limit("INCR lower bound"));
+            if read.stream.is_none() && lower_bound > MAX_X11_SELECTION_BYTES {
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Overflow, "INCR lower bound"));
             }
             read.lower_bound = Some(lower_bound);
             return Ok(());
         };
         if kind == incr || read.kind.is_some_and(|prior| prior != (kind, format)) {
-            return Err(X11SelectionError::Invalid("INCR type/format changed"));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "INCR type/format changed"));
         }
         read.kind = Some((kind, format));
         if !bytes.is_empty() {
+            if let Some(writer) = read.stream.as_mut() {
+                let rem = read.deadline.saturating_duration_since(Instant::now());
+                write_all_pipe_bytes(writer, &bytes, rem)?;
+                read.streamed_bytes += bytes.len() as u64;
+                return Ok(());
+            }
             if read.bytes.len() + bytes.len() > MAX_X11_SELECTION_BYTES {
-                return Err(X11SelectionError::Limit("received bytes"));
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Overflow, "received bytes"));
             }
             read.bytes.append(&mut bytes);
             return Ok(());
         }
+        if read.stream.is_some() {
+            if read.streamed_bytes < lower_bound as u64 {
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "INCR shorter than lower bound"));
+            }
+            self.finish_read(Ok(X11SelectionValue {
+                property_type: kind,
+                format,
+                bytes: Vec::new(),
+            }));
+            return Ok(());
+        }
         if read.bytes.len() < lower_bound {
-            return Err(X11SelectionError::Invalid("INCR shorter than lower bound"));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "INCR shorter than lower bound"));
         }
         let bytes = std::mem::take(&mut read.bytes);
         self.finish_read(Ok(X11SelectionValue {
@@ -931,16 +901,16 @@ impl X11SelectionSession {
         time_ms: u32,
         timeout: Duration,
         policy: X11SelectionStoreTargets,
-    ) -> Result<Option<X11SelectionStoreOutcome>, X11SelectionError> {
+    ) -> Result<Option<X11SelectionStoreOutcome>, ToolkitError> {
         let deadline = Instant::now()
             .checked_add(timeout)
-            .ok_or(X11SelectionError::Invalid("store timeout"))?;
+            .ok_or(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "store timeout"))?;
         if !self
             .owned
             .iter()
             .any(|owned| owned.selection == self.atoms.clipboard)
         {
-            return Err(X11SelectionError::Invalid("CLIPBOARD is not owned"));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "CLIPBOARD is not owned"));
         }
         let parameter = match policy {
             X11SelectionStoreTargets::All => None,
@@ -982,7 +952,7 @@ impl X11SelectionSession {
     }
 
     // The PropertyNotify of a one-byte write to the owned window carries the server time.
-    fn begin_server_time(&mut self) -> Result<(), X11SelectionError> {
+    fn begin_server_time(&mut self) -> Result<(), ToolkitError> {
         let property = self.atoms.time_property;
         let data = X11PropertyData::from_bytes(vec![TIME_PROPERTY_BYTE])?;
         let write = self
@@ -1008,10 +978,10 @@ impl X11SelectionSession {
     }
 
     /// Wait at most timeout for one event and dispatch it; errors mean the connection closed.
-    fn pump(&mut self, timeout: Duration) -> Result<(), X11SelectionError> {
+    fn pump(&mut self, timeout: Duration) -> Result<(), ToolkitError> {
         let now = Instant::now();
         if self.read.as_ref().is_some_and(|read| read.deadline <= now) {
-            self.finish_read(Err(X11SelectionError::TimedOut));
+            self.finish_read(Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "x11 selection: timed out")));
         }
         if self
             .multiple
@@ -1150,7 +1120,7 @@ impl X11SelectionSession {
         Ok(())
     }
 
-    fn notified(&mut self, notify: X11SelectionNotifyEvent) -> Result<(), X11SelectionError> {
+    fn notified(&mut self, notify: X11SelectionNotifyEvent) -> Result<(), ToolkitError> {
         if self.store.as_ref().is_some_and(|store| {
             notify.selection == self.atoms.clipboard_manager.id()
                 && notify.target == self.atoms.save_targets.id()
@@ -1178,18 +1148,18 @@ impl X11SelectionSession {
         }
         let result = match notify.property {
             None => {
-                self.finish_read(Err(X11SelectionError::Refused));
+                self.finish_read(Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "x11 selection: refused")));
                 return Ok(());
             }
             Some(property) if property == self.atoms.property.id() => self.receive(),
-            Some(_) => Err(X11SelectionError::Invalid("unexpected reply property")),
+            Some(_) => Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "unexpected reply property")),
         };
         self.settle_read(result)
     }
 
     /// Answer one SelectionRequest with a SelectionNotify, refusing by sending property None.
     /// A request naming deferred targets waits for the UI thread's Answer instead.
-    fn serve(&mut self, request: X11SelectionRequestEvent) -> Result<(), X11SelectionError> {
+    fn serve(&mut self, request: X11SelectionRequestEvent) -> Result<(), ToolkitError> {
         let peer = self.connection.peer_window(request.requestor_window)?;
         let owned = self
             .owned
@@ -1246,7 +1216,7 @@ impl X11SelectionSession {
         peer: X11PeerWindow,
         request: X11SelectionRequestEvent,
         offer: &X11SelectionOffer,
-    ) -> Result<Vec<X11Atom>, X11SelectionError> {
+    ) -> Result<Vec<X11Atom>, ToolkitError> {
         let requested = if request.target == self.atoms.multiple.id() {
             match self.multiple_pairs(peer, request) {
                 Ok(Some((_, pairs))) => pairs.chunks_exact(2).map(|pair| pair[0]).collect(),
@@ -1272,7 +1242,7 @@ impl X11SelectionSession {
         &mut self,
         serial: u64,
         values: &[X11SelectionLargeTarget],
-    ) -> Result<bool, X11SelectionError> {
+    ) -> Result<bool, ToolkitError> {
         let Some(index) = self
             .deferred
             .iter()
@@ -1290,7 +1260,7 @@ impl X11SelectionSession {
         &mut self,
         deferred: Deferred,
         answers: &[X11SelectionLargeTarget],
-    ) -> Result<(), X11SelectionError> {
+    ) -> Result<(), ToolkitError> {
         let serving = Serving {
             time_ms: deferred.time_ms,
             offer: deferred.offer,
@@ -1301,7 +1271,7 @@ impl X11SelectionSession {
         let result = self
             .connection
             .peer_window(request.requestor_window)
-            .map_err(X11SelectionError::from)
+            .map_err(ToolkitError::from)
             .and_then(|peer| self.reply(peer, request, Some(&serving)));
         match result {
             Err(error) if self.connection.is_closed() => Err(error),
@@ -1314,7 +1284,7 @@ impl X11SelectionSession {
         peer: X11PeerWindow,
         request: X11SelectionRequestEvent,
         serving: Option<&Serving<'_>>,
-    ) -> Result<(), X11SelectionError> {
+    ) -> Result<(), ToolkitError> {
         let started_sends = self.sends.len();
         let property = match serving {
             None => None,
@@ -1364,7 +1334,7 @@ impl X11SelectionSession {
         &mut self,
         peer: X11PeerWindow,
         request: X11SelectionRequestEvent,
-    ) -> Result<Option<(X11Atom, Vec<u32>)>, X11SelectionError> {
+    ) -> Result<Option<(X11Atom, Vec<u32>)>, ToolkitError> {
         let Some(control_id) = request.property else {
             return Ok(None);
         };
@@ -1403,7 +1373,7 @@ impl X11SelectionSession {
         peer: X11PeerWindow,
         request: X11SelectionRequestEvent,
         serving: &Serving<'_>,
-    ) -> Result<Option<u32>, X11SelectionError> {
+    ) -> Result<Option<u32>, ToolkitError> {
         let Some((control, mut pairs)) = self.multiple_pairs(peer, request)? else {
             return Ok(None);
         };
@@ -1457,7 +1427,7 @@ impl X11SelectionSession {
                 self.atoms.atom_pair,
                 &X11PropertyData::from_words(pairs)?,
             )
-            .map_err(X11SelectionError::from)
+            .map_err(ToolkitError::from)
             .and_then(|write| self.accepted(&[write]));
         report.reply = match written {
             Ok(true) => X11MultipleServeReply::Written,
@@ -1517,7 +1487,7 @@ impl X11SelectionSession {
         target: u32,
         selection: u32,
         budget: usize,
-    ) -> Result<Conversion, X11SelectionError> {
+    ) -> Result<Conversion, ToolkitError> {
         match self.write_target(peer, serving, property, target, selection, budget) {
             Err(error) if self.connection.is_closed() => Err(error),
             Err(_) => Ok(Conversion::Refused),
@@ -1533,7 +1503,7 @@ impl X11SelectionSession {
         target: u32,
         selection: u32,
         budget: usize,
-    ) -> Result<Conversion, X11SelectionError> {
+    ) -> Result<Conversion, ToolkitError> {
         let Some((kind, format, bytes)) = prepare(self.atoms, serving, target, selection) else {
             return Ok(Conversion::Refused);
         };
@@ -1567,7 +1537,7 @@ impl X11SelectionSession {
             return Ok(Conversion::Refused);
         }
         let length =
-            u32::try_from(bytes.len()).map_err(|_| X11SelectionError::Limit("INCR length"))?;
+            u32::try_from(bytes.len()).map_err(|_| ToolkitError::new(ErrorDomain::Native, ErrorKind::Overflow, "INCR length"))?;
         let marker = X11PropertyData::from_words(vec![length])?;
         // A running send to this requestor already widened the mask and saved the original.
         let active = self.sends.iter().find(|send| send.requestor == peer);
@@ -1590,7 +1560,7 @@ impl X11SelectionSession {
         let accepted = self
             .connection
             .change_peer_property(peer, property, self.atoms.incr, &marker)
-            .map_err(X11SelectionError::from)
+            .map_err(ToolkitError::from)
             .and_then(|write| {
                 requests.push(write);
                 self.accepted(&requests)
@@ -1646,7 +1616,7 @@ impl X11SelectionSession {
     }
 
     /// Answer the requestor's deletion with the next INCR chunk, the terminator or completion.
-    fn advance_send(&mut self, window: u32, property: u32) -> Result<(), X11SelectionError> {
+    fn advance_send(&mut self, window: u32, property: u32) -> Result<(), ToolkitError> {
         let Some(index) = self
             .sends
             .iter()
@@ -1670,7 +1640,7 @@ impl X11SelectionSession {
         }
     }
 
-    fn send_chunk(&mut self, index: usize) -> Result<bool, X11SelectionError> {
+    fn send_chunk(&mut self, index: usize) -> Result<bool, ToolkitError> {
         let chunk = self.connection.maximum_property_bytes();
         let send = &mut self.sends[index];
         let end = send.offset.saturating_add(chunk).min(send.data.len());
@@ -1908,6 +1878,14 @@ pub enum X11SelectionOperation {
         time_ms: u32,
         timeout: Duration,
     },
+    /// Convert one target and stream direct or INCR chunks directly into an AsyncPipeStream.
+    ReadStream {
+        selection: X11Atom,
+        target: X11Atom,
+        time_ms: u32,
+        timeout: Duration,
+        writer: crate::clipboard::AsyncPipeStream,
+    },
     /// Hand the owned CLIPBOARD offer to the clipboard manager with SAVE_TARGETS.
     Store {
         time_ms: u32,
@@ -1961,17 +1939,18 @@ pub enum X11SelectionReply {
 
 #[derive(Debug)]
 pub struct X11SelectionSubmissionError {
-    pub error: X11SelectionError,
+    pub error: ToolkitError,
 }
 
 /// A checked submission the worker did not accept, with the exact operation it refused.
 #[derive(Debug)]
-pub struct X11SelectionRejected {
+pub(crate) struct X11SelectionRejected {
+    #[allow(dead_code)]
     pub operation: X11SelectionOperation,
-    pub error: X11SelectionError,
+    pub error: ToolkitError,
 }
 
-type Outcome = Result<X11SelectionReply, X11SelectionError>;
+type Outcome = Result<X11SelectionReply, ToolkitError>;
 
 enum Slot {
     Pending(Option<Waker>),
@@ -1982,17 +1961,12 @@ enum Slot {
 /// Sticky scheduling faults of one completion: a caller waker panicked when cloned, woken or
 /// dropped. The worker and the stored outcome survive; a lost wake may need an explicit repoll.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct X11SchedulingDiagnosis {
+pub(crate) struct X11SchedulingDiagnosis {
     pub clone_panicked: bool,
     pub wake_panicked: bool,
     pub drop_panicked: bool,
 }
 
-impl X11SchedulingDiagnosis {
-    pub fn is_clean(&self) -> bool {
-        *self == Self::default()
-    }
-}
 
 struct CompletionState {
     slot: Slot,
@@ -2088,15 +2062,16 @@ impl Responder {
 
 impl Drop for Responder {
     fn drop(&mut self) {
-        self.complete(Err(X11SelectionError::Closed));
+        self.complete(Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "x11 selection: closed")));
     }
 }
 
 /// Worker-wide identity of one accepted job, in admission order.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct X11SelectionJobId(u64);
+pub(crate) struct X11SelectionJobId(u64);
 
 struct Job {
+    #[allow(dead_code)]
     id: X11SelectionJobId,
     operation: X11SelectionOperation,
     responder: Responder,
@@ -2105,7 +2080,7 @@ struct Job {
 struct Queue {
     jobs: VecDeque<Job>,
     /// Terminal error once the worker stopped accepting jobs.
-    closed: Option<X11SelectionError>,
+    closed: Option<ToolkitError>,
     next_id: u64,
 }
 
@@ -2137,27 +2112,11 @@ impl Shared {
         }
     }
 
-    /// Withdraw a still queued job, completing it with Cancelled outside the queue lock.
-    fn cancel(&self, id: X11SelectionJobId, completion: &Completion) -> X11SelectionCancel {
-        let job = {
-            let mut queue = lock(&self.queue);
-            let index = queue.jobs.iter().position(|job| job.id == id);
-            index.and_then(|index| queue.jobs.remove(index))
-        };
-        if let Some(job) = job {
-            job.responder.finish(Err(X11SelectionError::Cancelled));
-            return X11SelectionCancel::Cancelled;
-        }
-        match lock(completion).slot {
-            Slot::Pending(_) => X11SelectionCancel::Running,
-            Slot::Ready(_) | Slot::Taken => X11SelectionCancel::Finished,
-        }
-    }
 }
 
 /// Stop admission and complete every queued job with the terminal error; a waiting notice
 /// consumer then observes the end of its stream.
-fn terminate(shared: &Shared, error: X11SelectionError) {
+fn terminate(shared: &Shared, error: ToolkitError) {
     let (error, jobs) = {
         let mut queue = lock(&shared.queue);
         let error = queue.closed.get_or_insert(error).clone();
@@ -2178,7 +2137,7 @@ struct Terminator(Arc<Shared>);
 
 impl Drop for Terminator {
     fn drop(&mut self) {
-        terminate(&self.0, X11SelectionError::Closed);
+        terminate(&self.0, ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "x11 selection: closed"));
     }
 }
 
@@ -2190,9 +2149,9 @@ pub struct X11SelectionWorker {
 
 impl X11SelectionWorker {
     /// Spawn the worker; a factory error completes every accepted job with that error.
-    pub fn with_factory<F>(factory: F) -> Result<Self, X11SelectionError>
+    pub fn with_factory<F>(factory: F) -> Result<Self, ToolkitError>
     where
-        F: FnOnce() -> Result<X11SelectionSession, X11SelectionError> + Send + 'static,
+        F: FnOnce() -> Result<X11SelectionSession, ToolkitError> + Send + 'static,
     {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
@@ -2214,7 +2173,7 @@ impl X11SelectionWorker {
                 Ok(session) => run(&running.0, session),
                 Err(error) => terminate(&running.0, error),
             })
-            .map_err(|error| X11SelectionError::Spawn(Arc::new(error)))?;
+            .map_err(|error| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 selection: spawn: {:?}", Arc::new(error))))?;
         Ok(Self {
             handle: Arc::new(Terminator(shared)),
         })
@@ -2233,20 +2192,6 @@ impl X11SelectionWorker {
         }
     }
 
-    /// Checked admission: a stopped worker, X11_SELECTION_QUEUE_LIMIT queued jobs or a failed
-    /// queue allocation return the exact operation; nothing is retried.
-    pub fn try_submit(
-        &self,
-        operation: X11SelectionOperation,
-    ) -> Result<X11SelectionTicket, X11SelectionRejected> {
-        let (id, completion) = self.admit(operation, true)?;
-        Ok(X11SelectionTicket {
-            id,
-            completion,
-            shared: Arc::clone(&self.handle.0),
-            collected: false,
-        })
-    }
 
     fn admit(
         &self,
@@ -2258,9 +2203,9 @@ impl X11SelectionWorker {
         let refusal = if let Some(error) = &queue.closed {
             Some(error.clone())
         } else if checked && queue.jobs.len() >= X11_SELECTION_QUEUE_LIMIT {
-            Some(X11SelectionError::Backpressure)
+            Some(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "x11 selection: backpressure"))
         } else if checked && queue.jobs.try_reserve(1).is_err() {
-            Some(X11SelectionError::Limit("selection job queue allocation"))
+            Some(ToolkitError::new(ErrorDomain::Native, ErrorKind::Overflow, "selection job queue allocation"))
         } else {
             None
         };
@@ -2288,11 +2233,6 @@ impl X11SelectionWorker {
         X11SelectionNotices(Arc::clone(&self.handle.0))
     }
 
-    /// The latest owner-side MULTIPLE reports, oldest first, published by the worker before
-    /// it answers later jobs; they remain readable after the worker stopped.
-    pub fn served_multiple(&self) -> Vec<Arc<X11MultipleServeReport>> {
-        lock(&self.handle.0.served).clone()
-    }
 }
 
 /// Deferred-request and selection-loss notices in worker order; one consumer polls at a time.
@@ -2332,100 +2272,35 @@ impl Future for X11SelectionFuture {
     }
 }
 
-/// What cancelling a ticket found: the job was still queued and is withdrawn, it already
-/// started (native effects may follow), or its outcome exists.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum X11SelectionCancel {
-    Cancelled,
-    Running,
-    Finished,
-}
 
-/// A once-owned ticket was polled again after it returned its outcome.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum X11SelectionCollectError {
-    AlreadyCollected,
-}
 
-/// Collected outcome of one job; diagnosis is sampled when the outcome is taken.
-#[derive(Debug)]
-pub struct X11SelectionCompletion {
-    pub id: X11SelectionJobId,
-    pub outcome: Outcome,
-    pub diagnosis: X11SchedulingDiagnosis,
-}
 
-/// Once-owned result of one checked submission. Cancellation withdraws only a queued job, and
-/// dropping the ticket does the same; a running job keeps its native effects.
-pub struct X11SelectionTicket {
-    id: X11SelectionJobId,
-    completion: Completion,
-    shared: Arc<Shared>,
-    collected: bool,
-}
 
-impl fmt::Debug for X11SelectionTicket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("X11SelectionTicket")
-            .field("id", &self.id)
-            .field("collected", &self.collected)
-            .finish()
-    }
-}
 
-impl X11SelectionTicket {
-    pub fn id(&self) -> X11SelectionJobId {
-        self.id
-    }
 
-    pub fn cancel(&self) -> X11SelectionCancel {
-        self.shared.cancel(self.id, &self.completion)
-    }
 
-    /// Current sticky diagnosis, including faults after the outcome was collected.
-    pub fn diagnosis(&self) -> X11SchedulingDiagnosis {
-        lock(&self.completion).diagnosis
-    }
-}
-
-impl Future for X11SelectionTicket {
-    type Output = Result<X11SelectionCompletion, X11SelectionCollectError>;
-
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        if self.collected {
-            return Poll::Ready(Err(X11SelectionCollectError::AlreadyCollected));
+fn write_all_pipe_bytes(
+    writer: &mut crate::clipboard::AsyncPipeStream,
+    bytes: &[u8],
+    timeout: Duration,
+) -> Result<(), ToolkitError> {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let wrote = writer.write_chunk(&bytes[offset..], timeout)?;
+        if wrote == 0 {
+            return Err(ToolkitError::new(ErrorDomain::Io, ErrorKind::Io, "x11 selection: stream closed"));
         }
-        match poll_completion(&self.completion, context) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(outcome) => {
-                self.collected = true;
-                let Some(outcome) = outcome else {
-                    return Poll::Ready(Err(X11SelectionCollectError::AlreadyCollected));
-                };
-                Poll::Ready(Ok(X11SelectionCompletion {
-                    id: self.id,
-                    outcome,
-                    diagnosis: self.diagnosis(),
-                }))
-            }
-        }
+        offset += wrote;
     }
-}
-
-impl Drop for X11SelectionTicket {
-    fn drop(&mut self) {
-        if !self.collected {
-            self.cancel();
-        }
-    }
+    Ok(())
 }
 
 /// Which waiting slot an accepted operation occupies until the session finishes it.
 fn slot_of(operation: &X11SelectionOperation) -> Option<WaitSlot> {
     match operation {
-        X11SelectionOperation::Read { .. } | X11SelectionOperation::ReadMultiple(_) => {
-            Some(WaitSlot::Receive)
-        }
+        X11SelectionOperation::Read { .. }
+        | X11SelectionOperation::ReadStream { .. }
+        | X11SelectionOperation::ReadMultiple(_) => Some(WaitSlot::Receive),
         X11SelectionOperation::Store { .. } => Some(WaitSlot::Store),
         X11SelectionOperation::ServerTime => Some(WaitSlot::Time),
         _ => None,
@@ -2533,7 +2408,7 @@ fn run(shared: &Shared, mut session: X11SelectionSession) {
             *lock(&shared.served) = session.served.iter().cloned().collect();
         }
         if failure.is_some() || session.connection.is_closed() {
-            let error = failure.unwrap_or(X11SelectionError::Closed);
+            let error = failure.unwrap_or(ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "x11 selection: closed"));
             if session.multiple.is_some() {
                 session.finish_multiple(X11MultipleStatus::Failed(error.clone()));
             }
@@ -2547,7 +2422,7 @@ fn run(shared: &Shared, mut session: X11SelectionSession) {
         }
         waiting.deliver(&mut session);
         if session.closing {
-            return terminate(shared, X11SelectionError::Closed);
+            return terminate(shared, ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "x11 selection: closed"));
         }
         let busy = waiting.any() || session.busy();
         let Some((job, more)) = next_job(shared, &waiting, busy) else {
@@ -2558,7 +2433,7 @@ fn run(shared: &Shared, mut session: X11SelectionSession) {
             match (session.execute(job.operation), slot) {
                 (Ok(Some(reply)), _) => job.responder.finish(Ok(reply)),
                 (Ok(None), Some(slot)) => *waiting.get(slot) = Some(job.responder),
-                (Ok(None), None) => job.responder.finish(Err(X11SelectionError::Closed)),
+                (Ok(None), None) => job.responder.finish(Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "x11 selection: closed"))),
                 (Err(error), _) => job.responder.finish(Err(error)),
             }
         }

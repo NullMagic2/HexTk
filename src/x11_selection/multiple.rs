@@ -8,30 +8,31 @@
 //! quarantines child properties a late owner may still write. Owner-side serving records one
 //! immutable report per MULTIPLE request, including an unprocessed suffix after a failure.
 
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use super::{
     FORMAT_WORDS, MAX_X11_PROPERTY_BYTES, MAX_X11_SELECTION_BYTES, WORD_BYTES, X11Atom,
-    X11PropertyData, X11SelectionError, X11SelectionNotifyEvent, X11SelectionSession,
+    X11PropertyData, X11SelectionNotifyEvent, X11SelectionSession,
     X11SelectionValue, le_word,
 };
 use std::time::{Duration, Instant};
 
 /// Pairs one requestor MULTIPLE may name.
-pub const X11_MULTIPLE_MAX_PAIRS: usize = 32;
-pub const X11_MULTIPLE_CHILD_MAX_BYTES: usize = MAX_X11_SELECTION_BYTES;
+pub(crate) const X11_MULTIPLE_MAX_PAIRS: usize = 32;
+pub(crate) const X11_MULTIPLE_CHILD_MAX_BYTES: usize = MAX_X11_SELECTION_BYTES;
 /// GetProperty reads one child may need, including the INCR marker and terminator.
-pub const X11_MULTIPLE_CHILD_MAX_READS: usize = 128;
-pub const X11_MULTIPLE_CHILD_MAX_CHUNKS: usize = 64;
-pub const X11_MULTIPLE_MAX_BYTES: usize = 4 * MAX_X11_SELECTION_BYTES;
-pub const X11_MULTIPLE_MAX_READS: usize = 512;
-pub const X11_MULTIPLE_MAX_CHUNKS: usize = 256;
+pub(crate) const X11_MULTIPLE_CHILD_MAX_READS: usize = 128;
+pub(crate) const X11_MULTIPLE_CHILD_MAX_CHUNKS: usize = 64;
+pub(crate) const X11_MULTIPLE_MAX_BYTES: usize = 4 * MAX_X11_SELECTION_BYTES;
+pub(crate) const X11_MULTIPLE_MAX_READS: usize = 512;
+pub(crate) const X11_MULTIPLE_MAX_CHUNKS: usize = 256;
 /// Child properties kept from reuse after interrupted MULTIPLE reads; the oldest leaves first.
-pub const X11_MULTIPLE_QUARANTINE_LIMIT: usize = 32;
+pub(crate) const X11_MULTIPLE_QUARANTINE_LIMIT: usize = 32;
 /// Pairs an owner converts per MULTIPLE request; later pairs are refused with PairLimit.
-pub const X11_MULTIPLE_SERVE_MAX_PAIRS: usize = 32;
+pub(crate) const X11_MULTIPLE_SERVE_MAX_PAIRS: usize = 32;
 /// Aggregate direct payload one served MULTIPLE writes; INCR children do not count.
-pub const X11_MULTIPLE_SERVE_MAX_DIRECT_BYTES: usize = 256 * 1024;
+pub(crate) const X11_MULTIPLE_SERVE_MAX_DIRECT_BYTES: usize = 256 * 1024;
 /// Owner-side MULTIPLE reports a session keeps for diagnostics.
-pub const X11_MULTIPLE_SERVE_REPORTS: usize = 8;
+pub(crate) const X11_MULTIPLE_SERVE_REPORTS: usize = 8;
 
 /// Why an owner refused one MULTIPLE pair before or during conversion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,7 +63,7 @@ pub enum X11MultipleServeOutcome {
 }
 
 impl X11MultipleServeOutcome {
-    pub fn converted(self) -> bool {
+    pub(crate) fn converted(self) -> bool {
         matches!(self, Self::Direct { .. } | Self::Incremental)
     }
 }
@@ -96,21 +97,6 @@ pub struct X11MultipleServeReport {
     pub reply: X11MultipleServeReply,
 }
 
-impl X11MultipleServeReport {
-    /// Pairs whose conversion was decided or attempted, in request order.
-    pub fn processed(&self) -> &[X11MultipleServedPair] {
-        &self.pairs[..self.pairs.len() - self.unprocessed().len()]
-    }
-
-    pub fn unprocessed(&self) -> &[X11MultipleServedPair] {
-        let start = self
-            .pairs
-            .iter()
-            .position(|pair| pair.outcome == X11MultipleServeOutcome::Unprocessed)
-            .unwrap_or(self.pairs.len());
-        &self.pairs[start..]
-    }
-}
 
 /// One requested child: the target and the caller's own property receiving it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -131,7 +117,7 @@ pub struct X11MultipleRequest {
 
 /// Refusal before any native effect; index names the first offending pair.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum X11MultiplePreflight {
+pub(crate) enum X11MultiplePreflight {
     Empty,
     TooManyPairs {
         pairs: usize,
@@ -168,7 +154,7 @@ pub enum X11MultipleChildOutcome {
     Value(X11SelectionValue),
     Refused,
     Failed {
-        error: X11SelectionError,
+        error: ToolkitError,
         prefix: Vec<u8>,
     },
     Interrupted {
@@ -196,7 +182,7 @@ pub enum X11MultipleStatus {
     TimedOut,
     Cancelled,
     Closed,
-    Failed(X11SelectionError),
+    Failed(ToolkitError),
 }
 
 /// Once-delivered MULTIPLE result. control_acknowledged: the session deleted its control list
@@ -221,7 +207,7 @@ enum ChildState {
     },
     Done(X11SelectionValue),
     Failed {
-        error: X11SelectionError,
+        error: ToolkitError,
         prefix: Vec<u8>,
     },
 }
@@ -241,7 +227,7 @@ impl Child {
         )
     }
 
-    fn fail(&mut self, error: X11SelectionError) {
+    fn fail(&mut self, error: ToolkitError) {
         let prefix = match &mut self.state {
             ChildState::Incremental { bytes, .. } => std::mem::take(bytes),
             _ => Vec::new(),
@@ -272,7 +258,7 @@ fn absorb(
     totals: &mut Totals,
     incr: X11Atom,
     (kind, format, bytes): (X11Atom, u8, Vec<u8>),
-) -> Result<(), X11SelectionError> {
+) -> Result<(), ToolkitError> {
     match &mut child.state {
         ChildState::Unanswered if kind != incr => {
             totals.bytes += bytes.len();
@@ -284,11 +270,11 @@ fn absorb(
         }
         ChildState::Unanswered => {
             if format != FORMAT_WORDS || bytes.len() != WORD_BYTES {
-                return Err(X11SelectionError::Invalid("INCR lower-bound property"));
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "INCR lower-bound property"));
             }
             let lower_bound = le_word(&bytes) as usize;
             if lower_bound > X11_MULTIPLE_CHILD_MAX_BYTES {
-                return Err(X11SelectionError::Limit("INCR lower bound"));
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Overflow, "INCR lower bound"));
             }
             child.state = ChildState::Incremental {
                 lower_bound,
@@ -302,12 +288,12 @@ fn absorb(
             bytes: received,
         } => {
             if kind == incr || prior.is_some_and(|prior| prior != (kind, format)) {
-                return Err(X11SelectionError::Invalid("INCR type/format changed"));
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "INCR type/format changed"));
             }
             *prior = Some((kind, format));
             if bytes.is_empty() {
                 if received.len() < *lower_bound {
-                    return Err(X11SelectionError::Invalid("INCR shorter than lower bound"));
+                    return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "INCR shorter than lower bound"));
                 }
                 let bytes = std::mem::take(received);
                 child.state = ChildState::Done(X11SelectionValue {
@@ -322,12 +308,12 @@ fn absorb(
             if child.chunks > X11_MULTIPLE_CHILD_MAX_CHUNKS
                 || totals.chunks > X11_MULTIPLE_MAX_CHUNKS
             {
-                return Err(X11SelectionError::Limit("MULTIPLE INCR chunks"));
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Overflow, "MULTIPLE INCR chunks"));
             }
             if received.len() + bytes.len() > X11_MULTIPLE_CHILD_MAX_BYTES
                 || totals.bytes + bytes.len() > X11_MULTIPLE_MAX_BYTES
             {
-                return Err(X11SelectionError::Limit("MULTIPLE received bytes"));
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Overflow, "MULTIPLE received bytes"));
             }
             totals.bytes += bytes.len();
             received.extend_from_slice(&bytes);
@@ -387,14 +373,14 @@ impl X11SelectionSession {
     pub(super) fn begin_multiple(
         &mut self,
         request: X11MultipleRequest,
-    ) -> Result<(), X11SelectionError> {
+    ) -> Result<(), ToolkitError> {
         let deadline = self
             .preflight_multiple(&request)
-            .map_err(X11SelectionError::Preflight)?;
+            .map_err(|err| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 selection: preflight: {err:?}")))?;
         let mut children = Vec::new();
         children
             .try_reserve_exact(request.pairs.len())
-            .map_err(|_| X11SelectionError::Preflight(X11MultiplePreflight::Allocation))?;
+            .map_err(|_| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 selection: preflight: {:?}", X11MultiplePreflight::Allocation)))?;
         let peer = self.connection.peer_window(self.window.id())?;
         let mut writes = Vec::with_capacity(request.pairs.len() + 1);
         for pair in &request.pairs {
@@ -442,7 +428,7 @@ impl X11SelectionSession {
     pub(super) fn multiple_notified(
         &mut self,
         notify: X11SelectionNotifyEvent,
-    ) -> Result<bool, X11SelectionError> {
+    ) -> Result<bool, ToolkitError> {
         let Some(active) = &self.multiple else {
             return Ok(false);
         };
@@ -463,16 +449,14 @@ impl X11SelectionSession {
                     self.finish_multiple(X11MultipleStatus::Failed(error));
                 }
             }
-            Some(_) => self.finish_multiple(X11MultipleStatus::Failed(X11SelectionError::Invalid(
-                "unexpected MULTIPLE reply property",
-            ))),
+            Some(_) => self.finish_multiple(X11MultipleStatus::Failed(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "unexpected MULTIPLE reply property"))),
         }
         Ok(true)
     }
 
     /// Admit the owner's pair list only as complete ordered ATOM_PAIR or ATOM words that keep
     /// every target and either keep the property or refuse it with None; then read children.
-    fn correlate(&mut self) -> Result<(), X11SelectionError> {
+    fn correlate(&mut self) -> Result<(), ToolkitError> {
         let peer = self.connection.peer_window(self.window.id())?;
         let reply = self.connection.get_property(
             peer,
@@ -501,22 +485,18 @@ impl X11SelectionSession {
                     .map(le_word)
                     .collect()
             }
-            _ => return Err(X11SelectionError::Invalid("MULTIPLE reply pair list")),
+            _ => return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "MULTIPLE reply pair list")),
         };
         let mut accepted = Vec::with_capacity(active.children.len());
         for (child, pair) in active.children.iter().zip(words.chunks_exact(2)) {
             if pair[0] != child.pair.target.id() {
-                return Err(X11SelectionError::Invalid(
-                    "MULTIPLE reply changed a target",
-                ));
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "MULTIPLE reply changed a target"));
             }
             match pair[1] {
                 0 => accepted.push(false),
                 property if property == child.pair.property.id() => accepted.push(true),
                 _ => {
-                    return Err(X11SelectionError::Invalid(
-                        "MULTIPLE reply changed a property",
-                    ));
+                    return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "MULTIPLE reply changed a property"));
                 }
             }
         }
@@ -546,7 +526,7 @@ impl X11SelectionSession {
     }
 
     /// A genuine NewValue on an INCR child property: read the chunk or terminator.
-    pub(super) fn multiple_chunk(&mut self, atom: u32) -> Result<(), X11SelectionError> {
+    pub(super) fn multiple_chunk(&mut self, atom: u32) -> Result<(), ToolkitError> {
         let index = self.multiple.as_ref().and_then(|active| {
             active.children.iter().position(|child| {
                 child.pair.property.id() == atom
@@ -561,7 +541,7 @@ impl X11SelectionSession {
     }
 
     /// Read child index once under its remaining limits; only a closed connection is an error.
-    fn read_child(&mut self, index: usize) -> Result<(), X11SelectionError> {
+    fn read_child(&mut self, index: usize) -> Result<(), ToolkitError> {
         let Some(active) = &self.multiple else {
             return Ok(());
         };
@@ -590,7 +570,7 @@ impl X11SelectionSession {
         totals.reads += reads;
         let outcome = result.and_then(|read| {
             if child.reads > X11_MULTIPLE_CHILD_MAX_READS || totals.reads > X11_MULTIPLE_MAX_READS {
-                return Err(X11SelectionError::Limit("MULTIPLE property reads"));
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Overflow, "MULTIPLE property reads"));
             }
             absorb(child, totals, incr, read)
         });

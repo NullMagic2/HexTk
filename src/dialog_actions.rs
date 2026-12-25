@@ -4,6 +4,7 @@
 //! Architecture: gtk-alternative-button-order is read from a screen's Settings for Dialog;
 //! the standalone semantic model orders owned actions and places a checked lower-right row.
 
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::dialog::ResponseId;
 use crate::geometry::PixelRect;
 use crate::settings::{ALTERNATIVE_BUTTON_ORDER_SETTING, SettingValue, Settings};
@@ -35,7 +36,7 @@ pub const DEFAULT_DIALOG_BUTTON_WIDTH: u32 = 75;
 /// Default caller-coordinate button height; this is not a measured font metric.
 pub const DEFAULT_DIALOG_BUTTON_HEIGHT: u32 = 23;
 /// Default logical inset from all dialog edges for the action group.
-pub const DEFAULT_DIALOG_ACTION_PADDING: u32 = 12;
+pub(crate) const DEFAULT_DIALOG_ACTION_PADDING: u32 = 12;
 /// Default logical separation between neighboring action buttons.
 pub const DEFAULT_DIALOG_ACTION_GAP: u32 = 6;
 
@@ -44,7 +45,7 @@ pub const DEFAULT_DIALOG_ACTION_GAP: u32 = 6;
 pub(crate) fn place_cancel_last(
     area: &crate::widget_box::WidgetBox,
     is_cancel: impl Fn(&crate::widget::WidgetState) -> bool,
-) -> Result<(), crate::widget_box::WidgetBoxError> {
+) -> Result<(), ToolkitError> {
     let children = area.snapshot().children;
     let mut end = children.len();
     for child in children.iter().rev() {
@@ -84,18 +85,6 @@ impl DialogActionRole {
     }
 }
 
-/// Invalid action models, explicit defaults, or action-row geometry.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DialogActionError {
-    /// A caller-provided button width or height was zero.
-    EmptyActionSize,
-    DuplicateResponse,
-    /// An explicit default response does not identify a model action.
-    UnknownResponse,
-    /// The complete padded group cannot fit in the caller's dialog bounds.
-    InsufficientSpace,
-}
-
 /// One owned action with explicit semantics and logical size; labels and ids are preserved
 /// exactly, with no mnemonic parsing, response inference or automatic activation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -115,9 +104,9 @@ impl DialogAction {
         label: impl Into<String>,
         width: u32,
         height: u32,
-    ) -> Result<Self, DialogActionError> {
+    ) -> Result<Self, ToolkitError> {
         if width == 0 || height == 0 {
-            return Err(DialogActionError::EmptyActionSize);
+            return Err(ToolkitError::new(ErrorDomain::Dialog, ErrorKind::InvalidGeometry, "dialog action: empty action size"));
         }
         Ok(Self {
             role,
@@ -222,13 +211,13 @@ impl Default for DialogActions {
 impl DialogActions {
     /// Validate distinct responses, then stably order by explicit semantic role.
     /// Empty action lists are valid; failure returns no partially built model.
-    pub fn new(mut actions: Vec<DialogAction>) -> Result<Self, DialogActionError> {
+    pub fn new(mut actions: Vec<DialogAction>) -> Result<Self, ToolkitError> {
         for (index, action) in actions.iter().enumerate() {
             if actions[..index]
                 .iter()
                 .any(|earlier| earlier.response == action.response)
             {
-                return Err(DialogActionError::DuplicateResponse);
+                return Err(ToolkitError::new(ErrorDomain::Dialog, ErrorKind::AlreadyAttached, "dialog action: duplicate response"));
             }
         }
         actions.sort_by_key(|action| action.role.order_group());
@@ -253,9 +242,9 @@ impl DialogActions {
     pub fn set_default_response(
         &mut self,
         response: Option<ResponseId>,
-    ) -> Result<(), DialogActionError> {
+    ) -> Result<(), ToolkitError> {
         if response.is_some_and(|id| !self.actions.iter().any(|action| action.response == id)) {
-            return Err(DialogActionError::UnknownResponse);
+            return Err(ToolkitError::new(ErrorDomain::Dialog, ErrorKind::NotFound, "dialog action: unknown response"));
         }
         self.default_response = response;
         Ok(())
@@ -282,7 +271,7 @@ impl DialogActions {
         &self,
         bounds: PixelRect,
         metrics: DialogActionMetrics,
-    ) -> Result<Vec<DialogActionPlacement>, DialogActionError> {
+    ) -> Result<Vec<DialogActionPlacement>, ToolkitError> {
         if self.actions.is_empty() {
             return Ok(Vec::new());
         }
@@ -295,7 +284,7 @@ impl DialogActions {
             + u64::from(group_height)
             + u64::from(metrics.bottom_padding);
         if padded_width > u64::from(bounds.width()) || padded_height > u64::from(bounds.height()) {
-            return Err(DialogActionError::InsufficientSpace);
+            return Err(ToolkitError::new(ErrorDomain::Dialog, ErrorKind::InvalidArgument, "dialog action: insufficient space"));
         }
         // The padded group fits inside bounds, so every coordinate below is representable.
         let mut x = bounds.right() - i64::from(metrics.right_padding) - group_width as i64;

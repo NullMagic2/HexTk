@@ -9,6 +9,7 @@
 //! 2.84 gobject/gsignal, LGPL-2.1-or-later; no legacy implementation is bundled.
 //! Complete automatic native bootstrap, class lifecycle and painting remain partial.
 
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::box_layout::BoxOrientation;
 use crate::event_controller::PropagationPhase;
 use crate::gdk_event::{GdkEvent, GdkEventPayload, GdkEventType};
@@ -17,7 +18,7 @@ use crate::layout::{MAX_PIXEL_COUNT, RequestedSize};
 use crate::signal::{HandlerId, Signal};
 use crate::text_layout::TextEllipsizeMode;
 use crate::widget_layout::{
-    WidgetAlignment, WidgetExpansion, WidgetLayoutAxis, WidgetLayoutError, WidgetLayoutProperties,
+    WidgetAlignment, WidgetExpansion, WidgetLayoutAxis, WidgetLayoutProperties,
     WidgetMargins, WidgetSizeRequest,
 };
 use crate::widget_object::{OwnedWidget, WeakOwnedWidget};
@@ -37,7 +38,6 @@ mod state;
 mod style;
 mod tooltip;
 
-pub(crate) use button::content_geometry;
 pub use button::*;
 pub use dnd::*;
 pub use focus::*;
@@ -49,6 +49,36 @@ pub use state::*;
 pub use style::*;
 pub use tooltip::*;
 
+/// Clamp a float property into `0.0..=1.0`, mapping `NaN` to `0.0` (GTK3/CSS semantics).
+#[inline]
+pub(crate) fn clamp_unit_f32(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 1.0)
+    }
+}
+
+/// Clamp a float property into `0.0..=1.0`, mapping `NaN` to `0.0` (GTK3/CSS semantics).
+#[inline]
+pub(crate) fn clamp_unit_f64(value: f64) -> f64 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 1.0)
+    }
+}
+
+/// Normalize a rotation angle in degrees via `rem_euclid(360.0)`, mapping non-finite to `0.0`.
+#[inline]
+pub(crate) fn normalize_angle_f64(angle: f64) -> f64 {
+    if angle.is_finite() {
+        angle.rem_euclid(360.0)
+    } else {
+        0.0
+    }
+}
+
 const WIDGET_NATIVE_LIFECYCLE_COUNT: usize = 4;
 const WIDGET_BASE_TYPE_NAME: &str = "GtkWidget";
 const WIDGET_HELP_F1_KEYVAL: u32 = 0xffbe;
@@ -56,19 +86,6 @@ const WIDGET_HELP_KP_F1_KEYVAL: u32 = 0xff91;
 const KEYNAV_CURSOR_ONLY_SETTING: &str = "gtk-keynav-cursor-only";
 const LABEL_CENTER_ALIGNMENT: f32 = 0.5;
 const BUTTON_CENTER_ALIGNMENT: f32 = 0.5;
-const BUTTON_NOTIFY_DETAILS: [&str; 11] = [
-    "label",
-    "use-underline",
-    "use-stock",
-    "image",
-    "image-position",
-    "always-show-image",
-    "relief",
-    "xalign",
-    "yalign",
-    "action-name",
-    "action-target",
-];
 const LABEL_DEFAULT_LINES: i32 = -1;
 const LABEL_DEFAULT_WIDTH_CHARS: i32 = -1;
 const LABEL_ACTIVATE_LINK_KEYS: [u32; 3] = [0xff0d, 0xfe34, 0xff8d];
@@ -96,58 +113,10 @@ pub enum WidgetChange {
     Destroyed,
 }
 
-/// Why a mutation or user activation was refused.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WidgetError {
-    InvalidMarkup,
-    /// A local container already owns this state as its child.
-    AlreadyParented,
-    ToplevelParent,
-    /// Container attachment would make a widget its own ancestor.
-    ParentCycle,
-    /// An internal container mutation did not match the exact admission owner.
-    ParentMismatch,
-    /// A required ancestor, owner body or service is no longer available.
-    HierarchyUnavailable,
-    Destroyed,
-    Hidden,
-    Insensitive,
-    /// A checked widget revision or epoch cannot advance; nothing was changed.
-    RevisionExhausted,
-}
-
-impl std::fmt::Display for WidgetError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let message = match self {
-            Self::InvalidMarkup => "label markup could not be decoded",
-            Self::AlreadyParented => "widget already has a concrete parent",
-            Self::ToplevelParent => "a top-level widget cannot become a container child",
-            Self::ParentCycle => "widget parenting would create an ancestor cycle",
-            Self::ParentMismatch => "widget parent claim belongs to another owner",
-            Self::HierarchyUnavailable => "widget ancestor, owner or service is unavailable",
-            Self::Destroyed => "widget destruction is terminal",
-            Self::Hidden => "widget or concrete ancestor is concealed",
-            Self::Insensitive => "widget or concrete ancestor is insensitive",
-            Self::RevisionExhausted => "widget revision or epoch cannot advance",
-        };
-        formatter.write_str(message)
-    }
-}
-
-impl std::error::Error for WidgetError {}
+pub type WidgetError = crate::error::ToolkitError;
 
 // Epoch steps a claim needs: its own and its later release.
 const PARENT_EPOCH_CLAIM_STEPS: u64 = 2;
-
-/// Why a parent capture no longer matches its widget.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WidgetParentEpochError {
-    Foreign,
-    /// The widget was dropped or destroyed.
-    Expired,
-    /// A container claimed or released the widget since the capture, even back to the same parent.
-    Reparented,
-}
 
 /// A widget's container parent and parent epoch at one moment. Checking compares epochs, so a
 /// transient remove and re-add is detected with no observer or callback.
@@ -175,19 +144,19 @@ impl WidgetParentCapture {
         self.parent.as_ref().and_then(WeakWidgetState::upgrade)
     }
 
-    pub fn check(&self, widget: &WidgetState) -> Result<(), WidgetParentEpochError> {
+    pub fn check(&self, widget: &WidgetState) -> Result<(), ToolkitError> {
         let owner = self
             .widget
             .upgrade()
-            .ok_or(WidgetParentEpochError::Expired)?;
+            .ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget parent epoch: expired"))?;
         if !owner.shares_state_with(widget) {
-            return Err(WidgetParentEpochError::Foreign);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::ForeignChild, "widget parent epoch: foreign"));
         }
         if owner.is_destroyed() {
-            return Err(WidgetParentEpochError::Expired);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget parent epoch: expired"));
         }
         if owner.parent_epoch() != self.epoch {
-            return Err(WidgetParentEpochError::Reparented);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget parent epoch: reparented"));
         }
         Ok(())
     }
@@ -230,85 +199,6 @@ pub struct WidgetEvent {
     pub target: bool,
 }
 
-pub enum WidgetClassError {
-    Widget(WidgetError),
-    Layout(WidgetLayoutError),
-    SizeGroup(Box<crate::size_group::SizeGroupError>),
-    Native(Box<WidgetNativeError>),
-    ContainerDraw(Box<crate::container::ContainerDrawFailure>),
-    ContainerResize(Box<crate::container::ContainerError>),
-    Style(Box<WidgetStyleError>),
-    LabelRender(Box<LabelRenderError>),
-    Popover(Box<crate::popover::PopoverError>),
-    Menu(Box<crate::menu::MenuError>),
-    Drawing(Box<dyn std::error::Error>),
-    StaleOperation,
-    InvalidRequest,
-}
-
-impl std::fmt::Debug for WidgetClassError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Widget(error) => error.fmt(f),
-            Self::Layout(error) => error.fmt(f),
-            Self::SizeGroup(error) => error.fmt(f),
-            Self::Native(error) => error.fmt(f),
-            Self::ContainerDraw(error) => error.fmt(f),
-            Self::ContainerResize(error) => error.fmt(f),
-            Self::Style(error) => error.fmt(f),
-            Self::LabelRender(error) => error.fmt(f),
-            Self::Popover(error) => error.fmt(f),
-            Self::Menu(error) => error.fmt(f),
-            Self::Drawing(error) => write!(f, "widget drawing: {error}"),
-            Self::StaleOperation => f.write_str("widget class source changed"),
-            Self::InvalidRequest => f.write_str("widget class returned an invalid size"),
-        }
-    }
-}
-
-impl std::fmt::Display for WidgetClassError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl std::error::Error for WidgetClassError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Widget(error) => Some(error),
-            Self::Layout(error) => Some(error),
-            Self::SizeGroup(error) => Some(error.as_ref()),
-            Self::Native(error) => Some(error.as_ref()),
-            Self::ContainerDraw(error) => Some(error.as_ref()),
-            Self::ContainerResize(error) => Some(error.as_ref()),
-            Self::Style(error) => Some(error.as_ref()),
-            Self::LabelRender(error) => Some(error.as_ref()),
-            Self::Popover(error) => Some(error.as_ref()),
-            Self::Menu(error) => Some(error.as_ref()),
-            Self::Drawing(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
-}
-
-impl From<WidgetError> for WidgetClassError {
-    fn from(error: WidgetError) -> Self {
-        Self::Widget(error)
-    }
-}
-
-impl From<WidgetLayoutError> for WidgetClassError {
-    fn from(error: WidgetLayoutError) -> Self {
-        Self::Layout(error)
-    }
-}
-
-impl From<crate::menu::MenuError> for WidgetClassError {
-    fn from(error: crate::menu::MenuError) -> Self {
-        Self::Menu(Box::new(error))
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WidgetLifecycleKind {
     Show,
@@ -323,9 +213,9 @@ pub struct WidgetLifecycle {
     pub kind: WidgetLifecycleKind,
 }
 
-pub type WidgetNativeClassFuture<'a> = std::pin::Pin<
+pub(crate) type WidgetNativeClassFuture<'a> = std::pin::Pin<
     Box<
-        dyn std::future::Future<Output = Result<Option<crate::x11::X11Request>, WidgetNativeError>>
+        dyn std::future::Future<Output = Result<Option<crate::x11::X11Request>, ToolkitError>>
             + 'a,
     >,
 >;
@@ -344,11 +234,11 @@ pub trait WidgetClass {
 
     fn screen_changed(&self, _event: &WidgetParentEvent) {}
 
-    fn composited_changed(&self, _widget: &WidgetState) -> Result<(), WidgetNativeError> {
+    fn composited_changed(&self, _widget: &WidgetState) -> Result<(), ToolkitError> {
         Ok(())
     }
 
-    fn realize(&self, widget: &WidgetState) -> Result<(), WidgetNativeError> {
+    fn realize(&self, widget: &WidgetState) -> Result<(), ToolkitError> {
         widget.realize_default()
     }
 
@@ -367,7 +257,7 @@ pub trait WidgetClass {
     fn get_accessible(
         &self,
         widget: &WidgetState,
-    ) -> Result<crate::accessibility::Accessible, WidgetAccessibleError> {
+    ) -> Result<crate::accessibility::Accessible, ToolkitError> {
         widget.get_accessible_default()
     }
 
@@ -406,7 +296,7 @@ pub trait WidgetClass {
         widget: &WidgetState,
         horizontal: &mut bool,
         vertical: &mut bool,
-    ) -> Result<(), WidgetClassError> {
+    ) -> Result<(), ToolkitError> {
         widget.compute_expand_default(horizontal, vertical)
     }
 
@@ -454,7 +344,7 @@ pub trait WidgetClass {
         false
     }
 
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, WidgetClassError> {
+    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         Ok(self.draw(draw))
     }
 
@@ -476,11 +366,11 @@ pub trait WidgetClass {
         widget.mnemonic_activate_default(group_cycling)
     }
 
-    fn show_help(&self, request: &WidgetHelpRequest) -> Result<bool, WidgetTooltipError> {
+    fn show_help(&self, request: &WidgetHelpRequest) -> Result<bool, ToolkitError> {
         request.widget.show_help_default(request.kind)
     }
 
-    fn query_tooltip(&self, query: &WidgetTooltipQuery) -> Result<bool, WidgetTooltipError> {
+    fn query_tooltip(&self, query: &WidgetTooltipQuery) -> Result<bool, ToolkitError> {
         query.widget.query_tooltip_default(query)
     }
 
@@ -645,7 +535,7 @@ pub trait WidgetClass {
         widget: &WidgetState,
         allocation: crate::geometry::GdkRectangle,
         _baseline: i32,
-    ) -> Result<(), WidgetClassError> {
+    ) -> Result<(), ToolkitError> {
         widget.size_allocate_default(allocation)
     }
 
@@ -661,7 +551,7 @@ pub trait WidgetClass {
 
     /// GtkContainer check_resize for a widget that is not a tagged Container, run by the layout
     /// phase when it needs allocation. False lets the phase reallocate its current allocation.
-    fn check_resize(&self, _widget: &WidgetState) -> Result<bool, WidgetClassError> {
+    fn check_resize(&self, _widget: &WidgetState) -> Result<bool, ToolkitError> {
         Ok(false)
     }
 
@@ -731,7 +621,7 @@ pub trait WidgetClass {
         widget: &WidgetState,
         axis: WidgetLayoutAxis,
         request: crate::widget_layout::WidgetAxisSize,
-    ) -> Result<crate::widget_layout::WidgetAxisSize, WidgetLayoutError> {
+    ) -> Result<crate::widget_layout::WidgetAxisSize, ToolkitError> {
         crate::container::adjust_container_size_request(widget, axis, request)
     }
 
@@ -740,7 +630,7 @@ pub trait WidgetClass {
         widget: &WidgetState,
         axis: WidgetLayoutAxis,
         allocation: crate::widget_layout::WidgetAxisAllocation,
-    ) -> Result<crate::widget_layout::WidgetAxisAllocation, WidgetLayoutError> {
+    ) -> Result<crate::widget_layout::WidgetAxisAllocation, ToolkitError> {
         crate::container::adjust_container_size_allocation(widget, axis, allocation)
     }
 
@@ -748,7 +638,7 @@ pub trait WidgetClass {
         &self,
         widget: &WidgetState,
         baselines: crate::widget_layout::WidgetBaselines,
-    ) -> Result<crate::widget_layout::WidgetBaselines, WidgetLayoutError> {
+    ) -> Result<crate::widget_layout::WidgetBaselines, ToolkitError> {
         crate::container::adjust_container_baseline_request(widget, baselines)
     }
 
@@ -756,7 +646,7 @@ pub trait WidgetClass {
         &self,
         widget: &WidgetState,
         baseline: i32,
-    ) -> Result<i32, WidgetLayoutError> {
+    ) -> Result<i32, ToolkitError> {
         crate::container::adjust_container_baseline_allocation(widget, baseline)
     }
 }
@@ -770,7 +660,8 @@ struct ContainerParent {
     parent: WeakWidgetState,
 }
 
-struct WidgetInner {
+#[doc(hidden)]
+pub struct WidgetInner {
     size_group_owner: RefCell<Option<crate::size_group::SizeGroupWidgetOwner>>,
     input_policy: WidgetInputPolicy,
     event_coordinates: RefCell<Option<crate::event_controller::WeakEventCoordinates>>,
@@ -861,6 +752,7 @@ struct WidgetInner {
     mnemonic_targets: RefCell<BTreeMap<u32, Vec<WidgetMnemonicMember>>>,
     tooltip: RefCell<WidgetTooltipState>,
     query_tooltip: Signal<WidgetTooltipQuery, bool>,
+    task_scope: crate::concurrency::TaskScope,
 }
 
 // Weak target finalization is independent of the public reverse label list.
@@ -875,7 +767,7 @@ impl Drop for WidgetInner {
                 .mnemonic_widget
                 .borrow()
                 .as_ref()
-                .is_some_and(|target| target.inner.as_ptr() == identity);
+                .is_some_and(|target| target.as_weak().as_ptr() == identity);
             if current {
                 label.inner.mnemonic_widget.replace(None);
                 let _ = label.notify_mnemonic_widget();
@@ -919,6 +811,22 @@ impl Drop for WidgetState {
 }
 
 impl WidgetState {
+    pub(crate) fn tag_invisible_root(
+        &self,
+        owner: crate::invisible::WeakInvisible,
+    ) -> Result<(), WidgetError> {
+        self.ensure_live()?;
+        if !owner.matches(self)
+            || self.has_container_parent()
+            || self.inner.window.borrow().is_some()
+        {
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable"));
+        }
+        self.inner.native.borrow_mut().invisible_root = Some(owner);
+        self.inner.parent_lifecycle.anchored.set(true);
+        Ok(())
+    }
+
     pub(crate) fn register_attached_menu(
         &self,
         menu: &crate::menu::Menu,
@@ -968,17 +876,8 @@ impl WidgetState {
     }
 }
 
-#[derive(Clone)]
-pub struct WeakWidgetState {
-    inner: Weak<WidgetInner>,
-}
-
-impl WeakWidgetState {
-    /// Return shared state while at least one owner remains, even if destroyed.
-    pub fn upgrade(&self) -> Option<WidgetState> {
-        self.inner.upgrade().map(|inner| WidgetState { inner })
-    }
-}
+crate::impl_rc_handle!(WidgetState => WidgetInner, inner);
+pub type WeakWidgetState = crate::handle::WeakHandle<WidgetState>;
 
 impl Default for WidgetState {
     fn default() -> Self {
@@ -1099,7 +998,7 @@ impl WidgetState {
         self.validate_container_parent(parent)?;
         {
             let mut children = parent.inner.container_children.borrow_mut();
-            children.retain(|child| child.inner.strong_count() != 0);
+            children.retain(|child| child.is_alive());
             children.push(self.downgrade());
         }
         *self.inner.container_parent.borrow_mut() = Some(ContainerParent {
@@ -1117,10 +1016,10 @@ impl WidgetState {
         self.ensure_live()?;
         parent.ensure_live()?;
         if self.is_toplevel() {
-            return Err(WidgetError::ToplevelParent);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget: toplevel parent"));
         }
         if self.has_container_parent() {
-            return Err(WidgetError::AlreadyParented);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::AlreadyAttached, "widget: already parented"));
         }
         if self
             .inner
@@ -1129,12 +1028,12 @@ impl WidgetState {
             .checked_add(PARENT_EPOCH_CLAIM_STEPS)
             .is_none()
         {
-            return Err(WidgetError::RevisionExhausted);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Io, "widget: revision exhausted"));
         }
         let mut ancestor = Some(parent.clone());
         while let Some(candidate) = ancestor {
             if candidate.shares_state_with(self) {
-                return Err(WidgetError::ParentCycle);
+                return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Cycle, "widget: parent cycle"));
             }
             ancestor = candidate.checked_container_parent()?;
         }
@@ -1169,7 +1068,7 @@ impl WidgetState {
                 .inner
                 .container_children
                 .borrow_mut()
-                .retain(|child| !Weak::ptr_eq(&child.inner, &weak));
+                .retain(|child| !Weak::ptr_eq(child.as_weak(), &weak));
         }
     }
 
@@ -1208,21 +1107,6 @@ impl WidgetState {
                 .is_some_and(|owner| owner.matches(self))
     }
 
-    pub(crate) fn tag_invisible_root(
-        &self,
-        owner: crate::invisible::WeakInvisible,
-    ) -> Result<(), WidgetError> {
-        self.ensure_live()?;
-        if !owner.matches(self)
-            || self.has_container_parent()
-            || self.inner.window.borrow().is_some()
-        {
-            return Err(WidgetError::HierarchyUnavailable);
-        }
-        self.inner.native.borrow_mut().invisible_root = Some(owner);
-        self.inner.parent_lifecycle.anchored.set(true);
-        Ok(())
-    }
 
     pub(crate) fn ensure_ancestry_live(&self) -> Result<(), WidgetError> {
         self.check_ancestry(false, false)
@@ -1233,13 +1117,13 @@ impl WidgetState {
     pub fn bind_window_environment(
         &self,
         environment: &crate::window_group::WindowEnvironment,
-    ) -> Result<(), crate::window_group::WindowGroupError> {
+    ) -> Result<(), ToolkitError> {
         self.ensure_ancestry_live()?;
         let root = self.get_toplevel()?;
         let group = environment.default_group();
         if let Some(window) = root.containing_window()? {
             if !window.environment().default_group().same_group(&group) {
-                return Err(crate::window_group::WindowGroupError::NotMember);
+                return Err(ToolkitError::new(ErrorDomain::Window, ErrorKind::InvalidArgument, "window group: not member"));
             }
             return Ok(());
         }
@@ -1255,7 +1139,7 @@ impl WidgetState {
                 return Ok(());
             }
             if !previous.capture_root_grabs(&root, None)?.is_empty() {
-                return Err(crate::window_group::WindowGroupError::StaleOperation);
+                return Err(ToolkitError::new(ErrorDomain::Window, ErrorKind::Stale, "window group: stale operation"));
             }
         }
         *root.inner.navigation.default_input_group.borrow_mut() = Some(group.downgrade());
@@ -1293,36 +1177,19 @@ impl WidgetState {
         }
     }
 
-    // An unbound non-Window root uses the caller's default-group authority.
-    // Device shadowing excludes the separate event-routing block-others policy.
-    pub fn device_is_shadowed(
-        &self,
-        device: &crate::gdk_device::GdkDevice,
-        environment: &crate::window_group::WindowEnvironment,
-    ) -> Result<bool, WidgetError> {
-        self.ensure_live()?;
-        if !self.get_realized() {
-            return Ok(true);
-        }
-        let group = match self.input_window_group()? {
-            Some(group) => group,
-            None => environment.default_group(),
-        };
-        group.widget_device_is_shadowed(self, device)
-    }
 
     pub fn has_grab(&self) -> Result<bool, WidgetError> {
         Ok(self.ordinary_grab_id().is_some())
     }
 
-    pub fn grab_add(&self) -> Result<bool, crate::window_group::WindowGroupError> {
+    pub fn grab_add(&self) -> Result<bool, ToolkitError> {
         self.ensure_live()?;
         if self.ordinary_grab_id().is_some() || !self.is_effectively_sensitive() {
             return Ok(false);
         }
         let group = self
             .input_window_group()?
-            .ok_or(crate::window_group::WindowGroupError::NotMember)?;
+            .ok_or(ToolkitError::new(ErrorDomain::Window, ErrorKind::InvalidArgument, "window group: not member"))?;
         group.add_grab(&self.capture_owning_body()?)
     }
 
@@ -1332,7 +1199,7 @@ impl WidgetState {
         }
         let group = self
             .input_window_group()?
-            .ok_or(WidgetError::HierarchyUnavailable)?;
+            .ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable"))?;
         group.remove_grab_checked(self)
     }
 
@@ -1351,15 +1218,6 @@ impl WidgetState {
         self.inner.parent_epoch.get()
     }
 
-    /// Continue the parent epoch from a value persisted elsewhere; it may only move forward.
-    /// Returns whether it was accepted.
-    pub fn continue_parent_epochs(&self, from: u64) -> bool {
-        if from < self.inner.parent_epoch.get() {
-            return false;
-        }
-        self.inner.parent_epoch.set(from);
-        true
-    }
 
     /// Upgrade the current weak container-parent state, without retaining a cycle.
     /// The owning container releases this claim when removing/dropping the child.
@@ -1483,6 +1341,7 @@ impl WidgetState {
                 mnemonic_targets: RefCell::new(BTreeMap::new()),
                 tooltip: RefCell::new(WidgetTooltipState::default()),
                 query_tooltip: Signal::new(),
+                task_scope: crate::concurrency::TaskScope::new(),
             }),
         };
         let weak = widget.downgrade();
@@ -1498,9 +1357,12 @@ impl WidgetState {
 impl WidgetState {
     /// Obtain a reference that does not keep the widget alive.
     pub fn downgrade(&self) -> WeakWidgetState {
-        WeakWidgetState {
-            inner: Rc::downgrade(&self.inner),
-        }
+        crate::handle::RcHandle::downgrade(self)
+    }
+
+    /// Returns the widget's lifetime TaskScope, which cancels all attached work on destroy or drop.
+    pub fn task_scope(&self) -> crate::concurrency::TaskScope {
+        self.inner.task_scope.clone()
     }
 }
 
@@ -1515,7 +1377,7 @@ impl WidgetState {
 
     pub(crate) fn ensure_live(&self) -> Result<(), WidgetError> {
         if self.is_destroyed() {
-            Err(WidgetError::Destroyed)
+            Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Destroyed, "widget: destroyed"))
         } else {
             Ok(())
         }
@@ -1542,6 +1404,7 @@ impl WidgetState {
         self.destroy_public_children();
         self.real_destroy();
         self.inner.destroyed.set(true);
+        self.inner.task_scope.close();
         self.inner.changed.emit(&WidgetChange::Destroyed);
         self.retire_attached_menus();
         // Parent disposal retires user input/notify handlers after destruction
@@ -1656,16 +1519,10 @@ impl WidgetState {
 
     // A retained widget can gain an accessibility object after destroy or during delivery; the
     // association observer must not reject it or replay a past destroy.
-    pub(crate) fn connect_retained_changed(
-        &self,
-        callback: impl Fn(&WidgetChange) + 'static,
-    ) -> HandlerId {
-        self.inner.changed.connect(callback)
-    }
-
+    crate::signal_methods! {
+        pub(crate) connect connect_retained_changed(&WidgetChange) => [inner.changed];
     /// Disconnect an observer; absent identities return false.
-    pub fn disconnect_changed(&self, id: HandlerId) -> bool {
-        self.inner.changed.disconnect(id)
+        pub disconnect disconnect_changed => [inner.changed];
     }
 
     pub fn destroyed(&self, slot: Option<&mut Option<WidgetState>>) {
@@ -1697,7 +1554,7 @@ impl WidgetState {
         if let Some(context) = context {
             if let Err(error) = context.set_widget_id(self.name().as_deref()) {
                 self.inner.styling.error.replace(Some(error.into()));
-                result = Err(WidgetError::HierarchyUnavailable);
+                result = Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable"));
             }
         } else if changed {
             result = self
@@ -1723,7 +1580,7 @@ impl WidgetState {
 
     /// Install a weak concrete-owner factory for unwrapped roots. It must return
     /// the actual body for this base; a strong owner capture would create a cycle.
-    pub fn set_owned_body_capture(
+    pub(crate) fn set_owned_body_capture(
         &self,
         capture: impl Fn() -> Option<OwnedWidget> + 'static,
     ) -> Result<(), WidgetError> {
@@ -1766,10 +1623,10 @@ impl WidgetState {
             }
         }
         match body {
-            Some(body) if derived && is_base_body(&body) => Err(WidgetError::HierarchyUnavailable),
+            Some(body) if derived && is_base_body(&body) => Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable")),
             Some(body) => Ok(body),
             None if derived || self.inner.navigation.body_capture.borrow().is_some() => {
-                Err(WidgetError::HierarchyUnavailable)
+                Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable"))
             }
             None => Ok(OwnedWidget::new(self.clone())),
         }
@@ -1786,9 +1643,9 @@ impl WidgetState {
             return Ok(body);
         }
         match self.capture_registered_owned_body()? {
-            Some(body) if derived && is_base_body(&body) => Err(WidgetError::HierarchyUnavailable),
+            Some(body) if derived && is_base_body(&body) => Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable")),
             Some(body) => Ok(body),
-            None if derived => Err(WidgetError::HierarchyUnavailable),
+            None if derived => Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable")),
             None => Ok(OwnedWidget::new(self.clone())),
         }
     }
@@ -1829,16 +1686,16 @@ impl WidgetState {
             // Without a registered body only set_parent children can be enumerated, by the base.
             let (live, direct) = self.claimed_child_counts();
             if live != direct {
-                return Err(WidgetError::HierarchyUnavailable);
+                return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable"));
             }
             if direct == 0 {
                 return Ok(None);
             }
             return Ok(Some(OwnedWidget::new(self.clone())));
         };
-        let body = capture().ok_or(WidgetError::HierarchyUnavailable)?;
+        let body = capture().ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable"))?;
         if !body.widget_state().shares_state_with(self) {
-            return Err(WidgetError::ParentMismatch);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget: parent mismatch"));
         }
         Ok(Some(body))
     }
@@ -1924,19 +1781,14 @@ impl WidgetState {
 #[derive(Clone, Default)]
 pub struct WidgetConstructionContext(Rc<Cell<u32>>);
 
-thread_local! {
-    static DEFAULT_CONSTRUCTION_CONTEXT: WidgetConstructionContext =
-        WidgetConstructionContext::new();
-}
-
 impl WidgetConstructionContext {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// The thread's context, which gtk_widget_push_composite_child and pop adjust.
+    /// The current UI island's context, which gtk_widget_push_composite_child and pop adjust.
     pub fn get_default() -> Self {
-        DEFAULT_CONSTRUCTION_CONTEXT.with(Clone::clone)
+        crate::island::default_construction_context()
     }
 
     fn active(&self) -> bool {
@@ -2002,18 +1854,6 @@ struct WidgetCompositeState {
     border: Cell<u16>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WidgetLegacyPath {
-    pub path: String,
-    pub reversed: Vec<u8>,
-}
-
-impl WidgetLegacyPath {
-    pub fn length(&self) -> usize {
-        self.path.len()
-    }
-}
-
 impl WidgetState {
     pub(crate) fn new_builtin(name: &str, css_name: &str) -> Self {
         Self::with_builtin_class(Rc::new(StandardWidgetClass), name, css_name)
@@ -2029,7 +1869,7 @@ impl WidgetState {
         widget
     }
 
-    pub(crate) fn set_constructed_type(&self, name: &str, css_name: &str) {
+    pub fn set_constructed_type(&self, name: &str, css_name: &str) {
         assert_eq!(
             builtin_widget_css_name(name),
             css_name,
@@ -2096,7 +1936,7 @@ impl WidgetState {
     pub fn set_composite_name(&self, name: &str) -> Result<(), WidgetError> {
         self.ensure_live()?;
         if !self.composite_child() {
-            return Err(WidgetError::HierarchyUnavailable);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable"));
         }
         let retired = self.inner.composite.name.replace(Some(Rc::from(name)));
         drop(retired);
@@ -2130,20 +1970,21 @@ impl WidgetState {
     }
 
     /// gtk_container_set_border_width: notify, then queue a resize when realized.
-    pub(crate) fn set_container_border_width(&self, width: u16) -> Result<(), WidgetError> {
+    pub(crate) fn set_container_border_width(&self, width: u16) {
+        if self.is_destroyed() {
+            return;
+        }
         if let Some(container) = self.tagged_container() {
-            return container
-                .set_border_width(width)
-                .map_err(|_| WidgetError::HierarchyUnavailable);
+            let _ = container.set_border_width(width);
+            return;
         }
         if self.inner.composite.border.replace(width) == width {
-            return Ok(());
+            return;
         }
         self.notify_property("border-width");
         if self.get_realized() {
-            self.queue_resize()?;
+            let _ = self.queue_resize();
         }
-        Ok(())
     }
 
     pub(crate) fn tag_container(&self, container: crate::container::WeakContainer) {
@@ -2170,28 +2011,20 @@ impl WidgetState {
         if let Some(container) = parent.tagged_container() {
             return container
                 .child_composite_name(self)
-                .map_err(|_| WidgetError::HierarchyUnavailable);
+                .map_err(|_| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable"));
         }
         let body = parent
             .capture_owned_body()?
-            .ok_or(WidgetError::HierarchyUnavailable)?;
+            .ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable"))?;
         let children = body
             .all_children()
-            .map_err(|_| WidgetError::HierarchyUnavailable)?;
+            .map_err(|_| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable"))?;
         // gtk_container_child_default_composite_name: the 1-based forall position, or no name
         // when the parent's forall does not reach the child.
         let index = children
             .iter()
             .position(|child| child.widget_state().shares_state_with(self));
         Ok(index.map(|index| format!("{}-{}", self.style_class().0.type_.name(), index + 1)))
-    }
-
-    pub fn path(&self) -> Result<WidgetLegacyPath, WidgetError> {
-        self.legacy_path(false)
-    }
-
-    pub fn class_path(&self) -> Result<WidgetLegacyPath, WidgetError> {
-        self.legacy_path(true)
     }
 
     pub(crate) fn has_ancestor_type(&self, type_name: &str) -> bool {
@@ -2203,23 +2036,6 @@ impl WidgetState {
             current = widget.checked_container_parent().ok().flatten();
         }
         false
-    }
-
-    fn legacy_path(&self, class_names: bool) -> Result<WidgetLegacyPath, WidgetError> {
-        let mut names: Vec<Rc<str>> = Vec::new();
-        let mut current = Some(self.clone());
-        while let Some(widget) = current {
-            names.push(if class_names {
-                Rc::from(widget.style_class().0.type_.name())
-            } else {
-                widget.get_name()
-            });
-            current = widget.checked_container_parent()?;
-        }
-        names.reverse();
-        let path = names.join(".");
-        let reversed = path.bytes().rev().collect();
-        Ok(WidgetLegacyPath { path, reversed })
     }
 }
 
@@ -2421,6 +2237,8 @@ fn builtin_widget_parent(name: &str) -> Option<&'static str> {
         "GtkAccelLabel" => Some("GtkLabel"),
         "GtkShortcutLabel" => Some("GtkBox"),
         "GtkMessageDialog" => Some("GtkDialog"),
+        "DmabufSurface" => Some("GtkWidget"),
+        "GpuCanvas" => Some("GtkWidget"),
         _ => panic!("unregistered builtin GTK widget class"),
     }
 }
@@ -2497,6 +2315,8 @@ fn builtin_widget_css_name(name: &str) -> &'static str {
         "GtkStackSidebar" => "stacksidebar",
         "GtkModelButton" => "modelbutton",
         "GtkSeparatorToolItem" => "separator",
+        "DmabufSurface" => "dmabufsurface",
+        "GpuCanvas" => "gpucanvas",
         _ => builtin_widget_css_name(builtin_widget_parent(name).expect("builtin CSS ancestor")),
     }
 }
@@ -2524,4 +2344,204 @@ fn focus_events_preserve_the_widgets_partial_redraw() {
     }
     widget.set_state_flags(WidgetStateFlags::ACTIVE, false).unwrap();
     assert!(widget.inner.frame.request.borrow().whole_damage);
+}
+
+#[cfg(test)]
+mod s07_clamping_tests {
+    use super::*;
+
+    #[test]
+    fn widget_state_setters_clamp_edges_and_noop_when_destroyed() {
+        let widget = WidgetState::new();
+        widget.set_opacity(f64::NAN);
+        assert_eq!(widget.get_opacity(), 0.0);
+        widget.set_opacity(f64::INFINITY);
+        assert_eq!(widget.get_opacity(), 1.0);
+        widget.set_opacity(f64::NEG_INFINITY);
+        assert_eq!(widget.get_opacity(), 0.0);
+        widget.set_opacity(1.5);
+        assert_eq!(widget.get_opacity(), 1.0);
+        widget.set_opacity(-0.25);
+        assert_eq!(widget.get_opacity(), 0.0);
+        widget.set_opacity(0.5);
+        assert!((widget.get_opacity() - 0.5).abs() < 0.01);
+
+        widget.set_margin_start(-10);
+        widget.set_margin_end(-5);
+        widget.set_margin_top(-1);
+        widget.set_margin_bottom(-20);
+        assert_eq!(widget.layout_properties().margins(), WidgetMargins::default());
+        widget.set_margins(WidgetMargins { left: -3, right: 8, top: -2, bottom: 4 });
+        assert_eq!(
+            widget.layout_properties().margins(),
+            WidgetMargins { left: 0, right: 8, top: 0, bottom: 4 }
+        );
+
+        widget.set_alignment(WidgetLayoutAxis::Horizontal, WidgetAlignment::Baseline);
+        assert_eq!(widget.layout_properties().horizontal, WidgetAlignment::Fill);
+
+        widget.set_size_request(-50, 0);
+        assert_eq!(widget.size_request().as_signed(), (-1, 1));
+
+        widget.destroy();
+        widget.set_opacity(0.0);
+        assert!((widget.get_opacity() - 0.5).abs() < 0.01);
+        widget.set_margin_top(99);
+        assert_eq!(widget.layout_properties().margins().top, 0);
+    }
+
+    #[test]
+    fn label_button_misc_alignment_and_frame_setters_clamp_edges() {
+        let label = Label::new("hello");
+        label.set_angle(f64::NAN);
+        assert_eq!(label.angle(), 0.0);
+        label.set_angle(f64::INFINITY);
+        assert_eq!(label.angle(), 0.0);
+        label.set_angle(f64::NEG_INFINITY);
+        assert_eq!(label.angle(), 0.0);
+        label.set_angle(-90.0);
+        assert_eq!(label.angle(), 270.0);
+        label.set_angle(450.0);
+        assert_eq!(label.angle(), 90.0);
+        label.set_angle(360.0);
+        assert_eq!(label.angle(), 0.0);
+
+        label.set_xalign(f32::NAN);
+        label.set_yalign(f32::INFINITY);
+        assert_eq!((label.xalign(), label.yalign()), (0.0, 1.0));
+        label.set_xalign(f32::NEG_INFINITY);
+        label.set_yalign(2.5);
+        assert_eq!((label.xalign(), label.yalign()), (0.0, 1.0));
+        label.set_lines(-99);
+        label.set_width_chars(-10);
+        label.set_max_width_chars(-20);
+        assert_eq!(label.snapshot().lines, -1);
+        assert_eq!(label.snapshot().width_chars, -1);
+        assert_eq!(label.snapshot().max_width_chars, -1);
+
+        let button = Button::new("ok");
+        button.set_alignment(f32::NAN, f32::INFINITY);
+        assert_eq!(button.alignment(), (0.0, 1.0));
+        button.set_xalign(-1.0);
+        button.set_yalign(2.0);
+        assert_eq!(button.alignment(), (0.0, 1.0));
+        button.set_image_spacing(u32::MAX);
+        assert_eq!(button.image_spacing(), i16::MAX as u32);
+
+        let misc = crate::misc::Misc::new();
+        misc.set_alignment(f32::NAN, 2.0);
+        assert_eq!(misc.get_alignment(), (0.0, 1.0));
+        misc.set_alignment(f32::NEG_INFINITY, f32::INFINITY);
+        assert_eq!(misc.get_alignment(), (0.0, 1.0));
+
+        let alignment = crate::alignment::Alignment::new(0.5, 0.5, 1.0, 1.0).unwrap();
+        alignment.set(f32::NAN, -1.0, f32::INFINITY, 2.0);
+        assert_eq!(
+            alignment.get_property("xalign").unwrap(),
+            crate::alignment::AlignmentValue::Fraction(0.0)
+        );
+        assert_eq!(
+            alignment.get_property("xscale").unwrap(),
+            crate::alignment::AlignmentValue::Fraction(1.0)
+        );
+
+        let frame = crate::frame::Frame::default();
+        frame.set_label_alignment(f32::NAN, f32::INFINITY);
+        assert_eq!((frame.label_alignment().x(), frame.label_alignment().y()), (0.0, 1.0));
+        let aspect = crate::frame::AspectFrame::default();
+        aspect.set(f32::NEG_INFINITY, 2.0, f32::NAN, false);
+        assert_eq!((aspect.policy().x(), aspect.policy().y()), (0.0, 1.0));
+        assert!(aspect.policy().ratio().is_finite());
+    }
+
+    #[test]
+    fn controls_containers_text_and_window_setters_clamp_edges() {
+        let entry = crate::entry::Entry::new("").unwrap();
+        entry.set_alignment(f32::NAN);
+        assert_eq!(entry.alignment(), 0.0);
+        entry.set_alignment(f32::INFINITY);
+        assert_eq!(entry.alignment(), 1.0);
+        entry.set_progress_fraction(f64::NAN);
+        entry.set_progress_pulse_step(f64::INFINITY);
+        assert_eq!(entry.get_progress_fraction(), 0.0);
+        assert_eq!(entry.get_progress_pulse_step(), 1.0);
+        entry.set_progress_fraction(1.5);
+        entry.set_progress_pulse_step(-0.5);
+        assert_eq!(entry.get_progress_fraction(), 1.0);
+        assert_eq!(entry.get_progress_pulse_step(), 0.0);
+
+        let bar = crate::progress_bar::ProgressBar::new();
+        bar.set_fraction(f64::NAN);
+        bar.set_pulse_step(f64::NEG_INFINITY);
+        assert_eq!(bar.fraction(), 0.0);
+        assert_eq!(bar.pulse_step(), 0.0);
+        bar.set_fraction(f64::INFINITY);
+        bar.set_pulse_step(2.0);
+        assert_eq!(bar.fraction(), 1.0);
+        assert_eq!(bar.pulse_step(), 1.0);
+
+        let hbox = crate::widget_box::WidgetBox::new(BoxOrientation::Horizontal, 0);
+        hbox.set_spacing(-12);
+        assert_eq!(hbox.spacing(), 0);
+        hbox.set_spacing_raw(i32::MAX);
+        assert_eq!(hbox.spacing(), i16::MAX);
+
+        let grid = crate::grid::Grid::new();
+        grid.set_row_spacing(u32::MAX);
+        grid.set_column_spacing(u32::MAX);
+        assert_eq!(grid.row_spacing(), crate::grid::MAX_GRID_SPACING);
+        assert_eq!(grid.column_spacing(), crate::grid::MAX_GRID_SPACING);
+
+        let flow = crate::flow_box::FlowBox::new();
+        flow.set_max_children_per_line(0);
+        assert_eq!(flow.max_children_per_line(), 1);
+
+        let scale = crate::scale::Scale::with_range(
+            BoxOrientation::Horizontal,
+            0.0,
+            100.0,
+            1.0,
+        )
+        .unwrap();
+        scale.set_digits(-50);
+        assert_eq!(scale.digits(), -1);
+        scale.set_digits(999);
+        assert_eq!(scale.digits(), 64);
+
+        let spin = crate::spin_button::SpinButton::with_range(0.0, 10.0, 1.0).unwrap();
+        spin.set_digits(999);
+        assert_eq!(spin.digits(), crate::spin_button::MAX_SPIN_BUTTON_DIGITS);
+
+        let window = crate::window::Window::new();
+        window.set_default_size(-50, 0);
+        assert_eq!(window.default_size().width, -1);
+        assert_eq!(window.default_size().height, 1);
+
+        let scrolled = crate::scrolled_window::ScrolledWindow::new().unwrap();
+        scrolled.set_min_content_width(-99);
+        assert_eq!(scrolled.min_content_width(), -1);
+        scrolled.set_max_content_width(200);
+        scrolled.set_min_content_width(500);
+        assert_eq!(scrolled.min_content_width(), 200);
+
+        let view = crate::text_view::TextView::new().unwrap();
+        view.set_top_margin(-10);
+        view.set_bottom_margin(-5);
+        view.set_left_margin(-2);
+        view.set_right_margin(-1);
+        view.set_pixels_above_lines(-8);
+        view.set_pixels_below_lines(-4);
+        view.set_pixels_inside_wrap(-3);
+        view.set_zoom(5);
+        assert_eq!(view.get_top_margin(), 0);
+        assert_eq!(view.get_bottom_margin(), 0);
+        assert_eq!(view.get_left_margin(), 0);
+        assert_eq!(view.get_right_margin(), 0);
+        assert_eq!(view.get_pixels_above_lines(), 0);
+        assert_eq!(view.get_pixels_below_lines(), 0);
+        assert_eq!(view.get_pixels_inside_wrap(), 0);
+        assert_eq!(view.get_zoom(), 25);
+        view.set_zoom(999);
+        assert_eq!(view.get_zoom(), 400);
+    }
 }

@@ -1,13 +1,15 @@
 //! Module: hex_toolkit::renderer
 //! Purpose: Parallel CPU vector and fill rendering with output color profiles and fractional scale.
 
+use crate::concurrency::{cpu_pool_workers, run_cpu_parallel};
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::color::{ProfiledColor, RgbProfile};
-use crate::geometry::{GeometryError, PixelDimensions, PixelRect};
-use crate::scaling::{ScaleFactor, ScalingError};
-use crate::surface::{CpuSurface, MAX_SURFACE_PIXELS, RgbaPixel, SurfaceError};
+use crate::geometry::{PixelDimensions, PixelRect};
+use crate::scaling::{ScaleFactor};
+use crate::surface::{CpuSurface, MAX_SURFACE_PIXELS, RgbaPixel};
 use crate::vector_cpu::render_vector_cpu;
 use crate::vector_render::{VectorCompositing, VectorCoverage, VectorScene};
-use std::thread;
+use std::sync::Arc;
 
 /// Maximum parallel software workers.
 pub const MAX_RENDER_WORKERS: usize = 64;
@@ -22,7 +24,7 @@ pub(crate) fn cpu_workers(size: PixelDimensions) -> usize {
     if limit <= 1 {
         return 1;
     }
-    thread::available_parallelism().map_or(1, |cpus| cpus.get().min(limit))
+    cpu_pool_workers().min(limit).max(1)
 }
 
 /// Per-output render settings, independent of monitor discovery.
@@ -66,17 +68,6 @@ pub enum RenderBackend {
     OpenGlSoftware,
 }
 
-impl RenderBackend {
-    pub fn from_gpu_info(info: &crate::gpu::GpuDeviceInfo) -> Self {
-        match (info.backend, info.hardware) {
-            (crate::gpu::GpuBackendKind::Vulkan, true) => Self::VulkanHardware,
-            (crate::gpu::GpuBackendKind::Vulkan, false) => Self::VulkanSoftware,
-            (crate::gpu::GpuBackendKind::OpenGl, true) => Self::OpenGlHardware,
-            (crate::gpu::GpuBackendKind::OpenGl, false) => Self::OpenGlSoftware,
-            (crate::gpu::GpuBackendKind::Cpu, _) => Self::Cpu,
-        }
-    }
-}
 
 /// The operation that generated pixels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -120,42 +111,9 @@ pub struct VectorRenderedFrame {
 }
 
 impl VectorRenderedFrame {
-    pub fn surface(&self) -> &CpuSurface {
-        &self.surface
-    }
 
     pub fn into_surface(self) -> CpuSurface {
         self.surface
-    }
-}
-
-/// A rejected frame representation or failed software worker.
-#[derive(Debug)]
-pub enum RenderError {
-    Scaling(ScalingError),
-    Geometry(GeometryError),
-    Surface(SurfaceError),
-    WorkerSpawn(std::io::Error),
-    WorkerPanic,
-    VectorPath(crate::vector_path::PathError),
-}
-
-impl std::fmt::Display for RenderError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "frame rendering: {self:?}")
-    }
-}
-
-impl std::error::Error for RenderError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Scaling(error) => Some(error),
-            Self::Geometry(error) => Some(error),
-            Self::Surface(error) => Some(error),
-            Self::WorkerSpawn(error) => Some(error),
-            Self::VectorPath(error) => Some(error),
-            Self::WorkerPanic => None,
-        }
     }
 }
 
@@ -178,7 +136,7 @@ impl Renderer {
     }
 
     /// Renders a prepared physical-pixel vector scene on the CPU.
-    pub fn render_vector(&self, scene: &VectorScene) -> Result<VectorRenderedFrame, RenderError> {
+    pub fn render_vector(&self, scene: &VectorScene) -> Result<VectorRenderedFrame, ToolkitError> {
         let surface = render_vector_cpu(scene)?;
         Ok(VectorRenderedFrame {
             surface,
@@ -198,15 +156,15 @@ impl Renderer {
         background: ProfiledColor,
         fills: &[RenderFill],
         settings: RenderSettings,
-    ) -> Result<RenderedFrame, RenderError> {
+    ) -> Result<RenderedFrame, ToolkitError> {
         let bounds = settings
             .scale
             .snap_rect(logical_dimensions.bounds())
-            .map_err(RenderError::Scaling)?;
+            .map_err(|err| ToolkitError::message(ErrorDomain::Render, ErrorKind::InvalidArgument, format!("render: scaling: {err:?}")))?;
         let dimensions =
-            PixelDimensions::new(bounds.width(), bounds.height()).map_err(RenderError::Geometry)?;
+            PixelDimensions::new(bounds.width(), bounds.height()).map_err(|err| ToolkitError::message(ErrorDomain::Render, ErrorKind::InvalidGeometry, format!("render: geometry: {err:?}")))?;
         if dimensions.pixel_count() > MAX_SURFACE_PIXELS {
-            return Err(RenderError::Surface(SurfaceError::PixelLimitExceeded));
+            return Err(ToolkitError::message(ErrorDomain::Render, ErrorKind::Native, format!("render: surface: {:?}", ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "surface: pixel limit exceeded"))));
         }
         let background_conversion = background.convert(settings.profile);
         let background_pixel = background_conversion.color.to_pixel();
@@ -216,7 +174,7 @@ impl Renderer {
             let physical = settings
                 .scale
                 .snap_rect(fill.rectangle)
-                .map_err(RenderError::Scaling)?;
+                .map_err(|err| ToolkitError::message(ErrorDomain::Render, ErrorKind::InvalidArgument, format!("render: scaling: {err:?}")))?;
             let conversion = fill.color.convert(settings.profile);
             clipped_colors += usize::from(conversion.gamut_clipped);
             let Some(rectangle) = physical.intersection(dimensions.bounds()) else {
@@ -225,7 +183,7 @@ impl Renderer {
             cpu_jobs.push(RenderFill { rectangle, ..*fill });
         }
         let (surface, workers) =
-            cpu_render(dimensions, background_pixel, &cpu_jobs, settings.profile)?;
+            cpu_render(dimensions, background_pixel, Arc::from(cpu_jobs), settings.profile)?;
         Ok(RenderedFrame {
             surface,
             settings,
@@ -242,9 +200,9 @@ impl Renderer {
 fn cpu_render(
     dimensions: PixelDimensions,
     background: RgbaPixel,
-    jobs: &[RenderFill],
+    jobs: Arc<[RenderFill]>,
     profile: RgbProfile,
-) -> Result<(CpuSurface, usize), RenderError> {
+) -> Result<(CpuSurface, usize), ToolkitError> {
     let height = dimensions.height() as usize;
     let count = cpu_workers(dimensions);
     if count == 1 {
@@ -253,55 +211,27 @@ fn cpu_render(
             0,
             dimensions.height(),
             background,
-            jobs,
+            &jobs,
             profile,
         )?;
         return Ok((strip, count));
     }
     let mut output =
-        CpuSurface::new(dimensions, RgbaPixel::TRANSPARENT).map_err(RenderError::Surface)?;
-    let chunks = thread::scope(|scope| {
-        let mut workers = Vec::new();
-        let mut failure = None;
-        let mut start = 0;
-        for index in 0..count {
-            let rows = height / count + usize::from(index < height % count);
-            let first = start as u32;
-            start += rows;
-            let spawned = thread::Builder::new()
-                .name("hex-toolkit-cpu-render".into())
-                .spawn_scoped(scope, move || {
-                    paint_strip(
-                        dimensions.width(),
-                        first,
-                        rows as u32,
-                        background,
-                        jobs,
-                        profile,
-                    )
-                });
-            match spawned {
-                Ok(worker) => workers.push(worker),
-                Err(error) => {
-                    failure = Some(RenderError::WorkerSpawn(error));
-                    break;
-                }
-            }
-        }
-        let mut chunks = Vec::new();
-        for worker in workers {
-            match worker.join() {
-                Ok(Ok(chunk)) => chunks.push(chunk),
-                Ok(Err(error)) => {
-                    failure.get_or_insert(error);
-                }
-                Err(_) => {
-                    failure.get_or_insert(RenderError::WorkerPanic);
-                }
-            }
-        }
-        failure.map_or(Ok(chunks), Err)
-    })?;
+        CpuSurface::new(dimensions, RgbaPixel::TRANSPARENT).map_err(|err| ToolkitError::message(ErrorDomain::Render, ErrorKind::Native, format!("render: surface: {err:?}")))?;
+    let mut strip_jobs = Vec::with_capacity(count);
+    let mut start = 0;
+    for index in 0..count {
+        let rows = height / count + usize::from(index < height % count);
+        let first = start as u32;
+        start += rows;
+        let width = dimensions.width();
+        let shared_jobs = jobs.clone();
+        strip_jobs.push(move || paint_strip(width, first, rows as u32, background, &shared_jobs, profile));
+    }
+    let chunks = run_cpu_parallel(strip_jobs)
+        .map_err(|_| ToolkitError::new(ErrorDomain::Render, ErrorKind::InvalidArgument, "render: worker panic"))?
+        .into_iter()
+        .collect::<Result<Vec<_>, ToolkitError>>()?;
     for (first, strip) in chunks {
         output.replace_rows(&strip, first);
     }
@@ -315,17 +245,17 @@ fn paint_strip(
     background: RgbaPixel,
     jobs: &[RenderFill],
     profile: RgbProfile,
-) -> Result<(u32, CpuSurface), RenderError> {
-    let dimensions = PixelDimensions::new(width, rows).map_err(RenderError::Geometry)?;
-    let mut strip = CpuSurface::new(dimensions, background).map_err(RenderError::Surface)?;
-    let bounds = PixelRect::new(0, i64::from(first), width, rows).map_err(RenderError::Geometry)?;
+) -> Result<(u32, CpuSurface), ToolkitError> {
+    let dimensions = PixelDimensions::new(width, rows).map_err(|err| ToolkitError::message(ErrorDomain::Render, ErrorKind::InvalidGeometry, format!("render: geometry: {err:?}")))?;
+    let mut strip = CpuSurface::new(dimensions, background).map_err(|err| ToolkitError::message(ErrorDomain::Render, ErrorKind::Native, format!("render: surface: {err:?}")))?;
+    let bounds = PixelRect::new(0, i64::from(first), width, rows).map_err(|err| ToolkitError::message(ErrorDomain::Render, ErrorKind::InvalidGeometry, format!("render: geometry: {err:?}")))?;
     for job in jobs {
         let Some(clipped) = job.rectangle.intersection(bounds) else {
             continue;
         };
         let local = clipped
             .translated(0, -i64::from(first))
-            .map_err(RenderError::Geometry)?;
+            .map_err(|err| ToolkitError::message(ErrorDomain::Render, ErrorKind::InvalidGeometry, format!("render: geometry: {err:?}")))?;
         if job.mode == FillMode::Replace {
             strip.fill_rect(local, job.color.convert(profile).color.to_pixel());
             continue;
@@ -341,7 +271,7 @@ fn paint_strip(
                     .to_pixel();
                 strip
                     .set_pixel(column, row, blended)
-                    .map_err(RenderError::Surface)?;
+                    .map_err(|err| ToolkitError::message(ErrorDomain::Render, ErrorKind::Native, format!("render: surface: {err:?}")))?;
             }
         }
     }

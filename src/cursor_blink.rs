@@ -7,8 +7,9 @@
 //! or native display operations are started here. Entries and text views share the
 //! same initial delay and on/off cadence.
 
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::context::{
-    ContextError, MainLoop, RuntimeTimer, RuntimeTimingService, WeakRuntimeTimingService,
+MainLoop, RuntimeTimer, RuntimeTimingService, WeakRuntimeTimingService,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -19,7 +20,7 @@ const CURSOR_OFF_MULTIPLIER: u64 = 1;
 const MILLISECONDS_PER_SECOND: u64 = 1000;
 pub const DEFAULT_CURSOR_BLINK_TIME_MS: u64 = 1200;
 pub const DEFAULT_CURSOR_BLINK_TIMEOUT_SECONDS: u64 = 10;
-pub const MIN_CURSOR_BLINK_TIME_MS: u64 = 100;
+pub(crate) const MIN_CURSOR_BLINK_TIME_MS: u64 = 100;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CursorBlinkPolicy {
@@ -45,25 +46,11 @@ pub struct CursorBlinkGate {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct CursorBlinkSnapshot {
+pub(crate) struct CursorBlinkSnapshot {
     pub visible: bool,
     pub scheduled: bool,
     pub elapsed_milliseconds: u64,
 }
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CursorBlinkError {
-    InvalidPolicy,
-    Context(ContextError),
-}
-
-impl std::fmt::Display for CursorBlinkError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "caret blink: {self:?}")
-    }
-}
-
-impl std::error::Error for CursorBlinkError {}
 
 struct Inner {
     timing: WeakRuntimeTimingService,
@@ -75,7 +62,7 @@ struct Inner {
     visible: Cell<bool>,
     elapsed: Cell<u64>,
     exhausted: Cell<bool>,
-    error: Cell<Option<CursorBlinkError>>,
+    error: Cell<Option<ToolkitError>>,
 }
 
 impl Drop for Inner {
@@ -135,7 +122,7 @@ impl CursorBlink {
     }
 
     /// Returns the last failure of a timer-driven phase change.
-    pub fn take_error(&self) -> Option<CursorBlinkError> {
+    pub fn take_error(&self) -> Option<ToolkitError> {
         self.0.error.take()
     }
 
@@ -151,12 +138,12 @@ impl CursorBlink {
         }
     }
 
-    fn schedule(&self, milliseconds: u64) -> Result<(), CursorBlinkError> {
+    fn schedule(&self, milliseconds: u64) -> Result<(), ToolkitError> {
         let timing = self
             .0
             .timing
             .upgrade()
-            .ok_or(CursorBlinkError::Context(ContextError::Closed))?;
+            .ok_or(ToolkitError::message(ErrorDomain::Widget, ErrorKind::InvalidText, format!("cursor blink: context: {:?}", ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::Unavailable, "context: closed"))))?;
         let weak = Rc::downgrade(&self.0);
         let timer = timing
             .timeout(milliseconds, move || {
@@ -167,7 +154,7 @@ impl CursorBlink {
                     }
                 }
             })
-            .map_err(CursorBlinkError::Context)?;
+            .map_err(|err| ToolkitError::message(ErrorDomain::Widget, ErrorKind::InvalidText, format!("cursor blink: context: {err:?}")))?;
         let retired = self.0.timer.replace(Some(timer));
         drop(retired);
         Ok(())
@@ -177,12 +164,12 @@ impl CursorBlink {
         &self,
         policy: CursorBlinkPolicy,
         gate: CursorBlinkGate,
-    ) -> Result<(), CursorBlinkError> {
+    ) -> Result<(), ToolkitError> {
         if !(MIN_CURSOR_BLINK_TIME_MS..=i32::MAX as u64).contains(&policy.cycle_milliseconds)
             || policy.timeout_seconds == 0
             || policy.timeout_seconds > i32::MAX as u64
         {
-            return Err(CursorBlinkError::InvalidPolicy);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "cursor blink: invalid policy"));
         }
         let changed = self.0.policy.replace(policy) != policy || self.0.gate.get() != gate;
         self.0.gate.set(gate);
@@ -203,7 +190,7 @@ impl CursorBlink {
         if self.0.timing.upgrade().is_none() {
             self.retire_timer();
             self.publish(true);
-            return Err(CursorBlinkError::Context(ContextError::Closed));
+            return Err(ToolkitError::message(ErrorDomain::Widget, ErrorKind::InvalidText, format!("cursor blink: context: {:?}", ToolkitError::new(ErrorDomain::Toolkit, ErrorKind::Unavailable, "context: closed"))));
         }
         if self.0.timer.borrow().is_none() && !self.0.exhausted.get() {
             // Give newly focused fields and collapsed selections the same
@@ -214,13 +201,13 @@ impl CursorBlink {
         Ok(())
     }
 
-    pub fn reset(&self) -> Result<(), CursorBlinkError> {
+    pub fn reset(&self) -> Result<(), ToolkitError> {
         self.reset_elapsed();
         self.pend()
     }
 
     /// Shows the caret and restarts the cycle after the longer pend delay.
-    pub fn pend(&self) -> Result<(), CursorBlinkError> {
+    pub fn pend(&self) -> Result<(), ToolkitError> {
         let policy = self.0.policy.get();
         let gate = self.0.gate.get();
         if gate.visible && gate.editable && policy.enabled {
@@ -236,13 +223,8 @@ impl CursorBlink {
         self.0.exhausted.set(false);
     }
 
-    pub fn stop(&self) {
-        self.0.gate.set(CursorBlinkGate::default());
-        self.retire_timer();
-        self.publish(false);
-    }
 
-    fn fire(&self) -> Result<(), CursorBlinkError> {
+    fn fire(&self) -> Result<(), ToolkitError> {
         self.retire_timer();
         let policy = self.0.policy.get();
         let gate = self.0.gate.get();

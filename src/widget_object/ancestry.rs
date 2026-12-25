@@ -6,36 +6,14 @@
 //! is later reverted. Widgets embed one guard in their captures and refuse stale ones; the guard
 //! runs no user callback and holds no borrow across one. Dropping it disconnects the observers.
 
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::signal::HandlerId;
 use crate::widget::{WeakWidgetState, WidgetError, WidgetParentLifecycleKind, WidgetState};
 use std::cell::Cell;
 use std::rc::Rc;
 
 /// Deepest container ancestry a guard captures; deeper hierarchies refuse the capture.
-pub const MAX_GUARDED_ANCESTRY: usize = 256;
-
-/// Why a guarded capture can no longer be used.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WidgetAncestryError {
-    /// The capture belongs to another widget.
-    Foreign,
-    /// The widget or an ancestor was dropped or destroyed.
-    Expired,
-    /// A captured member changed its parent, even if the change was later reverted.
-    Reparented,
-    /// The owner's own captured source changed since the capture.
-    Stale,
-    /// The ancestry is deeper than MAX_GUARDED_ANCESTRY.
-    TooDeep,
-}
-
-impl std::fmt::Display for WidgetAncestryError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "guarded widget capture: {self:?}")
-    }
-}
-
-impl std::error::Error for WidgetAncestryError {}
+pub(crate) const MAX_GUARDED_ANCESTRY: usize = 256;
 
 struct GuardObserver {
     member: WeakWidgetState,
@@ -45,7 +23,7 @@ struct GuardObserver {
 /// Weak widget plus complete ancestry with a shared change latch. Clones share the latch and
 /// the observers, which disconnect when the last clone drops.
 #[derive(Clone)]
-pub struct WidgetAncestryGuard {
+pub(crate) struct WidgetAncestryGuard {
     chain: Rc<[WeakWidgetState]>,
     latch: Rc<Cell<bool>>,
     _observers: Rc<GuardObservers>,
@@ -78,15 +56,15 @@ impl std::fmt::Debug for WidgetAncestryGuard {
 
 impl WidgetAncestryGuard {
     /// Capture a live widget and every container ancestor up to its root.
-    pub fn capture(widget: &WidgetState) -> Result<Self, WidgetAncestryError> {
+    pub(crate) fn capture(widget: &WidgetState) -> Result<Self, ToolkitError> {
         let mut chain = Vec::new();
         let mut current = Some(widget.clone());
         while let Some(member) = current {
             if member.is_destroyed() {
-                return Err(WidgetAncestryError::Expired);
+                return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget ancestry: expired"));
             }
             if chain.len() == MAX_GUARDED_ANCESTRY {
-                return Err(WidgetAncestryError::TooDeep);
+                return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget ancestry: too deep"));
             }
             current = member.container_parent();
             chain.push(member);
@@ -99,7 +77,7 @@ impl WidgetAncestryGuard {
                 .connect_parent_lifecycle(WidgetParentLifecycleKind::ParentSet, false, move |_| {
                     flag.set(true)
                 })
-                .map_err(|_: WidgetError| WidgetAncestryError::Expired)?;
+                .map_err(|_: WidgetError| ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget ancestry: expired"))?;
             observers.push(GuardObserver {
                 member: member.downgrade(),
                 handler,
@@ -112,37 +90,33 @@ impl WidgetAncestryGuard {
         })
     }
 
-    /// Captured depth, the widget itself included.
-    pub fn depth(&self) -> usize {
-        self.chain.len()
-    }
 
     /// The guarded widget while it is alive.
-    pub fn widget(&self) -> Option<WidgetState> {
+    pub(crate) fn widget(&self) -> Option<WidgetState> {
         self.chain.first().and_then(WeakWidgetState::upgrade)
     }
 
     /// Refuse use for another widget, after destruction or after any captured reparent; the
     /// live ancestry must still be exactly the captured one.
-    pub fn check(&self, widget: &WidgetState) -> Result<(), WidgetAncestryError> {
-        let owner = self.widget().ok_or(WidgetAncestryError::Expired)?;
+    pub(crate) fn check(&self, widget: &WidgetState) -> Result<(), ToolkitError> {
+        let owner = self.widget().ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget ancestry: expired"))?;
         if !owner.shares_state_with(widget) {
-            return Err(WidgetAncestryError::Foreign);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::ForeignChild, "widget ancestry: foreign"));
         }
         self.check_current()
     }
 
     /// The same checks without naming the widget.
-    pub fn check_current(&self) -> Result<(), WidgetAncestryError> {
+    pub(crate) fn check_current(&self) -> Result<(), ToolkitError> {
         let expired = self
             .chain
             .iter()
             .any(|member| member.upgrade().is_none_or(|member| member.is_destroyed()));
         if expired {
-            return Err(WidgetAncestryError::Expired);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget ancestry: expired"));
         }
         if self.latch.get() {
-            return Err(WidgetAncestryError::Reparented);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget ancestry: reparented"));
         }
         let mut expected = self.chain.iter();
         let mut current = self.widget();
@@ -150,25 +124,21 @@ impl WidgetAncestryGuard {
             let captured = expected
                 .next()
                 .and_then(WeakWidgetState::upgrade)
-                .ok_or(WidgetAncestryError::Reparented)?;
+                .ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget ancestry: reparented"))?;
             if !captured.shares_state_with(&member) {
-                return Err(WidgetAncestryError::Reparented);
+                return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget ancestry: reparented"));
             }
             if member.is_destroyed() {
-                return Err(WidgetAncestryError::Expired);
+                return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget ancestry: expired"));
             }
             current = member.container_parent();
         }
         match expected.next() {
             None => Ok(()),
-            Some(_) => Err(WidgetAncestryError::Reparented),
+            Some(_) => Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget ancestry: reparented")),
         }
     }
 
-    /// True once any captured member changed its parent.
-    pub fn is_latched(&self) -> bool {
-        self.latch.get()
-    }
 }
 
 /// Operation-scoped dirty latch over watched widgets (changes, destruction, reparenting,
@@ -228,20 +198,6 @@ impl WidgetChangeLatch {
         });
     }
 
-    /// Watch a widget and every container ancestor.
-    pub(crate) fn watch_ancestry(&mut self, widget: &WidgetState) {
-        let mut current = Some(widget.clone());
-        let mut depth = 0;
-        while let Some(member) = current {
-            if depth == MAX_GUARDED_ANCESTRY {
-                self.flag.set(true);
-                return;
-            }
-            self.watch(&member);
-            current = member.container_parent();
-            depth += 1;
-        }
-    }
 
     /// Watch a Label's widget and its committed text and presentation changes.
     pub(crate) fn watch_label(&mut self, label: &crate::widget::Label) {
@@ -252,10 +208,6 @@ impl WidgetChangeLatch {
             label: label.downgrade(),
             changed,
         });
-    }
-
-    pub(crate) fn flag(&self) -> Rc<Cell<bool>> {
-        self.flag.clone()
     }
 
     pub(crate) fn is_latched(&self) -> bool {
@@ -294,7 +246,7 @@ impl Drop for WidgetChangeLatch {
 
 /// A value captured from one widget with its guarded ancestry and a shared dirty latch (widget,
 /// children, class source); use refuses other widgets, any later change, reparent or death.
-pub struct WidgetCapture<T> {
+pub(crate) struct WidgetCapture<T> {
     value: T,
     guard: WidgetAncestryGuard,
     latch: Rc<CaptureLatch>,
@@ -346,7 +298,7 @@ impl<T> WidgetCapture<T> {
         owner: &WidgetState,
         children: impl IntoIterator<Item = &'a WidgetState>,
         value: T,
-    ) -> Result<Self, WidgetAncestryError> {
+    ) -> Result<Self, ToolkitError> {
         let guard = WidgetAncestryGuard::capture(owner)?;
         let mut latch = WidgetChangeLatch::new();
         latch.watch(owner);
@@ -364,54 +316,13 @@ impl<T> WidgetCapture<T> {
         })
     }
 
-    /// Also require the owning class's revision to equal its value now.
-    pub(crate) fn with_revision(mut self, probe: impl Fn() -> Option<u64> + 'static) -> Self {
-        let current = probe();
-        match current {
-            Some(revision) => self.revision = Some((Rc::new(probe), revision)),
-            None => self.invalidate(),
-        }
-        self
-    }
 
-    /// Replace the captured value, keeping the guard, latch and revision.
-    pub(crate) fn with_value<U>(self, value: U) -> WidgetCapture<U> {
-        WidgetCapture {
-            value,
-            guard: self.guard,
-            latch: self.latch,
-            revision: self.revision,
-        }
-    }
 
-    /// The captured owner revision, when the class supplies one.
-    pub fn revision(&self) -> Option<u64> {
-        self.revision.as_ref().map(|(_, revision)| *revision)
-    }
 
-    /// Connect the owning class's change source: connect receives the latch setter and returns
-    /// the disconnect to run when the last clone drops.
-    pub(crate) fn connect_source(&self, connect: impl FnOnce(Box<dyn Fn()>) -> CaptureCleanup) {
-        let flag = self.latch.latch.flag();
-        let cleanup = connect(Box::new(move || flag.set(true)));
-        self.latch.cleanups.borrow_mut().push(cleanup);
-    }
 
-    /// Mark the capture stale from inside the owning class.
-    pub(crate) fn invalidate(&self) {
-        self.latch.latch.flag().set(true);
-    }
 
-    /// The captured value, whatever has happened since; it stays owned by the capture.
-    pub fn value(&self) -> &T {
-        &self.value
-    }
 
-    pub fn into_value(self) -> T {
-        self.value
-    }
-
-    pub fn is_stale(&self) -> bool {
+    pub(crate) fn is_stale(&self) -> bool {
         let revised = self
             .revision
             .as_ref()
@@ -420,17 +331,12 @@ impl<T> WidgetCapture<T> {
     }
 
     /// Admit use for this exact widget while nothing changed since the capture.
-    pub fn check(&self, widget: &WidgetState) -> Result<(), WidgetAncestryError> {
+    pub(crate) fn check(&self, widget: &WidgetState) -> Result<(), ToolkitError> {
         self.guard.check(widget)?;
         if self.is_stale() {
-            return Err(WidgetAncestryError::Stale);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget ancestry: stale"));
         }
         Ok(())
     }
 
-    /// The value, admitted by check.
-    pub fn current(&self, widget: &WidgetState) -> Result<&T, WidgetAncestryError> {
-        self.check(widget)?;
-        Ok(&self.value)
-    }
 }

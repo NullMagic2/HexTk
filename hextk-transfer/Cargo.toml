@@ -1,0 +1,55 @@
+# Module: hextk_transfer.package
+# Purpose: Hypervisor- and transport-agnostic guest/host data transfer crate for HexTk.
+# Created: 2026-12-25
+# Architecture: Optional sibling crate depending only on hex-toolkit, enforcing zero unsafe
+# code and zero hypervisor-specific dependencies.
+[package]
+name = "hextk-transfer"
+version = "0.8.0"
+edition = "2024"
+rust-version = "1.88"
+license = "LGPL-2.0-or-later"
+autotests = false
+autobins = false
+autoexamples = false
+autobenches = false
+description = "Hypervisor- and transport-agnostic guest/host clipboard, file portal, and DnD transfer crate for HexTk"
+
+[lib]
+name = "hextk_transfer"
+path = "src/lib.rs"
+test = true
+doctest = false
+
+[[test]]
+name = "vm02_policy_and_peer"
+path = "tests/vm02_policy_and_peer.rs"
+
+[[test]]
+name = "vm03_selection_broker"
+path = "tests/vm03_selection_broker.rs"
+
+[[test]]
+name = "vm04_mime_transcoder"
+path = "tests/vm04_mime_transcoder.rs"
+
+[[test]]
+name = "vm05_file_portal"
+path = "tests/vm05_file_portal.rs"
+
+[[test]]
+name = "vm06_host_export"
+path = "tests/vm06_host_export.rs"
+
+[[test]]
+name = "interop_matrix"
+path = "tests/interop_matrix.rs"
+
+[dependencies]
+hex-toolkit = { path = ".." }
+
+[lints.rust]
+unsafe_code = { level = "deny", priority = -1 }
+
+[lints.clippy]
+all = "warn"

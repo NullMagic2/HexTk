@@ -1,72 +1,14 @@
-//! Module: hex_toolkit.box_layout
-//! Purpose: Measure and allocate bounded local boxes in physical pixels.
-//! Created: 2026-10-05
-//! Architecture: Containers supply immutable requests; layout distributes natural growth and
-//! geometry checks endpoints. Packing is insertion-order only, without native widgets or
-//! contextual measurement.
+//! Bounded local box measurement, allocation, and Orientable interface.
 
-use crate::geometry::{GeometryError, PixelRect};
-use crate::layout::{LayoutError, MAX_PIXEL_COUNT, RequestedSize, distribute_natural_allocation};
-use std::error::Error;
-use std::fmt;
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
+use crate::geometry::PixelRect;
+use crate::layout::{MAX_PIXEL_COUNT, RequestedSize, distribute_natural_allocation};
 
-/// Number of edges contributing symmetric padding to an axis.
 pub const BOX_PADDING_EDGES: u32 = 2;
 
-/// Insertion-order packing runs left to right horizontally or top to bottom vertically.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BoxOrientation {
-    Horizontal,
-    Vertical,
-}
+pub enum BoxOrientation { Horizontal, Vertical }
 
-/// Rejected configuration, arithmetic or allocation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BoxLayoutError {
-    SizeOutOfRange,
-    SizeOverflow,
-    BelowMinimum,
-    Request(LayoutError),
-    Geometry(GeometryError),
-}
-
-impl fmt::Display for BoxLayoutError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SizeOutOfRange => formatter.write_str("box size exceeds the signed pixel range"),
-            Self::SizeOverflow => formatter.write_str("box measurement overflows the pixel range"),
-            Self::BelowMinimum => {
-                formatter.write_str("box allocation is below its measured minimum")
-            }
-            Self::Request(error) => write!(formatter, "box request rejected: {error:?}"),
-            Self::Geometry(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl Error for BoxLayoutError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Geometry(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<GeometryError> for BoxLayoutError {
-    fn from(error: GeometryError) -> Self {
-        Self::Geometry(error)
-    }
-}
-
-impl From<LayoutError> for BoxLayoutError {
-    fn from(error: LayoutError) -> Self {
-        Self::Request(error)
-    }
-}
-
-/// Immutable child snapshot; padding is symmetric on the main axis only, hidden children take no
-/// space. Expand shares space left after natural requests; Fill applies to the main axis only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BoxChild {
     horizontal: RequestedSize,
@@ -78,339 +20,154 @@ pub struct BoxChild {
 }
 
 impl BoxChild {
-    /// Combined request-plus-padding limits are checked during measurement.
-    pub fn new(
-        horizontal: RequestedSize,
-        vertical: RequestedSize,
-        padding: u32,
-        visible: bool,
-        expand: bool,
-        fill: bool,
-    ) -> Result<Self, BoxLayoutError> {
+    pub fn new(horizontal: RequestedSize, vertical: RequestedSize, padding: u32, visible: bool, expand: bool, fill: bool) -> Result<Self, ToolkitError> {
         validate_size(padding)?;
-        Ok(Self {
-            horizontal,
-            vertical,
-            padding,
-            visible,
-            expand,
-            fill,
-        })
+        Ok(Self { horizontal, vertical, padding, visible, expand, fill })
     }
-
-    pub const fn horizontal(self) -> RequestedSize {
-        self.horizontal
-    }
-
-    pub const fn vertical(self) -> RequestedSize {
-        self.vertical
-    }
-
-    pub const fn padding(self) -> u32 {
-        self.padding
-    }
-
-    pub const fn is_visible(self) -> bool {
-        self.visible
-    }
-
-    pub const fn expands(self) -> bool {
-        self.expand
-    }
-
-    pub const fn fills(self) -> bool {
-        self.fill
-    }
-
-    fn axes(self, orientation: BoxOrientation) -> (RequestedSize, RequestedSize) {
-        match orientation {
-            BoxOrientation::Horizontal => (self.horizontal, self.vertical),
-            BoxOrientation::Vertical => (self.vertical, self.horizontal),
-        }
+    pub const fn horizontal(self) -> RequestedSize { self.horizontal }
+    pub const fn vertical(self) -> RequestedSize { self.vertical }
+    pub const fn padding(self) -> u32 { self.padding }
+    pub const fn is_visible(self) -> bool { self.visible }
+    pub const fn expands(self) -> bool { self.expand }
+    pub const fn fills(self) -> bool { self.fill }
+    fn axes(self, o: BoxOrientation) -> (RequestedSize, RequestedSize) {
+        match o { BoxOrientation::Horizontal => (self.horizontal, self.vertical), BoxOrientation::Vertical => (self.vertical, self.horizontal) }
     }
 }
 
-/// Physical pixel requests include outer padding and main-axis inter-child spacing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BoxMeasurement {
-    pub horizontal: RequestedSize,
-    pub vertical: RequestedSize,
-}
+pub struct BoxMeasurement { pub horizontal: RequestedSize, pub vertical: RequestedSize }
 
-/// Visible child geometry inside its parent: slot includes main-axis padding
-/// and fills the cross axis; content removes padding and centers non-fill children.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ChildAllocation {
-    pub slot: PixelRect,
-    pub content: PixelRect,
-}
+pub struct ChildAllocation { pub slot: PixelRect, pub content: PixelRect }
 
-/// Owned input-order allocation; hidden children retain None positions.
-/// Unused main-axis pixels trail all slots, gaps and padding.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BoxAllocation {
-    pub children: Vec<Option<ChildAllocation>>,
-    pub unused_main: u32,
-}
+pub struct BoxAllocation { pub children: Vec<Option<ChildAllocation>>, pub unused_main: u32 }
 
-/// Validated stateless insertion-order box config; sizes and summed requests stay within
-/// MAX_PIXEL_COUNT. Outer padding is equal on all edges; no start/end packing or RTL mirroring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BoxLayout {
-    orientation: BoxOrientation,
-    spacing: u32,
-    outer_padding: u32,
-    homogeneous: bool,
-}
+pub struct BoxLayout { orientation: BoxOrientation, spacing: u32, outer_padding: u32, homogeneous: bool }
 
 impl BoxLayout {
-    /// Summed limits are checked when measuring; zero-child boxes consume no spacing.
-    pub fn new(
-        orientation: BoxOrientation,
-        spacing: u32,
-        outer_padding: u32,
-        homogeneous: bool,
-    ) -> Result<Self, BoxLayoutError> {
+    pub fn new(orientation: BoxOrientation, spacing: u32, outer_padding: u32, homogeneous: bool) -> Result<Self, ToolkitError> {
         validate_size(spacing)?;
         validate_size(outer_padding)?;
-        Ok(Self {
-            orientation,
-            spacing,
-            outer_padding,
-            homogeneous,
-        })
+        Ok(Self { orientation, spacing, outer_padding, homogeneous })
     }
 
-    /// Sum visible main requests (or maximum times count when homogeneous); cross takes the
-    /// maximum. Hidden children take nothing, empty boxes request outer padding, overflow rejects.
-    pub fn measure(&self, children: &[BoxChild]) -> Result<BoxMeasurement, BoxLayoutError> {
-        let mut main_minimum = 0;
-        let mut main_natural = 0;
-        let mut cross_minimum = 0;
-        let mut cross_natural = 0;
-        let mut count: u32 = 0;
-        for child in children.iter().copied().filter(|child| child.visible) {
-            let (main, cross) = child.axes(self.orientation);
-            let padding = checked_multiply(child.padding, BOX_PADDING_EDGES)?;
-            let minimum = checked_add(main.minimum(), padding)?;
-            let natural = checked_add(main.natural(), padding)?;
-            if self.homogeneous {
-                main_minimum = main_minimum.max(minimum);
-                main_natural = main_natural.max(natural);
-            } else {
-                main_minimum = checked_add(main_minimum, minimum)?;
-                main_natural = checked_add(main_natural, natural)?;
-            }
-            cross_minimum = cross_minimum.max(cross.minimum());
-            cross_natural = cross_natural.max(cross.natural());
+    pub fn measure(&self, children: &[BoxChild]) -> Result<BoxMeasurement, ToolkitError> {
+        let (mut mmin, mut mnat, mut cmin, mut cnat, mut count) = (0, 0, 0, 0, 0u32);
+        for c in children.iter().copied().filter(|c| c.visible) {
+            let (main, cross) = c.axes(self.orientation);
+            let pad = mul(c.padding, BOX_PADDING_EDGES)?;
+            let (min, nat) = (add(main.minimum(), pad)?, add(main.natural(), pad)?);
+            if self.homogeneous { mmin = mmin.max(min); mnat = mnat.max(nat); }
+            else { mmin = add(mmin, min)?; mnat = add(mnat, nat)?; }
+            cmin = cmin.max(cross.minimum());
+            cnat = cnat.max(cross.natural());
             count += 1;
         }
-        if self.homogeneous {
-            main_minimum = checked_multiply(main_minimum, count)?;
-            main_natural = checked_multiply(main_natural, count)?;
-        }
-        let spacing = checked_multiply(self.spacing, count.saturating_sub(1))?;
-        let padding = checked_multiply(self.outer_padding, BOX_PADDING_EDGES)?;
-        let overhead = checked_add(spacing, padding)?;
-        let main = RequestedSize::new(
-            checked_add(main_minimum, overhead)?,
-            checked_add(main_natural, overhead)?,
-        )?;
-        let cross = RequestedSize::new(
-            checked_add(cross_minimum, padding)?,
-            checked_add(cross_natural, padding)?,
-        )?;
+        if self.homogeneous { mmin = mul(mmin, count)?; mnat = mul(mnat, count)?; }
+        let pad = mul(self.outer_padding, BOX_PADDING_EDGES)?;
+        let overhead = add(mul(self.spacing, count.saturating_sub(1))?, pad)?;
+        let main = RequestedSize::new(add(mmin, overhead)?, add(mnat, overhead)?)?;
+        let cross = RequestedSize::new(add(cmin, pad)?, add(cnat, pad)?)?;
         Ok(match self.orientation {
-            BoxOrientation::Horizontal => BoxMeasurement {
-                horizontal: main,
-                vertical: cross,
-            },
-            BoxOrientation::Vertical => BoxMeasurement {
-                horizontal: cross,
-                vertical: main,
-            },
+            BoxOrientation::Horizontal => BoxMeasurement { horizontal: main, vertical: cross },
+            BoxOrientation::Vertical => BoxMeasurement { horizontal: cross, vertical: main },
         })
     }
 
-    /// Allocate without changing inputs; undersized or unsupported extents reject. Natural size
-    /// first; expanders share surplus (homogeneous: all space); earlier children get remainders.
-    pub fn allocate(
-        &self,
-        children: &[BoxChild],
-        rectangle: PixelRect,
-    ) -> Result<BoxAllocation, BoxLayoutError> {
-        validate_size(rectangle.width())?;
-        validate_size(rectangle.height())?;
+    pub fn allocate(&self, children: &[BoxChild], rect: PixelRect) -> Result<BoxAllocation, ToolkitError> {
+        validate_size(rect.width())?;
+        validate_size(rect.height())?;
         let measured = self.measure(children)?;
-        if rectangle.width() < measured.horizontal.minimum()
-            || rectangle.height() < measured.vertical.minimum()
-        {
-            return Err(BoxLayoutError::BelowMinimum);
+        if rect.width() < measured.horizontal.minimum() || rect.height() < measured.vertical.minimum() {
+            return Err(ToolkitError::new(ErrorDomain::Layout, ErrorKind::InvalidArgument, "box layout: below minimum"));
         }
-        let visible: Vec<_> = children
-            .iter()
-            .enumerate()
-            .filter(|(_, child)| child.visible)
-            .collect();
+        let visible: Vec<_> = children.iter().enumerate().filter(|(_, c)| c.visible).collect();
         let count = visible.len() as u32;
-        let padding = checked_multiply(self.outer_padding, BOX_PADDING_EDGES)?;
-        let (main_extent, cross_extent) = match self.orientation {
-            BoxOrientation::Horizontal => (rectangle.width(), rectangle.height()),
-            BoxOrientation::Vertical => (rectangle.height(), rectangle.width()),
+        let pad = mul(self.outer_padding, BOX_PADDING_EDGES)?;
+        let (mext, cext) = match self.orientation {
+            BoxOrientation::Horizontal => (rect.width(), rect.height()),
+            BoxOrientation::Vertical => (rect.height(), rect.width()),
         };
-        let interior_main = main_extent - padding;
-        let interior_cross = cross_extent - padding;
-        let gaps = checked_multiply(self.spacing, count.saturating_sub(1))?;
-        let available = interior_main - gaps;
+        let (imain, icross) = (mext - pad, cext - pad);
+        let avail = imain - mul(self.spacing, count.saturating_sub(1))?;
         let mut slots = Vec::with_capacity(visible.len());
-        let mut unused_main = available;
+        let mut unused_main = avail;
         if count > 0 && self.homogeneous {
-            for position in 0..count {
-                slots.push(available / count + u32::from(position < available % count));
-            }
+            slots.extend((0..count).map(|p| avail / count + u32::from(p < avail % count)));
             unused_main = 0;
         } else if count > 0 {
-            let mut requests = Vec::with_capacity(visible.len());
-            let mut minimum_sum = 0;
-            for (_, child) in &visible {
-                let (main, _) = child.axes(self.orientation);
-                let child_padding = checked_multiply(child.padding, BOX_PADDING_EDGES)?;
-                let minimum = checked_add(main.minimum(), child_padding)?;
-                minimum_sum = checked_add(minimum_sum, minimum)?;
-                requests.push(RequestedSize::new(
-                    minimum,
-                    checked_add(main.natural(), child_padding)?,
-                )?);
+            let (mut reqs, mut msum) = (Vec::with_capacity(visible.len()), 0);
+            for (_, c) in &visible {
+                let (m, _) = c.axes(self.orientation);
+                let cp = mul(c.padding, BOX_PADDING_EDGES)?;
+                let min = add(m.minimum(), cp)?;
+                msum = add(msum, min)?;
+                reqs.push(RequestedSize::new(min, add(m.natural(), cp)?)?);
             }
-            unused_main = distribute_natural_allocation(available - minimum_sum, &mut requests)?;
-            slots.extend(requests.iter().map(|request| request.minimum()));
-            let expandable = visible.iter().filter(|(_, child)| child.expand).count() as u32;
-            if expandable > 0 {
-                let share = unused_main / expandable;
-                let remainder = unused_main % expandable;
-                let mut position = 0;
-                for (slot, (_, child)) in slots.iter_mut().zip(&visible) {
-                    if child.expand {
-                        *slot = checked_add(*slot, share + u32::from(position < remainder))?;
-                        position += 1;
-                    }
+            unused_main = distribute_natural_allocation(avail - msum, &mut reqs)?;
+            slots.extend(reqs.iter().map(|r| r.minimum()));
+            let exp = visible.iter().filter(|(_, c)| c.expand).count() as u32;
+            if exp > 0 {
+                let (share, rem, mut p) = (unused_main / exp, unused_main % exp, 0);
+                for (slot, (_, c)) in slots.iter_mut().zip(&visible) {
+                    if c.expand { *slot = add(*slot, share + u32::from(p < rem))?; p += 1; }
                 }
                 unused_main = 0;
             }
         }
-        let mut allocations = vec![None; children.len()];
+        let mut allocs = vec![None; children.len()];
         let mut cursor = self.outer_padding;
-        for (position, ((index, child), slot_extent)) in visible.iter().zip(slots).enumerate() {
-            let (main, _) = child.axes(self.orientation);
-            let content_available =
-                slot_extent - checked_multiply(child.padding, BOX_PADDING_EDGES)?;
-            let content_extent = if child.fill {
-                content_available
-            } else {
-                main.natural().min(content_available)
-            };
-            let content_offset =
-                child.padding + (content_available - content_extent) / BOX_PADDING_EDGES;
-            let slot = self.axis_rectangle(rectangle, cursor, slot_extent, interior_cross)?;
-            let content = self.axis_rectangle(
-                rectangle,
-                checked_add(cursor, content_offset)?,
-                content_extent,
-                interior_cross,
-            )?;
-            allocations[*index] = Some(ChildAllocation { slot, content });
-            cursor = checked_add(cursor, slot_extent)?;
-            // Do not add a trailing gap, particularly at the maximum extent.
-            if position + 1 < visible.len() {
-                cursor = checked_add(cursor, self.spacing)?;
-            }
+        for (pos, ((idx, c), sext)) in visible.iter().zip(slots).enumerate() {
+            let (m, _) = c.axes(self.orientation);
+            let cavail = sext - mul(c.padding, BOX_PADDING_EDGES)?;
+            let cext = if c.fill { cavail } else { m.natural().min(cavail) };
+            let coff = c.padding + (cavail - cext) / BOX_PADDING_EDGES;
+            allocs[*idx] = Some(ChildAllocation {
+                slot: self.axis_rect(rect, cursor, sext, icross)?,
+                content: self.axis_rect(rect, add(cursor, coff)?, cext, icross)?,
+            });
+            cursor = add(cursor, sext)?;
+            if pos + 1 < visible.len() { cursor = add(cursor, self.spacing)?; }
         }
-        Ok(BoxAllocation {
-            children: allocations,
-            unused_main,
-        })
+        Ok(BoxAllocation { children: allocs, unused_main })
     }
 
-    fn axis_rectangle(
-        &self,
-        parent: PixelRect,
-        main_offset: u32,
-        main_extent: u32,
-        cross_extent: u32,
-    ) -> Result<PixelRect, BoxLayoutError> {
-        let (offset_x, offset_y, width, height) = match self.orientation {
-            BoxOrientation::Horizontal => {
-                (main_offset, self.outer_padding, main_extent, cross_extent)
-            }
-            BoxOrientation::Vertical => {
-                (self.outer_padding, main_offset, cross_extent, main_extent)
-            }
+    fn axis_rect(&self, parent: PixelRect, moff: u32, mext: u32, cext: u32) -> Result<PixelRect, ToolkitError> {
+        let (ox, oy, w, h) = match self.orientation {
+            BoxOrientation::Horizontal => (moff, self.outer_padding, mext, cext),
+            BoxOrientation::Vertical => (self.outer_padding, moff, cext, mext),
         };
-        let overflow = GeometryError::CoordinateOverflow;
-        let x = parent
-            .x()
-            .checked_add(i64::from(offset_x))
-            .ok_or(overflow)?;
-        let y = parent
-            .y()
-            .checked_add(i64::from(offset_y))
-            .ok_or(overflow)?;
-        Ok(PixelRect::new(x, y, width, height)?)
+        let ovf = || ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "geometry: coordinate overflow");
+        PixelRect::new(parent.x().checked_add(i64::from(ox)).ok_or_else(ovf)?, parent.y().checked_add(i64::from(oy)).ok_or_else(ovf)?, w, h)
     }
 }
 
-fn validate_size(value: u32) -> Result<(), BoxLayoutError> {
-    if value > MAX_PIXEL_COUNT {
-        Err(BoxLayoutError::SizeOutOfRange)
-    } else {
-        Ok(())
-    }
+fn validate_size(v: u32) -> Result<(), ToolkitError> {
+    if v > MAX_PIXEL_COUNT { Err(ToolkitError::new(ErrorDomain::Layout, ErrorKind::Overflow, "box layout: size out of range")) } else { Ok(()) }
 }
-
-fn bounded(value: Option<u32>) -> Result<u32, BoxLayoutError> {
-    value
-        .filter(|value| *value <= MAX_PIXEL_COUNT)
-        .ok_or(BoxLayoutError::SizeOverflow)
+fn bounded(v: Option<u32>) -> Result<u32, ToolkitError> {
+    v.filter(|v| *v <= MAX_PIXEL_COUNT).ok_or_else(|| ToolkitError::new(ErrorDomain::Layout, ErrorKind::Overflow, "box layout: size overflow"))
 }
+fn add(a: u32, b: u32) -> Result<u32, ToolkitError> { bounded(a.checked_add(b)) }
+fn mul(a: u32, b: u32) -> Result<u32, ToolkitError> { bounded(a.checked_mul(b)) }
 
-fn checked_add(left: u32, right: u32) -> Result<u32, BoxLayoutError> {
-    bounded(left.checked_add(right))
-}
-
-fn checked_multiply(left: u32, right: u32) -> Result<u32, BoxLayoutError> {
-    bounded(left.checked_mul(right))
-}
-
-// Shared orientation dispatch uses each concrete control's existing layout policy,
-// so changing the interface property also invalidates actual concrete geometry.
 pub trait Orientable {
     type Error;
-
     fn get_orientation(&self) -> BoxOrientation;
-
     fn set_orientation(&self, orientation: BoxOrientation) -> Result<(), Self::Error>;
 }
 
 impl Orientable for crate::widget_box::WidgetBox {
-    type Error = crate::widget_box::WidgetBoxError;
-
-    fn get_orientation(&self) -> BoxOrientation {
-        self.snapshot().orientation
-    }
-
-    fn set_orientation(&self, orientation: BoxOrientation) -> Result<(), Self::Error> {
-        crate::widget_box::WidgetBox::set_orientation(self, orientation).map(|_| ())
-    }
+    type Error = ToolkitError;
+    fn get_orientation(&self) -> BoxOrientation { self.snapshot().orientation }
+    fn set_orientation(&self, o: BoxOrientation) -> Result<(), Self::Error> { crate::widget_box::WidgetBox::set_orientation(self, o).map(|_| ()) }
 }
 
 impl Orientable for crate::separator::Separator {
-    type Error = crate::separator::SeparatorError;
-
-    fn get_orientation(&self) -> BoxOrientation {
-        self.orientation()
-    }
-
-    fn set_orientation(&self, orientation: BoxOrientation) -> Result<(), Self::Error> {
-        crate::separator::Separator::set_orientation(self, orientation).map(|_| ())
-    }
+    type Error = ToolkitError;
+    fn get_orientation(&self) -> BoxOrientation { self.orientation() }
+    fn set_orientation(&self, o: BoxOrientation) -> Result<(), Self::Error> { crate::separator::Separator::set_orientation(self, o).map(|_| ()) }
 }

@@ -1,11 +1,4 @@
-//! Module: hex_toolkit.shortcuts_window
-//! Purpose: Own shortcut sections, filtered search results and Window action hooks.
-//! Created: 2026-10-27
-//! Architecture: An actual Window owns a Box, SearchBar, SearchEntry and Stack.
-//! Section changes update real page metadata and copied shortcut search bodies;
-//! explicit runtime/clock services schedule close requests and search deadlines.
-//! Native presentation remains the Window adapter's responsibility. Provenance:
-//! GTK 3.24.52 gtkshortcutswindow.c, GTK contributors, LGPL-2.0-or-later.
+//! Shortcuts window owning shortcut sections, filtered search results, and Window action hooks.
 
 use crate::accelerator::{
     AcceleratorPolicy, ShortcutsSection, ShortcutsSectionValue, ShortcutsShortcut,
@@ -13,13 +6,14 @@ use crate::accelerator::{
 };
 use crate::box_layout::BoxOrientation;
 use crate::context::{EventRuntime, TaskId, WeakEventRuntime};
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::event_controller::{
     ControllerError, EventController, EventControllerClass, PropagationPhase,
 };
 use crate::gdk_event::{GdkEvent, GdkEventType};
 use crate::identity::OwnerId;
 use crate::search_bar::SearchBar;
-use crate::search_entry::{SearchEntry, SearchEntryError};
+use crate::search_entry::SearchEntry;
 use crate::signal::{HandlerId, Signal};
 use crate::stack::{Stack, StackChildId, StackChildProperty, StackChildPropertyValue};
 use crate::widget::{Label, ToggleButton, WidgetChange, WidgetError, WidgetState};
@@ -27,34 +21,19 @@ use crate::widget_box::{WidgetBox, WidgetBoxChildId};
 use crate::widget_object::{OwnedWidget, WidgetObject};
 use crate::window::Window;
 use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 const INTERNAL_SEARCH: &str = "internal-search";
 const EMPTY_SEARCH: &str = "no-search-results";
 const DEFAULT_SECTION: &str = "shortcuts";
-const SHORTCUTS_WINDOW_SPACING: i16 = 6;
+const SPACING: i16 = 6;
 
-#[derive(Debug)]
-pub enum ShortcutsWindowError {
-    Widget(WidgetError),
-    Service(String),
-    WrongProperty,
-    ForeignSection,
-    RuntimeExpired,
+fn err(kind: ErrorKind, msg: &'static str) -> ToolkitError {
+    ToolkitError::new(ErrorDomain::Window, kind, msg)
 }
 
-impl std::fmt::Display for ShortcutsWindowError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "ShortcutsWindow: {self:?}")
-    }
-}
-
-impl std::error::Error for ShortcutsWindowError {}
-
-impl From<WidgetError> for ShortcutsWindowError {
-    fn from(value: WidgetError) -> Self {
-        Self::Widget(value)
-    }
+fn svc(e: impl std::fmt::Display) -> ToolkitError {
+    ToolkitError::message(ErrorDomain::Window, ErrorKind::InvalidArgument, format!("shortcuts window: service: {:?}", e.to_string()))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,20 +47,6 @@ pub struct ShortcutsWindowNotification {
     pub property: ShortcutsWindowProperty,
     pub value: Option<String>,
 }
-
-pub trait ShortcutsWindowClass {
-    fn close(&self, owner: &ShortcutsWindow) -> Result<Option<TaskId>, ShortcutsWindowError> {
-        owner.close_default()
-    }
-
-    fn search(&self, owner: &ShortcutsWindow) -> Result<(), ShortcutsWindowError> {
-        owner.search_default()
-    }
-}
-
-struct StandardShortcutsWindowClass;
-
-impl ShortcutsWindowClass for StandardShortcutsWindowClass {}
 
 struct SectionBinding {
     token: OwnerId,
@@ -112,14 +77,15 @@ struct ShortcutOwnerWindow {
 
 impl Drop for ShortcutOwnerWindow {
     fn drop(&mut self) {
-        if let Some(window) = self.window.upgrade() {
-            window.disconnect_keys_changed(self.keys_changed);
-            window.widget().disconnect_changed(self.terminal);
+        if let Some(w) = self.window.upgrade() {
+            w.disconnect_keys_changed(self.keys_changed);
+            w.widget().disconnect_changed(self.terminal);
         }
     }
 }
 
-struct Inner {
+#[doc(hidden)]
+pub struct Inner {
     window: Window,
     bar: SearchBar,
     entry: SearchEntry,
@@ -127,9 +93,7 @@ struct Inner {
     stack: Stack,
     results: WidgetBox,
     policy: AcceleratorPolicy,
-    /// None closes through the runtime the realized window is attached to.
     runtime: Option<WeakEventRuntime>,
-    class: Rc<dyn ShortcutsWindowClass>,
     rebuilding: Cell<bool>,
     rebuild_dirty: Cell<bool>,
     sections: RefCell<Vec<Rc<SectionBinding>>>,
@@ -140,7 +104,7 @@ struct Inner {
     close: Signal<ShortcutsWindow>,
     search: Signal<ShortcutsWindow>,
     notify: Signal<ShortcutsWindowNotification>,
-    error: RefCell<Option<ShortcutsWindowError>>,
+    error: RefCell<Option<ToolkitError>>,
     entry_handler: Cell<Option<HandlerId>>,
     bar_handler: Cell<Option<HandlerId>>,
     button_handler: Cell<Option<HandlerId>>,
@@ -153,609 +117,285 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        if let Some(handler) = self.entry_handler.take() {
-            self.entry.disconnect_search_changed(handler);
-        }
-        if let Some(handler) = self.bar_handler.take() {
-            self.bar.disconnect_changed(handler);
-        }
-        if let Some(handler) = self.button_handler.take() {
-            self.search_button.disconnect_toggled(handler);
-        }
-        if let Some(handler) = self.direction_handler.take() {
-            self.window.widget().disconnect_direction_changed(handler);
-        }
-        if let Some(handler) = self.root_terminal.take() {
-            self.window.widget().disconnect_changed(handler);
-        }
+        if let Some(h) = self.entry_handler.take() { self.entry.disconnect_search_changed(h); }
+        if let Some(h) = self.bar_handler.take() { self.bar.disconnect_changed(h); }
+        if let Some(h) = self.button_handler.take() { self.search_button.disconnect_toggled(h); }
+        if let Some(h) = self.direction_handler.take() { self.window.widget().disconnect_direction_changed(h); }
+        if let Some(h) = self.root_terminal.take() { self.window.widget().disconnect_changed(h); }
     }
 }
 
 #[derive(Clone)]
 pub struct ShortcutsWindow(Rc<Inner>);
 
-#[derive(Clone)]
-pub struct WeakShortcutsWindow(Weak<Inner>);
-
-impl WeakShortcutsWindow {
-    pub fn upgrade(&self) -> Option<ShortcutsWindow> {
-        self.0.upgrade().map(ShortcutsWindow)
-    }
-}
+crate::impl_rc_handle!(ShortcutsWindow => Inner);
+pub type WeakShortcutsWindow = crate::handle::WeakHandle<ShortcutsWindow>;
 
 impl WidgetObject for ShortcutsWindow {
-    fn widget_state(&self) -> WidgetState {
-        self.widget()
-    }
-
+    fn widget_state(&self) -> WidgetState { self.widget() }
     fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
         Ok(self.0.window.child().into_iter().collect())
     }
-
-    fn forall_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
-        self.show_all_children()
-    }
+    fn forall_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> { self.show_all_children() }
 }
 
-// Run a callback-side operation, retaining its failure for take_error.
-fn with_owner(
-    weak: &WeakShortcutsWindow,
-    operation: impl FnOnce(&ShortcutsWindow) -> Result<(), ShortcutsWindowError>,
-) {
+fn with_owner(weak: &WeakShortcutsWindow, op: impl FnOnce(&ShortcutsWindow) -> Result<(), ToolkitError>) {
     if let Some(owner) = weak.upgrade() {
-        if let Err(error) = operation(&owner) {
-            owner.store_error(error);
-        }
+        if let Err(e) = op(&owner) { owner.0.error.replace(Some(e)); }
     }
 }
 
 impl ShortcutsWindow {
-    pub fn new(
-        runtime: &EventRuntime,
-        policy: AcceleratorPolicy,
-        clock: impl Fn() -> u64 + 'static,
-    ) -> Result<Self, ShortcutsWindowError> {
-        Self::with_class(
-            runtime,
-            policy,
-            clock,
-            Rc::new(StandardShortcutsWindowClass),
-        )
+    pub fn new(runtime: &EventRuntime, policy: AcceleratorPolicy, clock: impl Fn() -> u64 + 'static) -> Result<Self, ToolkitError> {
+        Self::build(Some(runtime.downgrade()), policy, clock)
     }
 
-    pub fn with_class(
-        runtime: &EventRuntime,
-        policy: AcceleratorPolicy,
-        clock: impl Fn() -> u64 + 'static,
-        class: Rc<dyn ShortcutsWindowClass>,
-    ) -> Result<Self, ShortcutsWindowError> {
-        Self::build(Some(runtime.downgrade()), policy, clock, class)
+    pub fn new_attached(policy: AcceleratorPolicy, clock: impl Fn() -> u64 + 'static) -> Result<Self, ToolkitError> {
+        Self::build(None, policy, clock)
     }
 
-    /// g_object_new (GtkBuilder): no explicit runtime; the default close handler uses the
-    /// event runtime of the realized native window, as GTK uses its display.
-    pub fn new_attached(
-        policy: AcceleratorPolicy,
-        clock: impl Fn() -> u64 + 'static,
-    ) -> Result<Self, ShortcutsWindowError> {
-        Self::build(None, policy, clock, Rc::new(StandardShortcutsWindowClass))
-    }
-
-    fn build(
-        runtime: Option<WeakEventRuntime>,
-        policy: AcceleratorPolicy,
-        clock: impl Fn() -> u64 + 'static,
-        class: Rc<dyn ShortcutsWindowClass>,
-    ) -> Result<Self, ShortcutsWindowError> {
-        let entry = SearchEntry::new(clock).map_err(service_error)?;
+    fn build(runtime: Option<WeakEventRuntime>, policy: AcceleratorPolicy, clock: impl Fn() -> u64 + 'static) -> Result<Self, ToolkitError> {
+        let entry = SearchEntry::new(clock).map_err(svc)?;
         let window = Window::new();
-        window
-            .widget()
-            .set_constructed_type("GtkShortcutsWindow", "window");
+        window.widget().set_constructed_type("GtkShortcutsWindow", "window");
         window.set_resizable(false);
-        window
-            .set_title(Some("Keyboard Shortcuts"))
-            .map_err(service_error)?;
-        let body = WidgetBox::new(BoxOrientation::Vertical, SHORTCUTS_WINDOW_SPACING);
-        let bar = SearchBar::new().map_err(service_error)?;
+        window.set_title(Some("Keyboard Shortcuts")).map_err(svc)?;
+        let body = WidgetBox::new(BoxOrientation::Vertical, SPACING);
+        let bar = SearchBar::new().map_err(svc)?;
         let search_button = ToggleButton::new("Search");
         let stack = Stack::new();
-        let results = WidgetBox::new(BoxOrientation::Vertical, SHORTCUTS_WINDOW_SPACING);
+        let results = WidgetBox::new(BoxOrientation::Vertical, SPACING);
         let empty = Label::new("No search results");
-        for widget in [
-            body.widget(),
-            bar.widget(),
-            search_button.widget().clone(),
-            stack.widget(),
-            results.widget(),
-            empty.widget().clone(),
-            entry.widget(),
-        ] {
-            widget.show()?;
+        for w in [body.widget(), bar.widget(), search_button.widget().clone(), stack.widget(), results.widget(), empty.widget().clone(), entry.widget()] {
+            w.show()?;
         }
-        bar.content_box()
-            .pack_start(OwnedWidget::new(entry.clone()), true, true, 0)
-            .map_err(service_error)?;
-        bar.connect_search_entry(Some(&entry))
-            .map_err(service_error)?;
-        stack
-            .add_named(
-                OwnedWidget::new(results.clone()),
-                INTERNAL_SEARCH.to_owned(),
-            )
-            .map_err(service_error)?;
-        stack
-            .add_named(OwnedWidget::new(empty), EMPTY_SEARCH.to_owned())
-            .map_err(service_error)?;
+        bar.content_box().pack_start(OwnedWidget::new(entry.clone()), true, true, 0).map_err(svc)?;
+        bar.connect_search_entry(Some(&entry)).map_err(svc)?;
+        stack.add_named(OwnedWidget::new(results.clone()), INTERNAL_SEARCH.to_owned()).map_err(svc)?;
+        stack.add_named(OwnedWidget::new(empty), EMPTY_SEARCH.to_owned()).map_err(svc)?;
         for (child, expand) in [
             (OwnedWidget::new(search_button.clone()), false),
             (OwnedWidget::new(bar.clone()), false),
             (OwnedWidget::new(stack.clone()), true),
         ] {
-            body.pack_start(child, expand, true, 0)
-                .map_err(service_error)?;
+            body.pack_start(child, expand, true, 0).map_err(svc)?;
         }
-        window
-            .set_child(Some(&OwnedWidget::new(body)))
-            .map_err(service_error)?;
+        window.set_child(Some(&OwnedWidget::new(body))).map_err(svc)?;
         let owner = Self(Rc::new(Inner {
-            window,
-            bar,
-            entry,
-            search_button,
-            stack,
-            results,
-            policy,
-            runtime,
-            class,
-            rebuilding: Cell::new(false),
-            rebuild_dirty: Cell::new(false),
-            sections: RefCell::new(Vec::new()),
-            rows: RefCell::new(Vec::new()),
-            initial_section: RefCell::new(None),
-            last_section: RefCell::new(None),
-            view: RefCell::new(None),
-            close: Signal::new(),
-            search: Signal::new(),
-            notify: Signal::new(),
-            error: RefCell::new(None),
-            entry_handler: Cell::new(None),
-            bar_handler: Cell::new(None),
-            button_handler: Cell::new(None),
-            direction_handler: Cell::new(None),
-            owner_window: RefCell::new(None),
-            root_terminal: Cell::new(None),
-            synchronizing_actions: Cell::new(false),
-            actions_dirty: Cell::new(false),
+            window, bar, entry, search_button, stack, results, policy, runtime,
+            rebuilding: Cell::new(false), rebuild_dirty: Cell::new(false),
+            sections: RefCell::new(Vec::new()), rows: RefCell::new(Vec::new()),
+            initial_section: RefCell::new(None), last_section: RefCell::new(None),
+            view: RefCell::new(None), close: Signal::new(), search: Signal::new(),
+            notify: Signal::new(), error: RefCell::new(None),
+            entry_handler: Cell::new(None), bar_handler: Cell::new(None),
+            button_handler: Cell::new(None), direction_handler: Cell::new(None),
+            owner_window: RefCell::new(None), root_terminal: Cell::new(None),
+            synchronizing_actions: Cell::new(false), actions_dirty: Cell::new(false),
         }));
-        let weak = owner.downgrade();
-        owner
-            .widget()
-            .set_owned_body_capture(move || weak.upgrade().map(OwnedWidget::new))?;
-        let weak = owner.downgrade();
-        let handler = owner
-            .0
-            .entry
-            .connect_search_changed(move |_| with_owner(&weak, ShortcutsWindow::filter_search));
-        owner.0.entry_handler.set(Some(handler));
-        let weak = owner.downgrade();
-        let handler = owner
-            .0
-            .bar
-            .connect_changed(move |_| with_owner(&weak, ShortcutsWindow::search_mode_changed));
-        owner.0.bar_handler.set(Some(handler));
-        let weak = owner.downgrade();
-        let handler = owner.0.search_button.connect_toggled(move |change| {
-            with_owner(&weak, |owner| {
-                if owner.0.bar.search_mode() != change.current {
-                    owner
-                        .0
-                        .bar
-                        .set_search_mode(change.current)
-                        .map_err(service_error)?;
-                }
-                Ok(())
-            })
-        })?;
-        owner.0.button_handler.set(Some(handler));
-        let weak = owner.downgrade();
-        let handler = owner.widget().connect_direction_changed(move |_| {
-            with_owner(&weak, |owner| {
-                if owner.0.bar.search_mode() {
-                    owner.filter_search()?;
-                }
-                Ok(())
-            })
-        })?;
-        owner.0.direction_handler.set(Some(handler));
-        let weak = owner.downgrade();
-        let handler = owner.widget().connect_changed(move |change| {
-            if matches!(change, WidgetChange::Destroyed) {
-                if let Some(owner) = weak.upgrade() {
-                    owner.retire_owner_window();
-                    // GObject dispose: destroy drops every handler, pending ones included.
-                    owner.0.close.disconnect_all();
-                    owner.0.search.disconnect_all();
-                    owner.0.notify.disconnect_all();
-                }
+        let w = owner.downgrade();
+        owner.widget().set_owned_body_capture(move || w.upgrade().map(OwnedWidget::new))?;
+        let w = owner.downgrade();
+        owner.0.entry_handler.set(Some(owner.0.entry.connect_search_changed(move |_| with_owner(&w, Self::filter_search))));
+        let w = owner.downgrade();
+        owner.0.bar_handler.set(Some(owner.0.bar.connect_changed(move |_| with_owner(&w, Self::search_mode_changed))));
+        let w = owner.downgrade();
+        owner.0.button_handler.set(Some(owner.0.search_button.connect_toggled(move |c| {
+            with_owner(&w, |o| if o.0.bar.search_mode() != c.current { o.0.bar.set_search_mode(c.current).map_err(svc) } else { Ok(()) })
+        })?));
+        let w = owner.downgrade();
+        owner.0.direction_handler.set(Some(owner.widget().connect_direction_changed(move |_| {
+            with_owner(&w, |o| if o.0.bar.search_mode() { o.filter_search() } else { Ok(()) })
+        })?));
+        let w = owner.downgrade();
+        owner.0.root_terminal.set(Some(owner.widget().connect_changed(move |c| {
+            if let (WidgetChange::Destroyed, Some(o)) = (c, w.upgrade()) {
+                drop(o.0.owner_window.replace(None));
+                o.0.close.disconnect_all();
+                o.0.search.disconnect_all();
+                o.0.notify.disconnect_all();
             }
-        })?;
-        owner.0.root_terminal.set(Some(handler));
+        })?));
         for phase in [PropagationPhase::Target, PropagationPhase::Bubble] {
-            let controller = EventController::with_class(
-                &owner.widget(),
-                Rc::new(ShortcutsKeyController(owner.downgrade())),
-            )
-            .map_err(service_error)?;
-            controller
-                .set_propagation_phase(phase)
-                .map_err(service_error)?;
+            let ctrl = EventController::with_class(&owner.widget(), Rc::new(ShortcutsKeyController(owner.downgrade()))).map_err(svc)?;
+            ctrl.set_propagation_phase(phase).map_err(svc)?;
         }
         Ok(owner)
     }
 
-    pub fn widget(&self) -> WidgetState {
-        self.0.window.widget()
-    }
-
-    pub fn window(&self) -> Window {
-        self.0.window.clone()
-    }
-
-    pub fn search_entry(&self) -> SearchEntry {
-        self.0.entry.clone()
-    }
-
-    pub fn search_bar(&self) -> SearchBar {
-        self.0.bar.clone()
-    }
-
-    pub fn stack(&self) -> Stack {
-        self.0.stack.clone()
-    }
-
-    pub fn downgrade(&self) -> WeakShortcutsWindow {
-        WeakShortcutsWindow(Rc::downgrade(&self.0))
-    }
-
+    pub fn widget(&self) -> WidgetState { self.0.window.widget() }
+    pub fn window(&self) -> Window { self.0.window.clone() }
+    pub fn search_entry(&self) -> SearchEntry { self.0.entry.clone() }
+    pub fn search_bar(&self) -> SearchBar { self.0.bar.clone() }
+    pub fn stack(&self) -> Stack { self.0.stack.clone() }
+    pub fn downgrade(&self) -> WeakShortcutsWindow { crate::handle::RcHandle::downgrade(self) }
     pub fn sections(&self) -> Vec<ShortcutsSection> {
-        self.0
-            .sections
-            .borrow()
-            .iter()
-            .map(|binding| binding.section.clone())
-            .collect()
+        self.0.sections.borrow().iter().map(|b| b.section.clone()).collect()
     }
+    pub fn section_name(&self) -> Option<String> { self.0.stack.visible_child_name() }
+    pub fn view_name(&self) -> Option<String> { self.0.view.borrow().clone() }
+    pub fn advance_search(&self, now_ns: u64) -> Result<bool, ToolkitError> { self.0.entry.advance(now_ns) }
+    pub fn take_error(&self) -> Option<ToolkitError> { self.0.error.borrow_mut().take() }
 
-    pub fn set_window(&self, window: Option<&Window>) -> Result<(), ShortcutsWindowError> {
-        self.retire_owner_window();
+    pub fn set_window(&self, window: Option<&Window>) -> Result<(), ToolkitError> {
+        drop(self.0.owner_window.replace(None));
         if let Some(window) = window {
-            let weak = self.downgrade();
-            let keys_changed = window.connect_keys_changed(move |_| {
-                with_owner(&weak, ShortcutsWindow::synchronize_action_accelerators)
-            });
-            let weak = self.downgrade();
-            let terminal = window.widget().connect_changed(move |change| {
-                if matches!(change, WidgetChange::Destroyed) {
-                    if let Some(owner) = weak.upgrade() {
-                        owner.retire_owner_window();
-                    }
-                }
-            });
-            let terminal = match terminal {
-                Ok(handler) => handler,
-                Err(error) => {
-                    window.disconnect_keys_changed(keys_changed);
-                    return Err(error.into());
-                }
+            let w = self.downgrade();
+            let keys_changed = window.connect_keys_changed(move |_| with_owner(&w, Self::synchronize_action_accelerators));
+            let w = self.downgrade();
+            let terminal = match window.widget().connect_changed(move |c| {
+                if let (WidgetChange::Destroyed, Some(o)) = (c, w.upgrade()) { drop(o.0.owner_window.replace(None)); }
+            }) {
+                Ok(h) => h,
+                Err(e) => { window.disconnect_keys_changed(keys_changed); return Err(e.into()); }
             };
-            self.0.owner_window.replace(Some(ShortcutOwnerWindow {
-                window: window.downgrade(),
-                keys_changed,
-                terminal,
-            }));
+            self.0.owner_window.replace(Some(ShortcutOwnerWindow { window: window.downgrade(), keys_changed, terminal }));
         }
         self.synchronize_action_accelerators()
     }
 
-    fn retire_owner_window(&self) {
-        let retired = self.0.owner_window.replace(None);
-        drop(retired);
-    }
-
-    /// Copy the owner Window's application accelerators into every row. A nested request
-    /// during synchronization repeats the pass once the current one completes.
-    pub fn synchronize_action_accelerators(&self) -> Result<(), ShortcutsWindowError> {
+    pub fn synchronize_action_accelerators(&self) -> Result<(), ToolkitError> {
         self.0.actions_dirty.set(true);
-        if self.0.synchronizing_actions.replace(true) {
-            return Ok(());
-        }
-        let result = (|| {
+        if self.0.synchronizing_actions.replace(true) { return Ok(()); }
+        let res = (|| {
             while self.0.actions_dirty.replace(false) {
-                let window = self
-                    .0
-                    .owner_window
-                    .borrow()
-                    .as_ref()
-                    .and_then(|binding| binding.window.upgrade());
-                let Some(application) = window.as_ref().and_then(Window::get_application) else {
-                    return Ok(());
-                };
+                let win = self.0.owner_window.borrow().as_ref().and_then(|b| b.window.upgrade());
+                let Some(app) = win.as_ref().and_then(Window::get_application) else { return Ok(()); };
                 let mut changed = false;
-                for section in self.sections() {
-                    for group in section.groups() {
-                        for row in group.rows() {
-                            let before = row.shortcut_label().get_accelerator();
-                            row.synchronize_action(&application)
-                                .map_err(service_error)?;
-                            changed |= row.shortcut_label().get_accelerator() != before;
+                for s in self.sections() {
+                    for g in s.groups() {
+                        for r in g.rows() {
+                            let before = r.shortcut_label().get_accelerator();
+                            r.synchronize_action(&app).map_err(svc)?;
+                            changed |= r.shortcut_label().get_accelerator() != before;
                         }
                     }
                 }
-                if changed {
-                    self.rebuild_search()?;
-                }
+                if changed { self.rebuild_search()?; }
             }
             Ok(())
         })();
         self.0.synchronizing_actions.set(false);
-        result
+        res
     }
 
-    pub fn section_name(&self) -> Option<String> {
-        self.0.stack.visible_child_name()
+    pub fn property(&self, p: ShortcutsWindowProperty) -> Option<String> {
+        match p { ShortcutsWindowProperty::SectionName => self.section_name(), ShortcutsWindowProperty::ViewName => self.view_name() }
     }
 
-    pub fn view_name(&self) -> Option<String> {
-        self.0.view.borrow().clone()
+    pub fn set_property(&self, p: ShortcutsWindowProperty, value: Option<&str>) -> Result<(), ToolkitError> {
+        match p { ShortcutsWindowProperty::SectionName => self.set_section_name(value), ShortcutsWindowProperty::ViewName => self.set_view_name(value) }
     }
 
-    pub fn property(&self, property: ShortcutsWindowProperty) -> Option<String> {
-        match property {
-            ShortcutsWindowProperty::SectionName => self.section_name(),
-            ShortcutsWindowProperty::ViewName => self.view_name(),
-        }
-    }
-
-    pub fn set_property(
-        &self,
-        property: ShortcutsWindowProperty,
-        value: Option<&str>,
-    ) -> Result<(), ShortcutsWindowError> {
-        match property {
-            ShortcutsWindowProperty::SectionName => self.set_section_name(value),
-            ShortcutsWindowProperty::ViewName => self.set_view_name(value),
-        }
-    }
-
-    /// Terminal destroy: a destroyed window refuses the write and notifies nothing.
-    pub fn set_section_name(&self, name: Option<&str>) -> Result<(), ShortcutsWindowError> {
+    pub fn set_section_name(&self, name: Option<&str>) -> Result<(), ToolkitError> {
         self.widget().ensure_live()?;
         self.0.initial_section.replace(name.map(str::to_owned));
-        if let Some(child) = name.and_then(|name| self.0.stack.child_by_name(name)) {
-            self.0
-                .stack
-                .set_visible_child(child.id)
-                .map_err(service_error)?;
+        if let Some(child) = name.and_then(|n| self.0.stack.child_by_name(n)) {
+            self.0.stack.set_visible_child(child.id).map_err(svc)?;
         }
         self.notify(ShortcutsWindowProperty::SectionName);
         Ok(())
     }
 
-    pub fn set_view_name(&self, view: Option<&str>) -> Result<(), ShortcutsWindowError> {
+    pub fn set_view_name(&self, view: Option<&str>) -> Result<(), ToolkitError> {
         self.widget().ensure_live()?;
         self.0.view.replace(view.map(str::to_owned));
-        for section in self.sections() {
-            section
-                .set_property(
-                    "view-name",
-                    ShortcutsSectionValue::ViewName(view.map(str::to_owned)),
-                )
-                .map_err(service_error)?;
+        for s in self.sections() {
+            s.set_property("view-name", ShortcutsSectionValue::ViewName(view.map(str::to_owned))).map_err(svc)?;
         }
         self.notify(ShortcutsWindowProperty::ViewName);
         Ok(())
     }
 
-    pub fn add_section(
-        &self,
-        section: &ShortcutsSection,
-    ) -> Result<StackChildId, ShortcutsWindowError> {
-        let name = section_name(section)?;
-        let title = section_title(section)?;
+    pub fn add_section(&self, section: &ShortcutsSection) -> Result<StackChildId, ToolkitError> {
+        let (name, title) = (section_prop(section, true)?, section_prop(section, false)?);
         let token = OwnerId::new();
-        let weak = self.downgrade();
-        let changed = section
-            .connect_changed(move |_| with_owner(&weak, |owner| owner.section_changed(token)));
-        let weak = self.downgrade();
-        let terminal = section.widget().connect_changed(move |change| {
-            if matches!(change, WidgetChange::Destroyed) {
-                if let Some(owner) = weak.upgrade() {
-                    owner.retire_section(token);
-                }
-            }
-        });
-        let terminal = match terminal {
-            Ok(handler) => handler,
-            Err(error) => {
-                section.disconnect(changed);
-                return Err(error.into());
-            }
+        let w = self.downgrade();
+        let changed = section.connect_changed(move |_| with_owner(&w, |o| o.section_changed(token)));
+        let w = self.downgrade();
+        let terminal = match section.widget().connect_changed(move |c| {
+            if let (WidgetChange::Destroyed, Some(o)) = (c, w.upgrade()) { o.retire_section(token); }
+        }) {
+            Ok(h) => h,
+            Err(e) => { section.disconnect(changed); return Err(e.into()); }
         };
-        let binding = Rc::new(SectionBinding {
-            token,
-            section: section.clone(),
-            page: Cell::new(None),
-            changed,
-            terminal,
-        });
+        let binding = Rc::new(SectionBinding { token, section: section.clone(), page: Cell::new(None), changed, terminal });
         self.0.sections.borrow_mut().push(binding.clone());
-        let page = match self
-            .0
-            .stack
-            .add_titled(OwnedWidget::new(section.clone()), name, title)
-        {
-            Ok(page) => page,
-            Err(error) => {
-                self.retire_section(token);
-                return Err(service_error(error));
-            }
+        let page = match self.0.stack.add_titled(OwnedWidget::new(section.clone()), name, title) {
+            Ok(p) => p,
+            Err(e) => { self.retire_section(token); return Err(svc(e)); }
         };
         binding.page.set(Some(page));
-        section
-            .set_property(
-                "view-name",
-                ShortcutsSectionValue::ViewName(self.view_name()),
-            )
-            .map_err(service_error)?;
+        section.set_property("view-name", ShortcutsSectionValue::ViewName(self.view_name())).map_err(svc)?;
         section.widget().show()?;
         let visible = self.section_name();
-        if visible.as_deref() == Some(INTERNAL_SEARCH)
-            || visible.is_some() && *self.0.initial_section.borrow() == visible
-        {
-            self.0
-                .stack
-                .set_visible_child(page)
-                .map_err(service_error)?;
+        if visible.as_deref() == Some(INTERNAL_SEARCH) || (visible.is_some() && *self.0.initial_section.borrow() == visible) {
+            self.0.stack.set_visible_child(page).map_err(svc)?;
         }
         self.rebuild_search()?;
         self.synchronize_action_accelerators()?;
         Ok(page)
     }
 
-    pub fn remove_section(&self, section: &ShortcutsSection) -> Result<(), ShortcutsWindowError> {
-        let binding = {
-            let mut sections = self.0.sections.borrow_mut();
-            let index = sections
-                .iter()
-                .position(|binding| {
-                    binding
-                        .section
-                        .widget()
-                        .shares_state_with(&section.widget())
-                })
-                .ok_or(ShortcutsWindowError::ForeignSection)?;
-            sections.remove(index)
-        };
-        if let Some(page) = binding.page.take() {
-            self.0.stack.remove(page).map_err(service_error)?;
-        }
-        drop(binding);
-        self.rebuild_search()
-    }
-
-    /// Emit the close keybinding signal, then run the class default; returns the queued task.
-    /// Terminal destroy: a destroyed window emits neither close nor search.
-    pub fn close(&self) -> Result<Option<TaskId>, ShortcutsWindowError> {
+    pub fn close(&self) -> Result<Option<TaskId>, ToolkitError> {
         self.widget().ensure_live()?;
         let close = &self.0.close;
         close.emit_in(self, &close.phase_ids(false), |_, ()| false, || false);
-        let task = self.0.class.close(self)?;
+        let task = self.close_default()?;
         close.emit_in(self, &close.phase_ids(true), |_, ()| false, || false);
         Ok(task)
     }
 
-    /// Emit the search keybinding signal, then run the class default.
-    pub fn search(&self) -> Result<(), ShortcutsWindowError> {
+    pub fn search(&self) -> Result<(), ToolkitError> {
         self.widget().ensure_live()?;
         self.0.search.emit(self);
-        self.0.class.search(self)
+        self.search_default()
     }
 
-    pub fn close_default(&self) -> Result<Option<TaskId>, ShortcutsWindowError> {
-        let Some(runtime) = &self.0.runtime else {
-            return self.0.window.close_attached().map_err(service_error);
-        };
-        let runtime = runtime
-            .upgrade()
-            .ok_or(ShortcutsWindowError::RuntimeExpired)?;
-        self.0.window.close(&runtime).map_err(service_error)
+    pub(crate) fn close_default(&self) -> Result<Option<TaskId>, ToolkitError> {
+        let Some(rt) = &self.0.runtime else { return self.0.window.close_attached().map_err(svc); };
+        let rt = rt.upgrade().ok_or_else(|| err(ErrorKind::InvalidArgument, "shortcuts window: runtime expired"))?;
+        self.0.window.close(&rt).map_err(svc)
     }
 
-    pub fn search_default(&self) -> Result<(), ShortcutsWindowError> {
-        self.0.bar.set_search_mode(true).map_err(service_error)
+    pub(crate) fn search_default(&self) -> Result<(), ToolkitError> {
+        self.0.bar.set_search_mode(true).map_err(svc)
     }
 
-    /// Deliver a due search debounce; returns whether search-changed ran.
-    pub fn advance_search(&self, now_ns: u64) -> Result<bool, SearchEntryError> {
-        self.0.entry.advance(now_ns)
+    crate::signal_methods! {
+        pub connect connect_close(&ShortcutsWindow) => [0.close];
+        pub connect_after connect_close_after(&ShortcutsWindow) => [0.close];
+        pub connect connect_search(&ShortcutsWindow) => [0.search];
+        pub connect connect_notify(&ShortcutsWindowNotification) => [0.notify];
     }
 
-    pub fn connect_close(&self, callback: impl Fn(&ShortcutsWindow) + 'static) -> HandlerId {
-        self.0.close.connect(callback)
+    pub fn disconnect(&self, h: HandlerId) -> bool {
+        self.0.close.disconnect(h) || self.0.search.disconnect(h) || self.0.notify.disconnect(h)
     }
 
-    /// close is G_SIGNAL_RUN_LAST: these handlers run after the class method.
-    pub fn connect_close_after(&self, callback: impl Fn(&ShortcutsWindow) + 'static) -> HandlerId {
-        self.0.close.connect_after(callback)
-    }
-
-    pub fn connect_search(&self, callback: impl Fn(&ShortcutsWindow) + 'static) -> HandlerId {
-        self.0.search.connect(callback)
-    }
-
-    pub fn connect_notify(
-        &self,
-        callback: impl Fn(&ShortcutsWindowNotification) + 'static,
-    ) -> HandlerId {
-        self.0.notify.connect(callback)
-    }
-
-    pub fn disconnect(&self, handler: HandlerId) -> bool {
-        self.0.close.disconnect(handler)
-            || self.0.search.disconnect(handler)
-            || self.0.notify.disconnect(handler)
-    }
-
-    /// Latest failure from a callback-driven update (search, section or accelerator change).
-    pub fn take_error(&self) -> Option<ShortcutsWindowError> {
-        self.0.error.borrow_mut().take()
-    }
-
-    fn search_mode_changed(&self) -> Result<(), ShortcutsWindowError> {
+    fn search_mode_changed(&self) -> Result<(), ToolkitError> {
         let mode = self.0.bar.search_mode();
-        if self.0.search_button.is_active() != mode {
-            self.0.search_button.set_active(mode)?;
-        }
-        if !mode {
-            self.show_last_section()?;
-        }
+        if self.0.search_button.is_active() != mode { self.0.search_button.set_active(mode)?; }
+        if !mode { self.show_last_section()?; }
         Ok(())
     }
 
-    // Returns whether the remembered section still exists and is now visible.
-    fn show_last_section(&self) -> Result<bool, ShortcutsWindowError> {
+    fn show_last_section(&self) -> Result<bool, ToolkitError> {
         let name = self.0.last_section.borrow().clone();
-        let Some(name) = name.filter(|name| self.0.stack.child_by_name(name).is_some()) else {
-            return Ok(false);
-        };
-        self.0
-            .stack
-            .set_visible_child_name(&name)
-            .map_err(service_error)?;
+        let Some(name) = name.filter(|n| self.0.stack.child_by_name(n).is_some()) else { return Ok(false); };
+        self.0.stack.set_visible_child_name(&name).map_err(svc)?;
         Ok(true)
     }
 
-    fn section_changed(&self, token: OwnerId) -> Result<(), ShortcutsWindowError> {
-        let binding = self
-            .0
-            .sections
-            .borrow()
-            .iter()
-            .find(|binding| binding.token == token)
-            .cloned()
-            .ok_or(ShortcutsWindowError::ForeignSection)?;
-        let Some(page) = binding.page.get() else {
-            return Ok(());
-        };
-        for (property, value) in [
-            (StackChildProperty::Name, section_name(&binding.section)?),
-            (StackChildProperty::Title, section_title(&binding.section)?),
+    fn section_changed(&self, token: OwnerId) -> Result<(), ToolkitError> {
+        let binding = self.0.sections.borrow().iter().find(|b| b.token == token).cloned()
+            .ok_or_else(|| err(ErrorKind::ForeignChild, "shortcuts window: foreign section"))?;
+        let Some(page) = binding.page.get() else { return Ok(()); };
+        for (prop, val) in [
+            (StackChildProperty::Name, section_prop(&binding.section, true)?),
+            (StackChildProperty::Title, section_prop(&binding.section, false)?),
         ] {
-            self.0
-                .stack
-                .set_child_property(page, property, StackChildPropertyValue::Text(Some(value)))
-                .map_err(service_error)?;
+            self.0.stack.set_child_property(page, prop, StackChildPropertyValue::Text(Some(val))).map_err(svc)?;
         }
         self.rebuild_search()?;
         self.synchronize_action_accelerators()
@@ -763,236 +403,124 @@ impl ShortcutsWindow {
 
     fn retire_section(&self, token: OwnerId) {
         let retired = {
-            let mut sections = self.0.sections.borrow_mut();
-            sections
-                .iter()
-                .position(|binding| binding.token == token)
-                .map(|index| sections.remove(index))
+            let mut s = self.0.sections.borrow_mut();
+            s.iter().position(|b| b.token == token).map(|i| s.remove(i))
         };
         drop(retired);
-        if let Err(error) = self.rebuild_search() {
-            self.store_error(error);
-        }
+        if let Err(e) = self.rebuild_search() { self.0.error.replace(Some(e)); }
     }
 
-    // Rebuild the copied search rows; a nested request repeats the rebuild afterwards.
-    fn rebuild_search(&self) -> Result<(), ShortcutsWindowError> {
+    fn rebuild_search(&self) -> Result<(), ToolkitError> {
         self.0.rebuild_dirty.set(true);
-        if self.0.rebuilding.replace(true) {
-            return Ok(());
-        }
-        let mut result = Ok(());
-        while result.is_ok() && self.0.rebuild_dirty.replace(false) {
-            result = self.rebuild_search_once();
-        }
+        if self.0.rebuilding.replace(true) { return Ok(()); }
+        let mut res = Ok(());
+        while res.is_ok() && self.0.rebuild_dirty.replace(false) { res = self.rebuild_search_once(); }
         self.0.rebuilding.set(false);
-        result
+        res
     }
 
-    fn rebuild_search_once(&self) -> Result<(), ShortcutsWindowError> {
-        let mut staged = Vec::new();
-        let mut seen = Vec::new();
+    fn rebuild_search_once(&self) -> Result<(), ToolkitError> {
+        let (mut staged, mut seen) = (Vec::new(), Vec::new());
         let sections = self.0.sections.borrow().clone();
-        for binding in sections
-            .iter()
-            .filter(|binding| binding.page.get().is_some())
-        {
-            for group in binding.section.groups() {
-                for row in group.rows() {
-                    let title = match row.property("title").map_err(service_error)? {
-                        ShortcutsShortcutValue::Title(value) => value,
-                        _ => return Err(ShortcutsWindowError::WrongProperty),
+        for b in sections.iter().filter(|b| b.page.get().is_some()) {
+            for g in b.section.groups() {
+                for row in g.rows() {
+                    let title = match row.property("title").map_err(svc)? {
+                        ShortcutsShortcutValue::Title(v) => v,
+                        _ => return Err(err(ErrorKind::InvalidProperty, "shortcuts window: wrong property")),
                     };
-                    let accelerator = row.shortcut_label().get_accelerator();
-                    let kind = match row.property("shortcut-type").map_err(service_error)? {
-                        ShortcutsShortcutValue::Kind(value) => value,
-                        _ => return Err(ShortcutsWindowError::WrongProperty),
+                    let accel = row.shortcut_label().get_accelerator();
+                    let kind = match row.property("shortcut-type").map_err(svc)? {
+                        ShortcutsShortcutValue::Kind(v) => v,
+                        _ => return Err(err(ErrorKind::InvalidProperty, "shortcuts window: wrong property")),
                     };
-                    let key = (title.clone(), kind, accelerator.clone());
-                    if seen.contains(&key) {
-                        continue;
-                    }
+                    let key = (title.clone(), kind, accel.clone());
+                    if seen.contains(&key) { continue; }
                     seen.push(key);
-                    let keywords =
-                        format!("{} {}", accelerator.as_deref().unwrap_or_default(), title)
-                            .to_lowercase();
-                    staged.push((
-                        self.duplicate_row(&row, accelerator.as_deref(), &title)?,
-                        keywords,
-                    ));
+                    let kw = format!("{} {}", accel.as_deref().unwrap_or_default(), title).to_lowercase();
+                    staged.push((self.duplicate_row(&row, accel.as_deref(), &title)?, kw));
                 }
             }
         }
-        let old = std::mem::take(&mut *self.0.rows.borrow_mut());
-        for row in old {
-            self.0.results.remove(row.child).map_err(service_error)?;
+        for row in std::mem::take(&mut *self.0.rows.borrow_mut()) {
+            self.0.results.remove(row.child).map_err(svc)?;
         }
         for (row, keywords) in staged {
             row.widget().show()?;
-            let child = self
-                .0
-                .results
-                .pack_start(OwnedWidget::new(row.clone()), false, true, 0)
-                .map_err(service_error)?;
-            self.0.rows.borrow_mut().push(SearchRow {
-                row,
-                keywords,
-                child,
-            });
+            let child = self.0.results.pack_start(OwnedWidget::new(row.clone()), false, true, 0).map_err(svc)?;
+            self.0.rows.borrow_mut().push(SearchRow { row, keywords, child });
         }
-        if self.0.bar.search_mode() {
-            self.filter_search()?;
-        }
+        if self.0.bar.search_mode() { self.filter_search()?; }
         Ok(())
     }
 
-    fn duplicate_row(
-        &self,
-        row: &ShortcutsShortcut,
-        accelerator: Option<&str>,
-        title: &str,
-    ) -> Result<ShortcutsShortcut, ShortcutsWindowError> {
-        let duplicate = ShortcutsShortcut::new(accelerator, title, self.0.policy.clone())
-            .map_err(service_error)?;
-        duplicate
-            .set_translation_context(&row.translation_context())
-            .map_err(service_error)?;
+    fn duplicate_row(&self, row: &ShortcutsShortcut, accel: Option<&str>, title: &str) -> Result<ShortcutsShortcut, ToolkitError> {
+        let dup = ShortcutsShortcut::new(accel, title, self.0.policy.clone()).map_err(svc)?;
+        dup.set_translation_context(&row.translation_context()).map_err(svc)?;
         for name in ["direction", "shortcut-type", "action-name"] {
-            duplicate
-                .set_property(name, row.property(name).map_err(service_error)?)
-                .map_err(service_error)?;
+            dup.set_property(name, row.property(name).map_err(svc)?).map_err(svc)?;
         }
-        for (flag, property) in [("icon-set", "icon"), ("subtitle-set", "subtitle")] {
-            if !matches!(
-                row.property(flag).map_err(service_error)?,
-                ShortcutsShortcutValue::Boolean(true)
-            ) {
-                continue;
-            }
-            if property == "icon" {
-                duplicate
-                    .icon_image()
-                    .set_icon_provider(row.icon_image().icon_provider())
-                    .map_err(service_error)?;
-            }
-            duplicate
-                .set_property(property, row.property(property).map_err(service_error)?)
-                .map_err(service_error)?;
+        for (flag, prop) in [("icon-set", "icon"), ("subtitle-set", "subtitle")] {
+            if !matches!(row.property(flag).map_err(svc)?, ShortcutsShortcutValue::Boolean(true)) { continue; }
+            if prop == "icon" { dup.icon_image().set_icon_provider(row.icon_image().icon_provider()).map_err(svc)?; }
+            dup.set_property(prop, row.property(prop).map_err(svc)?).map_err(svc)?;
         }
-        duplicate
-            .set_filter_direction(Some(self.widget().direction()))
-            .map_err(service_error)?;
-        duplicate.widget().set_no_show_all(true)?;
-        Ok(duplicate)
+        dup.set_filter_direction(Some(self.widget().direction())).map_err(svc)?;
+        dup.widget().set_no_show_all(true)?;
+        Ok(dup)
     }
 
-    fn filter_search(&self) -> Result<(), ShortcutsWindowError> {
-        let query = self
-            .0
-            .entry
-            .entry()
-            .get_text()
-            .map_err(service_error)?
-            .to_lowercase();
-        if query.is_empty() && self.show_last_section()? {
-            return Ok(());
+    fn filter_search(&self) -> Result<(), ToolkitError> {
+        let query = self.0.entry.entry().get_text().map_err(svc)?.to_lowercase();
+        if query.is_empty() && self.show_last_section()? { return Ok(()); }
+        let prev = self.section_name();
+        if prev.as_deref().is_some_and(|n| n != INTERNAL_SEARCH && n != EMPTY_SEARCH) {
+            self.0.last_section.replace(prev);
         }
-        let previous = self.section_name();
-        if previous
-            .as_deref()
-            .is_some_and(|name| name != INTERNAL_SEARCH && name != EMPTY_SEARCH)
-        {
-            self.0.last_section.replace(previous);
-        }
-        let rows: Vec<_> = self
-            .0
-            .rows
-            .borrow()
-            .iter()
-            .map(|row| (row.row.clone(), row.keywords.clone()))
-            .collect();
+        let rows: Vec<_> = self.0.rows.borrow().iter().map(|r| (r.row.clone(), r.keywords.clone())).collect();
         let mut any = false;
-        for (row, keywords) in rows {
-            row.set_filter_direction(Some(self.widget().direction()))
-                .map_err(service_error)?;
-            let visible = keywords.contains(&query) && row.widget().is_child_visible();
-            row.widget().set_visible(visible)?;
-            any |= visible;
+        for (row, kw) in rows {
+            row.set_filter_direction(Some(self.widget().direction())).map_err(svc)?;
+            let vis = kw.contains(&query) && row.widget().is_child_visible();
+            row.widget().set_visible(vis)?;
+            any |= vis;
         }
-        self.0
-            .stack
-            .set_visible_child_name(if any { INTERNAL_SEARCH } else { EMPTY_SEARCH })
-            .map_err(service_error)?;
+        self.0.stack.set_visible_child_name(if any { INTERNAL_SEARCH } else { EMPTY_SEARCH }).map_err(svc)?;
         Ok(())
     }
 
     fn notify(&self, property: ShortcutsWindowProperty) {
-        self.0.notify.emit(&ShortcutsWindowNotification {
-            property,
-            value: self.property(property),
-        });
-    }
-
-    fn store_error(&self, error: ShortcutsWindowError) {
-        self.0.error.replace(Some(error));
+        self.0.notify.emit(&ShortcutsWindowNotification { property, value: self.property(property) });
     }
 }
 
 struct ShortcutsKeyController(WeakShortcutsWindow);
 
 impl EventControllerClass for ShortcutsKeyController {
-    fn handle_event(
-        &self,
-        _controller: &EventController,
-        event: &GdkEvent,
-    ) -> Result<bool, ControllerError> {
-        if event.get_event_type() != GdkEventType::KeyPress {
-            return Ok(false);
-        }
-        let Some(owner) = self.0.upgrade() else {
-            return Ok(false);
-        };
-        let modifiers = event.get_state().unwrap_or(0)
+    fn handle_event(&self, _: &EventController, event: &GdkEvent) -> Result<bool, ControllerError> {
+        if event.get_event_type() != GdkEventType::KeyPress { return Ok(false); }
+        let Some(owner) = self.0.upgrade() else { return Ok(false); };
+        let mods = event.get_state().unwrap_or(0)
             & crate::accelerator::ACCEL_MODIFIER_MASK
             & !(crate::accelerator::ACCEL_LOCK | crate::accelerator::ACCEL_MOD2);
-        let keyval = event.get_keyval();
-        let result = if keyval == Some(crate::keysym::keyval_from_name("Escape")) && modifiers == 0
-        {
-            if owner.0.bar.search_mode() {
-                owner.0.bar.set_search_mode(false).map_err(service_error)
-            } else {
-                owner.close().map(drop)
-            }
-        } else if keyval == Some(crate::keysym::keyval_from_name("f"))
-            && modifiers == crate::accelerator::ACCEL_CONTROL
-        {
+        let kv = event.get_keyval();
+        let res = if kv == Some(crate::keysym::keyval_from_name("Escape")) && mods == 0 {
+            if owner.0.bar.search_mode() { owner.0.bar.set_search_mode(false).map_err(svc) } else { owner.close().map(drop) }
+        } else if kv == Some(crate::keysym::keyval_from_name("f")) && mods == crate::accelerator::ACCEL_CONTROL {
             owner.search()
         } else {
             return Ok(false);
         };
-        if let Err(error) = result {
-            owner.store_error(error);
-        }
+        if let Err(e) = res { owner.0.error.replace(Some(e)); }
         Ok(true)
     }
 }
 
-fn service_error(error: impl std::fmt::Display) -> ShortcutsWindowError {
-    ShortcutsWindowError::Service(error.to_string())
-}
-
-fn section_name(section: &ShortcutsSection) -> Result<String, ShortcutsWindowError> {
-    match section.property("section-name").map_err(service_error)? {
-        ShortcutsSectionValue::SectionName(value) => {
-            Ok(value.unwrap_or_else(|| DEFAULT_SECTION.to_owned()))
-        }
-        _ => Err(ShortcutsWindowError::WrongProperty),
-    }
-}
-
-fn section_title(section: &ShortcutsSection) -> Result<String, ShortcutsWindowError> {
-    match section.property("title").map_err(service_error)? {
-        ShortcutsSectionValue::Title(title) => Ok(title),
-        _ => Err(ShortcutsWindowError::WrongProperty),
+fn section_prop(section: &ShortcutsSection, is_name: bool) -> Result<String, ToolkitError> {
+    let key = if is_name { "section-name" } else { "title" };
+    match section.property(key).map_err(svc)? {
+        ShortcutsSectionValue::SectionName(v) if is_name => Ok(v.unwrap_or_else(|| DEFAULT_SECTION.to_owned())),
+        ShortcutsSectionValue::Title(t) if !is_name => Ok(t),
+        _ => Err(err(ErrorKind::InvalidProperty, "shortcuts window: wrong property")),
     }
 }

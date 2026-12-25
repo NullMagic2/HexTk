@@ -9,47 +9,33 @@
 
 #![deny(unsafe_code)]
 
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::image::{ImageResourceNamespace, ImageResourceProvider};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::io::{self, Read};
 use std::rc::{Rc, Weak};
-
-/// Error constructing an in-memory resource bundle.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ResourceError {
-    Invalid(String),
-    DuplicateId(String),
-}
-
-impl fmt::Display for ResourceError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid(msg) => write!(f, "invalid resource: {msg}"),
-            Self::DuplicateId(id) => write!(f, "duplicate resource path: {id}"),
-        }
-    }
-}
-
-impl std::error::Error for ResourceError {}
 
 /// In-memory text/UI/CSS resources addressed by absolute resource path.
 #[derive(Clone, Default)]
 pub struct BuilderResources(BTreeMap<String, Rc<str>>);
 
 impl BuilderResources {
-    pub fn new(entries: impl IntoIterator<Item = (String, String)>) -> Result<Self, ResourceError> {
+    pub fn new(entries: impl IntoIterator<Item = (String, String)>) -> Result<Self, ToolkitError> {
         let mut resources = BTreeMap::new();
         for (path, text) in entries {
             if !path.starts_with('/') || path.contains('\0') {
-                return Err(ResourceError::Invalid("resource path".into()));
+                return Err(ToolkitError::new(
+                    ErrorDomain::Settings,
+                    ErrorKind::InvalidArgument,
+                    "resource: invalid resource path",
+                ));
             }
             if resources
                 .insert(path.clone(), Rc::<str>::from(text))
                 .is_some()
             {
-                return Err(ResourceError::DuplicateId(path));
+                return Err(ToolkitError::message(ErrorDomain::Settings, ErrorKind::AlreadyAttached, format!("resource: duplicate id: {:?}", path)));
             }
         }
         Ok(Self(resources))
@@ -81,10 +67,6 @@ struct RegistryInner {
 #[derive(Clone)]
 pub struct ResourceRegistry(Rc<RegistryInner>);
 
-thread_local! {
-    static DEFAULT_RESOURCES: ResourceRegistry = ResourceRegistry::new();
-}
-
 impl Default for ResourceRegistry {
     fn default() -> Self {
         Self::new()
@@ -100,9 +82,9 @@ impl ResourceRegistry {
         }))
     }
 
-    /// The thread's registry: what g_resources_register reaches and CSS reads by default.
+    /// The active UI island's registry: what g_resources_register reaches and CSS reads by default.
     pub fn get_default() -> Self {
-        DEFAULT_RESOURCES.with(Clone::clone)
+        crate::island::default_resources()
     }
 
     /// g_resources_register for a text bundle (UI, CSS, SVG); later bundles win.

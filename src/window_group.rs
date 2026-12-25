@@ -8,6 +8,7 @@
 //! for automatic native windows. Toplevels list in creation order, hidden and popups included.
 //! Provenance: GTK3.24.52 gtkwindowgroup.c and gtkmain.c, LGPL-2.0-or-later.
 
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::gdk_device::GdkDevice;
 use crate::identity::OwnerId;
 use crate::signal::{HandlerId, Signal};
@@ -15,29 +16,7 @@ use crate::widget::{WidgetChange, WidgetError, WidgetState};
 use crate::widget_object::OwnedWidget;
 use crate::window::{WeakWindow, Window};
 use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
-
-#[derive(Debug)]
-pub enum WindowGroupError {
-    Widget(WidgetError),
-    NotMember,
-    /// A root still owns grab records in its previous group.
-    StaleOperation,
-}
-
-impl std::fmt::Display for WindowGroupError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "window group: {self:?}")
-    }
-}
-
-impl std::error::Error for WindowGroupError {}
-
-impl From<WidgetError> for WindowGroupError {
-    fn from(error: WidgetError) -> Self {
-        Self::Widget(error)
-    }
-}
+use std::rc::Rc;
 
 struct Grab {
     id: OwnerId,
@@ -57,7 +36,8 @@ impl Drop for Grab {
     }
 }
 
-struct GroupInner {
+#[doc(hidden)]
+pub struct GroupInner {
     members: RefCell<Vec<WeakWindow>>,
     grabs: RefCell<Vec<Grab>>,
     observed_windows: RefCell<Vec<WeakWindow>>,
@@ -66,14 +46,8 @@ struct GroupInner {
 #[derive(Clone)]
 pub struct WindowGroup(Rc<GroupInner>);
 
-#[derive(Clone)]
-pub struct WeakWindowGroup(Weak<GroupInner>);
-
-impl WeakWindowGroup {
-    pub fn upgrade(&self) -> Option<WindowGroup> {
-        self.0.upgrade().map(WindowGroup)
-    }
-}
+crate::impl_rc_handle!(WindowGroup => GroupInner);
+pub type WeakWindowGroup = crate::handle::WeakHandle<WindowGroup>;
 
 impl Default for WindowGroup {
     fn default() -> Self {
@@ -87,7 +61,7 @@ fn same_device(device: &GdkDevice, grabbed: &GdkDevice) -> bool {
 
 impl WindowGroup {
     pub fn downgrade(&self) -> WeakWindowGroup {
-        WeakWindowGroup(Rc::downgrade(&self.0))
+        crate::handle::RcHandle::downgrade(self)
     }
 
     pub fn new() -> Self {
@@ -96,6 +70,20 @@ impl WindowGroup {
             grabs: RefCell::new(Vec::new()),
             observed_windows: RefCell::new(Vec::new()),
         }))
+    }
+
+    /// Spawns a dedicated UI Island OS thread owning a fresh WindowGroup and MainLoop.
+    pub fn spawn_island<F>(
+        name: impl Into<String>,
+        init: F,
+    ) -> Result<crate::island::IslandHandle, ToolkitError>
+    where
+        F: FnOnce(&WindowGroup, &crate::island::UiIslandSession) + Send + 'static,
+    {
+        crate::island::UiIsland::spawn(name, move |session| {
+            let group = WindowGroup::new();
+            init(&group, session);
+        })
     }
 
     pub fn same_group(&self, other: &Self) -> bool {
@@ -108,7 +96,7 @@ impl WindowGroup {
             .is_some_and(|group| group.same_group(self))
     }
 
-    pub fn add_window(&self, window: &Window) -> Result<(), WindowGroupError> {
+    pub fn add_window(&self, window: &Window) -> Result<(), ToolkitError> {
         window.widget().ensure_live()?;
         if self.is_explicit_group_of(window) {
             return Ok(());
@@ -125,10 +113,10 @@ impl WindowGroup {
         Ok(())
     }
 
-    pub fn remove_window(&self, window: &Window) -> Result<(), WindowGroupError> {
+    pub fn remove_window(&self, window: &Window) -> Result<(), ToolkitError> {
         window.widget().ensure_live()?;
         if !self.is_explicit_group_of(window) {
-            return Err(WindowGroupError::NotMember);
+            return Err(ToolkitError::new(ErrorDomain::Window, ErrorKind::InvalidArgument, "window group: not member"));
         }
         self.cleanup_window(window)?;
         window.widget().ensure_live()?;
@@ -204,17 +192,17 @@ impl WindowGroup {
         self.current_grab(Some(device)).map(|(_, object)| object)
     }
 
-    pub fn add_grab(&self, object: &OwnedWidget) -> Result<bool, WindowGroupError> {
+    pub fn add_grab(&self, object: &OwnedWidget) -> Result<bool, ToolkitError> {
         self.add_grab_internal(object, None, false)
             .map(|id| id.is_some())
     }
 
-    pub fn add_device_grab(
+    pub(crate) fn add_device_grab(
         &self,
         object: &OwnedWidget,
         device: &GdkDevice,
         block_others: bool,
-    ) -> Result<bool, WindowGroupError> {
+    ) -> Result<bool, ToolkitError> {
         self.add_grab_internal(object, Some(device.clone()), block_others)
             .map(|id| id.is_some())
     }
@@ -224,7 +212,7 @@ impl WindowGroup {
         object: &OwnedWidget,
         device: Option<GdkDevice>,
         block_others: bool,
-    ) -> Result<Option<OwnerId>, WindowGroupError> {
+    ) -> Result<Option<OwnerId>, ToolkitError> {
         let widget = object.widget_state();
         widget.ensure_live()?;
         if device.is_none()
@@ -234,9 +222,9 @@ impl WindowGroup {
         }
         let group = widget
             .input_window_group()?
-            .ok_or(WindowGroupError::NotMember)?;
+            .ok_or(ToolkitError::new(ErrorDomain::Window, ErrorKind::InvalidArgument, "window group: not member"))?;
         if !group.same_group(self) {
-            return Err(WindowGroupError::NotMember);
+            return Err(ToolkitError::new(ErrorDomain::Window, ErrorKind::InvalidArgument, "window group: not member"));
         }
         if device
             .as_ref()
@@ -280,7 +268,7 @@ impl WindowGroup {
     pub(crate) fn add_owned_grab(
         &self,
         object: &OwnedWidget,
-    ) -> Result<Option<OwnerId>, WindowGroupError> {
+    ) -> Result<Option<OwnerId>, ToolkitError> {
         self.add_grab_internal(object, None, false)
     }
 
@@ -290,7 +278,7 @@ impl WindowGroup {
         object: &OwnedWidget,
         device: &GdkDevice,
         block_others: bool,
-    ) -> Result<Option<OwnerId>, WindowGroupError> {
+    ) -> Result<Option<OwnerId>, ToolkitError> {
         let existing = self
             .current_grab(Some(device))
             .filter(|(_, current)| {
@@ -366,10 +354,6 @@ impl WindowGroup {
         Ok(true)
     }
 
-    pub fn remove_device_grab(&self, widget: &WidgetState, device: &GdkDevice) -> bool {
-        self.remove_device_grab_checked(widget, device)
-            .unwrap_or(false)
-    }
 
     pub(crate) fn remove_device_grab_checked(
         &self,
@@ -406,7 +390,7 @@ impl WindowGroup {
             .input_window_group()?
             .is_none_or(|group| !group.same_group(self))
         {
-            return Err(WidgetError::HierarchyUnavailable);
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable"));
         }
         Ok(())
     }
@@ -551,13 +535,6 @@ impl WindowGroup {
         }
     }
 
-    pub(crate) fn widget_device_is_shadowed(
-        &self,
-        widget: &WidgetState,
-        device: &GdkDevice,
-    ) -> Result<bool, WidgetError> {
-        self.widget_is_shadowed_by_grabs(widget, Some(device))
-    }
 
     fn widget_is_shadowed_by_grabs(
         &self,
@@ -735,12 +712,9 @@ impl WindowEnvironment {
             .collect()
     }
 
-    pub(crate) fn connect_registered(&self, callback: impl Fn(&Window) + 'static) -> HandlerId {
-        self.0.registered.connect(callback)
-    }
-
-    pub(crate) fn disconnect_registered(&self, handler: HandlerId) -> bool {
-        self.0.registered.disconnect(handler)
+    crate::signal_methods! {
+        pub(crate) connect connect_registered(&Window) => [0.registered];
+        pub(crate) disconnect disconnect_registered => [0.registered];
     }
 
     // Window calls this only after its body and internal observers are ready.
@@ -787,7 +761,7 @@ impl WindowEnvironment {
     async fn replace_default_icon(
         &self,
         source: crate::window::WindowIconSource,
-    ) -> Result<(), crate::window::WindowIconError> {
+    ) -> Result<(), ToolkitError> {
         source.images(&self.icon_theme())?;
         self.0.default_icons.replace(source);
         let mut first_failure = None;
@@ -802,7 +776,7 @@ impl WindowEnvironment {
     pub async fn set_default_icon_list(
         &self,
         images: &[std::sync::Arc<crate::image::ImagePixels>],
-    ) -> Result<(), crate::window::WindowIconError> {
+    ) -> Result<(), ToolkitError> {
         self.replace_default_icon(crate::window::WindowIconSource::Pixels(images.to_vec()))
             .await
     }
@@ -810,14 +784,14 @@ impl WindowEnvironment {
     pub async fn set_default_icon(
         &self,
         image: std::sync::Arc<crate::image::ImagePixels>,
-    ) -> Result<(), crate::window::WindowIconError> {
+    ) -> Result<(), ToolkitError> {
         self.set_default_icon_list(&[image]).await
     }
 
     pub async fn set_default_icon_from_file(
         &self,
         path: &std::path::Path,
-    ) -> Result<(), crate::window::WindowIconError> {
+    ) -> Result<(), ToolkitError> {
         let image = crate::window::load_window_icon_file(path)?;
         self.set_default_icon(image).await
     }
@@ -825,7 +799,7 @@ impl WindowEnvironment {
     pub async fn set_default_icon_name(
         &self,
         name: Option<&str>,
-    ) -> Result<(), crate::window::WindowIconError> {
+    ) -> Result<(), ToolkitError> {
         let source = match name {
             Some(name) => crate::window::WindowIconSource::Name(std::sync::Arc::from(name)),
             None => crate::window::WindowIconSource::Pixels(Vec::new()),
@@ -852,11 +826,11 @@ pub fn grab_get_current(environment: &WindowEnvironment) -> Option<OwnedWidget> 
     environment.default_group().get_current_grab()
 }
 
-fn widget_group(widget: &WidgetState) -> Result<WindowGroup, WindowGroupError> {
+fn widget_group(widget: &WidgetState) -> Result<WindowGroup, ToolkitError> {
     widget.ensure_live()?;
     widget
         .input_window_group()?
-        .ok_or(WindowGroupError::NotMember)
+        .ok_or(ToolkitError::new(ErrorDomain::Window, ErrorKind::InvalidArgument, "window group: not member"))
 }
 
 /// Device controls resolve the same explicit root authority as Widget grabs.
@@ -864,13 +838,13 @@ pub fn device_grab_add(
     object: &OwnedWidget,
     device: &GdkDevice,
     block_others: bool,
-) -> Result<bool, WindowGroupError> {
+) -> Result<bool, ToolkitError> {
     widget_group(&object.widget_state())?.add_device_grab(object, device, block_others)
 }
 
 pub fn device_grab_remove(
     widget: &WidgetState,
     device: &GdkDevice,
-) -> Result<bool, WindowGroupError> {
+) -> Result<bool, ToolkitError> {
     Ok(widget_group(widget)?.remove_device_grab_checked(widget, device)?)
 }

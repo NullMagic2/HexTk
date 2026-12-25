@@ -1,99 +1,74 @@
-//! Module: hex_toolkit.stack
-//! Purpose: Own ordered pages and source-derived caller-frame switching policy.
-//! Created: 2026-10-05
-//! Architecture: Owned pages use exclusive parent claims and child-visible gates; property
-//! notifications run outside borrows, then transitions start as in GTK. The class measures
-//! and paints the CSS box, realizes view/bin windows, allocates pages in bin coordinates,
-//! restores page focus, reports the visible page to accessibility and composes rasters.
-//! Source provenance: GTK3.24.52 gtkstack.c, Alexander Larsson/Red Hat,
-//! LGPL-2.0-or-later; gtkprogresstracker.c, Matthew Watson/Endless Mobile,
-//! LGPL-2.1-or-later. Independent Rust translation.
+//! Ordered page stack container with GTK3 transitions, focus memory, and native bin/view windows.
 
-use crate::geometry::{GeometryError, PixelRect};
-use crate::identity::OwnerId;
-use crate::layout::{LayoutError, MAX_PIXEL_COUNT, RequestedSize};
-use crate::signal::{HandlerId, Signal};
-use crate::widget::{
-    PropertyChange, WeakWidgetState, WidgetChange, WidgetClassError, WidgetError,
-    WidgetParentError, WidgetState,
+use crate::accessibility::{Accessible, AccessibleChildChangeKind, AccessibleClass, AccessibleRole};
+use crate::color::{ProfiledColor, RgbProfile};
+use crate::container::{
+    CssBoxExtents, adjust_container_size_allocation, adjust_container_size_request,
+    destroy_widget_child_window, draw_container_children, draw_css_box, wait_window,
 };
-use crate::widget_layout::{WidgetAlignment, WidgetLayoutAxis, WidgetLayoutDirection};
+use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
+use crate::gdk_window::GdkWindow;
+use crate::geometry::{GdkRectangle, PixelDimensions, PixelRect};
+use crate::identity::OwnerId;
+use crate::image::ImagePixels;
+use crate::layout::{MAX_PIXEL_COUNT, RequestedSize};
+use crate::scaling::ScaleFactor;
+use crate::signal::{HandlerId, Signal};
+use crate::surface::{CpuSurface, RgbaPixel};
+use crate::vector_transform::VectorTransform;
+use crate::widget::{
+    PropertyChange, WeakWidgetState, WidgetChange, WidgetClass, WidgetDraw, WidgetDrawContext,
+    WidgetError, WidgetFocusDirection, WidgetNativeClassFuture, WidgetState, WidgetTickId,
+};
+use crate::widget_layout::{
+    WidgetAlignment, WidgetAxisAllocation, WidgetAxisSize, WidgetLayoutAxis, WidgetLayoutDirection,
+    WidgetRequestMode,
+};
 use crate::widget_object::{OwnedWidget, WidgetObject};
+use crate::x11::X11Request;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::fmt;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-/// GTK's configured default switch duration in milliseconds.
 pub const DEFAULT_STACK_DURATION_MS: u32 = 200;
-/// GTK's initial widget allocation extent; a placeholder until caller allocation.
 pub const DEFAULT_STACK_CHILD_EXTENT: u32 = 1;
 pub const STACK_NANOSECONDS_PER_MILLISECOND: u64 = 1_000_000;
 pub const STACK_APPEND_POSITION: i32 = -1;
-const STACK_NS_PER_MICROSECOND: u64 = 1000;
-const STACK_CENTER_DIVISOR: i64 = 2;
-const COMPLETE_STACK_ITERATION: f64 = 1.0;
+const STACK_NS_PER_US: u64 = 1000;
 
-/// Complete upstream transition vocabulary; these values describe policy only.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum StackTransitionType {
-    #[default]
-    None,
-    /// Additive premultiplied fade between incoming and frozen outgoing images.
-    Crossfade,
-    SlideRight,
-    SlideLeft,
-    SlideUp,
-    SlideDown,
-    SlideLeftRight,
-    SlideUpDown,
-    OverUp,
-    OverDown,
-    OverLeft,
-    OverRight,
-    UnderUp,
-    UnderDown,
-    UnderLeft,
-    UnderRight,
-    OverUpDown,
-    OverDownUp,
-    OverLeftRight,
-    OverRightLeft,
+fn layout_err(kind: ErrorKind, msg: &'static str) -> ToolkitError { ToolkitError::new(ErrorDomain::Layout, kind, msg) }
+fn missing_child() -> ToolkitError { layout_err(ErrorKind::NotFound, "stack: missing child") }
+fn overflow_err() -> ToolkitError { layout_err(ErrorKind::Overflow, "stack layout: arithmetic overflow") }
+fn constraint_err() -> ToolkitError { layout_err(ErrorKind::InvalidArgument, "stack layout: invalid constraint") }
+fn narrow(v: i64) -> Result<i32, ToolkitError> { i32::try_from(v).map_err(|_| overflow_err()) }
+fn validate_text(t: &Option<String>) -> Result<(), ToolkitError> {
+    if t.as_ref().is_some_and(|s| s.contains('\0')) { Err(layout_err(ErrorKind::InvalidText, "stack: invalid text")) } else { Ok(()) }
+}
+
+macro_rules! define_stack_transitions {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+        pub enum StackTransitionType { #[default] $($variant,)+ }
+        impl StackTransitionType {
+            pub const fn name(self) -> &'static str { match self { $(Self::$variant => $name,)+ } }
+        }
+        pub const STACK_TRANSITION_TYPES: &[StackTransitionType] = &[$(StackTransitionType::$variant,)+];
+    };
+}
+
+define_stack_transitions! {
+    None => "none", Crossfade => "crossfade", SlideRight => "slide-right", SlideLeft => "slide-left",
+    SlideUp => "slide-up", SlideDown => "slide-down", SlideLeftRight => "slide-left-right",
+    SlideUpDown => "slide-up-down", OverUp => "over-up", OverDown => "over-down",
+    OverLeft => "over-left", OverRight => "over-right", UnderUp => "under-up", UnderDown => "under-down",
+    UnderLeft => "under-left", UnderRight => "under-right", OverUpDown => "over-up-down",
+    OverDownUp => "over-down-up", OverLeftRight => "over-left-right", OverRightLeft => "over-right-left",
 }
 
 impl StackTransitionType {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Crossfade => "crossfade",
-            Self::SlideRight => "slide-right",
-            Self::SlideLeft => "slide-left",
-            Self::SlideUp => "slide-up",
-            Self::SlideDown => "slide-down",
-            Self::SlideLeftRight => "slide-left-right",
-            Self::SlideUpDown => "slide-up-down",
-            Self::OverUp => "over-up",
-            Self::OverDown => "over-down",
-            Self::OverLeft => "over-left",
-            Self::OverRight => "over-right",
-            Self::UnderUp => "under-up",
-            Self::UnderDown => "under-down",
-            Self::UnderLeft => "under-left",
-            Self::UnderRight => "under-right",
-            Self::OverUpDown => "over-up-down",
-            Self::OverDownUp => "over-down-up",
-            Self::OverLeftRight => "over-left-right",
-            Self::OverRightLeft => "over-right-left",
-        }
-    }
-
     fn resolve(self, earlier: Option<bool>, direction: WidgetLayoutDirection) -> Self {
-        let pick = |before: Self, after: Self| match earlier {
-            Some(true) => before,
-            Some(false) => after,
-            None => Self::None,
-        };
+        let pick = |b, a| match earlier { Some(true) => b, Some(false) => a, None => Self::None };
         let simple = match self {
             Self::SlideLeftRight => pick(Self::SlideRight, Self::SlideLeft),
             Self::SlideUpDown => pick(Self::SlideDown, Self::SlideUp),
@@ -103,144 +78,36 @@ impl StackTransitionType {
             Self::OverRightLeft => pick(Self::UnderLeft, Self::OverRight),
             other => other,
         };
-        if direction != WidgetLayoutDirection::RightToLeft {
-            return simple;
-        }
+        if direction != WidgetLayoutDirection::RightToLeft { return simple; }
         match simple {
-            Self::SlideLeft => Self::SlideRight,
-            Self::SlideRight => Self::SlideLeft,
-            Self::OverLeft => Self::OverRight,
-            Self::OverRight => Self::OverLeft,
-            Self::UnderLeft => Self::UnderRight,
-            Self::UnderRight => Self::UnderLeft,
+            Self::SlideLeft => Self::SlideRight, Self::SlideRight => Self::SlideLeft,
+            Self::OverLeft => Self::OverRight, Self::OverRight => Self::OverLeft,
+            Self::UnderLeft => Self::UnderRight, Self::UnderRight => Self::UnderLeft,
             other => other,
         }
     }
 }
 
-/// Upstream enum-value order used by UI definition numeric transition values.
-pub const STACK_TRANSITION_TYPES: &[StackTransitionType] = &[
-    StackTransitionType::None,
-    StackTransitionType::Crossfade,
-    StackTransitionType::SlideRight,
-    StackTransitionType::SlideLeft,
-    StackTransitionType::SlideUp,
-    StackTransitionType::SlideDown,
-    StackTransitionType::SlideLeftRight,
-    StackTransitionType::SlideUpDown,
-    StackTransitionType::OverUp,
-    StackTransitionType::OverDown,
-    StackTransitionType::OverLeft,
-    StackTransitionType::OverRight,
-    StackTransitionType::UnderUp,
-    StackTransitionType::UnderDown,
-    StackTransitionType::UnderLeft,
-    StackTransitionType::UnderRight,
-    StackTransitionType::OverUpDown,
-    StackTransitionType::OverDownUp,
-    StackTransitionType::OverLeftRight,
-    StackTransitionType::OverRightLeft,
-];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StackProperty {
-    Homogeneous,
-    HorizontalHomogeneous,
-    VerticalHomogeneous,
-    VisibleChild,
-    VisibleChildName,
-    TransitionDuration,
-    TransitionType,
-    TransitionRunning,
-    InterpolateSize,
+crate::define_property_enum! {
+    pub enum StackProperty {
+        Homogeneous => "homogeneous", HorizontalHomogeneous => "hhomogeneous", VerticalHomogeneous => "vhomogeneous",
+        VisibleChild => "visible-child", VisibleChildName => "visible-child-name",
+        TransitionDuration => "transition-duration", TransitionType => "transition-type",
+        TransitionRunning => "transition-running", InterpolateSize => "interpolate-size",
+    }
 }
 
-impl StackProperty {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Homogeneous => "homogeneous",
-            Self::HorizontalHomogeneous => "hhomogeneous",
-            Self::VerticalHomogeneous => "vhomogeneous",
-            Self::VisibleChild => "visible-child",
-            Self::VisibleChildName => "visible-child-name",
-            Self::TransitionDuration => "transition-duration",
-            Self::TransitionType => "transition-type",
-            Self::TransitionRunning => "transition-running",
-            Self::InterpolateSize => "interpolate-size",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "homogeneous" => Some(Self::Homogeneous),
-            "hhomogeneous" => Some(Self::HorizontalHomogeneous),
-            "vhomogeneous" => Some(Self::VerticalHomogeneous),
-            "visible-child" => Some(Self::VisibleChild),
-            "visible-child-name" => Some(Self::VisibleChildName),
-            "transition-duration" => Some(Self::TransitionDuration),
-            "transition-type" => Some(Self::TransitionType),
-            "transition-running" => Some(Self::TransitionRunning),
-            "interpolate-size" => Some(Self::InterpolateSize),
-            _ => None,
-        }
+crate::define_property_enum! {
+    pub enum StackChildProperty {
+        Name => "name", Title => "title", IconName => "icon-name",
+        Position => "position", NeedsAttention => "needs-attention",
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum StackPropertyValue {
-    Boolean(bool),
-    Milliseconds(u32),
-    Transition(StackTransitionType),
-    Child(Option<StackChildId>),
-    Text(Option<String>),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StackChildProperty {
-    Name,
-    Title,
-    IconName,
-    Position,
-    NeedsAttention,
-}
-
-impl StackChildProperty {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Name => "name",
-            Self::Title => "title",
-            Self::IconName => "icon-name",
-            Self::Position => "position",
-            Self::NeedsAttention => "needs-attention",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "name" => Some(Self::Name),
-            "title" => Some(Self::Title),
-            "icon-name" => Some(Self::IconName),
-            "position" => Some(Self::Position),
-            "needs-attention" => Some(Self::NeedsAttention),
-            _ => None,
-        }
-    }
-}
-
+pub enum StackChildPropertyValue { Text(Option<String>), Position(i32), Boolean(bool) }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum StackChildPropertyValue {
-    Text(Option<String>),
-    Position(i32),
-    Boolean(bool),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StackPropertyNotification {
-    pub property: StackProperty,
-    pub previous: StackPropertyValue,
-    pub current: StackPropertyValue,
-}
-
+pub struct StackPropertyNotification { pub property: StackProperty }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StackChildPropertyNotification {
     pub child: StackChildId,
@@ -248,31 +115,14 @@ pub struct StackChildPropertyNotification {
     pub previous: StackChildPropertyValue,
     pub current: StackChildPropertyValue,
 }
-
-/// Nonreused page admission; moving or renaming a page preserves its identity.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct StackChildId {
-    owner: OwnerId,
-    sequence: u64,
-}
-
-/// Local pixel allocation dimensions recorded for a page.
+pub struct StackChildId { owner: OwnerId, sequence: u64 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct StackChildSize {
-    pub width: u32,
-    pub height: u32,
-}
-
+pub struct StackChildSize { pub width: u32, pub height: u32 }
 impl Default for StackChildSize {
-    fn default() -> Self {
-        Self {
-            width: DEFAULT_STACK_CHILD_EXTENT,
-            height: DEFAULT_STACK_CHILD_EXTENT,
-        }
-    }
+    fn default() -> Self { Self { width: DEFAULT_STACK_CHILD_EXTENT, height: DEFAULT_STACK_CHILD_EXTENT } }
 }
 
-/// Page metadata and child flags; name lookup finds the first duplicate in order.
 #[derive(Clone)]
 pub struct StackChildSnapshot {
     pub id: StackChildId,
@@ -284,44 +134,30 @@ pub struct StackChildSnapshot {
     pub needs_attention: bool,
     pub public_visible: bool,
     pub child_visible: bool,
-    /// Most recent allocation, initially the GTK-style 1x1 placeholder.
     pub allocated_size: StackChildSize,
 }
 
-/// Active caller-clock tracker. Configured property changes never restart it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StackAnimationSnapshot {
-    /// Resolved order/RTL transition captured when switching.
     pub transition: StackTransitionType,
     pub duration_ns: u64,
     pub first_frame_skipped: bool,
-    /// Anchor/latest sampled frame; None until the second caller tick.
     pub last_frame_ns: Option<u64>,
     pub iteration: f64,
 }
-
 impl StackAnimationSnapshot {
-    /// Source ease-out cubic over the clamped iteration.
-    pub fn eased_progress(self) -> f64 {
-        let offset = self.iteration.clamp(0.0, COMPLETE_STACK_ITERATION) - COMPLETE_STACK_ITERATION;
-        offset * offset * offset + COMPLETE_STACK_ITERATION
-    }
+    fn eased_progress(self) -> f64 { let t = self.iteration.clamp(0.0, 1.0) - 1.0; t * t * t + 1.0 }
 }
 
-/// Stack control and page state, cloned for readers.
 #[derive(Clone)]
 pub struct StackSnapshot {
     pub children: Vec<StackChildSnapshot>,
-    /// Selected incoming/current page; absent when no public-visible page exists.
     pub visible_child: Option<StackChildId>,
-    /// Outgoing page remains child-visible until transition completion, as GTK does.
     pub outgoing_child: Option<StackChildId>,
-    /// Outgoing allocation captured at switching.
     pub outgoing_size: Option<StackChildSize>,
     pub horizontal_homogeneous: bool,
     pub vertical_homogeneous: bool,
     pub interpolate_size: bool,
-    /// Configured next-switch transition, before order/RTL resolution.
     pub transition: StackTransitionType,
     pub duration_ms: u32,
     pub direction: WidgetLayoutDirection,
@@ -331,210 +167,87 @@ pub struct StackSnapshot {
 }
 
 impl StackSnapshot {
-    pub fn selected(&self) -> Option<&StackChildSnapshot> {
-        self.child(self.visible_child?)
-    }
+    pub fn selected(&self) -> Option<&StackChildSnapshot> { self.child(self.visible_child?) }
+    fn child(&self, id: StackChildId) -> Option<&StackChildSnapshot> { self.children.iter().find(|c| c.id == id) }
+    pub fn child_by_name(&self, name: &str) -> Option<&StackChildSnapshot> { self.children.iter().find(|c| c.name.as_deref() == Some(name)) }
 
-    fn child(&self, id: StackChildId) -> Option<&StackChildSnapshot> {
-        self.children.iter().find(|child| child.id == id)
-    }
-
-    /// First matching named page in current order, including hidden pages.
-    pub fn child_by_name(&self, name: &str) -> Option<&StackChildSnapshot> {
-        self.children
-            .iter()
-            .find(|child| child.name.as_deref() == Some(name))
-    }
-
-    pub fn property(&self, property: StackProperty) -> StackPropertyValue {
-        use StackPropertyValue as V;
-        match property {
-            StackProperty::Homogeneous => {
-                V::Boolean(self.horizontal_homogeneous && self.vertical_homogeneous)
-            }
-            StackProperty::HorizontalHomogeneous => V::Boolean(self.horizontal_homogeneous),
-            StackProperty::VerticalHomogeneous => V::Boolean(self.vertical_homogeneous),
-            StackProperty::VisibleChild => V::Child(self.visible_child),
-            StackProperty::VisibleChildName => {
-                V::Text(self.selected().and_then(|child| child.name.clone()))
-            }
-            StackProperty::TransitionDuration => V::Milliseconds(self.duration_ms),
-            StackProperty::TransitionType => V::Transition(self.transition),
-            StackProperty::TransitionRunning => V::Boolean(self.animation.is_some()),
-            StackProperty::InterpolateSize => V::Boolean(self.interpolate_size),
-        }
-    }
-
-    pub fn child_property(
-        &self,
-        id: StackChildId,
-        property: StackChildProperty,
-    ) -> Result<StackChildPropertyValue, StackError> {
-        let index = self
-            .children
-            .iter()
-            .position(|child| child.id == id)
-            .ok_or(StackError::MissingChild)?;
-        let child = &self.children[index];
-        Ok(match property {
-            StackChildProperty::Name => StackChildPropertyValue::Text(child.name.clone()),
-            StackChildProperty::Title => StackChildPropertyValue::Text(child.title.clone()),
-            StackChildProperty::IconName => StackChildPropertyValue::Text(child.icon_name.clone()),
-            StackChildProperty::Position => StackChildPropertyValue::Position(index as i32),
-            StackChildProperty::NeedsAttention => {
-                StackChildPropertyValue::Boolean(child.needs_attention)
-            }
+    pub fn child_property(&self, id: StackChildId, prop: StackChildProperty) -> Result<StackChildPropertyValue, ToolkitError> {
+        let i = self.children.iter().position(|c| c.id == id).ok_or_else(missing_child)?;
+        let c = &self.children[i];
+        Ok(match prop {
+            StackChildProperty::Name => StackChildPropertyValue::Text(c.name.clone()),
+            StackChildProperty::Title => StackChildPropertyValue::Text(c.title.clone()),
+            StackChildProperty::IconName => StackChildPropertyValue::Text(c.icon_name.clone()),
+            StackChildProperty::Position => StackChildPropertyValue::Position(i as i32),
+            StackChildProperty::NeedsAttention => StackChildPropertyValue::Boolean(c.needs_attention),
         })
     }
 
-    /// Aggregates requests with homogeneous/page filtering and truncating outgoing-size
-    /// interpolation. Every counted page needs exactly one request.
-    pub fn preferred_request(
-        &self,
-        axis: WidgetLayoutAxis,
-        requests: &[StackChildRequest],
-    ) -> Result<RequestedSize, StackError> {
-        let homogeneous = match axis {
-            WidgetLayoutAxis::Horizontal => self.horizontal_homogeneous,
-            WidgetLayoutAxis::Vertical => self.vertical_homogeneous,
-        };
-        for (index, request) in requests.iter().enumerate() {
-            if self.child(request.id).is_none() {
-                return Err(StackError::MissingChild);
-            }
-            if requests[..index].iter().any(|other| other.id == request.id) {
-                return Err(StackError::DuplicateRequest);
-            }
-        }
-        let mut minimum = 0;
-        let mut natural = 0;
-        for child in &self.children {
-            if !child.public_visible || (!homogeneous && Some(child.id) != self.visible_child) {
-                continue;
-            }
-            let request = requests
-                .iter()
-                .find(|request| request.id == child.id)
-                .ok_or(StackError::MissingRequest)?
-                .request;
-            minimum = minimum.max(request.minimum());
-            natural = natural.max(request.natural());
-        }
-        if !homogeneous && self.outgoing_child.is_some() {
-            let size = self.outgoing_size.ok_or(StackError::MissingAllocation)?;
-            let previous = f64::from(match axis {
-                WidgetLayoutAxis::Horizontal => size.width,
-                WidgetLayoutAxis::Vertical => size.height,
-            });
-            let progress = match self.animation {
-                Some(animation) if self.interpolate_size => animation.eased_progress(),
-                _ => COMPLETE_STACK_ITERATION,
-            };
-            let blend = |value: u32| {
-                (f64::from(value)
-                    + (previous - f64::from(value)) * (COMPLETE_STACK_ITERATION - progress))
-                    as u32
-            };
-            minimum = blend(minimum);
-            natural = blend(natural);
-        }
-        RequestedSize::new(minimum, natural).map_err(StackError::Layout)
+    fn same_values(&self, o: &Self) -> bool {
+        self.visible_child == o.visible_child && self.outgoing_child == o.outgoing_child
+            && self.outgoing_size == o.outgoing_size && self.horizontal_homogeneous == o.horizontal_homogeneous
+            && self.vertical_homogeneous == o.vertical_homogeneous && self.interpolate_size == o.interpolate_size
+            && self.transition == o.transition && self.duration_ms == o.duration_ms && self.direction == o.direction
+            && self.mapped == o.mapped && self.animations_enabled == o.animations_enabled && self.animation == o.animation
+            && self.children.len() == o.children.len()
+            && self.children.iter().zip(&o.children).all(|(a, b)| {
+                a.id == b.id && a.name == b.name && a.title == b.title && a.icon_name == b.icon_name
+                    && a.needs_attention == b.needs_attention && a.public_visible == b.public_visible
+                    && a.child_visible == b.child_visible && a.allocated_size == b.allocated_size
+            })
     }
-
-    fn same_values(&self, other: &Self) -> bool {
-        self.visible_child == other.visible_child
-            && self.outgoing_child == other.outgoing_child
-            && self.outgoing_size == other.outgoing_size
-            && self.horizontal_homogeneous == other.horizontal_homogeneous
-            && self.vertical_homogeneous == other.vertical_homogeneous
-            && self.interpolate_size == other.interpolate_size
-            && self.transition == other.transition
-            && self.duration_ms == other.duration_ms
-            && self.direction == other.direction
-            && self.mapped == other.mapped
-            && self.animations_enabled == other.animations_enabled
-            && self.animation == other.animation
-            && self.children.len() == other.children.len()
-            && self
-                .children
-                .iter()
-                .zip(&other.children)
-                .all(|(left, right)| {
-                    left.id == right.id
-                        && left.name == right.name
-                        && left.title == right.title
-                        && left.icon_name == right.icon_name
-                        && left.needs_attention == right.needs_attention
-                        && left.public_visible == right.public_visible
-                        && left.child_visible == right.child_visible
-                        && left.allocated_size == right.allocated_size
-                })
-    }
-}
-
-/// One size request keyed to an exact page admission.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct StackChildRequest {
-    pub id: StackChildId,
-    pub request: RequestedSize,
-}
-
-/// Reason carried by the changed signal.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StackChangeKind {
-    Children,
-    ChildMetadata,
-    Selection,
-    ChildVisibility,
-    Policy,
-    Progress,
-    Allocation,
-    Destroyed,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StackError {
-    Widget(WidgetError),
-    MissingChild,
-    /// A name or title contains NUL.
-    InvalidText,
-    TimeWentBackwards,
-    /// Caller attempted mapping without visible concrete ancestry.
-    CannotMapHidden,
-    DuplicateRequest,
-    MissingRequest,
-    MissingAllocation,
-    Layout(LayoutError),
-    ReadOnlyProperty(StackProperty),
-    PropertyTypeMismatch(StackProperty),
-    ChildPropertyTypeMismatch(StackChildProperty),
-    InvalidChildPosition,
+pub enum StackChangeKind { Children, ChildMetadata, Selection, ChildVisibility, Policy, Progress, Allocation, Destroyed }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StackTranslation { pub x: i32, pub y: i32 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StackPageRole { Outgoing, Incoming }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StackSurfaceOrigin { CapturedAllocation, ContentOrigin }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StackComposition { IncomingOnly, OutgoingThenIncoming, IncomingThenOutgoing, AdditiveCrossfade }
+
+#[derive(Clone, Debug, PartialEq)]
+struct StackTransitionGeometry {
+    bin_translation: StackTranslation,
+    outgoing_translation: StackTranslation,
+    outgoing_origin: StackSurfaceOrigin,
+    incoming_clip: Option<PixelRect>,
+    incoming_opacity: f64,
+    outgoing_opacity: f64,
+    composition: StackComposition,
 }
 
-impl From<WidgetError> for StackError {
-    fn from(error: WidgetError) -> Self {
-        Self::Widget(error)
-    }
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StackPageAllocation {
+    child: StackChildId, role: StackPageRole, dispatch: PixelRect, parent_bounds: PixelRect,
+    clip: Option<PixelRect>, drawable: bool,
 }
 
-impl fmt::Display for StackError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "stack error: {self:?}")
-    }
+#[derive(Clone, Debug, PartialEq)]
+struct StackGeometry {
+    content: PixelRect, bin: PixelRect, pages: Vec<StackPageAllocation>,
+    transition: StackTransitionGeometry, drawable: bool,
 }
 
-impl std::error::Error for StackError {}
+#[derive(Clone)]
+struct PageRaster { child: StackChildId, image: Arc<ImagePixels>, captured_x: i64, captured_y: i64, scale: ScaleFactor }
+
+struct StackNativeWindows { view: GdkWindow, bin: GdkWindow }
+impl Drop for StackNativeWindows {
+    fn drop(&mut self) { let _ = self.bin.destroy_queued(); let _ = self.view.destroy_queued(); }
+}
 
 struct State {
-    owner: OwnerId,
-    next_child: u64,
-    last_observed_ns: Option<u64>,
-    snapshot: StackSnapshot,
-    handlers: BTreeMap<StackChildId, HandlerId>,
+    owner: OwnerId, next_child: u64, last_observed_ns: Option<u64>,
+    snapshot: StackSnapshot, handlers: BTreeMap<StackChildId, HandlerId>,
 }
 
-struct Inner {
-    tick: Cell<Option<crate::widget::WidgetTickId>>,
+#[doc(hidden)]
+pub struct Inner {
+    tick: Cell<Option<WidgetTickId>>,
     widget: WidgetState,
     state: RefCell<State>,
     changed: Signal<StackChangeKind>,
@@ -542,113 +255,52 @@ struct Inner {
     child_property_notified: Signal<StackChildPropertyNotification>,
     base_handler: Cell<Option<HandlerId>>,
     focus_history: RefCell<BTreeMap<StackChildId, WeakWidgetState>>,
-    outgoing_raster: RefCell<Option<StackPageRaster>>,
-    /// Pages whose child notifications are frozen, with the queued (first-previous) entries.
+    outgoing_raster: RefCell<Option<PageRaster>>,
     frozen_children: RefCell<Vec<(StackChildId, Vec<StackChildPropertyNotification>)>>,
     native: RefCell<Option<StackNativeWindows>>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        if let Some(tick) = self.tick.take() {
-            self.widget.remove_tick_callback(tick);
+        if let Some(t) = self.tick.take() { self.widget.remove_tick_callback(t); }
+        if let Some(h) = self.base_handler.take() { self.widget.disconnect_changed(h); }
+        let st = self.state.get_mut();
+        for c in st.snapshot.children.drain(..) {
+            if let Some(h) = st.handlers.remove(&c.id) { c.widget.disconnect_changed(h); }
+            c.widget.release_container_parent(st.owner);
         }
-        if let Some(handler) = self.base_handler.take() {
-            self.widget.disconnect_changed(handler);
-        }
-        let state = self.state.get_mut();
-        for child in &state.snapshot.children {
-            if let Some(handler) = state.handlers.remove(&child.id) {
-                child.widget.disconnect_changed(handler);
-            }
-            child.widget.release_container_parent(state.owner);
-        }
-        state.snapshot.children.clear();
     }
-}
-
-/// Owning page container: dropping the last owner releases claims without destruction;
-/// explicit destruction detaches and destroys pages. Use WeakStack in observers.
-#[derive(Clone)]
-pub struct Stack {
-    inner: Rc<Inner>,
 }
 
 #[derive(Clone)]
-pub struct WeakStack {
-    inner: Weak<Inner>,
-}
-
-impl WeakStack {
-    pub fn upgrade(&self) -> Option<Stack> {
-        self.inner.upgrade().map(|inner| Stack { inner })
-    }
-}
-
-impl Default for Stack {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub struct Stack { inner: Rc<Inner> }
+crate::impl_rc_handle!(Stack => Inner, inner);
+pub type WeakStack = crate::handle::WeakHandle<Stack>;
+impl Default for Stack { fn default() -> Self { Self::new() } }
 
 impl WidgetObject for Stack {
-    fn add_child(
-        &self,
-        child: &OwnedWidget,
-    ) -> Result<(), crate::widget_object::WidgetChildAdditionError> {
-        self.add(child.clone())
-            .map(|_| ())
-            .map_err(crate::widget_object::WidgetChildAdditionError::class)
+    fn add_child(&self, child: &OwnedWidget) -> Result<(), ToolkitError> { self.add(child.clone()).map(|_| ()).map_err(ToolkitError::class) }
+    fn remove_child(&self, child: &OwnedWidget) -> Result<(), ToolkitError> {
+        let id = self.snapshot().children.iter().find(|p| p.widget.shares_state_with(&child.widget_state())).map(|p| p.id)
+            .ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::ForeignChild, "widget child removal: not child"))?;
+        self.remove(id).map_err(ToolkitError::class)
     }
-
-    fn remove_child(
-        &self,
-        child: &OwnedWidget,
-    ) -> Result<(), crate::widget_object::WidgetChildRemovalError> {
-        let id = self
-            .snapshot()
-            .children
-            .iter()
-            .find(|page| page.widget.shares_state_with(&child.widget_state()))
-            .map(|page| page.id)
-            .ok_or(crate::widget_object::WidgetChildRemovalError::NotChild)?;
-        self.remove(id)
-            .map_err(crate::widget_object::WidgetChildRemovalError::class)
-    }
-
-    fn widget_state(&self) -> WidgetState {
-        self.widget()
-    }
-
+    fn widget_state(&self) -> WidgetState { self.widget() }
     fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
-        let state = self.inner.state.borrow();
-        Ok(state
-            .snapshot
-            .children
-            .iter()
-            .map(|child| child.object.clone())
-            .collect())
+        Ok(self.inner.state.borrow().snapshot.children.iter().map(|c| c.object.clone()).collect())
     }
 }
 
 #[derive(Default)]
 struct Intents {
-    resize: bool,
-    allocate: bool,
-    draw: bool,
-    homogeneous_notify: bool,
+    resize: bool, allocate: bool, draw: bool, homogeneous_notify: bool,
     child_notification: Option<(StackChildId, StackChildProperty)>,
-    /// Resolved switch transition and call-time duration, started after the selection notifies.
     transition: Option<(StackTransitionType, u32)>,
 }
 
 struct Delivery {
-    kind: StackChangeKind,
-    changed: bool,
-    before: StackSnapshot,
-    after: StackSnapshot,
+    kind: StackChangeKind, changed: bool, before: StackSnapshot, after: StackSnapshot,
     visibility: Vec<(WidgetState, PropertyChange<bool>)>,
-    /// An added page's child-visible flag, committed after its position child-notify.
     deferred: Option<(WidgetState, OwnerId, bool)>,
     intents: Intents,
     notifications: Vec<StackPropertyNotification>,
@@ -656,735 +308,299 @@ struct Delivery {
     focus: Option<WidgetState>,
 }
 
-fn capture_flags(snapshot: &mut StackSnapshot) {
-    for child in &mut snapshot.children {
-        child.public_visible = child.widget.is_visible() && !child.widget.is_destroyed();
-        child.child_visible = child.widget.is_child_visible();
+fn capture_flags(s: &mut StackSnapshot) {
+    for c in &mut s.children {
+        c.public_visible = c.widget.is_visible() && !c.widget.is_destroyed();
+        c.child_visible = c.widget.is_child_visible();
     }
 }
-
-fn set_flag(snapshot: &mut StackSnapshot, id: Option<StackChildId>, visible: bool) {
-    if let Some(child) = snapshot
-        .children
-        .iter_mut()
-        .find(|child| Some(child.id) == id)
-    {
-        child.child_visible = visible;
-    }
+fn set_flag(s: &mut StackSnapshot, id: Option<StackChildId>, vis: bool) {
+    if let Some(c) = s.children.iter_mut().find(|c| Some(c.id) == id) { c.child_visible = vis; }
+}
+fn finish_transition(s: &mut StackSnapshot) {
+    let out = s.outgoing_child.take();
+    set_flag(s, out, false);
+    s.outgoing_size = None;
+    s.animation = None;
 }
 
-fn finish_transition(snapshot: &mut StackSnapshot) {
-    let outgoing = snapshot.outgoing_child;
-    set_flag(snapshot, outgoing, false);
-    snapshot.outgoing_child = None;
-    snapshot.outgoing_size = None;
-    snapshot.animation = None;
-}
-
-fn switch_page(
-    snapshot: &mut StackSnapshot,
-    requested: Option<StackChildId>,
-    transition: StackTransitionType,
-    owner_visible: bool,
-) -> Intents {
-    let next = requested.or_else(|| {
-        snapshot
-            .children
-            .iter()
-            .find(|child| child.public_visible)
-            .map(|child| child.id)
-    });
-    if next == snapshot.visible_child {
-        return Intents::default();
-    }
-    // GTK conceals the previous outgoing page here but keeps the running tracker until
-    // start_transition, so transition-running is unchanged during the selection notifies.
-    let earlier_outgoing = snapshot.outgoing_child.take();
-    set_flag(snapshot, earlier_outgoing, false);
-    snapshot.outgoing_size = None;
-    let previous = snapshot
-        .selected()
-        .map(|child| (child.id, child.allocated_size));
-    if owner_visible {
-        snapshot.outgoing_child = previous.map(|(id, _)| id);
-        snapshot.outgoing_size = previous.map(|(_, size)| size);
+fn switch_page(s: &mut StackSnapshot, req: Option<StackChildId>, tr: StackTransitionType, owner_vis: bool) -> Intents {
+    let next = req.or_else(|| s.children.iter().find(|c| c.public_visible).map(|c| c.id));
+    if next == s.visible_child { return Intents::default(); }
+    let out = s.outgoing_child.take();
+    set_flag(s, out, false);
+    s.outgoing_size = None;
+    let prev = s.selected().map(|c| (c.id, c.allocated_size));
+    if owner_vis {
+        s.outgoing_child = prev.map(|(id, _)| id);
+        s.outgoing_size = prev.map(|(_, sz)| sz);
     } else {
-        let visible = snapshot.visible_child;
-        set_flag(snapshot, visible, false);
+        set_flag(s, s.visible_child, false);
     }
-    snapshot.visible_child = next;
-    set_flag(snapshot, next, true);
-    let position = |id: Option<StackChildId>| {
-        id.and_then(|id| snapshot.children.iter().position(|child| child.id == id))
-    };
-    let earlier = position(next)
-        .zip(position(snapshot.outgoing_child))
-        .map(|(new, old)| new < old);
-    let active = transition.resolve(earlier, snapshot.direction);
-    let homogeneous = snapshot.horizontal_homogeneous && snapshot.vertical_homogeneous;
-    Intents {
-        resize: !homogeneous,
-        allocate: homogeneous,
-        draw: true,
-        transition: Some((active, snapshot.duration_ms)),
-        ..Intents::default()
-    }
+    s.visible_child = next;
+    set_flag(s, next, true);
+    let pos = |id: Option<StackChildId>| id.and_then(|id| s.children.iter().position(|c| c.id == id));
+    let earlier = pos(next).zip(pos(s.outgoing_child)).map(|(n, o)| n < o);
+    let h = s.horizontal_homogeneous && s.vertical_homogeneous;
+    Intents { resize: !h, allocate: h, draw: true, transition: Some((tr.resolve(earlier, s.direction), s.duration_ms)), ..Intents::default() }
 }
 
-// GTK start_transition: animate only when mapped with animations enabled, a real type, a nonzero
-// call-time duration and an outgoing page; the tracker uses the current configured duration.
-fn start_transition(
-    snapshot: &mut StackSnapshot,
-    transition: StackTransitionType,
-    duration_ms: u32,
-    animations_enabled: bool,
-) -> Intents {
-    if snapshot.mapped
-        && snapshot.animations_enabled
-        && animations_enabled
-        && transition != StackTransitionType::None
-        && duration_ms != 0
-        && snapshot.outgoing_child.is_some()
-    {
-        snapshot.animation = Some(StackAnimationSnapshot {
-            transition,
-            duration_ns: u64::from(snapshot.duration_ms) * STACK_NANOSECONDS_PER_MILLISECOND,
-            first_frame_skipped: false,
-            last_frame_ns: None,
-            iteration: 0.0,
+fn start_transition(s: &mut StackSnapshot, tr: StackTransitionType, dur_ms: u32, anim: bool) -> Intents {
+    if s.mapped && s.animations_enabled && anim && tr != StackTransitionType::None && dur_ms != 0 && s.outgoing_child.is_some() {
+        s.animation = Some(StackAnimationSnapshot {
+            transition: tr, duration_ns: u64::from(s.duration_ms) * STACK_NANOSECONDS_PER_MILLISECOND,
+            first_frame_skipped: false, last_frame_ns: None, iteration: 0.0,
         });
     } else {
-        finish_transition(snapshot);
+        finish_transition(s);
     }
-    Intents {
-        draw: true,
-        resize: !snapshot.horizontal_homogeneous || !snapshot.vertical_homogeneous,
-        ..Intents::default()
-    }
+    Intents { draw: true, resize: !s.horizontal_homogeneous || !s.vertical_homogeneous, ..Intents::default() }
 }
 
-fn collect_notifications(
-    before: &StackSnapshot,
-    after: &StackSnapshot,
-    kind: StackChangeKind,
-    intents: &Intents,
-) -> Result<
-    (
-        Vec<StackPropertyNotification>,
-        Vec<StackChildPropertyNotification>,
-    ),
-    StackError,
-> {
-    let mut notifications = Vec::new();
-    let mut child_notifications = Vec::new();
-    if kind == StackChangeKind::Destroyed {
-        return Ok((notifications, child_notifications));
-    }
+fn collect_notifications(before: &StackSnapshot, after: &StackSnapshot, kind: StackChangeKind, intents: &Intents) -> Result<(Vec<StackPropertyNotification>, Vec<StackChildPropertyNotification>), ToolkitError> {
+    let (mut props, mut cprops) = (Vec::new(), Vec::new());
+    if kind == StackChangeKind::Destroyed { return Ok((props, cprops)); }
     if let Some((child, property)) = intents.child_notification {
-        child_notifications.push(StackChildPropertyNotification {
-            child,
-            property,
-            previous: before
-                .child_property(child, property)
-                .or_else(|_| after.child_property(child, property))?,
+        cprops.push(StackChildPropertyNotification {
+            child, property,
+            previous: before.child_property(child, property).or_else(|_| after.child_property(child, property))?,
             current: after.child_property(child, property)?,
         });
     }
-    let mut notify = |property| {
-        notifications.push(StackPropertyNotification {
-            property,
-            previous: before.property(property),
-            current: after.property(property),
-        })
-    };
-    if intents.homogeneous_notify {
-        notify(StackProperty::Homogeneous);
-    }
-    if before.vertical_homogeneous != after.vertical_homogeneous {
-        notify(StackProperty::VerticalHomogeneous);
-    }
-    if before.horizontal_homogeneous != after.horizontal_homogeneous {
-        notify(StackProperty::HorizontalHomogeneous);
-    }
+    let mut push = |property| props.push(StackPropertyNotification { property });
+    if intents.homogeneous_notify { push(StackProperty::Homogeneous); }
+    if before.vertical_homogeneous != after.vertical_homogeneous { push(StackProperty::VerticalHomogeneous); }
+    if before.horizontal_homogeneous != after.horizontal_homogeneous { push(StackProperty::HorizontalHomogeneous); }
     if before.visible_child != after.visible_child {
-        notify(StackProperty::VisibleChild);
-        notify(StackProperty::VisibleChildName);
-    } else if intents.child_notification.is_some_and(|(child, property)| {
-        property == StackChildProperty::Name && Some(child) == after.visible_child
-    }) {
-        notify(StackProperty::VisibleChildName);
+        push(StackProperty::VisibleChild);
+        push(StackProperty::VisibleChildName);
+    } else if intents.child_notification.is_some_and(|(c, p)| p == StackChildProperty::Name && Some(c) == after.visible_child) {
+        push(StackProperty::VisibleChildName);
     }
-    if before.duration_ms != after.duration_ms {
-        notify(StackProperty::TransitionDuration);
-    }
-    if before.transition != after.transition {
-        notify(StackProperty::TransitionType);
-    }
-    if before.interpolate_size != after.interpolate_size {
-        notify(StackProperty::InterpolateSize);
-    }
-    if before.animation.is_some() != after.animation.is_some() {
-        notify(StackProperty::TransitionRunning);
-    }
-    Ok((notifications, child_notifications))
-}
-
-fn validate_text(text: &Option<String>) -> Result<(), StackError> {
-    if text.as_ref().is_some_and(|text| text.contains('\0')) {
-        Err(StackError::InvalidText)
-    } else {
-        Ok(())
-    }
+    if before.duration_ms != after.duration_ms { push(StackProperty::TransitionDuration); }
+    if before.transition != after.transition { push(StackProperty::TransitionType); }
+    if before.interpolate_size != after.interpolate_size { push(StackProperty::InterpolateSize); }
+    if before.animation.is_some() != after.animation.is_some() { push(StackProperty::TransitionRunning); }
+    Ok((props, cprops))
 }
 
 impl Stack {
-    /// Construct hidden/sensitive empty state; both homogeneous=true, None/200ms,
-    /// interpolate-size=false, caller mapped=false and animations-enabled=true.
     pub fn new() -> Self {
         let stack = Self {
             inner: Rc::new_cyclic(|weak| Inner {
                 tick: Cell::new(None),
                 widget: WidgetState::with_class(Rc::new(StackWidgetClass(weak.clone()))),
                 state: RefCell::new(State {
-                    owner: OwnerId::new(),
-                    next_child: 0,
-                    last_observed_ns: None,
-                    handlers: BTreeMap::new(),
+                    owner: OwnerId::new(), next_child: 0, last_observed_ns: None, handlers: BTreeMap::new(),
                     snapshot: StackSnapshot {
-                        children: Vec::new(),
-                        visible_child: None,
-                        outgoing_child: None,
-                        outgoing_size: None,
-                        horizontal_homogeneous: true,
-                        vertical_homogeneous: true,
-                        interpolate_size: false,
-                        transition: StackTransitionType::None,
-                        duration_ms: DEFAULT_STACK_DURATION_MS,
-                        direction: WidgetLayoutDirection::LeftToRight,
-                        mapped: false,
-                        animations_enabled: true,
-                        animation: None,
+                        children: Vec::new(), visible_child: None, outgoing_child: None, outgoing_size: None,
+                        horizontal_homogeneous: true, vertical_homogeneous: true, interpolate_size: false,
+                        transition: StackTransitionType::None, duration_ms: DEFAULT_STACK_DURATION_MS,
+                        direction: WidgetLayoutDirection::LeftToRight, mapped: false, animations_enabled: true, animation: None,
                     },
                 }),
-                changed: Signal::new(),
-                property_notified: Signal::new(),
-                child_property_notified: Signal::new(),
-                base_handler: Cell::new(None),
-                focus_history: RefCell::new(BTreeMap::new()),
-                outgoing_raster: RefCell::new(None),
-                frozen_children: RefCell::new(Vec::new()),
-                native: RefCell::new(None),
+                changed: Signal::new(), property_notified: Signal::new(), child_property_notified: Signal::new(),
+                base_handler: Cell::new(None), focus_history: RefCell::new(BTreeMap::new()),
+                outgoing_raster: RefCell::new(None), frozen_children: RefCell::new(Vec::new()), native: RefCell::new(None),
             }),
         };
-        stack.widget().set_constructed_type("GtkStack", "stack");
-        let metadata = stack.widget().style_class();
-        let source = stack.downgrade();
-        let accessible_type = metadata.accessible_type().derive(move || {
-            let class = Rc::new(StackAccessibleClass(source.clone()));
-            Ok(crate::accessibility::Accessible::with_class(class))
-        });
-        metadata
-            .set_accessible_type(&accessible_type)
-            .expect("fresh Stack accessible class");
-        metadata.set_accessible_role(crate::accessibility::AccessibleRole::PANEL);
-        stack
-            .widget()
-            .set_has_window(false)
-            .expect("fresh windowless Stack");
-        let body_source = stack.downgrade();
-        stack
-            .widget()
-            .set_owned_body_capture(move || body_source.upgrade().map(OwnedWidget::new))
-            .expect("fresh concrete body capture");
+        let w = stack.widget();
+        w.set_constructed_type("GtkStack", "stack");
+        let meta = w.style_class();
+        let src = stack.downgrade();
+        let a11y = meta.accessible_type().derive(move || Ok(Accessible::with_class(Rc::new(StackAccessibleClass(src.clone())))));
+        meta.set_accessible_type(&a11y).expect("fresh Stack accessible class");
+        meta.set_accessible_role(AccessibleRole::PANEL);
+        w.set_has_window(false).expect("fresh windowless Stack");
+        let bsrc = stack.downgrade();
+        w.set_owned_body_capture(move || bsrc.upgrade().map(OwnedWidget::new)).expect("fresh body capture");
         let weak = stack.downgrade();
-        let handler = stack
-            .inner
-            .widget
-            .connect_changed(move |change| {
-                if let Some(stack) = weak.upgrade() {
-                    match change {
-                        WidgetChange::Destroyed => stack.destroy_children(),
-                        WidgetChange::Visible(change) if !change.current => {
-                            let _ = stack.set_mapped(false);
-                        }
-                        _ => {}
-                    }
-                }
-            })
-            .expect("new stack base state is live");
-        stack.inner.base_handler.set(Some(handler));
+        let h = w.connect_changed(move |c| if let Some(s) = weak.upgrade() {
+            match c {
+                WidgetChange::Destroyed => s.destroy_children(),
+                WidgetChange::Visible(v) if !v.current => { let _ = s.set_mapped(false); }
+                _ => {}
+            }
+        }).expect("new stack live");
+        stack.inner.base_handler.set(Some(h));
         stack
     }
 
-    pub fn widget(&self) -> WidgetState {
-        self.inner.widget.clone()
-    }
+    pub fn widget(&self) -> WidgetState { self.inner.widget.clone() }
+    pub fn downgrade(&self) -> WeakStack { crate::handle::RcHandle::downgrade(self) }
+    fn read<T>(&self, f: impl FnOnce(&StackSnapshot) -> T) -> T { f(&self.inner.state.borrow().snapshot) }
+    pub fn snapshot(&self) -> StackSnapshot { let mut s = self.inner.state.borrow().snapshot.clone(); capture_flags(&mut s); s }
+    pub fn homogeneous(&self) -> bool { self.read(|s| s.horizontal_homogeneous && s.vertical_homogeneous) }
+    pub fn transition_type(&self) -> StackTransitionType { self.read(|s| s.transition) }
+    pub fn transition_duration(&self) -> u32 { self.read(|s| s.duration_ms) }
+    fn transition_running(&self) -> bool { self.read(|s| s.animation.is_some()) }
+    pub fn visible_child(&self) -> Option<StackChildSnapshot> { self.snapshot().selected().cloned() }
+    pub fn visible_child_name(&self) -> Option<String> { self.visible_child().and_then(|c| c.name) }
+    pub fn child_by_name(&self, name: &str) -> Option<StackChildSnapshot> { self.snapshot().child_by_name(name).cloned() }
 
-    pub fn downgrade(&self) -> WeakStack {
-        WeakStack {
-            inner: Rc::downgrade(&self.inner),
-        }
-    }
-
-    pub fn snapshot(&self) -> StackSnapshot {
-        let mut snapshot = self.inner.state.borrow().snapshot.clone();
-        capture_flags(&mut snapshot);
-        snapshot
-    }
-
-    fn read<T>(&self, read: impl FnOnce(&StackSnapshot) -> T) -> T {
-        read(&self.inner.state.borrow().snapshot)
-    }
-
-    pub fn homogeneous(&self) -> bool {
-        self.read(|state| state.horizontal_homogeneous && state.vertical_homogeneous)
-    }
-
-    pub fn horizontal_homogeneous(&self) -> bool {
-        self.read(|state| state.horizontal_homogeneous)
-    }
-
-    pub fn vertical_homogeneous(&self) -> bool {
-        self.read(|state| state.vertical_homogeneous)
-    }
-
-    pub fn interpolate_size(&self) -> bool {
-        self.read(|state| state.interpolate_size)
-    }
-
-    pub fn transition_type(&self) -> StackTransitionType {
-        self.read(|state| state.transition)
-    }
-
-    pub fn transition_duration(&self) -> u32 {
-        self.read(|state| state.duration_ms)
-    }
-
-    pub fn transition_running(&self) -> bool {
-        self.read(|state| state.animation.is_some())
-    }
-
-    pub fn visible_child(&self) -> Option<StackChildSnapshot> {
-        self.snapshot().selected().cloned()
-    }
-
-    pub fn visible_child_name(&self) -> Option<String> {
-        self.visible_child().and_then(|child| child.name)
-    }
-
-    pub fn child_by_name(&self, name: &str) -> Option<StackChildSnapshot> {
-        self.snapshot().child_by_name(name).cloned()
-    }
-
-    pub fn property(&self, property: StackProperty) -> Result<StackPropertyValue, StackError> {
+    pub fn child_property(&self, id: StackChildId, property: StackChildProperty) -> Result<StackChildPropertyValue, ToolkitError> {
         self.live()?;
-        Ok(self.read(|state| state.property(property)))
+        self.read(|s| s.child_property(id, property))
     }
 
-    /// Property dispatch through the owning operations; null child/name writes cannot
-    /// clear selection, and read-only or mismatched values reject before any mutation.
-    pub fn set_property(
-        &self,
-        property: StackProperty,
-        value: StackPropertyValue,
-    ) -> Result<(), StackError> {
-        use StackPropertyValue as V;
-        self.live()?;
-        // g_object_set freezes notify: names emit once each, newest first, at the end. The
-        // homogeneous setter already notifies its three names frozen, so its order stands.
-        let _freeze =
-            (property != StackProperty::Homogeneous).then(|| self.inner.widget.freeze_notify());
-        match (property, value) {
-            (StackProperty::Homogeneous, V::Boolean(value)) => self.set_homogeneous(value),
-            (StackProperty::HorizontalHomogeneous, V::Boolean(value)) => {
-                self.set_axis_homogeneous(WidgetLayoutAxis::Horizontal, value)
-            }
-            (StackProperty::VerticalHomogeneous, V::Boolean(value)) => {
-                self.set_axis_homogeneous(WidgetLayoutAxis::Vertical, value)
-            }
-            (StackProperty::VisibleChild, V::Child(Some(value))) => self.set_visible_child(value),
-            (StackProperty::VisibleChild, V::Child(None)) => Err(StackError::MissingChild),
-            (StackProperty::VisibleChildName, V::Text(Some(value))) => {
-                self.set_visible_child_name(&value)
-            }
-            (StackProperty::VisibleChildName, V::Text(None)) => Err(StackError::InvalidText),
-            (StackProperty::TransitionDuration, V::Milliseconds(value)) => {
-                self.set_transition_duration(value)
-            }
-            (StackProperty::TransitionType, V::Transition(value)) => {
-                self.set_transition_type(value)
-            }
-            (StackProperty::InterpolateSize, V::Boolean(value)) => self.set_interpolate_size(value),
-            (StackProperty::TransitionRunning, _) => Err(StackError::ReadOnlyProperty(property)),
-            _ => Err(StackError::PropertyTypeMismatch(property)),
-        }
-    }
-
-    pub fn child_property(
-        &self,
-        id: StackChildId,
-        property: StackChildProperty,
-    ) -> Result<StackChildPropertyValue, StackError> {
-        self.live()?;
-        self.read(|state| state.child_property(id, property))
-    }
-
-    pub fn set_child_property(
-        &self,
-        id: StackChildId,
-        property: StackChildProperty,
-        value: StackChildPropertyValue,
-    ) -> Result<(), StackError> {
+    pub fn set_child_property(&self, id: StackChildId, property: StackChildProperty, value: StackChildPropertyValue) -> Result<(), ToolkitError> {
+        use StackChildProperty as P;
         use StackChildPropertyValue as V;
         self.live()?;
         match (property, value) {
-            (StackChildProperty::Name, V::Text(value)) => self.set_child_name(id, value),
-            (StackChildProperty::Title, V::Text(value)) => self.set_child_title(id, value),
-            (StackChildProperty::IconName, V::Text(value)) => self.set_child_icon_name(id, value),
-            (StackChildProperty::Position, V::Position(value))
-                if value >= STACK_APPEND_POSITION =>
-            {
-                // gtk_container_child_set_property notifies even when the page stays put.
-                let before = self.child_property(id, StackChildProperty::Position)?;
-                self.set_child_position(id, value)?;
-                let after = self.child_property(id, StackChildProperty::Position)?;
+            (P::Name, V::Text(v)) => self.set_child_name(id, v),
+            (P::Title, V::Text(v)) => self.set_child_title(id, v),
+            (P::IconName, V::Text(v)) => { validate_text(&v)?; self.edit_child(id, P::IconName, move |c| c.icon_name = v) }
+            (P::Position, V::Position(v)) if v >= STACK_APPEND_POSITION => {
+                let before = self.child_property(id, P::Position)?;
+                self.set_child_position(id, v)?;
+                let after = self.child_property(id, P::Position)?;
                 if after == before {
-                    self.emit_child_notification(StackChildPropertyNotification {
-                        child: id,
-                        property: StackChildProperty::Position,
-                        previous: before,
-                        current: after,
-                    });
+                    self.emit_child_notification(StackChildPropertyNotification { child: id, property: P::Position, previous: before, current: after });
                 }
                 Ok(())
             }
-            (StackChildProperty::Position, V::Position(_)) => Err(StackError::InvalidChildPosition),
-            (StackChildProperty::NeedsAttention, V::Boolean(value)) => {
-                self.set_child_needs_attention(id, value)
-            }
-            _ => Err(StackError::ChildPropertyTypeMismatch(property)),
+            (P::Position, V::Position(_)) => Err(layout_err(ErrorKind::InvalidGeometry, "stack: invalid child position")),
+            (P::NeedsAttention, V::Boolean(v)) => self.edit_child(id, P::NeedsAttention, move |c| c.needs_attention = v),
+            _ => Err(ToolkitError::message(ErrorDomain::Layout, ErrorKind::InvalidProperty, format!("stack: child property type mismatch: {property:?}"))),
         }
     }
 
-    fn live(&self) -> Result<(), StackError> {
-        if self.inner.widget.is_destroyed() {
-            Err(WidgetError::Destroyed.into())
-        } else {
-            Ok(())
-        }
+    fn live(&self) -> Result<(), ToolkitError> {
+        if self.inner.widget.is_destroyed() { Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Destroyed, "widget: destroyed")) } else { Ok(()) }
     }
-
-    fn owner_visible(&self) -> bool {
-        self.inner.widget.is_effectively_visible()
-    }
-
-    fn ensure_child(&self, id: StackChildId) -> Result<(), StackError> {
-        self.read(|state| state.child(id).map(|_| ()))
-            .ok_or(StackError::MissingChild)
-    }
-
+    fn owner_visible(&self) -> bool { self.inner.widget.is_effectively_visible() }
+    fn ensure_child(&self, id: StackChildId) -> Result<(), ToolkitError> { self.read(|s| s.child(id).map(|_| ())).ok_or_else(missing_child) }
     fn focused_widget(&self) -> Option<WidgetState> {
-        let window = self.widget().containing_window().ok().flatten()?;
-        let target = window.get_focus_binding()?.target()?;
-        Some(target.widget_state())
+        self.widget().containing_window().ok().flatten()?.get_focus_binding()?.target().map(|t| t.widget_state())
     }
 
-    fn finish_locked(
-        state: &mut State,
-        before: StackSnapshot,
-        after: StackSnapshot,
-        kind: StackChangeKind,
-        intents: Intents,
-        focus: Option<WidgetState>,
-        defer: Option<StackChildId>,
-    ) -> Result<Delivery, StackError> {
+    fn finish_locked(state: &mut State, before: StackSnapshot, after: StackSnapshot, kind: StackChangeKind, intents: Intents, focus: Option<WidgetState>, defer: Option<StackChildId>) -> Result<Delivery, ToolkitError> {
         let changed = kind == StackChangeKind::Destroyed || !before.same_values(&after);
-        let (notifications, child_notifications) =
-            collect_notifications(&before, &after, kind, &intents)?;
-        let mut visibility = Vec::new();
-        let mut deferred = None;
+        let (notifications, child_notifications) = collect_notifications(&before, &after, kind, &intents)?;
+        let (mut visibility, mut deferred) = (Vec::new(), None);
         if changed {
-            for child in &after.children {
-                if child.widget.is_destroyed() {
-                    continue;
-                }
-                if defer == Some(child.id) {
-                    deferred = Some((child.widget.clone(), state.owner, child.child_visible));
-                    continue;
-                }
-                if let Some(change) = child
-                    .widget
-                    .commit_child_visible_for_parent(state.owner, child.child_visible)?
-                {
-                    visibility.push((child.widget.clone(), change));
-                }
+            for c in &after.children {
+                if c.widget.is_destroyed() { continue; }
+                if defer == Some(c.id) { deferred = Some((c.widget.clone(), state.owner, c.child_visible)); continue; }
+                if let Some(ch) = c.widget.commit_child_visible_for_parent(state.owner, c.child_visible)? { visibility.push((c.widget.clone(), ch)); }
             }
             state.snapshot = after.clone();
         }
-        Ok(Delivery {
-            kind,
-            changed,
-            before,
-            after,
-            visibility,
-            deferred,
-            intents,
-            notifications,
-            child_notifications,
-            focus,
-        })
+        Ok(Delivery { kind, changed, before, after, visibility, deferred, intents, notifications, child_notifications, focus })
     }
 
-    // GTK set_visible_child order: outgoing flags, accessible child replacement, incoming flag,
-    // focus, queues, child then property notifications, changed, then start_transition.
-    fn deliver(&self, delivery: Delivery) {
-        let Delivery {
-            kind,
-            changed,
-            before,
-            after,
-            mut visibility,
-            deferred,
-            intents,
-            notifications,
-            child_notifications,
-            focus,
-        } = delivery;
-        let (kind, before, after) = (&kind, &before, &after);
-        // An added page child-notifies position before the first-page selection runs.
-        let (early_child_notifications, child_notifications): (Vec<_>, Vec<_>) =
-            child_notifications
-                .into_iter()
-                .partition(|_| *kind == StackChangeKind::Children);
-        for notification in early_child_notifications {
-            self.emit_child_notification(notification);
-        }
-        if let Some((widget, owner, visible)) = deferred {
-            if let Ok(Some(change)) = widget.commit_child_visible_for_parent(owner, visible) {
-                visibility.push((widget, change));
-            }
+    fn deliver(&self, d: Delivery) {
+        let (early, rest): (Vec<_>, Vec<_>) = d.child_notifications.into_iter().partition(|_| d.kind == StackChangeKind::Children);
+        for n in early { self.emit_child_notification(n); }
+        let mut visibility = d.visibility;
+        if let Some((w, owner, vis)) = d.deferred && let Ok(Some(ch)) = w.commit_child_visible_for_parent(owner, vis) {
+            visibility.push((w, ch));
         }
         let mut focus_page = None;
-        if changed {
-            if before.visible_child != after.visible_child || after.outgoing_child.is_none() {
-                self.inner.outgoing_raster.borrow_mut().take();
-            }
-            focus_page = self.remember_focus(*kind, before, after, focus);
+        if d.changed {
+            if d.before.visible_child != d.after.visible_child || d.after.outgoing_child.is_none() { self.inner.outgoing_raster.borrow_mut().take(); }
+            focus_page = self.remember_focus(d.kind, &d.before, &d.after, d.focus);
         }
-        let incoming = after.selected().map(|child| child.widget.clone());
-        let selection_changed =
-            *kind != StackChangeKind::Destroyed && before.visible_child != after.visible_child;
-        let (incoming_flags, other_flags): (Vec<_>, Vec<_>) =
-            visibility.into_iter().partition(|(widget, _)| {
-                incoming
-                    .as_ref()
-                    .is_some_and(|incoming| incoming.shares_state_with(widget))
-            });
-        for (widget, change) in other_flags {
-            widget.emit_child_visible_change(change);
+        let incoming = d.after.selected().map(|c| c.widget.clone());
+        let (in_f, out_f): (Vec<_>, Vec<_>) = visibility.into_iter().partition(|(w, _)| incoming.as_ref().is_some_and(|i| i.shares_state_with(w)));
+        for (w, ch) in out_f { w.emit_child_visible_change(ch); }
+        if d.kind != StackChangeKind::Destroyed && d.before.visible_child != d.after.visible_child {
+            self.update_accessible_child(&d.before, &d.after);
         }
-        if selection_changed {
-            self.update_accessible_child(before, after);
-        }
-        for (widget, change) in incoming_flags {
-            widget.emit_child_visible_change(change);
-        }
-        if let Some((id, page)) = focus_page {
-            self.restore_focus(id, &page);
-        }
+        for (w, ch) in in_f { w.emit_child_visible_change(ch); }
+        if let Some((id, page)) = focus_page { self.restore_focus(id, &page); }
         if !self.widget().is_destroyed() {
-            let _ = if intents.resize {
-                self.widget().queue_resize()
-            } else if intents.allocate {
-                self.widget().queue_allocate()
-            } else {
-                Ok(())
-            };
-            if intents.draw {
-                let _ = self.widget().queue_draw();
-            }
+            if d.intents.resize { let _ = self.widget().queue_resize(); }
+            else if d.intents.allocate { let _ = self.widget().queue_allocate(); }
+            if d.intents.draw { let _ = self.widget().queue_draw(); }
             let _ = self.synchronize_frame_tick();
-            if *kind == StackChangeKind::Progress {
-                let _ = self.move_native_bin();
-            }
+            if d.kind == StackChangeKind::Progress { let _ = self.move_native_bin(); }
         }
-        for notification in child_notifications {
-            self.emit_child_notification(notification);
+        for n in rest { self.emit_child_notification(n); }
+        for n in d.notifications {
+            self.widget().notify_property(n.property.name());
+            self.inner.property_notified.emit(&n);
         }
-        // Handlers observe live state (a reentrant switch is visible to later ones); each name
-        // reaches the widget's notify first, then the typed observers.
-        for mut notification in notifications {
-            self.widget().notify_property(notification.property.name());
-            notification.current = self.read(|state| state.property(notification.property));
-            self.inner.property_notified.emit(&notification);
-        }
-        if changed {
-            self.inner.changed.emit(kind);
-        }
-        if let Some((transition, duration_ms)) = intents.transition {
-            if !self.widget().is_destroyed() {
-                let animations = self.widget().setting_boolean("gtk-enable-animations", true);
-                let _ = self.commit(StackChangeKind::Progress, |snapshot| {
-                    Ok(start_transition(
-                        snapshot,
-                        transition,
-                        duration_ms,
-                        animations,
-                    ))
-                });
-            }
+        if d.changed { self.inner.changed.emit(&d.kind); }
+        if let Some((tr, dur)) = d.intents.transition && !self.widget().is_destroyed() {
+            let anim = self.widget().setting_boolean("gtk-enable-animations", true);
+            let _ = self.commit(StackChangeKind::Progress, |s| Ok(start_transition(s, tr, dur, anim)));
         }
     }
 
-    fn emit_child_notification(&self, notification: StackChildPropertyNotification) {
-        // gtk_widget_child_notify on the page itself; a frozen page queues it.
-        let page = self.read(|state| state.child(notification.child).map(|c| c.widget.clone()));
-        if let Some(page) = page {
-            let _ = page.child_notify(notification.property.name());
-        }
+    fn emit_child_notification(&self, n: StackChildPropertyNotification) {
+        if let Some(page) = self.read(|s| s.child(n.child).map(|c| c.widget.clone())) { let _ = page.child_notify(n.property.name()); }
         let mut frozen = self.inner.frozen_children.borrow_mut();
-        if let Some((_, queue)) = frozen.iter_mut().find(|(id, _)| *id == notification.child) {
-            if !queue
-                .iter()
-                .any(|queued| queued.property == notification.property)
-            {
-                queue.push(notification);
-            }
+        if let Some((_, q)) = frozen.iter_mut().find(|(id, _)| *id == n.child) {
+            if !q.iter().any(|q| q.property == n.property) { q.push(n); }
             return;
         }
         drop(frozen);
-        self.inner.child_property_notified.emit(&notification);
+        self.inner.child_property_notified.emit(&n);
     }
 
-    // GTK gtk_widget_thaw_child_notify: queued child-notify entries run once each, reading the
-    // live value; a page no longer admitted here is skipped.
     fn thaw_child_notify(&self, id: StackChildId) {
         let queue = {
-            let mut frozen = self.inner.frozen_children.borrow_mut();
-            let Some(index) = frozen.iter().position(|(child, _)| *child == id) else {
-                return;
-            };
-            frozen.remove(index).1
+            let mut f = self.inner.frozen_children.borrow_mut();
+            let Some(i) = f.iter().position(|(c, _)| *c == id) else { return };
+            f.remove(i).1
         };
-        for mut notification in queue {
-            let current = self.read(|state| state.child_property(id, notification.property));
-            if let Ok(current) = current {
-                notification.current = current;
-                self.inner.child_property_notified.emit(&notification);
+        for mut n in queue {
+            if let Ok(cur) = self.read(|s| s.child_property(id, n.property)) {
+                n.current = cur;
+                self.inner.child_property_notified.emit(&n);
             }
         }
     }
 
-    // GtkStackAccessible exposes only the visible page: replacement removes a still-admitted old
-    // page's accessible at index 0, then adds the new one, each after an accessible-parent notify.
     fn update_accessible_child(&self, before: &StackSnapshot, after: &StackSnapshot) {
-        use crate::accessibility::AccessibleChildChangeKind as Kind;
-        let Some(stack) = self.widget().peek_accessible() else {
-            return;
-        };
-        let changes = [
-            (
-                before
-                    .selected()
-                    .filter(|child| after.child(child.id).is_some())
-                    .map(|child| &child.widget),
-                Kind::Removed,
-            ),
-            (after.selected().map(|child| &child.widget), Kind::Added),
-        ];
-        for (widget, kind) in changes {
-            let accessible = widget.and_then(|widget| widget.get_accessible().ok());
-            if let Some(accessible) = accessible {
-                stack.emit_child_change(&accessible, 0, kind);
-            }
+        let Some(stack) = self.widget().peek_accessible() else { return };
+        for (w, kind) in [
+            (before.selected().filter(|c| after.child(c.id).is_some()).map(|c| &c.widget), AccessibleChildChangeKind::Removed),
+            (after.selected().map(|c| &c.widget), AccessibleChildChangeKind::Added),
+        ] {
+            if let Some(a) = w.and_then(|w| w.get_accessible().ok()) { stack.emit_child_change(&a, 0, kind); }
         }
     }
 
-    // Records focus inside the outgoing page and returns the incoming page to refocus.
-    fn remember_focus(
-        &self,
-        kind: StackChangeKind,
-        before: &StackSnapshot,
-        after: &StackSnapshot,
-        focus: Option<WidgetState>,
-    ) -> Option<(StackChildId, WidgetState)> {
-        let mut history = self.inner.focus_history.borrow_mut();
-        history.retain(|id, _| after.child(*id).is_some());
-        if kind == StackChangeKind::Destroyed || before.visible_child == after.visible_child {
-            return None;
-        }
-        let previous = before.selected()?;
-        let focus = focus?;
-        if !focus.is_ancestor(&previous.widget).unwrap_or(false) {
-            return None;
-        }
-        if after.child(previous.id).is_some() {
-            history.insert(previous.id, focus.downgrade());
-        }
-        after.selected().map(|page| (page.id, page.widget.clone()))
+    fn remember_focus(&self, kind: StackChangeKind, before: &StackSnapshot, after: &StackSnapshot, focus: Option<WidgetState>) -> Option<(StackChildId, WidgetState)> {
+        let mut hist = self.inner.focus_history.borrow_mut();
+        hist.retain(|id, _| after.child(*id).is_some());
+        if kind == StackChangeKind::Destroyed || before.visible_child == after.visible_child { return None; }
+        let (prev, focus) = (before.selected()?, focus?);
+        if !focus.is_ancestor(&prev.widget).unwrap_or(false) { return None; }
+        if after.child(prev.id).is_some() { hist.insert(prev.id, focus.downgrade()); }
+        after.selected().map(|p| (p.id, p.widget.clone()))
     }
 
     fn restore_focus(&self, id: StackChildId, page: &WidgetState) {
-        let cached = self
-            .inner
-            .focus_history
-            .borrow()
-            .get(&id)
-            .and_then(WeakWidgetState::upgrade);
-        let _ = match cached {
-            Some(target) if target.is_ancestor(page).unwrap_or(false) => target.grab_focus(),
-            _ => page.child_focus(crate::widget::WidgetFocusDirection::TabForward),
+        let _ = match self.inner.focus_history.borrow().get(&id).and_then(WeakWidgetState::upgrade) {
+            Some(t) if t.is_ancestor(page).unwrap_or(false) => t.grab_focus(),
+            _ => page.child_focus(WidgetFocusDirection::TabForward),
         };
     }
 
-    fn commit(
-        &self,
-        kind: StackChangeKind,
-        edit: impl FnOnce(&mut StackSnapshot) -> Result<Intents, StackError>,
-    ) -> Result<(), StackError> {
+    fn commit(&self, kind: StackChangeKind, edit: impl FnOnce(&mut StackSnapshot) -> Result<Intents, ToolkitError>) -> Result<(), ToolkitError> {
         self.live()?;
         let focus = self.focused_widget();
-        let delivery = {
-            let mut state = self.inner.state.borrow_mut();
-            let before = state.snapshot.clone();
+        let d = {
+            let mut st = self.inner.state.borrow_mut();
+            let before = st.snapshot.clone();
             let mut after = before.clone();
             capture_flags(&mut after);
             let intents = edit(&mut after)?;
-            Self::finish_locked(&mut state, before, after, kind, intents, focus, None)?
+            Self::finish_locked(&mut st, before, after, kind, intents, focus, None)?
         };
-        self.deliver(delivery);
+        self.deliver(d);
         Ok(())
     }
 
-    /// Append an unnamed/untitled page; a first public-visible page is selected automatically.
-    pub fn add(&self, object: OwnedWidget) -> Result<StackChildId, StackError> {
-        self.add_page(object, false)
-    }
+    pub fn add(&self, object: OwnedWidget) -> Result<StackChildId, ToolkitError> { self.add_page(object, false) }
+    pub fn add_named(&self, object: OwnedWidget, name: String) -> Result<StackChildId, ToolkitError> { self.add_with_properties(object, name, None) }
+    pub fn add_titled(&self, object: OwnedWidget, name: String, title: String) -> Result<StackChildId, ToolkitError> { self.add_with_properties(object, name, Some(title)) }
 
-    /// GTK gtk_container_add_with_properties: child notify is frozen from before the add until
-    /// the name is set; duplicate names retain GTK's first-match lookup policy.
-    pub fn add_named(&self, object: OwnedWidget, name: String) -> Result<StackChildId, StackError> {
-        self.add_with_properties(object, name, None)
-    }
-
-    /// As add_named, then sets title before the frozen child notifications are released.
-    pub fn add_titled(
-        &self,
-        object: OwnedWidget,
-        name: String,
-        title: String,
-    ) -> Result<StackChildId, StackError> {
-        self.add_with_properties(object, name, Some(title))
-    }
-
-    // The page is added unnamed, so a first automatic selection notifies a null visible name
-    // before the name setter notifies visible-child-name again, exactly as GTK does.
-    fn add_with_properties(
-        &self,
-        object: OwnedWidget,
-        name: String,
-        title: Option<String>,
-    ) -> Result<StackChildId, StackError> {
+    fn add_with_properties(&self, object: OwnedWidget, name: String, title: Option<String>) -> Result<StackChildId, ToolkitError> {
         let name = Some(name);
         validate_text(&name)?;
         validate_text(&title)?;
@@ -1392,1924 +608,655 @@ impl Stack {
         page.freeze_child_notify();
         let id = match self.add_page(object, true) {
             Ok(id) => id,
-            Err(error) => {
-                let _ = page.thaw_child_notify();
-                return Err(error);
-            }
+            Err(e) => { let _ = page.thaw_child_notify(); return Err(e); }
         };
-        let mut result = self.set_child_name(id, name);
-        if let (Ok(()), Some(title)) = (&result, title) {
-            result = self.set_child_title(id, Some(title));
-        }
+        let mut res = self.set_child_name(id, name);
+        if let (Ok(()), Some(t)) = (&res, title) { res = self.set_child_title(id, Some(t)); }
         self.thaw_child_notify(id);
         let _ = page.thaw_child_notify();
-        result.map(|()| id)
+        res.map(|()| id)
     }
 
-    // GTK add: child-visible false, bin parent window, set_parent (realize), position child-notify
-    // (queued when frozen), then first visible page selection (map, visible-child notifies).
-    fn add_page(&self, object: OwnedWidget, frozen: bool) -> Result<StackChildId, StackError> {
+    fn add_page(&self, object: OwnedWidget, frozen: bool) -> Result<StackChildId, ToolkitError> {
         self.live()?;
-        let focus = self.focused_widget();
-        let widget = object.widget_state();
-        let transition = widget.prepare_parent_transition(Some(&self.inner.widget))?;
-        if let Some(bin) = self.get_bin_window() {
-            widget
-                .set_parent_window(Some(bin))
-                .map_err(|_| StackError::Widget(WidgetError::HierarchyUnavailable))?;
+        let (focus, widget) = (self.focused_widget(), object.widget_state());
+        let tr = widget.prepare_parent_transition(Some(&self.inner.widget))?;
+        if let Some(bin) = self.bin_window() {
+            widget.set_parent_window(Some(bin)).map_err(|_| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable"))?;
         }
-        let owner_visible = self.owner_visible();
+        let owner_vis = self.owner_visible();
         let (id, delivery) = {
-            let mut state = self.inner.state.borrow_mut();
-            let id = StackChildId {
-                owner: state.owner,
-                sequence: state.next_child + 1,
-            };
-            widget.claim_container_parent(state.owner, &self.inner.widget)?;
-            // GTK hides the page from its parent before set_parent, so the parent transition
-            // realizes it without mapping; a selected page maps after its position notify.
-            if let Err(error) = widget.commit_child_visible_for_parent(state.owner, false) {
-                widget.release_container_parent(state.owner);
-                return Err(error.into());
+            let mut st = self.inner.state.borrow_mut();
+            let id = StackChildId { owner: st.owner, sequence: st.next_child + 1 };
+            widget.claim_container_parent(st.owner, &self.inner.widget)?;
+            if let Err(e) = widget.commit_child_visible_for_parent(st.owner, false) {
+                widget.release_container_parent(st.owner);
+                return Err(e);
             }
             let weak = self.downgrade();
-            let handler = match widget.connect_changed(move |change| {
-                let Some(stack) = weak.upgrade() else {
-                    return;
-                };
-                let _ = match change {
-                    WidgetChange::Destroyed => stack.remove(id),
-                    WidgetChange::Visible(_) => stack.child_visibility_changed(id, true),
-                    WidgetChange::ChildVisible(_) => stack.child_visibility_changed(id, false),
+            let handler = match widget.connect_changed(move |c| if let Some(s) = weak.upgrade() {
+                let _ = match c {
+                    WidgetChange::Destroyed => s.remove(id),
+                    WidgetChange::Visible(_) => s.child_visibility_changed(id, true),
+                    WidgetChange::ChildVisible(_) => s.child_visibility_changed(id, false),
                     _ => Ok(()),
                 };
             }) {
-                Ok(handler) => handler,
-                Err(error) => {
-                    widget.release_container_parent(state.owner);
-                    return Err(error.into());
-                }
+                Ok(h) => h,
+                Err(e) => { widget.release_container_parent(st.owner); return Err(e); }
             };
-            let before = state.snapshot.clone();
+            let before = st.snapshot.clone();
             let mut after = before.clone();
             capture_flags(&mut after);
             after.children.push(StackChildSnapshot {
-                id,
-                object: object.clone(),
-                widget: widget.clone(),
-                name: None,
-                title: None,
-                icon_name: None,
-                needs_attention: false,
-                public_visible: widget.is_visible(),
-                child_visible: false,
+                id, object, widget: widget.clone(), name: None, title: None, icon_name: None,
+                needs_attention: false, public_visible: widget.is_visible(), child_visible: false,
                 allocated_size: StackChildSize::default(),
             });
-            let any_homogeneous = after.horizontal_homogeneous || after.vertical_homogeneous;
-            let mut intents = Intents {
-                resize: any_homogeneous,
-                ..Intents::default()
-            };
+            let any_h = after.horizontal_homogeneous || after.vertical_homogeneous;
+            let mut intents = Intents { resize: any_h, ..Intents::default() };
             if after.visible_child.is_none() && widget.is_visible() {
-                let transition = after.transition;
-                intents = switch_page(&mut after, Some(id), transition, owner_visible);
-                intents.resize |= any_homogeneous;
+                let t = after.transition;
+                intents = switch_page(&mut after, Some(id), t, owner_vis);
+                intents.resize |= any_h;
             }
             intents.child_notification = Some((id, StackChildProperty::Position));
-            let delivery = Self::finish_locked(
-                &mut state,
-                before,
-                after,
-                StackChangeKind::Children,
-                intents,
-                focus,
-                Some(id),
-            )?;
-            if frozen {
-                self.inner
-                    .frozen_children
-                    .borrow_mut()
-                    .push((id, Vec::new()));
-            }
-            state.next_child = id.sequence;
-            state.handlers.insert(id, handler);
-            (id, delivery)
+            let d = Self::finish_locked(&mut st, before, after, StackChangeKind::Children, intents, focus, Some(id))?;
+            if frozen { self.inner.frozen_children.borrow_mut().push((id, Vec::new())); }
+            st.next_child = id.sequence;
+            st.handlers.insert(id, handler);
+            (id, d)
         };
-        let published = transition.publish_now();
+        let published = tr.publish_now();
         self.deliver(delivery);
-        published.map_err(WidgetParentError::into_widget_error)?;
+        published.map_err(ToolkitError::into_widget_error)?;
         Ok(id)
     }
 
-    /// Unparent (unmap, unrealize) an exact page without destroying it. Selected removal falls
-    /// back to the first current public-visible page. Detach restores child-visible true.
-    pub fn remove(&self, id: StackChildId) -> Result<(), StackError> {
+    pub fn remove(&self, id: StackChildId) -> Result<(), ToolkitError> {
         self.live()?;
-        let focus = self.focused_widget();
-        let owner_visible = self.owner_visible();
-        let transition = {
-            let state = self.inner.state.borrow();
-            let child = state.snapshot.children.iter().find(|child| child.id == id);
-            child.map(|child| child.widget.clone())
-        }
-        .filter(|widget| !widget.is_destroyed())
-        .map(|widget| widget.prepare_parent_transition(None))
-        .transpose()?;
+        let (focus, owner_vis) = (self.focused_widget(), self.owner_visible());
+        let tr = self.read(|s| s.child(id).map(|c| c.widget.clone()))
+            .filter(|w| !w.is_destroyed()).map(|w| w.prepare_parent_transition(None)).transpose()?;
         let (delivery, detached, handler) = {
-            let mut state = self.inner.state.borrow_mut();
-            let index = state
-                .snapshot
-                .children
-                .iter()
-                .position(|child| child.id == id)
-                .ok_or(StackError::MissingChild)?;
-            let before = state.snapshot.clone();
+            let mut st = self.inner.state.borrow_mut();
+            let idx = st.snapshot.children.iter().position(|c| c.id == id).ok_or_else(missing_child)?;
+            let before = st.snapshot.clone();
             let mut after = before.clone();
             capture_flags(&mut after);
-            let detached = after.children.remove(index);
-            let mut intents = Intents {
-                resize: (after.horizontal_homogeneous || after.vertical_homogeneous)
-                    && detached.public_visible,
-                ..Intents::default()
-            };
-            if after.outgoing_child == Some(id) {
-                after.outgoing_child = None;
-                after.outgoing_size = None;
-            }
+            let detached = after.children.remove(idx);
+            let mut intents = Intents { resize: (after.horizontal_homogeneous || after.vertical_homogeneous) && detached.public_visible, ..Intents::default() };
+            if after.outgoing_child == Some(id) { after.outgoing_child = None; after.outgoing_size = None; }
             if after.visible_child == Some(id) {
-                let transition = after.transition;
-                let selected = switch_page(&mut after, None, transition, owner_visible);
-                intents.resize |= selected.resize;
-                intents.allocate = selected.allocate;
-                intents.draw = selected.draw;
-                intents.transition = selected.transition;
+                let t = after.transition;
+                let sel = switch_page(&mut after, None, t, owner_vis);
+                intents.resize |= sel.resize; intents.allocate = sel.allocate; intents.draw = sel.draw; intents.transition = sel.transition;
             }
-            detached.widget.release_container_parent(state.owner);
-            let handler = state.handlers.remove(&id);
-            let delivery = Self::finish_locked(
-                &mut state,
-                before,
-                after,
-                StackChangeKind::Children,
-                intents,
-                focus,
-                None,
-            )?;
-            (delivery, detached, handler)
+            detached.widget.release_container_parent(st.owner);
+            let h = st.handlers.remove(&id);
+            (Self::finish_locked(&mut st, before, after, StackChangeKind::Children, intents, focus, None)?, detached, h)
         };
-        if let Some(handler) = handler {
-            detached.widget.disconnect_changed(handler);
-        }
-        let _ = self.release_bin_parent(&detached.widget, self.get_bin_window().as_ref());
-        let published = transition.map(|transition| transition.publish_now());
+        if let Some(h) = handler { detached.widget.disconnect_changed(h); }
+        let _ = self.release_bin_parent(&detached.widget, self.bin_window().as_ref());
+        let published = tr.map(crate::widget::WidgetParentTransition::publish_now);
         drop(detached);
         self.deliver(delivery);
-        published
-            .transpose()
-            .map_err(WidgetParentError::into_widget_error)?;
+        published.transpose().map_err(ToolkitError::into_widget_error)?;
         Ok(())
     }
 
-    fn child_visibility_changed(
-        &self,
-        id: StackChildId,
-        public_notification: bool,
-    ) -> Result<(), StackError> {
-        let owner_visible = self.owner_visible();
+    fn child_visibility_changed(&self, id: StackChildId, public: bool) -> Result<(), ToolkitError> {
+        let owner_vis = self.owner_visible();
         self.ensure_child(id)?;
-        self.commit(StackChangeKind::ChildVisibility, |snapshot| {
-            let public_visible = snapshot
-                .child(id)
-                .ok_or(StackError::MissingChild)?
-                .public_visible;
+        self.commit(StackChangeKind::ChildVisibility, |s| {
+            let vis = s.child(id).ok_or_else(missing_child)?.public_visible;
             let mut intents = Intents::default();
-            if public_notification
-                && ((snapshot.visible_child.is_none() && public_visible)
-                    || (snapshot.visible_child == Some(id) && !public_visible))
-            {
-                let transition = snapshot.transition;
-                let requested = public_visible.then_some(id);
-                intents = switch_page(snapshot, requested, transition, owner_visible);
+            if public && ((s.visible_child.is_none() && vis) || (s.visible_child == Some(id) && !vis)) {
+                let t = s.transition;
+                intents = switch_page(s, vis.then_some(id), t, owner_vis);
             }
-            // GTK's notify::visible path clears an outgoing page even when its
-            // new public value is true. Shared-flag reconciliation does not.
-            if public_notification && snapshot.outgoing_child == Some(id) {
-                set_flag(snapshot, Some(id), false);
-                snapshot.outgoing_child = None;
-                snapshot.outgoing_size = None;
+            if public && s.outgoing_child == Some(id) {
+                set_flag(s, Some(id), false); s.outgoing_child = None; s.outgoing_size = None;
             }
             Ok(intents)
         })
     }
 
-    /// Select an exact public-visible page. Hidden pages are a source-like no-op.
-    pub fn set_visible_child(&self, id: StackChildId) -> Result<(), StackError> {
+    pub fn set_visible_child(&self, id: StackChildId) -> Result<(), ToolkitError> { self.select(id, self.transition_type()) }
+    fn select(&self, id: StackChildId, tr: StackTransitionType) -> Result<(), ToolkitError> {
+        self.ensure_child(id)?;
+        let owner_vis = self.owner_visible();
+        self.commit(StackChangeKind::Selection, |s| {
+            if !s.child(id).is_some_and(|c| c.public_visible) { return Ok(Intents::default()); }
+            Ok(switch_page(s, Some(id), tr, owner_vis))
+        })
+    }
+    pub fn set_visible_child_name(&self, name: &str) -> Result<(), ToolkitError> {
+        let id = self.child_by_name(name).ok_or_else(missing_child)?.id;
         self.select(id, self.transition_type())
     }
-
-    fn select(&self, id: StackChildId, transition: StackTransitionType) -> Result<(), StackError> {
+    pub fn set_child_name(&self, id: StackChildId, name: Option<String>) -> Result<(), ToolkitError> {
+        validate_text(&name)?; self.edit_child(id, StackChildProperty::Name, move |c| c.name = name)
+    }
+    pub fn set_child_title(&self, id: StackChildId, title: Option<String>) -> Result<(), ToolkitError> {
+        validate_text(&title)?; self.edit_child(id, StackChildProperty::Title, move |c| c.title = title)
+    }
+    fn edit_child(&self, id: StackChildId, prop: StackChildProperty, edit: impl FnOnce(&mut StackChildSnapshot)) -> Result<(), ToolkitError> {
         self.ensure_child(id)?;
-        let owner_visible = self.owner_visible();
-        self.commit(StackChangeKind::Selection, |snapshot| {
-            if !snapshot.child(id).is_some_and(|child| child.public_visible) {
-                return Ok(Intents::default());
-            }
-            Ok(switch_page(snapshot, Some(id), transition, owner_visible))
+        self.commit(StackChangeKind::ChildMetadata, |s| {
+            edit(s.children.iter_mut().find(|c| c.id == id).ok_or_else(missing_child)?);
+            Ok(Intents { child_notification: Some((id, prop)), ..Intents::default() })
         })
     }
 
-    /// Select the first matching name; absent name is an explicit error.
-    pub fn set_visible_child_name(&self, name: &str) -> Result<(), StackError> {
-        self.set_visible_child_full(name, self.transition_type())
-    }
-
-    /// Select using an explicit transition for this switch; stored policy remains.
-    pub fn set_visible_child_full(
-        &self,
-        name: &str,
-        transition: StackTransitionType,
-    ) -> Result<(), StackError> {
-        let id = self.child_by_name(name).ok_or(StackError::MissingChild)?.id;
-        self.select(id, transition)
-    }
-
-    /// Explicit first-public-visible fallback; this cannot clear a nonempty stack.
-    pub fn select_first_available(&self) -> Result<(), StackError> {
-        let owner_visible = self.owner_visible();
-        self.commit(StackChangeKind::Selection, |snapshot| {
-            let transition = snapshot.transition;
-            Ok(switch_page(snapshot, None, transition, owner_visible))
-        })
-    }
-
-    pub fn set_child_name(&self, id: StackChildId, name: Option<String>) -> Result<(), StackError> {
-        validate_text(&name)?;
-        self.edit_child(id, StackChildProperty::Name, move |child| child.name = name)
-    }
-
-    pub fn set_child_title(
-        &self,
-        id: StackChildId,
-        title: Option<String>,
-    ) -> Result<(), StackError> {
-        validate_text(&title)?;
-        self.edit_child(id, StackChildProperty::Title, move |child| {
-            child.title = title
-        })
-    }
-
-    pub fn set_child_icon_name(
-        &self,
-        id: StackChildId,
-        icon_name: Option<String>,
-    ) -> Result<(), StackError> {
-        validate_text(&icon_name)?;
-        self.edit_child(id, StackChildProperty::IconName, move |child| {
-            child.icon_name = icon_name
-        })
-    }
-
-    pub fn set_child_needs_attention(
-        &self,
-        id: StackChildId,
-        needs_attention: bool,
-    ) -> Result<(), StackError> {
-        self.edit_child(id, StackChildProperty::NeedsAttention, move |child| {
-            child.needs_attention = needs_attention
-        })
-    }
-
-    // Metadata setters notify even for identical values, as GTK does.
-    fn edit_child(
-        &self,
-        id: StackChildId,
-        property: StackChildProperty,
-        edit: impl FnOnce(&mut StackChildSnapshot),
-    ) -> Result<(), StackError> {
+    pub fn set_child_position(&self, id: StackChildId, position: i32) -> Result<(), ToolkitError> {
         self.ensure_child(id)?;
-        self.commit(StackChangeKind::ChildMetadata, |snapshot| {
-            edit(
-                snapshot
-                    .children
-                    .iter_mut()
-                    .find(|child| child.id == id)
-                    .ok_or(StackError::MissingChild)?,
-            );
-            Ok(Intents {
-                child_notification: Some((id, property)),
-                ..Intents::default()
-            })
+        self.commit(StackChangeKind::ChildMetadata, |s| {
+            let old = s.children.iter().position(|c| c.id == id).ok_or_else(missing_child)?;
+            let target = usize::try_from(position).ok().filter(|i| *i < s.children.len());
+            if target == Some(old) || (target.is_none() && old + 1 == s.children.len()) { return Ok(Intents::default()); }
+            let page = s.children.remove(old);
+            let idx = target.map(|i| if i > old { i - 1 } else { i }).unwrap_or(s.children.len());
+            s.children.insert(idx, page);
+            Ok(Intents { child_notification: Some((id, StackChildProperty::Position)), ..Intents::default() })
         })
     }
 
-    /// Inserts before the page at the original index; negative or out-of-range means append. GTK's
-    /// anchor behavior shifts the index by one moving forward; active transitions keep direction.
-    pub fn set_child_position(&self, id: StackChildId, position: i32) -> Result<(), StackError> {
-        self.ensure_child(id)?;
-        self.commit(StackChangeKind::ChildMetadata, |snapshot| {
-            let old = snapshot
-                .children
-                .iter()
-                .position(|child| child.id == id)
-                .ok_or(StackError::MissingChild)?;
-            let target = usize::try_from(position)
-                .ok()
-                .filter(|index| *index < snapshot.children.len());
-            if target == Some(old) || (target.is_none() && old + 1 == snapshot.children.len()) {
-                return Ok(Intents::default());
-            }
-            let page = snapshot.children.remove(old);
-            let index = target
-                .map(|index| if index > old { index - 1 } else { index })
-                .unwrap_or(snapshot.children.len());
-            snapshot.children.insert(index, page);
-            Ok(Intents {
-                child_notification: Some((id, StackChildProperty::Position)),
-                ..Intents::default()
-            })
+    pub fn set_homogeneous(&self, h: bool) -> Result<(), ToolkitError> {
+        let vis = self.inner.widget.is_visible();
+        self.commit(StackChangeKind::Policy, |s| {
+            if (s.horizontal_homogeneous && s.vertical_homogeneous) == h { return Ok(Intents::default()); }
+            s.horizontal_homogeneous = h; s.vertical_homogeneous = h;
+            Ok(Intents { resize: vis, homogeneous_notify: true, ..Intents::default() })
         })
     }
 
-    /// Set both axes using GTK's conjunction guard: requesting false when either
-    /// axis is already false is a no-op, even if the other axis remains true.
-    pub fn set_homogeneous(&self, homogeneous: bool) -> Result<(), StackError> {
-        let visible = self.inner.widget.is_visible();
-        self.commit(StackChangeKind::Policy, |snapshot| {
-            if (snapshot.horizontal_homogeneous && snapshot.vertical_homogeneous) == homogeneous {
-                return Ok(Intents::default());
-            }
-            snapshot.horizontal_homogeneous = homogeneous;
-            snapshot.vertical_homogeneous = homogeneous;
-            Ok(Intents {
-                resize: visible,
-                homogeneous_notify: true,
-                ..Intents::default()
-            })
+    pub fn set_axis_homogeneous(&self, axis: WidgetLayoutAxis, h: bool) -> Result<(), ToolkitError> {
+        let vis = self.inner.widget.is_visible();
+        self.commit(StackChangeKind::Policy, |s| {
+            let slot = if axis == WidgetLayoutAxis::Horizontal { &mut s.horizontal_homogeneous } else { &mut s.vertical_homogeneous };
+            let ch = std::mem::replace(slot, h) != h;
+            Ok(Intents { resize: ch && vis, ..Intents::default() })
         })
     }
 
-    /// Change one homogeneous axis; a locally visible owner requests resize.
-    pub fn set_axis_homogeneous(
-        &self,
-        axis: WidgetLayoutAxis,
-        homogeneous: bool,
-    ) -> Result<(), StackError> {
-        let visible = self.inner.widget.is_visible();
-        self.commit(StackChangeKind::Policy, |snapshot| {
-            let slot = match axis {
-                WidgetLayoutAxis::Horizontal => &mut snapshot.horizontal_homogeneous,
-                WidgetLayoutAxis::Vertical => &mut snapshot.vertical_homogeneous,
-            };
-            let changed = *slot != homogeneous;
-            *slot = homogeneous;
-            Ok(Intents {
-                resize: changed && visible,
-                ..Intents::default()
-            })
-        })
+    fn set_policy(&self, edit: impl FnOnce(&mut StackSnapshot)) -> Result<(), ToolkitError> {
+        self.commit(StackChangeKind::Policy, |s| { edit(s); Ok(Intents::default()) })
     }
+    pub fn set_interpolate_size(&self, v: bool) -> Result<(), ToolkitError> { self.set_policy(|s| s.interpolate_size = v) }
+    pub fn set_transition_type(&self, v: StackTransitionType) -> Result<(), ToolkitError> { self.set_policy(|s| s.transition = v) }
+    pub fn set_transition_duration(&self, ms: u32) { let _ = self.set_policy(|s| s.duration_ms = ms); }
+    pub fn set_direction(&self, d: WidgetLayoutDirection) -> Result<(), ToolkitError> { self.set_policy(|s| s.direction = d) }
 
-    fn set_policy(&self, edit: impl FnOnce(&mut StackSnapshot)) -> Result<(), StackError> {
-        self.commit(StackChangeKind::Policy, |snapshot| {
-            edit(snapshot);
-            Ok(Intents::default())
-        })
-    }
-
-    /// Store interpolation policy without queuing a source resize.
-    pub fn set_interpolate_size(&self, interpolate: bool) -> Result<(), StackError> {
-        self.set_policy(|snapshot| snapshot.interpolate_size = interpolate)
-    }
-
-    /// Store next-switch transition without restarting the captured active type.
-    pub fn set_transition_type(&self, transition: StackTransitionType) -> Result<(), StackError> {
-        self.set_policy(|snapshot| snapshot.transition = transition)
-    }
-
-    pub fn set_transition_duration(&self, duration_ms: u32) -> Result<(), StackError> {
-        self.set_policy(|snapshot| snapshot.duration_ms = duration_ms)
-    }
-
-    /// A running transition retains its captured RTL resolution.
-    pub fn set_direction(&self, direction: WidgetLayoutDirection) -> Result<(), StackError> {
-        self.set_policy(|snapshot| snapshot.direction = direction)
-    }
-
-    /// Animation preference for future switches, without stopping a tick.
-    pub fn set_animations_enabled(&self, enabled: bool) -> Result<(), StackError> {
-        self.set_policy(|snapshot| snapshot.animations_enabled = enabled)
-    }
-
-    /// Unmap completes and conceals outgoing content immediately; GTK completes on its next tick.
-    pub fn set_mapped(&self, mapped: bool) -> Result<(), StackError> {
+    pub fn set_mapped(&self, mapped: bool) -> Result<(), ToolkitError> {
         self.live()?;
         if mapped && !self.inner.widget.is_effectively_visible() {
-            return Err(StackError::CannotMapHidden);
+            return Err(layout_err(ErrorKind::InvalidArgument, "stack: cannot map hidden"));
         }
-        self.set_policy(|snapshot| {
-            snapshot.mapped = mapped;
-            if !mapped {
-                finish_transition(snapshot);
-            }
-        })
+        self.set_policy(|s| { s.mapped = mapped; if !mapped { finish_transition(s); } })
     }
 
-    /// Advances a monotonic frame: first tick skips, second anchors, later ticks add
-    /// delta/duration. Backwards timestamps are rejected.
-    pub fn advance_frame(&self, now_ns: u64) -> Result<(), StackError> {
+    fn advance_frame(&self, now_ns: u64) -> Result<(), ToolkitError> {
         self.live()?;
-        if self
-            .inner
-            .state
-            .borrow()
-            .last_observed_ns
-            .is_some_and(|previous| now_ns < previous)
-        {
-            return Err(StackError::TimeWentBackwards);
+        if self.inner.state.borrow().last_observed_ns.is_some_and(|p| now_ns < p) {
+            return Err(layout_err(ErrorKind::InvalidArgument, "stack: time went backwards"));
         }
-        let animations_enabled = self.widget().setting_boolean("gtk-enable-animations", true);
+        let anim_en = self.widget().setting_boolean("gtk-enable-animations", true);
         self.commit(StackChangeKind::Progress, |after| {
             let running = after.animation.is_some();
-            if let Some(animation) = after.animation.as_mut() {
-                if !animation.first_frame_skipped {
-                    animation.first_frame_skipped = true;
-                } else {
-                    if let Some(previous) = animation.last_frame_ns {
-                        animation.iteration +=
-                            (now_ns - previous) as f64 / animation.duration_ns as f64;
-                    }
-                    animation.last_frame_ns = Some(now_ns);
+            if let Some(a) = after.animation.as_mut() {
+                if !a.first_frame_skipped { a.first_frame_skipped = true; }
+                else {
+                    if let Some(prev) = a.last_frame_ns { a.iteration += (now_ns - prev) as f64 / a.duration_ns as f64; }
+                    a.last_frame_ns = Some(now_ns);
                 }
-                if !after.mapped
-                    || !animations_enabled
-                    || animation.iteration > COMPLETE_STACK_ITERATION
-                {
-                    finish_transition(after);
-                }
+                if !after.mapped || !anim_en || a.iteration > 1.0 { finish_transition(after); }
             }
-            Ok(Intents {
-                draw: running,
-                resize: running && (!after.horizontal_homogeneous || !after.vertical_homogeneous),
-                ..Intents::default()
-            })
+            Ok(Intents { draw: running, resize: running && (!after.horizontal_homogeneous || !after.vertical_homogeneous), ..Intents::default() })
         })?;
         self.inner.state.borrow_mut().last_observed_ns = Some(now_ns);
         Ok(())
     }
 
-    pub fn connect_changed(&self, callback: impl Fn(&StackChangeKind) + 'static) -> HandlerId {
-        self.inner.changed.connect(callback)
-    }
-
-    pub fn disconnect_changed(&self, handler: HandlerId) -> bool {
-        self.inner.changed.disconnect(handler)
-    }
-
-    /// Renaming the selected page also notifies visible-child-name.
-    pub fn connect_property_notified(
-        &self,
-        callback: impl Fn(&StackPropertyNotification) + 'static,
-    ) -> HandlerId {
-        self.inner.property_notified.connect(callback)
-    }
-
-    pub fn disconnect_property_notified(&self, handler: HandlerId) -> bool {
-        self.inner.property_notified.disconnect(handler)
-    }
-
-    pub fn connect_child_property_notified(
-        &self,
-        callback: impl Fn(&StackChildPropertyNotification) + 'static,
-    ) -> HandlerId {
-        self.inner.child_property_notified.connect(callback)
-    }
-
-    pub fn disconnect_child_property_notified(&self, handler: HandlerId) -> bool {
-        self.inner.child_property_notified.disconnect(handler)
+    crate::signal_methods! {
+        pub connect connect_changed(&StackChangeKind) => [inner.changed];
+        pub disconnect disconnect_changed => [inner.changed];
+        pub connect connect_property_notified(&StackPropertyNotification) => [inner.property_notified];
+        pub disconnect disconnect_property_notified => [inner.property_notified];
+        pub connect connect_child_property_notified(&StackChildPropertyNotification) => [inner.child_property_notified];
+        pub disconnect disconnect_child_property_notified => [inner.child_property_notified];
     }
 
     fn destroy_children(&self) {
         let (delivery, handlers) = {
-            let mut state = self.inner.state.borrow_mut();
-            let before = state.snapshot.clone();
+            let mut st = self.inner.state.borrow_mut();
+            let before = st.snapshot.clone();
             let mut after = before.clone();
             after.children.clear();
-            after.visible_child = None;
-            after.outgoing_child = None;
-            after.outgoing_size = None;
-            after.animation = None;
-            after.mapped = false;
-            for child in &before.children {
-                child.widget.release_container_parent(state.owner);
-            }
-            let handlers = std::mem::take(&mut state.handlers);
-            let delivery = Self::finish_locked(
-                &mut state,
-                before,
-                after,
-                StackChangeKind::Destroyed,
-                Intents::default(),
-                None,
-                None,
-            )
-            .expect("empty stack cleanup has no fallible child flags");
-            (delivery, handlers)
+            after.visible_child = None; after.outgoing_child = None; after.outgoing_size = None;
+            after.animation = None; after.mapped = false;
+            for c in &before.children { c.widget.release_container_parent(st.owner); }
+            let h = std::mem::take(&mut st.handlers);
+            (Self::finish_locked(&mut st, before, after, StackChangeKind::Destroyed, Intents::default(), None, None).expect("empty stack"), h)
         };
-        for child in &delivery.before.children {
-            if let Some(handler) = handlers.get(&child.id) {
-                child.widget.disconnect_changed(*handler);
-            }
-            child.widget.destroy();
+        for c in &delivery.before.children {
+            if let Some(&h) = handlers.get(&c.id) { c.widget.disconnect_changed(h); }
+            c.widget.destroy();
         }
         self.deliver(delivery);
     }
-}
 
-#[derive(Debug)]
-pub enum StackLayoutError {
-    Stack(StackError),
-    Widget(WidgetError),
-    Class(WidgetClassError),
-    Surface(crate::surface::SurfaceError),
-    Composition(StackCompositionError),
-    Request(LayoutError),
-    Geometry(GeometryError),
-    Style(crate::style_context::StyleContextError),
-    Native(crate::widget::WidgetNativeError),
-    InvalidConstraint,
-    ArithmeticOverflow,
-}
+    fn native_windows(&self) -> Option<(GdkWindow, GdkWindow)> { self.inner.native.borrow().as_ref().map(|w| (w.view.clone(), w.bin.clone())) }
+    fn bin_window(&self) -> Option<GdkWindow> { self.inner.native.borrow().as_ref().map(|w| w.bin.clone()) }
 
-impl From<crate::style_context::StyleContextError> for StackLayoutError {
-    fn from(error: crate::style_context::StyleContextError) -> Self {
-        Self::Style(error)
-    }
-}
-
-impl From<crate::widget::WidgetStyleError> for StackLayoutError {
-    fn from(error: crate::widget::WidgetStyleError) -> Self {
-        Self::Class(WidgetClassError::Style(Box::new(error)))
-    }
-}
-
-impl From<crate::widget::WidgetNativeError> for StackLayoutError {
-    fn from(error: crate::widget::WidgetNativeError) -> Self {
-        Self::Native(error)
-    }
-}
-
-impl From<StackError> for StackLayoutError {
-    fn from(error: StackError) -> Self {
-        Self::Stack(error)
-    }
-}
-
-impl From<WidgetError> for StackLayoutError {
-    fn from(error: WidgetError) -> Self {
-        Self::Widget(error)
-    }
-}
-
-impl From<WidgetClassError> for StackLayoutError {
-    fn from(error: WidgetClassError) -> Self {
-        Self::Class(error)
-    }
-}
-
-impl From<LayoutError> for StackLayoutError {
-    fn from(error: LayoutError) -> Self {
-        Self::Request(error)
-    }
-}
-
-impl From<GeometryError> for StackLayoutError {
-    fn from(error: GeometryError) -> Self {
-        Self::Geometry(error)
-    }
-}
-
-impl fmt::Display for StackLayoutError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "stack layout rejected: {self:?}")
-    }
-}
-
-impl std::error::Error for StackLayoutError {}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct StackTranslation {
-    pub x: i32,
-    pub y: i32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StackPageRole {
-    Outgoing,
-    Incoming,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StackComposition {
-    IncomingOnly,
-    OutgoingThenIncoming,
-    IncomingThenOutgoing,
-    AdditiveCrossfade,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StackSurfaceOrigin {
-    CapturedAllocation,
-    ContentOrigin,
-}
-
-/// Slide/over offsets are relative to the outgoing image's allocation, under offsets to the
-/// content origin.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StackTransitionGeometry {
-    pub transition: StackTransitionType,
-    pub progress: f64,
-    pub eased_progress: f64,
-    pub bin_translation: StackTranslation,
-    pub outgoing_translation: StackTranslation,
-    pub outgoing_origin: StackSurfaceOrigin,
-    pub incoming_clip: Option<PixelRect>,
-    pub incoming_opacity: f64,
-    pub outgoing_opacity: f64,
-    pub composition: StackComposition,
-}
-
-/// Pages are allocated at dispatch, in bin-window coordinates as GTK does; parent bounds are
-/// stack-window bounds including bin movement, and clips are intersections.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StackPageAllocation {
-    pub child: StackChildId,
-    pub role: StackPageRole,
-    pub dispatch: PixelRect,
-    pub parent_bounds: PixelRect,
-    pub clip: Option<PixelRect>,
-    pub drawable: bool,
-}
-
-/// Logical-pixel content and page rectangles of the last allocation.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StackGeometry {
-    pub content: PixelRect,
-    pub bin: PixelRect,
-    pub pages: Vec<StackPageAllocation>,
-    pub transition: StackTransitionGeometry,
-    pub drawable: bool,
-}
-
-fn narrow(value: i64) -> Result<i32, StackLayoutError> {
-    i32::try_from(value).map_err(|_| StackLayoutError::ArithmeticOverflow)
-}
-
-fn widget_request(
-    widget: &WidgetState,
-    axis: WidgetLayoutAxis,
-    for_size: Option<u32>,
-) -> Result<RequestedSize, StackLayoutError> {
-    let request = match (axis, for_size) {
-        (WidgetLayoutAxis::Horizontal, None) => widget.get_preferred_width(),
-        (WidgetLayoutAxis::Vertical, None) => widget.get_preferred_height(),
-        (WidgetLayoutAxis::Horizontal, Some(height)) => {
-            widget.get_preferred_width_for_height(height as i32)
-        }
-        (WidgetLayoutAxis::Vertical, Some(width)) => {
-            widget.get_preferred_height_for_width(width as i32)
-        }
-    }?;
-    let size = |value: i32| u32::try_from(value).map_err(|_| StackLayoutError::InvalidConstraint);
-    Ok(RequestedSize::new(
-        size(request.minimum)?,
-        size(request.natural)?,
-    )?)
-}
-
-fn transition_geometry(
-    snapshot: &StackSnapshot,
-    content: PixelRect,
-) -> Result<StackTransitionGeometry, StackLayoutError> {
-    let animation = snapshot.animation;
-    let transition = animation.map_or(StackTransitionType::None, |animation| animation.transition);
-    let progress = animation.map_or(COMPLETE_STACK_ITERATION, |animation| {
-        animation.iteration.clamp(0.0, COMPLETE_STACK_ITERATION)
-    });
-    let eased_progress = animation.map_or(
-        COMPLETE_STACK_ITERATION,
-        StackAnimationSnapshot::eased_progress,
-    );
-    let remaining = COMPLETE_STACK_ITERATION - eased_progress;
-    let width = i64::from(content.width());
-    let height = i64::from(content.height());
-    let (mut bin_x, mut bin_y, mut outgoing_x, mut outgoing_y) = (0, 0, 0, 0);
-    let mut reveal = content;
-    let mut outgoing_origin = StackSurfaceOrigin::CapturedAllocation;
-    let mut incoming_opacity = 1.0;
-    let mut outgoing_opacity = 1.0;
-    let mut composition = StackComposition::OutgoingThenIncoming;
-    let under = StackComposition::IncomingThenOutgoing;
-    use StackTransitionType as T;
-    match transition {
-        T::Crossfade => {
-            composition = StackComposition::AdditiveCrossfade;
-            incoming_opacity = progress;
-            outgoing_opacity = COMPLETE_STACK_ITERATION - progress;
-        }
-        T::SlideLeft | T::OverLeft => {
-            bin_x = (width as f64 * remaining) as i64;
-            if transition == T::SlideLeft {
-                outgoing_x = bin_x - width;
-            }
-        }
-        T::SlideRight | T::OverRight => {
-            bin_x = (-width as f64 * remaining) as i64;
-            if transition == T::SlideRight {
-                outgoing_x = bin_x + width;
-            }
-        }
-        T::SlideUp | T::OverUp => {
-            bin_y = (height as f64 * remaining) as i64;
-            if transition == T::SlideUp {
-                outgoing_y = bin_y - height;
-            }
-        }
-        T::SlideDown | T::OverDown => {
-            bin_y = (-height as f64 * remaining) as i64;
-            if transition == T::SlideDown {
-                outgoing_y = bin_y + height;
-            }
-        }
-        T::UnderDown => {
-            let extent = (height as f64 * eased_progress) as u32;
-            reveal = PixelRect::new(content.x(), content.y(), content.width(), extent)?;
-            outgoing_y = i64::from(extent);
-            outgoing_origin = StackSurfaceOrigin::ContentOrigin;
-            composition = under;
-        }
-        T::UnderUp => {
-            let offset = (height as f64 * remaining) as i64;
-            let (y, extent) = (content.y() + offset, (height - offset) as u32);
-            reveal = PixelRect::new(content.x(), y, content.width(), extent)?;
-            outgoing_y = offset - height;
-            outgoing_origin = StackSurfaceOrigin::ContentOrigin;
-            composition = under;
-        }
-        T::UnderLeft => {
-            let offset = (width as f64 * remaining) as i64;
-            let (x, extent) = (content.x() + offset, (width - offset) as u32);
-            reveal = PixelRect::new(x, content.y(), extent, content.height())?;
-            outgoing_x = offset - width;
-            outgoing_origin = StackSurfaceOrigin::ContentOrigin;
-            composition = under;
-        }
-        T::UnderRight => {
-            let extent = (width as f64 * eased_progress) as u32;
-            reveal = PixelRect::new(content.x(), content.y(), extent, content.height())?;
-            outgoing_x = i64::from(extent);
-            outgoing_origin = StackSurfaceOrigin::ContentOrigin;
-            composition = under;
-        }
-        // Compound types are resolved when switching; None draws only the incoming page.
-        _ => {
-            composition = StackComposition::IncomingOnly;
-            outgoing_opacity = 0.0;
-        }
-    }
-    if composition == StackComposition::OutgoingThenIncoming {
-        if let (Some(id), Some(size)) = (snapshot.outgoing_child, snapshot.outgoing_size) {
-            let child = snapshot.child(id).ok_or(StackError::MissingChild)?;
-            let difference = i64::from(size.height) - height;
-            match child.widget.vertical_alignment_with_baseline() {
-                WidgetAlignment::End if difference > 0 => outgoing_y -= difference,
-                WidgetAlignment::Center => outgoing_y -= difference / STACK_CENTER_DIVISOR,
-                _ => {}
-            }
-        }
-    }
-    Ok(StackTransitionGeometry {
-        transition,
-        progress,
-        eased_progress,
-        bin_translation: StackTranslation {
-            x: narrow(bin_x)?,
-            y: narrow(bin_y)?,
-        },
-        outgoing_translation: StackTranslation {
-            x: narrow(outgoing_x)?,
-            y: narrow(outgoing_y)?,
-        },
-        outgoing_origin,
-        incoming_clip: (!reveal.is_empty()).then_some(reveal),
-        incoming_opacity,
-        outgoing_opacity,
-        composition,
-    })
-}
-
-// GtkStackAccessible: only the visible page is a child, and container add/remove are not
-// reported; visible-page replacement is emitted by the switch delivery.
-struct StackAccessibleClass(WeakStack);
-
-impl crate::accessibility::AccessibleClass for StackAccessibleClass {
-    fn n_children(
-        &self,
-        _accessible: &crate::accessibility::Accessible,
-    ) -> Result<usize, crate::accessibility::CellAccessibleError> {
-        let visible = self
-            .0
-            .upgrade()
-            .is_some_and(|stack| stack.read(|state| state.visible_child.is_some()));
-        Ok(usize::from(visible))
+    fn content_box(&self, alloc: GdkRectangle) -> Result<PixelRect, ToolkitError> {
+        let b = CssBoxExtents::of(&self.widget())?.content_box(alloc);
+        Ok(PixelRect::new(i64::from(b.x), i64::from(b.y), u32::try_from(b.width).map_err(|_| constraint_err())?, u32::try_from(b.height).map_err(|_| constraint_err())?)?)
     }
 
-    fn ref_child(
-        &self,
-        _accessible: &crate::accessibility::Accessible,
-        index: i32,
-    ) -> Result<Option<crate::accessibility::Accessible>, crate::accessibility::CellAccessibleError>
-    {
-        let page =
-            self.0.upgrade().filter(|_| index == 0).and_then(|stack| {
-                stack.read(|state| state.selected().map(|page| page.widget.clone()))
-            });
-        page.map(|page| page.get_accessible())
-            .transpose()
-            .map_err(|error| crate::accessibility::CellAccessibleError::Widget(Box::new(error)))
-    }
-}
-
-struct StackWidgetClass(Weak<Inner>);
-
-impl StackWidgetClass {
-    fn owner(&self) -> Result<Stack, WidgetClassError> {
-        self.0
-            .upgrade()
-            .map(|inner| Stack { inner })
-            .ok_or(WidgetClassError::StaleOperation)
-    }
-
-    fn native_owner(&self) -> Result<Stack, crate::widget::WidgetNativeError> {
-        self.owner()
-            .map_err(|_| crate::widget::WidgetNativeError::StaleOperation)
-    }
-
-    fn measure(
-        &self,
-        axis: WidgetLayoutAxis,
-        constraint: i32,
-    ) -> crate::widget_layout::WidgetAxisSize {
-        let result = self.owner().ok().and_then(|owner| {
-            let for_size = u32::try_from(constraint).ok();
-            owner.measure(axis, for_size).ok()
-        });
-        match result {
-            Some(size) => crate::widget_layout::WidgetAxisSize {
-                minimum: size.minimum() as i32,
-                natural: size.natural() as i32,
-            },
-            None => crate::widget_layout::WidgetAxisSize {
-                minimum: -1,
-                natural: -1,
-            },
-        }
-    }
-}
-
-impl crate::widget::WidgetClass for StackWidgetClass {
-    fn get_request_mode(&self, _widget: &WidgetState) -> crate::widget_layout::WidgetRequestMode {
-        use crate::widget_layout::WidgetRequestMode as M;
-        let Ok(owner) = self.owner() else {
-            return M::ConstantSize;
+    fn measure(&self, axis: WidgetLayoutAxis, for_size: Option<u32>) -> Result<RequestedSize, ToolkitError> {
+        let ext = CssBoxExtents::of(&self.widget())?;
+        let (extra, opp, min_css) = match axis {
+            WidgetLayoutAxis::Horizontal => ((ext.left + ext.right).max(0) as u32, (ext.top + ext.bottom).max(0) as u32, ext.min_width.max(0) as u32),
+            WidgetLayoutAxis::Vertical => ((ext.top + ext.bottom).max(0) as u32, (ext.left + ext.right).max(0) as u32, ext.min_height.max(0) as u32),
         };
-        let mut height_for_width = 0;
-        let mut width_for_height = 0;
-        for child in &owner.snapshot().children {
-            match child.widget.request_mode() {
-                Ok(M::HeightForWidth) => height_for_width += 1,
-                Ok(M::WidthForHeight) => width_for_height += 1,
-                Ok(M::ConstantSize) => {}
-                Err(_) => return M::ConstantSize,
-            }
+        let s = self.snapshot();
+        let homogeneous = if axis == WidgetLayoutAxis::Horizontal { s.horizontal_homogeneous } else { s.vertical_homogeneous };
+        let fs = for_size.map(|v| v.saturating_sub(opp));
+        let (mut min, mut nat) = (0u32, 0u32);
+        for c in &s.children {
+            if !c.public_visible || (!homogeneous && Some(c.id) != s.visible_child) { continue; }
+            let req = widget_request(&c.widget, axis, fs)?;
+            min = min.max(req.minimum()); nat = nat.max(req.natural());
         }
-        if height_for_width == 0 && width_for_height == 0 {
-            M::ConstantSize
-        } else if width_for_height > height_for_width {
-            M::WidthForHeight
-        } else {
-            M::HeightForWidth
+        if !homogeneous && s.outgoing_child.is_some() {
+            let sz = s.outgoing_size.ok_or_else(|| layout_err(ErrorKind::NotFound, "stack: missing allocation"))?;
+            let prev = f64::from(if axis == WidgetLayoutAxis::Horizontal { sz.width } else { sz.height });
+            let prog = match s.animation { Some(a) if s.interpolate_size => a.eased_progress(), _ => 1.0 };
+            let blend = |v: u32| (f64::from(v) + (prev - f64::from(v)) * (1.0 - prog)) as u32;
+            min = blend(min); nat = blend(nat);
         }
+        let fin = |v: u32| v.max(min_css).checked_add(extra).filter(|v| *v <= MAX_PIXEL_COUNT).ok_or_else(overflow_err);
+        RequestedSize::new(fin(min)?, fin(nat)?)
     }
 
-    fn get_preferred_width(&self, _widget: &WidgetState) -> crate::widget_layout::WidgetAxisSize {
-        self.measure(WidgetLayoutAxis::Horizontal, -1)
-    }
-
-    fn get_preferred_height(&self, _widget: &WidgetState) -> crate::widget_layout::WidgetAxisSize {
-        self.measure(WidgetLayoutAxis::Vertical, -1)
-    }
-
-    fn get_preferred_width_for_height(
-        &self,
-        _widget: &WidgetState,
-        height: i32,
-    ) -> crate::widget_layout::WidgetAxisSize {
-        self.measure(WidgetLayoutAxis::Horizontal, height)
-    }
-
-    fn get_preferred_height_for_width(
-        &self,
-        _widget: &WidgetState,
-        width: i32,
-    ) -> crate::widget_layout::WidgetAxisSize {
-        self.measure(WidgetLayoutAxis::Vertical, width)
-    }
-
-    fn adjust_size_request(
-        &self,
-        widget: &WidgetState,
-        axis: WidgetLayoutAxis,
-        request: crate::widget_layout::WidgetAxisSize,
-    ) -> Result<crate::widget_layout::WidgetAxisSize, crate::widget_layout::WidgetLayoutError> {
-        crate::container::adjust_container_size_request(widget, axis, request)
-    }
-
-    fn adjust_size_allocation(
-        &self,
-        widget: &WidgetState,
-        axis: WidgetLayoutAxis,
-        allocation: crate::widget_layout::WidgetAxisAllocation,
-    ) -> Result<crate::widget_layout::WidgetAxisAllocation, crate::widget_layout::WidgetLayoutError>
-    {
-        crate::container::adjust_container_size_allocation(widget, axis, allocation)
-    }
-
-    fn size_allocate(
-        &self,
-        widget: &WidgetState,
-        rectangle: crate::geometry::GdkRectangle,
-        _baseline: i32,
-    ) -> Result<(), WidgetClassError> {
-        let owner = self.owner()?;
-        widget.set_allocation(rectangle)?;
-        owner
-            .allocate_widgets(rectangle)
-            .map_err(|error| WidgetClassError::Drawing(Box::new(error)))
-    }
-
-    fn realize(&self, _widget: &WidgetState) -> Result<(), crate::widget::WidgetNativeError> {
-        self.native_owner()?.realize_native()
-    }
-
-    // GTK map: the container maps its pages, then the view window is shown.
-    fn map<'a>(&'a self, widget: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> {
-        Box::pin(async move {
-            let request = widget.map_container_default().await?;
-            let owner = self.native_owner()?;
-            if let Some((view, _)) = owner.native_windows() {
-                view.show().await?;
-            }
-            owner.set_mapped(true).map_err(|_| {
-                crate::widget::WidgetNativeError::Widget(WidgetError::HierarchyUnavailable)
-            })?;
-            widget.queue_allocate()?;
-            widget.queue_draw()?;
-            Ok(request)
-        })
-    }
-
-    // GTK unmap: the view window is hidden before the container unmaps its pages.
-    fn unmap<'a>(&'a self, widget: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> {
-        Box::pin(async move {
-            let owner = self.native_owner()?;
-            let mut first = None;
-            if let Some((view, _)) = owner.native_windows() {
-                first = Some(view.hide().await?);
-            }
-            owner.set_mapped(false).map_err(|_| {
-                crate::widget::WidgetNativeError::Widget(WidgetError::HierarchyUnavailable)
-            })?;
-            Ok(first.or(widget.unmap_container_default().await?))
-        })
-    }
-
-    fn unrealize<'a>(
-        &'a self,
-        _widget: &'a WidgetState,
-    ) -> crate::widget::WidgetNativeClassFuture<'a> {
-        Box::pin(async move { self.native_owner()?.unrealize_native().await })
-    }
-
-    fn direction_changed(&self, widget: &WidgetState, _previous: WidgetLayoutDirection) {
-        if let Ok(owner) = self.owner() {
-            let _ = owner.set_direction(widget.direction());
-        }
-        let _ = widget.queue_resize();
-    }
-
-    // GTK css gadget draw: background and border of the stack node, then the pages clipped to the
-    // content box (the view window), composed from the live tracker while a transition runs.
-    fn draw_checked(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, WidgetClassError> {
-        let owner = self.owner()?;
-        let drawing = |error: StackLayoutError| WidgetClassError::Drawing(Box::new(error));
-        owner.draw_box(&draw.context).map_err(drawing)?;
-        let content = owner
-            .content_box(owner.widget().allocation())
-            .map_err(drawing)?;
-        if owner.transition_running() {
-            let geometry = owner
-                .plan_geometry(&owner.snapshot(), content)
-                .map_err(drawing)?;
-            return owner
-                .draw_transition(draw, &geometry)
-                .map(|()| false)
-                .map_err(drawing);
-        }
-        let Some(clip) = draw.context.clip.intersection(content) else {
-            return Ok(false);
+    fn plan_geometry(&self, s: &StackSnapshot, content: PixelRect) -> Result<StackGeometry, ToolkitError> {
+        let tr = transition_geometry(s, content)?;
+        let bin = content.translated(i64::from(tr.bin_translation.x), i64::from(tr.bin_translation.y))?;
+        let drawable = s.mapped && self.widget().is_effectively_visible();
+        let mk = |c: &StackChildSnapshot, role, dispatch: PixelRect, vp: Option<PixelRect>| -> Result<StackPageAllocation, ToolkitError> {
+            let pb = dispatch.translated(bin.x(), bin.y())?;
+            Ok(StackPageAllocation { child: c.id, role, dispatch, parent_bounds: pb, clip: vp.and_then(|v| pb.intersection(v)), drawable: drawable && c.public_visible && c.child_visible })
         };
-        let mut clipped = draw.clone();
-        clipped.context.clip = clip;
-        crate::container::draw_container_children(&clipped)
-    }
-}
-
-impl Stack {
-    // GTK css gadget measure: the opposite constraint loses its extents, the content request is
-    // raised to the CSS minimum, then margin, border and padding are added.
-    fn measure(
-        &self,
-        axis: WidgetLayoutAxis,
-        for_size: Option<u32>,
-    ) -> Result<RequestedSize, StackLayoutError> {
-        let extents = self.box_extents()?;
-        let (extra, opposite, minimum) = match axis {
-            WidgetLayoutAxis::Horizontal => (
-                extents.insets.left + extents.insets.right,
-                extents.insets.top + extents.insets.bottom,
-                extents.minimum_width,
-            ),
-            WidgetLayoutAxis::Vertical => (
-                extents.insets.top + extents.insets.bottom,
-                extents.insets.left + extents.insets.right,
-                extents.minimum_height,
-            ),
-        };
-        let content =
-            self.measure_content(axis, for_size.map(|size| size.saturating_sub(opposite)))?;
-        let finish = |value: u32| {
-            value
-                .max(minimum)
-                .checked_add(extra)
-                .filter(|value| *value <= MAX_PIXEL_COUNT)
-                .ok_or(StackLayoutError::ArithmeticOverflow)
-        };
-        Ok(RequestedSize::new(
-            finish(content.minimum())?,
-            finish(content.natural())?,
-        )?)
-    }
-
-    fn measure_content(
-        &self,
-        axis: WidgetLayoutAxis,
-        for_size: Option<u32>,
-    ) -> Result<RequestedSize, StackLayoutError> {
-        let snapshot = self.snapshot();
-        let homogeneous = match axis {
-            WidgetLayoutAxis::Horizontal => snapshot.horizontal_homogeneous,
-            WidgetLayoutAxis::Vertical => snapshot.vertical_homogeneous,
-        };
-        let mut requests = Vec::new();
-        for child in &snapshot.children {
-            if !child.public_visible || (!homogeneous && Some(child.id) != snapshot.visible_child) {
-                continue;
-            }
-            requests.push(StackChildRequest {
-                id: child.id,
-                request: widget_request(&child.widget, axis, for_size)?,
-            });
-        }
-        Ok(snapshot.preferred_request(axis, &requests)?)
-    }
-
-    // Outgoing page: minimum width, then height-for-width; incoming page fills the content.
-    fn plan_geometry(
-        &self,
-        snapshot: &StackSnapshot,
-        content: PixelRect,
-    ) -> Result<StackGeometry, StackLayoutError> {
-        let transition = transition_geometry(snapshot, content)?;
-        let bin = content.translated(
-            i64::from(transition.bin_translation.x),
-            i64::from(transition.bin_translation.y),
-        )?;
-        let drawable = snapshot.mapped && self.widget().is_effectively_visible();
-        let page =
-            |child: &StackChildSnapshot, role, dispatch: PixelRect, viewport: Option<PixelRect>| {
-                let parent_bounds = dispatch.translated(bin.x(), bin.y())?;
-                Ok::<_, StackLayoutError>(StackPageAllocation {
-                    child: child.id,
-                    role,
-                    dispatch,
-                    parent_bounds,
-                    clip: viewport.and_then(|viewport| parent_bounds.intersection(viewport)),
-                    drawable: drawable && child.public_visible && child.child_visible,
-                })
-            };
         let mut pages = Vec::new();
-        if let Some(child) = snapshot.outgoing_child.and_then(|id| snapshot.child(id)) {
-            let horizontal = WidgetLayoutAxis::Horizontal;
-            let width = widget_request(&child.widget, horizontal, None)?
-                .minimum()
-                .max(content.width());
-            let height = widget_request(&child.widget, WidgetLayoutAxis::Vertical, Some(width))?
-                .minimum()
-                .max(content.height());
-            let dispatch = PixelRect::new(0, 0, width, height)?;
-            pages.push(page(
-                child,
-                StackPageRole::Outgoing,
-                dispatch,
-                Some(content),
-            )?);
+        if let Some(c) = s.outgoing_child.and_then(|id| s.child(id)) {
+            let w = widget_request(&c.widget, WidgetLayoutAxis::Horizontal, None)?.minimum().max(content.width());
+            let h = widget_request(&c.widget, WidgetLayoutAxis::Vertical, Some(w))?.minimum().max(content.height());
+            pages.push(mk(c, StackPageRole::Outgoing, PixelRect::new(0, 0, w, h)?, Some(content))?);
         }
-        if let Some(child) = snapshot.selected() {
-            let request = widget_request(
-                &child.widget,
-                WidgetLayoutAxis::Vertical,
-                Some(content.width()),
-            )?;
-            let height = if snapshot.interpolate_size {
-                request.natural().max(content.height())
-            } else {
-                content.height()
-            };
-            let excess = i64::from(height) - i64::from(content.height());
-            let y = match child.widget.vertical_alignment_with_baseline() {
-                WidgetAlignment::End => -excess,
-                WidgetAlignment::Center => -excess / STACK_CENTER_DIVISOR,
-                _ => 0,
-            };
-            let dispatch = PixelRect::new(0, y, content.width(), height)?;
-            let clip = transition
-                .incoming_clip
-                .and_then(|clip| clip.intersection(content));
-            pages.push(page(child, StackPageRole::Incoming, dispatch, clip)?);
+        if let Some(c) = s.selected() {
+            let req = widget_request(&c.widget, WidgetLayoutAxis::Vertical, Some(content.width()))?;
+            let h = if s.interpolate_size { req.natural().max(content.height()) } else { content.height() };
+            let excess = i64::from(h) - i64::from(content.height());
+            let y = match c.widget.vertical_alignment_with_baseline() { WidgetAlignment::End => -excess, WidgetAlignment::Center => -excess / 2, _ => 0 };
+            pages.push(mk(c, StackPageRole::Incoming, PixelRect::new(0, y, content.width(), h)?, tr.incoming_clip.and_then(|cl| cl.intersection(content)))?);
         }
-        Ok(StackGeometry {
-            content,
-            bin,
-            pages,
-            transition,
-            drawable,
-        })
+        Ok(StackGeometry { content, bin, pages, transition: tr, drawable })
     }
 
-    fn allocate_widgets(
-        &self,
-        rectangle: crate::geometry::GdkRectangle,
-    ) -> Result<(), StackLayoutError> {
-        let content = self.content_box(rectangle)?;
-        let snapshot = self.snapshot();
-        let geometry = self.plan_geometry(&snapshot, content)?;
+    fn allocate_widgets(&self, rect: GdkRectangle) -> Result<(), ToolkitError> {
+        let (content, snap) = (self.content_box(rect)?, self.snapshot());
+        let g = self.plan_geometry(&snap, content)?;
         let mut sizes = Vec::new();
-        for page in &geometry.pages {
-            let child = snapshot.child(page.child).ok_or(StackError::MissingChild)?;
-            let bounds = page.dispatch;
-            child.widget.size_allocate(crate::geometry::GdkRectangle {
-                x: narrow(bounds.x())?,
-                y: narrow(bounds.y())?,
-                width: bounds.width() as i32,
-                height: bounds.height() as i32,
-            })?;
-            let actual = child.widget.allocation();
-            let width = (actual.width.max(0) as u32).min(MAX_PIXEL_COUNT);
-            let height = (actual.height.max(0) as u32).min(MAX_PIXEL_COUNT);
-            sizes.push((child.id, StackChildSize { width, height }));
+        for p in &g.pages {
+            let c = snap.child(p.child).ok_or_else(missing_child)?;
+            let b = p.dispatch;
+            c.widget.size_allocate(GdkRectangle { x: narrow(b.x())?, y: narrow(b.y())?, width: b.width() as i32, height: b.height() as i32 })?;
+            let a = c.widget.allocation();
+            sizes.push((c.id, StackChildSize { width: (a.width.max(0) as u32).min(MAX_PIXEL_COUNT), height: (a.height.max(0) as u32).min(MAX_PIXEL_COUNT) }));
         }
-        self.commit(StackChangeKind::Allocation, |snapshot| {
-            for (id, size) in &sizes {
-                if let Some(child) = snapshot.children.iter_mut().find(|child| child.id == *id) {
-                    child.allocated_size = *size;
-                }
-            }
+        self.commit(StackChangeKind::Allocation, |s| {
+            for (id, sz) in &sizes { if let Some(c) = s.children.iter_mut().find(|c| c.id == *id) { c.allocated_size = *sz; } }
             Ok(Intents::default())
         })?;
-        self.configure_native()?;
-        Ok(())
+        self.configure_native()
     }
 
-    fn capture_page_raster(
-        &self,
-        child: &StackChildSnapshot,
-        draw: &crate::widget::WidgetDraw,
-    ) -> Result<StackPageRaster, StackLayoutError> {
-        let allocation = child.widget.allocation();
-        let logical = PixelRect::new(
-            0,
-            0,
-            u32::try_from(allocation.width).map_err(|_| StackLayoutError::InvalidConstraint)?,
-            u32::try_from(allocation.height).map_err(|_| StackLayoutError::InvalidConstraint)?,
-        )?;
+    fn capture_page_raster(&self, c: &StackChildSnapshot, draw: &WidgetDraw) -> Result<PageRaster, ToolkitError> {
+        let a = c.widget.allocation();
+        let logical = PixelRect::new(0, 0, u32::try_from(a.width).map_err(|_| constraint_err())?, u32::try_from(a.height).map_err(|_| constraint_err())?)?;
         let scale = draw.context.device_scale();
-        let physical = scale
-            .snap_rect(logical)
-            .map_err(|_| StackLayoutError::ArithmeticOverflow)?;
-        let dimensions =
-            crate::geometry::PixelDimensions::new(physical.width(), physical.height())?;
-        let target = Rc::new(RefCell::new(
-            crate::surface::CpuSurface::new(dimensions, crate::surface::RgbaPixel::TRANSPARENT)
-                .map_err(StackLayoutError::Surface)?,
-        ));
-        let transform = crate::vector_transform::VectorTransform::translation(
-            -f64::from(allocation.x),
-            -f64::from(allocation.y),
-        )
-        .and_then(|transform| {
-            transform.then(crate::vector_transform::VectorTransform::from_scale(scale))
-        })
-        .map_err(|_| StackLayoutError::ArithmeticOverflow)?;
-        let context = crate::widget::WidgetDrawContext::from_device_transform(
-            target.clone(),
-            dimensions.bounds(),
-            transform,
-            scale,
-            draw.context.output_profile(),
-            None,
-        )
-        .map_err(|_| StackLayoutError::ArithmeticOverflow)?
-        .with_widget_renderer(&self.widget());
-        let result = child.widget.draw_checked(&context);
-        drop(context);
-        result?;
-        let surface = Rc::try_unwrap(target)
-            .map_err(|_| StackLayoutError::InvalidConstraint)?
-            .into_inner();
-        Ok(StackPageRaster {
-            surface: StackPageSurface {
-                child: child.id,
-                image: Arc::new(crate::image::ImagePixels::new(
-                    surface,
-                    draw.context.output_profile(),
-                )),
-                captured_x: i64::from(allocation.x),
-                captured_y: i64::from(allocation.y),
-            },
-            scale,
-        })
+        let phys = scale.snap_rect(logical).map_err(|_| overflow_err())?;
+        let dims = PixelDimensions::new(phys.width(), phys.height())?;
+        let target = Rc::new(RefCell::new(CpuSurface::new(dims, RgbaPixel::TRANSPARENT)?));
+        let xf = VectorTransform::translation(-f64::from(a.x), -f64::from(a.y)).and_then(|t| t.then(VectorTransform::from_scale(scale))).map_err(|_| overflow_err())?;
+        let ctx = WidgetDrawContext::from_device_transform(target.clone(), dims.bounds(), xf, scale, draw.context.output_profile(), None).map_err(|_| overflow_err())?.with_widget_renderer(&self.widget());
+        let res = c.widget.draw_checked(&ctx);
+        drop(ctx);
+        res?;
+        let surf = Rc::try_unwrap(target).map_err(|_| constraint_err())?.into_inner();
+        Ok(PageRaster { child: c.id, image: Arc::new(ImagePixels::new(surf, draw.context.output_profile())), captured_x: i64::from(a.x), captured_y: i64::from(a.y), scale })
     }
 
-    // The outgoing raster is captured once per transition and reused on later frames.
-    fn draw_transition(
-        &self,
-        draw: &crate::widget::WidgetDraw,
-        geometry: &StackGeometry,
-    ) -> Result<(), StackLayoutError> {
-        if geometry.content.is_empty() || !geometry.drawable {
-            return Ok(());
-        }
-        let snapshot = self.snapshot();
+    fn draw_transition(&self, draw: &WidgetDraw, g: &StackGeometry) -> Result<(), ToolkitError> {
+        if g.content.is_empty() || !g.drawable { return Ok(()); }
+        let snap = self.snapshot();
         let mut rasters = Vec::new();
-        for page in geometry.pages.iter().filter(|page| page.drawable) {
-            let outgoing = page.role == StackPageRole::Outgoing;
-            let cached = self
-                .inner
-                .outgoing_raster
-                .borrow()
-                .clone()
-                .filter(|raster| outgoing && raster.surface.child == page.child);
-            let raster = match cached {
-                Some(raster) => raster,
+        for p in g.pages.iter().filter(|p| p.drawable) {
+            let out = p.role == StackPageRole::Outgoing;
+            let r = match self.inner.outgoing_raster.borrow().clone().filter(|r| out && r.child == p.child) {
+                Some(r) => r,
                 None => {
-                    let child = snapshot.child(page.child).ok_or(StackError::MissingChild)?;
-                    let raster = self.capture_page_raster(child, draw)?;
-                    if outgoing {
-                        self.inner.outgoing_raster.replace(Some(raster.clone()));
-                    }
-                    raster
+                    let r = self.capture_page_raster(snap.child(p.child).ok_or_else(missing_child)?, draw)?;
+                    if out { self.inner.outgoing_raster.replace(Some(r.clone())); }
+                    r
                 }
             };
-            rasters.push(raster);
+            rasters.push(r);
         }
-        let x = geometry.content.x();
-        let y = geometry.content.y();
-        let mut local = geometry.clone();
+        let (x, y) = (g.content.x(), g.content.y());
+        let mut local = g.clone();
         local.content = local.content.translated(-x, -y)?;
         local.bin = local.bin.translated(-x, -y)?;
-        local.transition.incoming_clip = local
-            .transition
-            .incoming_clip
-            .map(|clip| clip.translated(-x, -y))
-            .transpose()?;
-        for page in &mut local.pages {
-            page.parent_bounds = page.parent_bounds.translated(-x, -y)?;
-            page.clip = page.clip.map(|clip| clip.translated(-x, -y)).transpose()?;
+        local.transition.incoming_clip = local.transition.incoming_clip.map(|c| c.translated(-x, -y)).transpose()?;
+        for p in &mut local.pages {
+            p.parent_bounds = p.parent_bounds.translated(-x, -y)?;
+            p.clip = p.clip.map(|c| c.translated(-x, -y)).transpose()?;
         }
         let scale = draw.context.device_scale();
-        let physical = scale
-            .snap_rect(local.content)
-            .map_err(|_| StackLayoutError::ArithmeticOverflow)?;
-        let dimensions =
-            crate::geometry::PixelDimensions::new(physical.width(), physical.height())?;
-        let mut target =
-            crate::surface::CpuSurface::new(dimensions, crate::surface::RgbaPixel::TRANSPARENT)
-                .map_err(StackLayoutError::Surface)?;
-        local
-            .compose_scaled(&rasters, &mut target, draw.context.output_profile(), scale)
-            .map_err(StackLayoutError::Composition)?;
-        let pixels = crate::image::ImagePixels::new(target, draw.context.output_profile());
-        draw.context
-            .paint_scaled_pixels(&pixels, geometry.content, geometry.content)
-            .map(|_| ())
-            .map_err(|error| StackLayoutError::Composition(StackCompositionError::Image(error)))
+        let phys = scale.snap_rect(local.content).map_err(|_| overflow_err())?;
+        let mut target = CpuSurface::new(PixelDimensions::new(phys.width(), phys.height())?, RgbaPixel::TRANSPARENT)?;
+        local.compose(&rasters, &mut target, draw.context.output_profile(), scale)?;
+        draw.context.paint_scaled_pixels(&ImagePixels::new(target, draw.context.output_profile()), g.content, g.content).map(|_| ())
     }
 
     fn synchronize_frame_tick(&self) -> Result<(), WidgetError> {
         if self.widget().is_destroyed() || !self.transition_running() {
-            if let Some(tick) = self.inner.tick.take() {
-                self.widget().remove_tick_callback(tick);
-            }
+            if let Some(t) = self.inner.tick.take() { self.widget().remove_tick_callback(t); }
             return Ok(());
         }
-        if self.inner.tick.get().is_some() {
-            return Ok(());
-        }
+        if self.inner.tick.get().is_some() { return Ok(()); }
         let weak = self.downgrade();
-        let tick = self.widget().add_tick_callback(move |event| {
-            let Some(stack) = weak.upgrade() else {
-                return false;
-            };
-            if !stack.transition_running() {
-                stack.inner.tick.set(None);
-                return false;
+        let tick = self.widget().add_tick_callback(move |ev| {
+            let Some(s) = weak.upgrade() else { return false };
+            if !s.transition_running() { s.inner.tick.set(None); return false; }
+            if let Some(t) = ev.clock.get_frame_time().ok().and_then(|t| u64::try_from(t).ok()?.checked_mul(STACK_NS_PER_US)) {
+                let _ = s.advance_frame(t);
             }
-            let time = event.clock.get_frame_time().ok().and_then(|time| {
-                u64::try_from(time)
-                    .ok()?
-                    .checked_mul(STACK_NS_PER_MICROSECOND)
-            });
-            if let Some(time) = time {
-                let _ = stack.advance_frame(time);
-            }
-            stack.transition_running()
+            s.transition_running()
         })?;
         self.inner.tick.set(Some(tick));
         Ok(())
     }
-}
 
-// GtkStack realize: the stack keeps its parent's window; a view window over the content box clips
-// the pages and a bin window inside it parents them and moves during slide and over transitions.
-struct StackNativeWindows {
-    view: crate::gdk_window::GdkWindow,
-    bin: crate::gdk_window::GdkWindow,
-}
-
-impl Drop for StackNativeWindows {
-    fn drop(&mut self) {
-        let _ = self.bin.destroy_queued();
-        let _ = self.view.destroy_queued();
+    fn native_geometry(&self) -> Result<(GdkRectangle, GdkRectangle), ToolkitError> {
+        let c = self.content_box(self.widget().allocation())?;
+        let tr = transition_geometry(&self.snapshot(), c)?.bin_translation;
+        let (w, h) = (narrow(i64::from(c.width()))?, narrow(i64::from(c.height()))?);
+        Ok((GdkRectangle { x: narrow(c.x())?, y: narrow(c.y())?, width: w, height: h }, GdkRectangle { x: tr.x, y: tr.y, width: w, height: h }))
     }
-}
 
-// CSS gadget box of the stack node: margin, border and padding per side and content minimums.
-#[derive(Clone, Copy)]
-struct StackBoxExtents {
-    insets: crate::widget_paint::WidgetPaintPadding,
-    minimum_width: u32,
-    minimum_height: u32,
-}
-
-const STACK_OPPOSITE_EDGES: u32 = 2;
-
-impl Stack {
-    fn box_extents(&self) -> Result<StackBoxExtents, StackLayoutError> {
-        let style = self.widget().get_style_context()?.capture()?;
-        let computed = style.computed();
-        let inset = |margin: i32, padding: u32| {
-            u32::try_from(
-                (i64::from(margin) + i64::from(padding) + i64::from(computed.border_width)).max(0),
-            )
-            .ok()
-            .filter(|value| *value <= MAX_PIXEL_COUNT)
-            .ok_or(StackLayoutError::ArithmeticOverflow)
-        };
-        Ok(StackBoxExtents {
-            insets: crate::widget_paint::WidgetPaintPadding {
-                left: inset(computed.margin.left, computed.padding.left)?,
-                right: inset(computed.margin.right, computed.padding.right)?,
-                top: inset(computed.margin.top, computed.padding.top)?,
-                bottom: inset(computed.margin.bottom, computed.padding.bottom)?,
-            },
-            minimum_width: computed.minimum_width,
-            minimum_height: computed.minimum_height,
+    fn configure_native(&self) -> Result<(), ToolkitError> {
+        let Some((vw, bw)) = self.native_windows() else { return Ok(()) };
+        let (vg, bg) = self.native_geometry()?;
+        wait_window(&vw, async {
+            for (win, g) in [(&vw, vg), (&bw, bg)] {
+                win.move_resize(f64::from(g.x), f64::from(g.y), f64::from(g.width.max(1)), f64::from(g.height.max(1))).await?;
+            }
+            Ok(())
         })
     }
 
-    // Content box in the stack's window coordinates; undersized allocations clamp to empty.
-    fn content_box(
-        &self,
-        allocation: crate::geometry::GdkRectangle,
-    ) -> Result<PixelRect, StackLayoutError> {
-        let insets = self.box_extents()?.insets;
-        let size =
-            |value: i32| u32::try_from(value).map_err(|_| StackLayoutError::InvalidConstraint);
-        Ok(PixelRect::new(
-            i64::from(allocation.x) + i64::from(insets.left),
-            i64::from(allocation.y) + i64::from(insets.top),
-            size(allocation.width)?.saturating_sub(insets.left + insets.right),
-            size(allocation.height)?.saturating_sub(insets.top + insets.bottom),
-        )?)
+    fn move_native_bin(&self) -> Result<(), ToolkitError> {
+        let Some((_, bw)) = self.native_windows() else { return Ok(()) };
+        let (_, bg) = self.native_geometry()?;
+        let (x, y) = (f64::from(bg.x), f64::from(bg.y));
+        wait_window(&bw, async { if bw.get_position().await? != (x, y) { bw.move_window(x, y).await?; } Ok(()) })
     }
 
-    // Background color and gradient over the border box, then a uniform square border. Rounded,
-    // shadowed or image borders belong to the shared CSS box renderer and are not painted here.
-    fn draw_box(&self, context: &crate::widget::WidgetDrawContext) -> Result<(), StackLayoutError> {
-        use crate::vector_path::FlattenOptions;
-        use crate::vector_render::{VectorClipRect, VectorPaint, VectorPaintFill};
-        let style = self.widget().get_style_context()?.capture()?;
-        let style = style.computed();
-        if !style.border_radii.is_right_angled() || style.check_uniform_border_paint().is_err() {
-            return Ok(());
+    fn realize_native(&self) -> Result<(), ToolkitError> {
+        let w = self.widget();
+        w.ensure_live()?;
+        if w.get_realized() || self.inner.native.borrow().is_some() {
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::AlreadyAttached, "widget native: already realized"));
         }
-        let allocation = self.widget().allocation();
-        let margin = style.margin;
-        let size =
-            |value: i32| u32::try_from(value).map_err(|_| StackLayoutError::InvalidConstraint);
-        let border_box = margin.inner_box(PixelRect::new(
-            i64::from(allocation.x),
-            i64::from(allocation.y),
-            size(allocation.width)?,
-            size(allocation.height)?,
-        )?)?;
-        let Some(clip) = context.clip.intersection(border_box) else {
-            return Ok(());
-        };
-        let clip =
-            VectorClipRect::from_rect(clip).map_err(|_| StackLayoutError::InvalidConstraint)?;
-        let mut paints = style
-            .background_fills(border_box, Some(clip))
-            .map_err(|_| StackLayoutError::InvalidConstraint)?;
-        let mut add = |rectangle: PixelRect, paint: VectorPaint| -> Result<(), StackLayoutError> {
-            if rectangle.is_empty() {
-                return Ok(());
-            }
-            let fill = crate::widget_paint::rectangle_fill(
-                rectangle,
-                style.background,
-                FlattenOptions::default(),
-            )
-            .map_err(|_| StackLayoutError::InvalidConstraint)?;
-            let mut fill = VectorPaintFill::from(fill);
-            fill.paint = paint;
-            paints.push(fill.with_clip(clip));
-            Ok(())
-        };
-        let border = style
-            .border_width
-            .min(border_box.width() / STACK_OPPOSITE_EDGES)
-            .min(border_box.height() / STACK_OPPOSITE_EDGES);
-        if border != 0 {
-            let (x, y) = (border_box.x(), border_box.y());
-            let (width, height) = (border_box.width(), border_box.height());
-            let side = height - border * STACK_OPPOSITE_EDGES;
-            let edge = i64::from(border);
-            for (x, y, width, height) in [
-                (x, y, width, border),
-                (x, border_box.bottom() - edge, width, border),
-                (x, y + edge, border, side),
-                (border_box.right() - edge, y + edge, border, side),
-            ] {
-                add(
-                    PixelRect::new(x, y, width, height)?,
-                    VectorPaint::Solid(style.border),
-                )?;
-            }
-        }
-        if paints.is_empty() {
-            return Ok(());
-        }
-        context
-            .paint_vector_paints(&paints)
-            .map_err(|error| StackLayoutError::Class(WidgetClassError::Drawing(Box::new(error))))
-    }
-
-    // View and bin windows while realized.
-    fn native_windows(
-        &self,
-    ) -> Option<(crate::gdk_window::GdkWindow, crate::gdk_window::GdkWindow)> {
-        let native = self.inner.native.borrow();
-        native
-            .as_ref()
-            .map(|windows| (windows.view.clone(), windows.bin.clone()))
-    }
-
-    /// The bin window parenting realized pages, as GTK's private bin_window.
-    pub fn get_bin_window(&self) -> Option<crate::gdk_window::GdkWindow> {
-        let native = self.inner.native.borrow();
-        native.as_ref().map(|windows| windows.bin.clone())
-    }
-
-    /// The view window clipping pages to the content box, as GTK's private view_window.
-    pub fn get_view_window(&self) -> Option<crate::gdk_window::GdkWindow> {
-        let native = self.inner.native.borrow();
-        native.as_ref().map(|windows| windows.view.clone())
-    }
-
-    // View rectangle in the parent window and bin rectangle in the view: GTK get_bin_window_x/y
-    // offsets for left/right/up/down slide and over transitions, content-sized.
-    fn native_geometry(
-        &self,
-    ) -> Result<(crate::geometry::GdkRectangle, crate::geometry::GdkRectangle), StackLayoutError>
-    {
-        let content = self.content_box(self.widget().allocation())?;
-        let translation = transition_geometry(&self.snapshot(), content)?.bin_translation;
-        let width = narrow(i64::from(content.width()))?;
-        let height = narrow(i64::from(content.height()))?;
-        Ok((
-            crate::geometry::GdkRectangle {
-                x: narrow(content.x())?,
-                y: narrow(content.y())?,
-                width,
-                height,
-            },
-            crate::geometry::GdkRectangle {
-                x: translation.x,
-                y: translation.y,
-                width,
-                height,
-            },
-        ))
-    }
-
-    fn configure_native(&self) -> Result<(), StackLayoutError> {
-        let Some((view_window, bin_window)) = self.native_windows() else {
-            return Ok(());
-        };
-        let (view, bin) = self.native_geometry()?;
-        let worker = view_window.native_display().worker();
-        worker
-            .wait_native(async {
-                for (window, geometry) in [(&view_window, view), (&bin_window, bin)] {
-                    window
-                        .move_resize(
-                            f64::from(geometry.x),
-                            f64::from(geometry.y),
-                            f64::from(geometry.width.max(1)),
-                            f64::from(geometry.height.max(1)),
-                        )
-                        .await?;
-                }
-                Ok::<_, crate::gdk_window::GdkWindowError>(())
-            })
-            .map_err(crate::gdk_window::GdkWindowError::Worker)
-            .and_then(|result| result)
-            .map_err(|error| StackLayoutError::Native(error.into()))
-    }
-
-    // GTK progress_updated moves the bin window for window-moving transitions.
-    fn move_native_bin(&self) -> Result<(), StackLayoutError> {
-        let Some((_, bin_window)) = self.native_windows() else {
-            return Ok(());
-        };
-        let (_, bin) = self.native_geometry()?;
-        let (x, y) = (f64::from(bin.x), f64::from(bin.y));
-        bin_window
-            .native_display()
-            .worker()
-            .wait_native(async {
-                if bin_window.get_position().await? != (x, y) {
-                    bin_window.move_window(x, y).await?;
-                }
-                Ok::<_, crate::gdk_window::GdkWindowError>(())
-            })
-            .map_err(crate::gdk_window::GdkWindowError::Worker)
-            .and_then(|result| result)
-            .map_err(|error| StackLayoutError::Native(error.into()))
-    }
-
-    fn realize_native(&self) -> Result<(), crate::widget::WidgetNativeError> {
-        use crate::gdk_window::GdkWindowError;
-        use crate::widget::WidgetNativeError;
-        let widget = self.widget();
-        widget.ensure_live()?;
-        if widget.get_realized() || self.inner.native.borrow().is_some() {
-            return Err(WidgetNativeError::AlreadyRealized);
-        }
-        let parent = widget
-            .get_parent_window()?
-            .ok_or(WidgetNativeError::MissingWindow)?;
-        // Both windows select exactly the widget's events (the core selection reports scroll
-        // as wheel presses natively).
-        let events = widget.get_events();
-        let (view_geometry, mut bin_geometry) = self.native_geometry().map_err(native_layout)?;
-        for child in &self.snapshot().children {
-            let class = |error| WidgetNativeError::Class(Box::new(error));
-            let width = child.widget.get_preferred_width().map_err(class)?.minimum;
-            let height = child.widget.get_preferred_height().map_err(class)?.minimum;
-            bin_geometry.width = bin_geometry.width.max(width);
-            bin_geometry.height = bin_geometry.height.max(height);
+        let parent = w.get_parent_window()?.ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::NotFound, "widget native: missing window"))?;
+        let (events, (vg, mut bg)) = (w.get_events(), self.native_geometry()?);
+        for c in &self.snapshot().children {
+            bg.width = bg.width.max(c.widget.get_preferred_width()?.minimum);
+            bg.height = bg.height.max(c.widget.get_preferred_height()?.minimum);
         }
         let backend = parent.native_display();
-        let windows = backend
-            .worker()
-            .wait_native(async {
-                if widget.get_visual().await? != parent.get_visual().await? {
-                    return Err(GdkWindowError::UnsupportedVisual.into());
-                }
-                let view = backend
-                    .create_child_logical(&parent, view_geometry, events, false)
-                    .await?
-                    .window;
-                let bin = backend
-                    .create_child_logical(&view, bin_geometry, events, false)
-                    .await?
-                    .window;
-                Ok::<_, WidgetNativeError>(StackNativeWindows { view, bin })
-            })
-            .map_err(GdkWindowError::Worker)??;
+        let windows = wait_window(&parent, async {
+            if w.get_visual().await? != parent.get_visual().await? {
+                return Err(ToolkitError::new(ErrorDomain::Window, ErrorKind::Unsupported, "gdk window: unsupported visual"));
+            }
+            let view = backend.create_child_logical(&parent, vg, events, false).await?.window;
+            let bin = backend.create_child_logical(&view, bg, events, false).await?.window;
+            Ok(StackNativeWindows { view, bin })
+        })?;
         let all = [windows.view.clone(), windows.bin.clone()];
         self.inner.native.replace(Some(windows));
-        let result = (|| -> Result<(), WidgetNativeError> {
-            widget.realize_default()?;
-            for window in &all {
-                widget.register_window(window.clone())?;
+        let res = (|| -> Result<(), ToolkitError> {
+            w.realize_default()?;
+            for win in &all { w.register_window(win.clone())?; }
+            for c in &self.snapshot().children {
+                if !c.widget.get_realized() { c.widget.set_parent_window(Some(all[1].clone()))?; }
             }
-            for child in &self.snapshot().children {
-                if !child.widget.get_realized() {
-                    child.widget.set_parent_window(Some(all[1].clone()))?;
-                }
-            }
-            backend
-                .worker()
-                .wait_native(all[1].show())
-                .map_err(GdkWindowError::Worker)??;
-            Ok(())
+            wait_window(&all[1], async { all[1].show().await.map(|_| ()).map_err(ToolkitError::from) })
         })();
-        if result.is_err() {
-            for window in &all {
-                if widget.owns_registered_window(window) {
-                    let _ = widget.unregister_window(window);
-                }
-            }
+        if res.is_err() {
+            for win in &all { if w.owns_registered_window(win) { let _ = w.unregister_window(win); } }
             drop(self.inner.native.take());
-            let _ = widget.set_window(None);
-            let _ = widget.set_realized(false);
+            let _ = w.set_window(None); let _ = w.set_realized(false);
         }
-        result
+        res
     }
 
-    // Pages unrealize first and leave the bin, then the bin and view windows are destroyed.
-    async fn unrealize_native(
-        &self,
-    ) -> Result<Option<crate::x11::X11Request>, crate::widget::WidgetNativeError> {
-        let widget = self.widget();
-        if widget.get_mapped() {
-            return Err(crate::widget::WidgetNativeError::AlreadyMapped);
-        }
-        let mut first = None;
-        let bin = self.get_bin_window();
-        for child in &self.snapshot().children {
-            first = first.or(child.widget.unrealize().await?);
-            self.release_bin_parent(&child.widget, bin.as_ref())?;
+    async fn unrealize_native(&self) -> Result<Option<X11Request>, ToolkitError> {
+        let w = self.widget();
+        if w.get_mapped() { return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::AlreadyAttached, "widget native: already mapped")); }
+        let (mut first, bin) = (None, self.bin_window());
+        for c in &self.snapshot().children {
+            first = first.or(c.widget.unrealize().await?);
+            self.release_bin_parent(&c.widget, bin.as_ref())?;
         }
         if let Some((view, bin)) = self.native_windows() {
-            for window in [bin, view] {
-                if widget.owns_registered_window(&window) {
-                    widget.unregister_window(&window)?;
-                }
-                first = first.or(window.destroy().await?);
-            }
+            for win in [bin, view] { first = first.or(destroy_widget_child_window(&w, &win).await?); }
         }
         drop(self.inner.native.take());
-        Ok(first.or(widget.unrealize_default().await?))
+        Ok(first.or(w.unrealize_default().await?))
     }
 
-    fn release_bin_parent(
-        &self,
-        page: &WidgetState,
-        bin: Option<&crate::gdk_window::GdkWindow>,
-    ) -> Result<(), crate::widget::WidgetNativeError> {
-        let current = page.get_parent_window()?;
-        if let (Some(current), Some(bin)) = (current, bin) {
-            if current.shares_object_with(bin) && !page.get_realized() {
-                page.set_parent_window(None)?;
-            }
+    fn release_bin_parent(&self, page: &WidgetState, bin: Option<&GdkWindow>) -> Result<(), ToolkitError> {
+        if let (Some(cur), Some(bin)) = (page.get_parent_window()?, bin)
+            && cur.shares_object_with(bin) && !page.get_realized()
+        {
+            page.set_parent_window(None)?;
         }
         Ok(())
     }
 }
 
-fn native_layout(error: StackLayoutError) -> crate::widget::WidgetNativeError {
-    match error {
-        StackLayoutError::Native(error) => error,
-        other => crate::widget::WidgetNativeError::Class(Box::new(WidgetClassError::Drawing(
-            Box::new(other),
-        ))),
+fn widget_request(w: &WidgetState, axis: WidgetLayoutAxis, for_size: Option<u32>) -> Result<RequestedSize, ToolkitError> {
+    let req = match (axis, for_size) {
+        (WidgetLayoutAxis::Horizontal, None) => w.get_preferred_width(),
+        (WidgetLayoutAxis::Vertical, None) => w.get_preferred_height(),
+        (WidgetLayoutAxis::Horizontal, Some(h)) => w.get_preferred_width_for_height(h as i32),
+        (WidgetLayoutAxis::Vertical, Some(wd)) => w.get_preferred_height_for_width(wd as i32),
+    }?;
+    RequestedSize::new(u32::try_from(req.minimum).map_err(|_| constraint_err())?, u32::try_from(req.natural).map_err(|_| constraint_err())?)
+}
+
+fn transition_geometry(s: &StackSnapshot, c: PixelRect) -> Result<StackTransitionGeometry, ToolkitError> {
+    let anim = s.animation;
+    let (tr, prog, eased) = (anim.map_or(StackTransitionType::None, |a| a.transition), anim.map_or(1.0, |a| a.iteration.clamp(0.0, 1.0)), anim.map_or(1.0, StackAnimationSnapshot::eased_progress));
+    let (rem, w, h) = (1.0 - eased, i64::from(c.width()), i64::from(c.height()));
+    let (mut bx, mut by, mut ox, mut oy) = (0i64, 0i64, 0i64, 0i64);
+    let (mut reveal, mut origin) = (c, StackSurfaceOrigin::CapturedAllocation);
+    let (mut in_op, mut out_op, mut comp) = (1.0, 1.0, StackComposition::OutgoingThenIncoming);
+    use StackTransitionType as T;
+    match tr {
+        T::Crossfade => { comp = StackComposition::AdditiveCrossfade; in_op = prog; out_op = 1.0 - prog; }
+        T::SlideLeft | T::OverLeft => { bx = (w as f64 * rem) as i64; if tr == T::SlideLeft { ox = bx - w; } }
+        T::SlideRight | T::OverRight => { bx = (-w as f64 * rem) as i64; if tr == T::SlideRight { ox = bx + w; } }
+        T::SlideUp | T::OverUp => { by = (h as f64 * rem) as i64; if tr == T::SlideUp { oy = by - h; } }
+        T::SlideDown | T::OverDown => { by = (-h as f64 * rem) as i64; if tr == T::SlideDown { oy = by + h; } }
+        T::UnderDown => { let e = (h as f64 * eased) as u32; reveal = PixelRect::new(c.x(), c.y(), c.width(), e)?; oy = i64::from(e); origin = StackSurfaceOrigin::ContentOrigin; comp = StackComposition::IncomingThenOutgoing; }
+        T::UnderUp => { let o = (h as f64 * rem) as i64; reveal = PixelRect::new(c.x(), c.y() + o, c.width(), (h - o) as u32)?; oy = o - h; origin = StackSurfaceOrigin::ContentOrigin; comp = StackComposition::IncomingThenOutgoing; }
+        T::UnderLeft => { let o = (w as f64 * rem) as i64; reveal = PixelRect::new(c.x() + o, c.y(), (w - o) as u32, c.height())?; ox = o - w; origin = StackSurfaceOrigin::ContentOrigin; comp = StackComposition::IncomingThenOutgoing; }
+        T::UnderRight => { let e = (w as f64 * eased) as u32; reveal = PixelRect::new(c.x(), c.y(), e, c.height())?; ox = i64::from(e); origin = StackSurfaceOrigin::ContentOrigin; comp = StackComposition::IncomingThenOutgoing; }
+        _ => { comp = StackComposition::IncomingOnly; out_op = 0.0; }
     }
-}
-
-#[derive(Clone)]
-pub struct StackPageSurface {
-    pub child: StackChildId,
-    pub image: Arc<crate::image::ImagePixels>,
-    pub captured_x: i64,
-    pub captured_y: i64,
-}
-
-#[derive(Clone)]
-pub struct StackPageRaster {
-    pub surface: StackPageSurface,
-    pub scale: crate::scaling::ScaleFactor,
-}
-
-#[derive(Debug)]
-pub enum StackCompositionError {
-    MissingSurface,
-    ForeignSurface,
-    InvalidDimensions,
-    Surface(crate::surface::SurfaceError),
-    Geometry(GeometryError),
-    Image(crate::image::ImageError),
-}
-
-impl std::fmt::Display for StackCompositionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "stack composition: {self:?}")
+    if comp == StackComposition::OutgoingThenIncoming && let (Some(id), Some(sz)) = (s.outgoing_child, s.outgoing_size) {
+        let diff = i64::from(sz.height) - h;
+        match s.child(id).ok_or_else(missing_child)?.widget.vertical_alignment_with_baseline() {
+            WidgetAlignment::End if diff > 0 => oy -= diff,
+            WidgetAlignment::Center => oy -= diff / 2,
+            _ => {}
+        }
     }
+    Ok(StackTransitionGeometry {
+        bin_translation: StackTranslation { x: narrow(bx)?, y: narrow(by)? },
+        outgoing_translation: StackTranslation { x: narrow(ox)?, y: narrow(oy)? },
+        outgoing_origin: origin, incoming_clip: (!reveal.is_empty()).then_some(reveal),
+        incoming_opacity: in_op, outgoing_opacity: out_op, composition: comp,
+    })
 }
 
-impl std::error::Error for StackCompositionError {}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct StackCompositionReport {
-    pub pixels: usize,
-    pub gamut_clipped_pixels: usize,
-}
-
-// Composes immutable page images: slide/over/under or additive crossfade in the
-// destination's linear profile. Worker-safe; presents nothing.
 impl StackGeometry {
-    pub fn compose(
-        &self,
-        surfaces: &[StackPageSurface],
-        target: &mut crate::surface::CpuSurface,
-        profile: crate::color::RgbProfile,
-    ) -> Result<StackCompositionReport, StackCompositionError> {
-        let rasters: Vec<_> = surfaces
-            .iter()
-            .cloned()
-            .map(|surface| StackPageRaster {
-                surface,
-                scale: crate::scaling::ScaleFactor::default(),
-            })
-            .collect();
-        let scale = crate::scaling::ScaleFactor::default();
-        self.compose_scaled(&rasters, target, profile, scale)
-    }
-
-    pub fn compose_scaled(
-        &self,
-        rasters: &[StackPageRaster],
-        target: &mut crate::surface::CpuSurface,
-        profile: crate::color::RgbProfile,
-        output_scale: crate::scaling::ScaleFactor,
-    ) -> Result<StackCompositionReport, StackCompositionError> {
-        use crate::color::ProfiledColor;
-        use crate::surface::RgbaPixel;
-        for (i, raster) in rasters.iter().enumerate() {
-            let child = raster.surface.child;
-            if rasters[..i]
-                .iter()
-                .any(|other| other.surface.child == child)
-                || !self.pages.iter().any(|page| page.child == child)
-            {
-                return Err(StackCompositionError::ForeignSurface);
-            }
-        }
-        if !self.drawable {
-            return Ok(StackCompositionReport::default());
-        }
-        let find = |role| self.pages.iter().find(|page| page.role == role);
-        let incoming = find(StackPageRole::Incoming);
-        let outgoing = find(StackPageRole::Outgoing);
+    fn compose(&self, rasters: &[PageRaster], target: &mut CpuSurface, profile: RgbProfile, out_scale: ScaleFactor) -> Result<(), ToolkitError> {
+        if !self.drawable { return Ok(()); }
+        let find = |role| self.pages.iter().find(|p| p.role == role);
+        let (incoming, outgoing) = (find(StackPageRole::Incoming), find(StackPageRole::Outgoing));
         let transparent = ProfiledColor::from_pixel(RgbaPixel::TRANSPARENT, profile);
-        let sample = |page: Option<&StackPageAllocation>,
-                      x: f64,
-                      y: f64|
-         -> Result<ProfiledColor, StackCompositionError> {
-            let Some(page) = page.filter(|page| page.drawable) else {
-                return Ok(transparent);
-            };
-            let raster = rasters
-                .iter()
-                .find(|raster| raster.surface.child == page.child)
-                .ok_or(StackCompositionError::MissingSurface)?;
-            let surface = &raster.surface;
-            let (origin_x, origin_y, clip) = if page.role == StackPageRole::Incoming {
-                (page.parent_bounds.x(), page.parent_bounds.y(), page.clip)
-            } else {
-                let (base_x, base_y) = match self.transition.outgoing_origin {
-                    StackSurfaceOrigin::CapturedAllocation => {
-                        (surface.captured_x, surface.captured_y)
-                    }
+        let sample = |page: Option<&StackPageAllocation>, lx: f64, ly: f64| -> Result<ProfiledColor, ToolkitError> {
+            let Some(p) = page.filter(|p| p.drawable) else { return Ok(transparent) };
+            let r = rasters.iter().find(|r| r.child == p.child).ok_or_else(|| layout_err(ErrorKind::NotFound, "stack composition: missing surface"))?;
+            let (ox, oy, clip) = if p.role == StackPageRole::Incoming { (p.parent_bounds.x(), p.parent_bounds.y(), p.clip) } else {
+                let (bx, by) = match self.transition.outgoing_origin {
+                    StackSurfaceOrigin::CapturedAllocation => (r.captured_x, r.captured_y),
                     StackSurfaceOrigin::ContentOrigin => (self.content.x(), self.content.y()),
                 };
-                let offset = self.transition.outgoing_translation;
-                (
-                    base_x + i64::from(offset.x),
-                    base_y + i64::from(offset.y),
-                    Some(self.content),
-                )
+                let off = self.transition.outgoing_translation;
+                (bx + i64::from(off.x), by + i64::from(off.y), Some(self.content))
             };
-            if clip.is_none_or(|clip| {
-                x < clip.x() as f64
-                    || x >= clip.right() as f64
-                    || y < clip.y() as f64
-                    || y >= clip.bottom() as f64
-            }) {
-                return Ok(transparent);
-            }
-            let factor =
-                f64::from(raster.scale.numerator()) / f64::from(raster.scale.denominator());
-            let x = (x - origin_x as f64) * factor;
-            let y = (y - origin_y as f64) * factor;
-            let dimensions = surface.image.dimensions();
-            if x < 0.0
-                || y < 0.0
-                || x >= f64::from(dimensions.width())
-                || y >= f64::from(dimensions.height())
-            {
-                return Ok(transparent);
-            }
-            let sample = surface
-                .image
-                .sample_linear(x, y, profile)
-                .map_err(StackCompositionError::Image)?;
-            let channels = sample.premultiplied.map(|channel| {
-                if sample.alpha == 0.0 {
-                    0.0
-                } else {
-                    channel / sample.alpha
-                }
-            });
-            Ok(ProfiledColor::encode_output(channels, sample.alpha, profile).color)
+            if clip.is_none_or(|c| lx < c.x() as f64 || lx >= c.right() as f64 || ly < c.y() as f64 || ly >= c.bottom() as f64) { return Ok(transparent); }
+            let f = f64::from(r.scale.numerator()) / f64::from(r.scale.denominator());
+            let (sx, sy) = ((lx - ox as f64) * f, (ly - oy as f64) * f);
+            let d = r.image.dimensions();
+            if sx < 0.0 || sy < 0.0 || sx >= f64::from(d.width()) || sy >= f64::from(d.height()) { return Ok(transparent); }
+            let smp = r.image.sample_linear(sx, sy, profile)?;
+            let ch = smp.premultiplied.map(|c| if smp.alpha == 0.0 { 0.0 } else { c / smp.alpha });
+            Ok(ProfiledColor::encode_output(ch, smp.alpha, profile).color)
         };
-        let physical = output_scale
-            .snap_rect(self.content)
-            .map_err(|_| StackCompositionError::InvalidDimensions)?;
-        let Some(clip) = physical.intersection(target.dimensions().bounds()) else {
-            return Ok(StackCompositionReport::default());
-        };
-        // Validate required images before the first destination write.
-        for page in self.pages.iter().filter(|page| page.drawable) {
-            if !rasters
-                .iter()
-                .any(|raster| raster.surface.child == page.child)
-            {
-                return Err(StackCompositionError::MissingSurface);
-            }
-        }
-        let factor = f64::from(output_scale.denominator()) / f64::from(output_scale.numerator());
-        let mut report = StackCompositionReport::default();
+        let phys = out_scale.snap_rect(self.content).map_err(|_| layout_err(ErrorKind::InvalidGeometry, "stack composition: invalid dimensions"))?;
+        let Some(clip) = phys.intersection(target.dimensions().bounds()) else { return Ok(()) };
+        let inv = f64::from(out_scale.denominator()) / f64::from(out_scale.numerator());
         for y in clip.y()..clip.bottom() {
             for x in clip.x()..clip.right() {
-                let logical_x = (x as f64 + 0.5) * factor;
-                let logical_y = (y as f64 + 0.5) * factor;
-                let new = sample(incoming, logical_x, logical_y)?;
-                let old = sample(outgoing, logical_x, logical_y)?;
-                let background =
-                    ProfiledColor::from_pixel(target.pixel(x as u32, y as u32).unwrap(), profile);
+                let (lx, ly) = ((x as f64 + 0.5) * inv, (y as f64 + 0.5) * inv);
+                let (new, old) = (sample(incoming, lx, ly)?, sample(outgoing, lx, ly)?);
+                let bg = ProfiledColor::from_pixel(target.pixel(x as u32, y as u32).unwrap(), profile);
                 let group = match self.transition.composition {
                     StackComposition::IncomingOnly => new.convert(profile),
                     StackComposition::OutgoingThenIncoming => new.source_over(old, profile),
                     StackComposition::IncomingThenOutgoing => old.source_over(new, profile),
                     StackComposition::AdditiveCrossfade => {
-                        let new_weight = new.alpha() * self.transition.incoming_opacity;
-                        let old_weight = old.alpha() * self.transition.outgoing_opacity;
-                        let alpha = new_weight + old_weight;
-                        let new = new.linear_in(profile);
-                        let old = old.linear_in(profile);
-                        let channels = std::array::from_fn(|index| {
-                            if alpha == 0.0 {
-                                0.0
-                            } else {
-                                (new[index] * new_weight + old[index] * old_weight) / alpha
-                            }
-                        });
-                        ProfiledColor::encode_output(channels, alpha.clamp(0.0, 1.0), profile)
+                        let (nw, ow) = (new.alpha() * self.transition.incoming_opacity, old.alpha() * self.transition.outgoing_opacity);
+                        let (a, nl, ol) = (nw + ow, new.linear_in(profile), old.linear_in(profile));
+                        ProfiledColor::encode_output(std::array::from_fn(|i| if a == 0.0 { 0.0 } else { (nl[i] * nw + ol[i] * ow) / a }), a.clamp(0.0, 1.0), profile)
                     }
                 };
-                let output = group.color.source_over(background, profile);
-                report.gamut_clipped_pixels +=
-                    usize::from(group.gamut_clipped || output.gamut_clipped);
-                target
-                    .set_pixel(x as u32, y as u32, output.color.to_pixel())
-                    .map_err(StackCompositionError::Surface)?;
-                report.pixels += 1;
+                target.set_pixel(x as u32, y as u32, group.color.source_over(bg, profile).color.to_pixel())?;
             }
         }
-        Ok(report)
+        Ok(())
+    }
+}
+
+struct StackAccessibleClass(WeakStack);
+impl AccessibleClass for StackAccessibleClass {
+    fn n_children(&self, _: &Accessible) -> Result<usize, ToolkitError> {
+        Ok(usize::from(self.0.upgrade().is_some_and(|s| s.read(|st| st.visible_child.is_some()))))
+    }
+    fn ref_child(&self, _: &Accessible, idx: i32) -> Result<Option<Accessible>, ToolkitError> {
+        self.0.upgrade().filter(|_| idx == 0).and_then(|s| s.read(|st| st.selected().map(|p| p.widget.clone()))).map(|p| p.get_accessible()).transpose()
+    }
+}
+
+struct StackWidgetClass(Weak<Inner>);
+impl StackWidgetClass {
+    fn owner(&self) -> Result<Stack, ToolkitError> {
+        self.0.upgrade().map(|inner| Stack { inner }).ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget class: stale operation"))
+    }
+    fn measure(&self, axis: WidgetLayoutAxis, c: i32) -> WidgetAxisSize {
+        self.owner().ok().and_then(|o| o.measure(axis, u32::try_from(c).ok()).ok())
+            .map_or(WidgetAxisSize { minimum: -1, natural: -1 }, |sz| WidgetAxisSize { minimum: sz.minimum() as i32, natural: sz.natural() as i32 })
+    }
+}
+
+impl WidgetClass for StackWidgetClass {
+    fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode {
+        let Ok(owner) = self.owner() else { return WidgetRequestMode::ConstantSize };
+        let (mut hfw, mut wfh) = (0usize, 0usize);
+        for c in &owner.snapshot().children {
+            match c.widget.request_mode() {
+                Ok(WidgetRequestMode::HeightForWidth) => hfw += 1,
+                Ok(WidgetRequestMode::WidthForHeight) => wfh += 1,
+                Ok(WidgetRequestMode::ConstantSize) => {}
+                Err(_) => return WidgetRequestMode::ConstantSize,
+            }
+        }
+        if hfw == 0 && wfh == 0 { WidgetRequestMode::ConstantSize } else if wfh > hfw { WidgetRequestMode::WidthForHeight } else { WidgetRequestMode::HeightForWidth }
+    }
+    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1) }
+    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1) }
+    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h) }
+    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w) }
+    fn adjust_size_request(&self, w: &WidgetState, axis: WidgetLayoutAxis, req: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError> { adjust_container_size_request(w, axis, req) }
+    fn adjust_size_allocation(&self, w: &WidgetState, axis: WidgetLayoutAxis, alloc: WidgetAxisAllocation) -> Result<WidgetAxisAllocation, ToolkitError> { adjust_container_size_allocation(w, axis, alloc) }
+    fn size_allocate(&self, w: &WidgetState, rect: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
+        let o = self.owner()?; w.set_allocation(rect)?; o.allocate_widgets(rect)
+    }
+    fn realize(&self, _: &WidgetState) -> Result<(), ToolkitError> { self.owner()?.realize_native() }
+    fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> {
+        Box::pin(async move {
+            let req = w.map_container_default().await?;
+            let o = self.owner()?;
+            if let Some((view, _)) = o.native_windows() { view.show().await?; }
+            o.set_mapped(true)?;
+            w.queue_allocate()?;
+            w.queue_draw()?;
+            Ok(req)
+        })
+    }
+    fn unmap<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> {
+        Box::pin(async move {
+            let o = self.owner()?;
+            let first = if let Some((view, _)) = o.native_windows() { Some(view.hide().await?) } else { None };
+            o.set_mapped(false)?;
+            Ok(first.or(w.unmap_container_default().await?))
+        })
+    }
+    fn unrealize<'a>(&'a self, _: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(async move { self.owner()?.unrealize_native().await }) }
+    fn direction_changed(&self, w: &WidgetState, _: WidgetLayoutDirection) {
+        if let Ok(o) = self.owner() { let _ = o.set_direction(w.direction()); }
+        let _ = w.queue_resize();
+    }
+    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+        let o = self.owner()?;
+        let alloc = o.widget().allocation();
+        draw_css_box(&o.widget(), &draw.context, alloc)?;
+        let content = o.content_box(alloc)?;
+        if o.transition_running() {
+            let g = o.plan_geometry(&o.snapshot(), content)?;
+            o.draw_transition(draw, &g)?;
+            return Ok(false);
+        }
+        let Some(clip) = draw.context.clip.intersection(content) else { return Ok(false) };
+        let mut clipped = draw.clone();
+        clipped.context.clip = clip;
+        draw_container_children(&clipped)
     }
 }
