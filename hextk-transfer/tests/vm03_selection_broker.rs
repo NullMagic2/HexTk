@@ -391,3 +391,54 @@ fn wayland_data_control_prefers_ext_and_falls_back_to_zwlr_over_unix_socket() {
     );
     server_b_thread.join().expect("server B join");
 }
+
+#[test]
+fn per_vm_clipboard_toggle_preserves_direction_and_isolates_other_vms() {
+    let backend = Arc::new(MemorySelectionBackend::new());
+    let broker = SelectionBroker::new(backend);
+
+    let vm_a_peer = RecordingPeer::new("vm-a", b"secret-a");
+    let vm_b_peer = RecordingPeer::new("vm-b", b"secret-b");
+    let vm_a = broker.create_session("vm-a", vm_a_peer, SharingPolicy::bidirectional());
+    let vm_b = broker.create_session(
+        "vm-b",
+        vm_b_peer,
+        SharingPolicy::bidirectional().with_clipboard(ShareDirection::HostToGuest),
+    );
+
+    assert_eq!(broker.session_by_name("vm-a").map(|s| s.id()), Some(vm_a.id()));
+    assert_eq!(broker.is_session_clipboard_enabled(vm_a.id()), Some(true));
+    assert_eq!(broker.session_clipboard_direction(vm_b.id()), Some(ShareDirection::HostToGuest));
+
+    broker
+        .publish_peer_offer(
+            vm_a.id(),
+            ClipboardOffer::new(vm_a.next_epoch(), vec!["text/plain;charset=utf-8".into()]),
+        )
+        .expect("vm-a publish");
+    assert_eq!(broker.active_host_owner(), Some(vm_a.id()));
+
+    // Toggle clipboard OFF only for vm-a: withdraws vm-a host offer while leaving vm-b enabled.
+    assert_eq!(broker.toggle_session_clipboard(vm_a.id()), Some(false));
+    assert_eq!(broker.is_session_clipboard_enabled(vm_a.id()), Some(false));
+    assert_eq!(broker.is_session_clipboard_enabled(vm_b.id()), Some(true));
+    assert!(broker.active_host_owner().is_none());
+
+    // Toggle vm-b OFF then back ON: remembers HostToGuest instead of resetting to Bidirectional.
+    assert_eq!(broker.toggle_session_clipboard(vm_b.id()), Some(false));
+    assert_eq!(broker.session_clipboard_direction(vm_b.id()), Some(ShareDirection::Disabled));
+    assert_eq!(broker.toggle_session_clipboard(vm_b.id()), Some(true));
+    assert_eq!(broker.session_clipboard_direction(vm_b.id()), Some(ShareDirection::HostToGuest));
+
+    // Toggle vm-a back ON: restores Bidirectional cleanly.
+    assert!(broker.set_session_clipboard_enabled(vm_a.id(), true));
+    assert_eq!(broker.session_clipboard_direction(vm_a.id()), Some(ShareDirection::Bidirectional));
+
+    // Global clipboard switch gates all VMs without losing per-VM directions.
+    broker.set_global_clipboard_enabled(false);
+    assert_eq!(broker.is_session_clipboard_enabled(vm_a.id()), Some(false));
+    assert_eq!(broker.is_session_clipboard_enabled(vm_b.id()), Some(false));
+    broker.set_global_clipboard_enabled(true);
+    assert_eq!(broker.session_clipboard_direction(vm_a.id()), Some(ShareDirection::Bidirectional));
+    assert_eq!(broker.session_clipboard_direction(vm_b.id()), Some(ShareDirection::HostToGuest));
+}

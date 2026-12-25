@@ -380,6 +380,43 @@ impl GdkWindowDisplay {
     }
 
     pub fn downgrade(&self) -> WeakGdkWindowDisplay { crate::handle::RcHandle::downgrade(self) }
+    pub fn is_wayland(&self) -> bool { self.0.worker.is_wayland() }
+
+    #[cfg(target_os = "linux")]
+    pub fn poll_wayland_dnd_events(&self) -> Vec<crate::wayland::WaylandDndEvent> {
+        self.0
+            .worker
+            .wayland_dnd()
+            .map_or_else(Vec::new, |dnd| dnd.poll_events())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_wayland_dnd_event_callback(
+        &self,
+        callback: Option<std::sync::Arc<dyn Fn(crate::wayland::WaylandDndEvent) + Send + Sync>>,
+    ) {
+        if let Some(dnd) = self.0.worker.wayland_dnd() {
+            dnd.set_event_callback(callback);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn connect_wayland_dnd_event(
+        &self,
+        callback: impl Fn(crate::wayland::WaylandDndEvent) + Send + Sync + 'static,
+    ) -> Option<u64> {
+        let dnd = self.0.worker.wayland_dnd()?;
+        Some(dnd.add_event_listener(std::sync::Arc::new(callback)))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn disconnect_wayland_dnd_event(&self, id: u64) -> bool {
+        self.0
+            .worker
+            .wayland_dnd()
+            .is_some_and(|dnd| dnd.remove_event_listener(id))
+    }
+
     fn ensure_open(&self) -> Result<(), GdkWindowError> { self.0.display.ensure_open().map_err(display_err) }
     fn registered(&self) -> Vec<GdkWindow> {
         self.0.registration.borrow().iter().filter_map(Weak::upgrade).map(GdkWindow).collect()
@@ -4703,6 +4740,44 @@ impl GdkWindow {
         self.live()?;
         if self.0.dnd_registered.replace(true) { return Ok(()); }
         self.replace_words(b"XdndAware", b"ATOM", vec![GDK_NATIVE_XDND_VERSION]).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn poll_wayland_dnd_events(&self) -> Vec<crate::wayland::WaylandDndEvent> {
+        self.native_display().poll_wayland_dnd_events()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_wayland_dnd_event_callback(
+        &self,
+        callback: Option<std::sync::Arc<dyn Fn(crate::wayland::WaylandDndEvent) + Send + Sync>>,
+    ) {
+        self.native_display().set_wayland_dnd_event_callback(callback);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn connect_wayland_dnd_event(
+        &self,
+        callback: impl Fn(crate::wayland::WaylandDndEvent) + Send + Sync + 'static,
+    ) -> Option<u64> {
+        let target_window = self.native_window().id();
+        self.native_display().connect_wayland_dnd_event(move |event| {
+            let matches_window = match &event {
+                crate::wayland::WaylandDndEvent::Enter { window_id, .. }
+                | crate::wayland::WaylandDndEvent::Motion { window_id, .. }
+                | crate::wayland::WaylandDndEvent::Drop { window_id }
+                | crate::wayland::WaylandDndEvent::Leave { window_id } => *window_id == target_window,
+                _ => false,
+            };
+            if matches_window {
+                callback(event);
+            }
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn disconnect_wayland_dnd_event(&self, id: u64) -> bool {
+        self.native_display().disconnect_wayland_dnd_event(id)
     }
 
     pub(crate) fn drag_registration(&self) -> (GdkNativeWindowType, bool) {

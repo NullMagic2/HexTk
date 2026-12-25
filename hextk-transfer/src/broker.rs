@@ -173,6 +173,51 @@ impl SelectionBroker {
         let _ = self.sync_observation();
     }
 
+    pub fn set_global_clipboard_direction(&self, direction: crate::policy::ShareDirection) {
+        self.0.hub.set_global_clipboard_direction(direction);
+        let _ = self.sync_observation();
+    }
+
+    pub fn set_global_clipboard_enabled(&self, enabled: bool) {
+        self.0.hub.set_global_clipboard_enabled(enabled);
+        let _ = self.sync_observation();
+    }
+
+    pub fn session(&self, id: SessionId) -> Option<TransferSession> {
+        self.0.hub.session(id)
+    }
+
+    pub fn session_by_name(&self, name: &str) -> Option<TransferSession> {
+        self.0.hub.session_by_name(name)
+    }
+
+    pub fn set_session_clipboard_enabled(&self, id: SessionId, enabled: bool) -> bool {
+        self.0.hub.set_session_clipboard_enabled(id, enabled)
+    }
+
+    pub fn toggle_session_clipboard(&self, id: SessionId) -> Option<bool> {
+        self.0.hub.toggle_session_clipboard(id)
+    }
+
+    pub fn set_session_clipboard_direction(
+        &self,
+        id: SessionId,
+        direction: crate::policy::ShareDirection,
+    ) -> bool {
+        self.0.hub.set_session_clipboard_direction(id, direction)
+    }
+
+    pub fn is_session_clipboard_enabled(&self, id: SessionId) -> Option<bool> {
+        self.0.hub.is_session_clipboard_enabled(id)
+    }
+
+    pub fn session_clipboard_direction(
+        &self,
+        id: SessionId,
+    ) -> Option<crate::policy::ShareDirection> {
+        self.0.hub.session_clipboard_direction(id)
+    }
+
     pub fn create_session(
         &self,
         name: impl Into<String>,

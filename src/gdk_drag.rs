@@ -117,6 +117,44 @@ pub fn wayland_action_to_gdk(bit: u32) -> Option<GdkDragAction> {
 #[derive(Clone)]
 pub struct GdkDragOffer { pub target: GdkAtom, pub property_type: GdkAtom, pub data: X11PropertyData }
 
+impl GdkDragOffer {
+    pub fn from_bytes(mime: &str, bytes: impl Into<Vec<u8>>) -> Result<Self, ToolkitError> {
+        let mut atoms = crate::gdk_values::GdkAtomTable::new();
+        let target = atoms.intern(mime, false).map_err(|_| invalid_offer())?;
+        let property_type = target.clone();
+        let data = X11PropertyData::from_bytes(bytes.into()).map_err(nerr)?;
+        Ok(Self { target, property_type, data })
+    }
+
+    pub fn from_bytes_typed(
+        mime: &str,
+        property_type: &str,
+        bytes: impl Into<Vec<u8>>,
+    ) -> Result<Self, ToolkitError> {
+        let mut atoms = crate::gdk_values::GdkAtomTable::new();
+        let target = atoms.intern(mime, false).map_err(|_| invalid_offer())?;
+        let property_type = atoms.intern(property_type, false).map_err(|_| invalid_offer())?;
+        let data = X11PropertyData::from_bytes(bytes.into()).map_err(nerr)?;
+        Ok(Self { target, property_type, data })
+    }
+
+    pub fn from_text(mime: &str, text: &str) -> Result<Self, ToolkitError> {
+        Self::from_bytes(mime, text.as_bytes().to_vec())
+    }
+
+    pub fn from_uri_list(uris: &[&str]) -> Result<Self, ToolkitError> {
+        let mut payload = String::new();
+        for uri in uris {
+            payload.push_str(uri);
+            payload.push_str("\r\n");
+        }
+        Self::from_bytes("text/uri-list", payload.into_bytes())
+    }
+
+    pub fn mime(&self) -> &str { self.target.as_str() }
+    pub fn bytes(&self) -> &[u8] { self.data.encoded() }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GdkDragCancelReason { User, NoTarget, SelectionLost, Rejected, Error }
 
@@ -189,6 +227,115 @@ impl Drop for DragWidgetSource {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct WaylandAsyncQueueState<T> {
+    items: VecDeque<T>,
+    waker: Option<std::task::Waker>,
+    closed: bool,
+}
+
+#[cfg(target_os = "linux")]
+struct WaylandAsyncQueue<T> {
+    state: std::sync::Mutex<WaylandAsyncQueueState<T>>,
+}
+
+#[cfg(target_os = "linux")]
+impl<T> WaylandAsyncQueue<T> {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(WaylandAsyncQueueState {
+                items: VecDeque::new(),
+                waker: None,
+                closed: false,
+            }),
+        })
+    }
+
+    fn push(&self, item: T) {
+        let waker = if let Ok(mut s) = self.state.lock() {
+            if s.closed {
+                return;
+            }
+            s.items.push_back(item);
+            s.waker.take()
+        } else {
+            None
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn close(&self) {
+        let waker = if let Ok(mut s) = self.state.lock() {
+            s.closed = true;
+            s.waker.take()
+        } else {
+            None
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn next(self: &std::sync::Arc<Self>) -> NextWaylandQueueItem<T> {
+        NextWaylandQueueItem {
+            queue: std::sync::Arc::clone(self),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct NextWaylandQueueItem<T> {
+    queue: std::sync::Arc<WaylandAsyncQueue<T>>,
+}
+
+#[cfg(target_os = "linux")]
+impl<T> std::future::Future for NextWaylandQueueItem<T> {
+    type Output = Option<T>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let Ok(mut s) = self.queue.state.lock() else {
+            return std::task::Poll::Ready(None);
+        };
+        if let Some(item) = s.items.pop_front() {
+            return std::task::Poll::Ready(Some(item));
+        }
+        if s.closed {
+            return std::task::Poll::Ready(None);
+        }
+        s.waker = Some(cx.waker().clone());
+        std::task::Poll::Pending
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct WaylandManagedSource {
+    worker: X11Worker,
+    listener_id: Cell<Option<u64>>,
+    events: std::sync::Arc<WaylandAsyncQueue<crate::wayland::WaylandDndEvent>>,
+}
+
+#[cfg(target_os = "linux")]
+impl WaylandManagedSource {
+    fn retire(&self) {
+        if let (Some(id), Some(dnd)) = (self.listener_id.take(), self.worker.wayland_dnd()) {
+            dnd.remove_event_listener(id);
+        }
+        self.events.close();
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for WaylandManagedSource {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
 #[doc(hidden)]
 pub struct DragInner {
     source: GdkWindow,
@@ -204,6 +351,10 @@ pub struct DragInner {
     widget_source_bound: Cell<bool>,
     widget_icon: crate::widget::WidgetDragIconState,
     managed: RefCell<Option<Rc<DragManagedSession>>>,
+    #[cfg(target_os = "linux")]
+    wayland_managed: RefCell<Option<Rc<WaylandManagedSource>>>,
+    #[cfg(target_os = "linux")]
+    wayland_send_queue: RefCell<Option<std::sync::Arc<WaylandAsyncQueue<(String, AsyncPipeStream)>>>>,
     action_cursors: RefCell<[Option<crate::gdk_desktop::GdkCursor>; MANAGED_CURSOR_ACTIONS]>,
     drop_done_started: Cell<bool>,
     drop_done_settled: Cell<bool>,
@@ -221,6 +372,15 @@ pub struct DragInner {
 }
 impl Drop for DragInner {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(m) = self.wayland_managed.get_mut().take() {
+                m.retire();
+            }
+            if let Some(q) = self.wayland_send_queue.get_mut().take() {
+                q.close();
+            }
+        }
         if let Some(icon) = self.owned_icon.get_mut().take() { let _ = icon.destroy_queued(); }
     }
 }
@@ -340,7 +500,12 @@ impl GdkDragContext {
             advertised_targets: Cell::new(advertised),
             event_binding: RefCell::new(None), widget_source: RefCell::new(None),
             widget_source_bound: Cell::new(false), widget_icon: crate::widget::WidgetDragIconState::default(),
-            managed: RefCell::new(None), action_cursors: RefCell::new(std::array::from_fn(|_| None)),
+            managed: RefCell::new(None),
+            #[cfg(target_os = "linux")]
+            wayland_managed: RefCell::new(None),
+            #[cfg(target_os = "linux")]
+            wayland_send_queue: RefCell::new(None),
+            action_cursors: RefCell::new(std::array::from_fn(|_| None)),
             drop_done_started: Cell::new(false), drop_done_settled: Cell::new(false),
             drop_failure_handled: Cell::new(false), drop_animation: RefCell::new(std::rc::Weak::new()),
             start_time: Cell::new(start_time), atoms, atom_type, icon,
@@ -380,7 +545,10 @@ impl GdkDragContext {
         }
         let atom_type = intern(&worker, "ATOM").await?;
         let window = source.native_window();
+        #[allow(unused_mut)]
         let mut is_wayland_drag = false;
+        #[cfg(target_os = "linux")]
+        let mut wayland_send_queue: Option<std::sync::Arc<WaylandAsyncQueue<(String, AsyncPipeStream)>>> = None;
         #[cfg(target_os = "linux")]
         if let Some(dnd) = worker.wayland_dnd() {
             let mimes: Vec<String> = native_offers
@@ -396,12 +564,22 @@ impl GdkDragContext {
                     DragSourceOffer::Deferred(_) => None,
                 })
                 .collect();
-            let stream_open: crate::wayland::WaylandStreamOpen = std::sync::Arc::new(move |mime: &str| {
-                let bytes = ready_map
-                    .get(mime)
-                    .cloned()
-                    .ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: wayland offer unavailable"))?;
-                Ok(Box::new(std::io::Cursor::new(bytes)) as Box<dyn std::io::Read + Send>)
+            let stream_open = (!ready_map.is_empty()).then(|| {
+                std::sync::Arc::new(move |mime: &str| {
+                    let bytes = ready_map
+                        .get(mime)
+                        .cloned()
+                        .ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: wayland offer unavailable"))?;
+                    Ok(Box::new(std::io::Cursor::new(bytes)) as Box<dyn std::io::Read + Send>)
+                }) as crate::wayland::WaylandStreamOpen
+            });
+            let send_handler = provider.as_ref().map(|_| {
+                let queue = WaylandAsyncQueue::new();
+                let push_q = std::sync::Arc::clone(&queue);
+                wayland_send_queue = Some(queue);
+                std::sync::Arc::new(move |_gen: u64, mime: String, stream: AsyncPipeStream| {
+                    push_q.push((mime, stream));
+                }) as crate::wayland::WaylandSendHandler
             });
             let icon_id = icon.map(|i| i.native_window().id());
             dnd.start_drag(
@@ -409,7 +587,8 @@ impl GdkDragContext {
                 icon_id,
                 mimes,
                 gdk_actions_to_wayland(actions),
-                Some(stream_open),
+                stream_open,
+                send_handler,
             );
             let _ = execute(&worker, X11Operation::Synchronize).await;
             is_wayland_drag = true;
@@ -437,6 +616,10 @@ impl GdkDragContext {
         );
         if is_wayland_drag {
             ctx.0.state.borrow_mut().protocol = GdkDragProtocol::Wayland;
+            #[cfg(target_os = "linux")]
+            if let Some(q) = wayland_send_queue {
+                ctx.0.wayland_send_queue.replace(Some(q));
+            }
         }
         Ok(ctx)
     }
@@ -698,6 +881,8 @@ impl GdkDragContext {
 
     async fn abort_complete(&self, reason: Option<GdkDragCancelReason>, time: u32) -> Result<(), ToolkitError> {
         self.retire_managed();
+        #[cfg(target_os = "linux")]
+        self.close_wayland_send_queue();
         let retry = reason.is_none() && self.0.widget_source.borrow().as_ref().is_some_and(|s| !s.result_claimed);
         if self.phase() == GdkDragPhase::Finished || (self.phase() == GdkDragPhase::Cancelled && !retry) {
             return Err(invalid_state());
@@ -872,6 +1057,9 @@ impl GdkDragContext {
     }
 
     async fn release_selection(&self, time: u32) -> Result<(), ToolkitError> {
+        if self.get_protocol() == GdkDragProtocol::Wayland {
+            return Ok(());
+        }
         let selection = self.get_selection();
         if owns_selection(&self.0.worker, selection, self.0.source_peer).await? {
             native(&self.0.worker, X11NativeDesktopOperation::SelectionOwnerSet { selection, window: None, time }).await?;
@@ -1584,7 +1772,18 @@ impl crate::event_controller::EventControllerClass for DragManagedController {
 }
 
 impl GdkDragContext {
-    fn retire_managed(&self) { if let Some(s) = self.0.managed.borrow_mut().take() { s.retire(); } }
+    fn retire_managed(&self) {
+        if let Some(s) = self.0.managed.borrow_mut().take() { s.retire(); }
+        #[cfg(target_os = "linux")]
+        if let Some(m) = self.0.wayland_managed.borrow_mut().take() { m.retire(); }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn close_wayland_send_queue(&self) {
+        if let Some(q) = self.0.wayland_send_queue.borrow_mut().take() {
+            q.close();
+        }
+    }
 
     pub fn request_managed_cancel(&self, reason: GdkDragCancelReason, time: u32) -> bool {
         self.0.managed.borrow().clone().is_some_and(|s| s.request_cancel(reason, time))
@@ -1592,8 +1791,14 @@ impl GdkDragContext {
 
     pub async fn manage_dnd(&self, ipc_window: &GdkWindow, actions: GdkDragActions) -> Result<bool, ToolkitError> {
         if self.0.managed.borrow().is_some() { return Ok(false); }
+        #[cfg(target_os = "linux")]
+        if self.0.wayland_managed.borrow().is_some() { return Ok(false); }
         if !ipc_window.shares_object_with(&self.0.source) {
             return Err(derr(ErrorKind::InvalidArgument, "gdk drag: display mismatch"));
+        }
+        #[cfg(target_os = "linux")]
+        if self.0.worker.is_wayland() {
+            return self.manage_wayland_source(actions).await;
         }
         let native = self.0.event_binding.borrow().as_ref()
             .ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?
@@ -1602,6 +1807,142 @@ impl GdkDragContext {
             .map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: keymap: {e:?}")))?;
         self.load_theme_action_cursors();
         self.manage_native_core(&keymap, actions).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn manage_wayland_source(&self, actions: GdkDragActions) -> Result<bool, ToolkitError> {
+        self.require_dragging()?;
+        let runtime = self
+            .0
+            .event_binding
+            .borrow()
+            .as_ref()
+            .and_then(|b| b.runtime.upgrade())
+            .ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
+        let dnd = self
+            .0
+            .worker
+            .wayland_dnd()
+            .ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: wayland dnd unavailable"))?;
+        self.0.actions.set(actions);
+        self.0.state.borrow_mut().protocol = GdkDragProtocol::Wayland;
+
+        let event_queue = WaylandAsyncQueue::new();
+        let push_events = std::sync::Arc::clone(&event_queue);
+        let listener_id = dnd.add_event_listener(std::sync::Arc::new(move |event| {
+            if matches!(
+                event,
+                crate::wayland::WaylandDndEvent::SourceTarget { .. }
+                    | crate::wayland::WaylandDndEvent::SourceAction { .. }
+                    | crate::wayland::WaylandDndEvent::SourceDropPerformed
+                    | crate::wayland::WaylandDndEvent::SourceFinished
+                    | crate::wayland::WaylandDndEvent::SourceCancelled
+            ) {
+                push_events.push(event);
+            }
+        }));
+        let managed = Rc::new(WaylandManagedSource {
+            worker: self.0.worker.clone(),
+            listener_id: Cell::new(Some(listener_id)),
+            events: std::sync::Arc::clone(&event_queue),
+        });
+        *self.0.wayland_managed.borrow_mut() = Some(managed);
+
+        let ui_ctx = runtime.context();
+        if let Some(send_queue) = self.0.wayland_send_queue.borrow().clone() {
+            let weak_ctx = self.downgrade();
+            ui_ctx.spawn_local(async move {
+                while let Some((mime, write_stream)) = send_queue.next().await {
+                    let Some(ctx) = weak_ctx.upgrade() else { break; };
+                    if !matches!(ctx.phase(), GdkDragPhase::Dragging | GdkDragPhase::DropSent) {
+                        continue;
+                    }
+                    let target = ctx
+                        .0
+                        .offers
+                        .iter()
+                        .find(|o| o.value.target().as_str() == mime)
+                        .map(|o| o.value.target().clone())
+                        .or_else(|| {
+                            crate::gdk_values::GdkAtomTable::new()
+                                .intern(&mime, false)
+                                .ok()
+                        });
+                    let Some(target) = target else { continue; };
+                    let time = ctx.0.start_time.get();
+                    if let Ok(Some(payload)) =
+                        ctx.invoke_provider(&GdkDragSelectionRequest::Data { target, time })
+                    {
+                        let bytes = payload.data.encoded().to_vec();
+                        write_stream
+                            .pump_from_reader_background(Box::new(std::io::Cursor::new(bytes)))
+                            .detach();
+                    }
+                }
+            });
+        }
+
+        let weak_ctx = self.downgrade();
+        ui_ctx.spawn_local(async move {
+            while let Some(event) = event_queue.next().await {
+                let Some(ctx) = weak_ctx.upgrade() else { break; };
+                match event {
+                    crate::wayland::WaylandDndEvent::SourceAction { action } => {
+                        let selected = wayland_action_to_gdk(action);
+                        let changed = {
+                            let mut s = ctx.0.state.borrow_mut();
+                            let prev = s.selected;
+                            s.selected = selected;
+                            prev != selected
+                        };
+                        if changed {
+                            ctx.0.action_changed.emit(&selected);
+                        }
+                    }
+                    crate::wayland::WaylandDndEvent::SourceDropPerformed => {
+                        let mut s = ctx.0.state.borrow_mut();
+                        if s.phase == GdkDragPhase::Dragging {
+                            s.phase = GdkDragPhase::DropSent;
+                            s.succeeded = Some(true);
+                        }
+                    }
+                    crate::wayland::WaylandDndEvent::SourceFinished => {
+                        if ctx.get_selected_action() == Some(GdkDragAction::Move)
+                            && ctx.0.provider.is_some()
+                        {
+                            let time = ctx.0.start_time.get();
+                            let _ = ctx.invoke_provider(&GdkDragSelectionRequest::Delete { time });
+                        }
+                        {
+                            let mut s = ctx.0.state.borrow_mut();
+                            s.phase = GdkDragPhase::Finished;
+                            s.succeeded = Some(true);
+                        }
+                        ctx.0.finished.emit(&true);
+                        ctx.drop_done(true).await;
+                        ctx.retire_managed();
+                        ctx.close_wayland_send_queue();
+                        break;
+                    }
+                    crate::wayland::WaylandDndEvent::SourceCancelled => {
+                        if ctx.phase() != GdkDragPhase::Finished {
+                            {
+                                let mut s = ctx.0.state.borrow_mut();
+                                s.phase = GdkDragPhase::Cancelled;
+                                s.succeeded = Some(false);
+                            }
+                            ctx.0.cancel.emit(&GdkDragCancelReason::User);
+                            ctx.drop_done(false).await;
+                            ctx.retire_managed();
+                            ctx.close_wayland_send_queue();
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Ok(true)
     }
 
     async fn manage_native_core(&self, keymap: &crate::gdk_keymap::GdkKeymap, actions: GdkDragActions) -> Result<bool, ToolkitError> {
@@ -1725,6 +2066,8 @@ pub struct DropDestinationInner {
     version: u32,
     wayland_serial: Cell<Option<u32>>,
     wayland_actions: Cell<u32>,
+    wayland_position: Cell<Option<(f64, f64)>>,
+    wayland_accepted_mime: RefCell<Option<String>>,
     observation: Cell<GdkDropObservation>,
     selected: Cell<Option<GdkDragAction>>,
 }
@@ -1784,6 +2127,7 @@ impl GdkDropContext {
             destination: destination.clone(), worker, source, local_source: local_source.map(GdkDragContext::downgrade),
             atoms, targets, target_names, version,
             wayland_serial: Cell::new(None), wayland_actions: Cell::new(0),
+            wayland_position: Cell::new(None), wayland_accepted_mime: RefCell::new(None),
             observation: Cell::new(GdkDropObservation { phase: GdkDropPhase::Entered, root_position: None, time: 0, suggested: None }),
             selected: Cell::new(None),
         })))
@@ -1808,9 +2152,14 @@ impl GdkDropContext {
             targets.push(intern(&worker, mime).await?);
             target_names.push(names.intern(mime, false).map_err(|_| invalid_offer())?);
         }
+        let effective_source_actions = if source_actions == 0 && selected_action == 0 {
+            WL_DND_COPY_BIT
+        } else {
+            source_actions | selected_action
+        };
         let suggested = wayland_action_to_gdk(selected_action)
             .or_else(|| {
-                let actions = wayland_actions_to_gdk(source_actions);
+                let actions = wayland_actions_to_gdk(effective_source_actions);
                 GdkDragAction::ALL.into_iter().find(|a| actions.contains(*a))
             });
         Ok(Self(Rc::new(DropDestinationInner {
@@ -1823,7 +2172,9 @@ impl GdkDropContext {
             target_names,
             version: XDND_VERSION,
             wayland_serial: Cell::new(Some(serial)),
-            wayland_actions: Cell::new(source_actions),
+            wayland_actions: Cell::new(effective_source_actions),
+            wayland_position: Cell::new(None),
+            wayland_accepted_mime: RefCell::new(None),
             observation: Cell::new(GdkDropObservation {
                 phase: GdkDropPhase::Entered,
                 root_position: None,
@@ -1852,13 +2203,16 @@ impl GdkDropContext {
                 obs.phase = GdkDropPhase::Positioned;
                 obs.root_position = Some([x.round() as i16, y.round() as i16]);
                 obs.time = *time_ms;
+                self.0.wayland_position.set(Some((*x, *y)));
             }
             crate::wayland::WaylandDndEvent::Drop { window_id }
                 if *window_id == win_id && obs.phase != GdkDropPhase::Dropped =>
             {
                 obs.phase = GdkDropPhase::Dropped;
             }
-            crate::wayland::WaylandDndEvent::Leave { window_id } if *window_id == win_id => {
+            crate::wayland::WaylandDndEvent::Leave { window_id }
+                if *window_id == win_id && obs.phase != GdkDropPhase::Dropped =>
+            {
                 obs.phase = GdkDropPhase::Left;
                 self.0.selected.set(None);
             }
@@ -1866,6 +2220,14 @@ impl GdkDropContext {
         }
         self.0.observation.set(obs);
         Ok(Some(obs))
+    }
+
+    pub fn is_wayland(&self) -> bool { self.0.wayland_serial.get().is_some() }
+    pub fn wayland_position(&self) -> Option<(f64, f64)> { self.0.wayland_position.get() }
+    pub fn set_wayland_position(&self, x: f64, y: f64) { self.0.wayland_position.set(Some((x, y))); }
+    pub fn wayland_accepted_mime(&self) -> Option<String> { self.0.wayland_accepted_mime.borrow().clone() }
+    pub fn set_wayland_accepted_mime(&self, mime: Option<&str>) {
+        self.0.wayland_accepted_mime.replace(mime.map(str::to_owned));
     }
 
     pub fn downgrade(&self) -> WeakGdkDropContext { crate::handle::RcHandle::downgrade(self) }
@@ -1924,8 +2286,18 @@ impl GdkDropContext {
         self.0.selected.set(action);
         #[cfg(target_os = "linux")]
         if let (Some(serial), Some(dnd)) = (self.0.wayland_serial.get(), self.0.worker.wayland_dnd()) {
-            let mime = action
-                .and_then(|_| self.0.target_names.first().map(|a| a.as_str().to_owned()));
+            let mime = match action {
+                Some(_) => self
+                    .0
+                    .wayland_accepted_mime
+                    .borrow()
+                    .clone()
+                    .or_else(|| self.0.target_names.first().map(|a| a.as_str().to_owned())),
+                None => {
+                    self.0.wayland_accepted_mime.replace(None);
+                    None
+                }
+            };
             dnd.accept_offer(serial, mime);
             let wl_act = action.map_or(0, |a| gdk_actions_to_wayland(GdkDragActions::new([a])));
             dnd.set_offer_actions(wl_act, wl_act);
@@ -1982,13 +2354,33 @@ impl GdkDropContext {
     }
 
     pub async fn finish(&self, service: &GdkDropSelectionService, success: bool, delete: bool, time: u32) -> Result<(), ToolkitError> {
-        if success && delete {
+        if success && delete && !self.is_wayland() {
             if self.phase() != GdkDropPhase::Dropped { return Err(invalid_state()); }
             let target = crate::selection_data::SelectionTarget::new("DELETE").expect("static selection target");
             service.request(self, target, time).await?;
         }
         self.drop_finish(success, time).await
     }
+}
+
+#[cfg(target_os = "linux")]
+pub async fn accept_wayland_drop_enter(
+    window: &GdkWindow,
+    serial: u32,
+    mimes: &[String],
+    source_actions: u32,
+    selected_action: u32,
+) -> Result<(GdkDropContext, GdkDropSelectionService), ToolkitError> {
+    let context = GdkDropContext::from_wayland_enter(
+        window,
+        serial,
+        mimes,
+        source_actions,
+        selected_action,
+    )
+    .await?;
+    let service = GdkDropSelectionService::for_wayland(&context)?;
+    Ok((context, service))
 }
 
 pub(crate) async fn accept_drop_enter(window: &GdkWindow, event: &X11Event) -> Result<(GdkDropContext, GdkDropSelectionService), ToolkitError> {
@@ -2047,6 +2439,7 @@ fn drop_local_source_current(source: &GdkDragContext, dest: &GdkWindow, peer: X1
 
 const DROP_SELECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 const DROP_SELECTION_SOCKET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(target_os = "linux")]
 const DROP_STREAM_DRAIN_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const DROP_TIME_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 const DROP_REQUESTOR_EXTENT: u16 = 1;
@@ -2065,6 +2458,29 @@ struct DropSelectionServiceInner { owner: WeakGdkDropContext, native: Option<Dro
 pub struct GdkDropSelectionService(Rc<DropSelectionServiceInner>);
 
 impl GdkDropSelectionService {
+    pub fn new(context: &GdkDropContext) -> Result<Self, ToolkitError> {
+        if context.is_wayland() || context.0.local_source.is_some() {
+            return Self::create(context, None);
+        }
+        let display = context.0.destination.get_display();
+        let name = display.name().to_owned();
+        let address = crate::x11::X11Display::parse(&name).map_err(nerr)?;
+        let cookie = crate::toolkit_init::xauthority_cookie(&name).map(std::sync::Arc::new);
+        Self::create(context, Some(DropSelectionNative {
+            address,
+            cookie,
+            socket_timeout: DROP_SELECTION_SOCKET_TIMEOUT,
+        }))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn for_wayland(context: &GdkDropContext) -> Result<Self, ToolkitError> {
+        if !context.is_wayland() {
+            return Err(invalid_state());
+        }
+        Self::create(context, None)
+    }
+
     fn create(context: &GdkDropContext, native: Option<DropSelectionNative>) -> Result<Self, ToolkitError> {
         context.0.destination.ensure_native().map_err(werr)?;
         Ok(Self(Rc::new(DropSelectionServiceInner { owner: context.downgrade(), native })))

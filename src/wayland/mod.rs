@@ -365,8 +365,11 @@ struct WaylandDndShared {
     commands: VecDeque<WaylandDndCommand>,
     events: VecDeque<WaylandDndEvent>,
     event_callback: Option<Arc<dyn Fn(WaylandDndEvent) + Send + Sync>>,
+    listeners: Vec<(u64, Arc<dyn Fn(WaylandDndEvent) + Send + Sync>)>,
+    next_listener_id: u64,
     drag_generation: u64,
     source_stream_open: Option<WaylandStreamOpen>,
+    source_send_handler: Option<WaylandSendHandler>,
 }
 
 #[derive(Clone, Default)]
@@ -382,11 +385,13 @@ impl WaylandDndBridge {
         mimes: Vec<String>,
         actions: u32,
         stream_open: Option<WaylandStreamOpen>,
+        send_handler: Option<WaylandSendHandler>,
     ) -> u64 {
         let Ok(mut s) = self.inner.lock() else { return 0 };
         s.drag_generation = s.drag_generation.saturating_add(1).max(1);
         let generation = s.drag_generation;
         s.source_stream_open = stream_open;
+        s.source_send_handler = send_handler;
         s.commands.push_back(WaylandDndCommand::StartDrag {
             origin_window_id,
             icon_window_id,
@@ -401,6 +406,7 @@ impl WaylandDndBridge {
         if let Ok(mut s) = self.inner.lock() {
             s.drag_generation = s.drag_generation.saturating_add(1);
             s.source_stream_open = None;
+            s.source_send_handler = None;
             s.commands.push_back(WaylandDndCommand::CancelDrag);
         }
     }
@@ -454,15 +460,45 @@ impl WaylandDndBridge {
         }
     }
 
+    pub(crate) fn add_event_listener(
+        &self,
+        callback: Arc<dyn Fn(WaylandDndEvent) + Send + Sync>,
+    ) -> u64 {
+        let Ok(mut s) = self.inner.lock() else { return 0 };
+        s.next_listener_id = s.next_listener_id.saturating_add(1).max(1);
+        let id = s.next_listener_id;
+        s.listeners.push((id, callback));
+        id
+    }
+
+    pub(crate) fn remove_event_listener(&self, id: u64) -> bool {
+        let Ok(mut s) = self.inner.lock() else { return false };
+        let before = s.listeners.len();
+        s.listeners.retain(|(existing, _)| *existing != id);
+        s.listeners.len() != before
+    }
+
+    #[cfg(test)]
+    pub(crate) fn emit_event(&self, event: WaylandDndEvent) {
+        self.emit(event);
+    }
+
     fn emit(&self, event: WaylandDndEvent) {
-        let cb = if let Ok(mut s) = self.inner.lock() {
+        let (cb, listeners) = if let Ok(mut s) = self.inner.lock() {
+            if s.events.len() >= 1024 {
+                s.events.pop_front();
+            }
             s.events.push_back(event.clone());
-            s.event_callback.clone()
+            let listeners: Vec<_> = s.listeners.iter().map(|(_, f)| Arc::clone(f)).collect();
+            (s.event_callback.clone(), listeners)
         } else {
-            None
+            (None, Vec::new())
         };
         if let Some(cb) = cb {
-            cb(event);
+            cb(event.clone());
+        }
+        for listener in listeners {
+            listener(event.clone());
         }
     }
 }
@@ -2543,16 +2579,24 @@ unsafe extern "C" fn wl_data_source_dispatcher(
                 return 0;
             };
             if is_drag {
-                let (generation, open) = state
+                let (generation, open, send_handler) = state
                     .dnd
                     .inner
                     .lock()
-                    .map(|d| (d.drag_generation, d.source_stream_open.clone()))
-                    .unwrap_or((0, None));
+                    .map(|d| {
+                        (
+                            d.drag_generation,
+                            d.source_stream_open.clone(),
+                            d.source_send_handler.clone(),
+                        )
+                    })
+                    .unwrap_or((0, None, None));
                 if let Some(open) = open
                     && let Ok(reader) = open(&mime)
                 {
                     state.pipe_scheduler.enqueue(generation, write_stream, reader);
+                } else if let Some(handler) = send_handler {
+                    handler(generation, mime, write_stream);
                 }
             } else if is_selection {
                 let (generation, stream_open, send_handler) = state
@@ -3759,4 +3803,87 @@ fn history_shortcuts_repeat_until_the_chord_changes() {
     key.state = (ACCEL_CONTROL | ACCEL_SHIFT) as u16;
     repeat.key(key, true, 'z'.into(), now);
     assert!(repeat.due(at(400), Some(8), ACCEL_CONTROL as u16).is_none());
+}
+
+#[test]
+fn wayland_dnd_bridge_fans_out_to_multiple_listeners_and_caps_queue() {
+    let bridge = WaylandDndBridge::default();
+    let seen_a = Arc::new(Mutex::new(Vec::new()));
+    let seen_b = Arc::new(Mutex::new(Vec::new()));
+    let seen_cb = Arc::new(Mutex::new(Vec::new()));
+
+    let a_clone = Arc::clone(&seen_a);
+    let id_a = bridge.add_event_listener(Arc::new(move |ev| {
+        a_clone.lock().unwrap().push(ev);
+    }));
+    let b_clone = Arc::clone(&seen_b);
+    let id_b = bridge.add_event_listener(Arc::new(move |ev| {
+        b_clone.lock().unwrap().push(ev);
+    }));
+    let cb_clone = Arc::clone(&seen_cb);
+    bridge.set_event_callback(Some(Arc::new(move |ev| {
+        cb_clone.lock().unwrap().push(ev);
+    })));
+    assert_ne!(id_a, 0);
+    assert_ne!(id_b, 0);
+    assert_ne!(id_a, id_b);
+
+    let seq = vec![
+        WaylandDndEvent::Enter {
+            window_id: 7,
+            serial: 99,
+            x: 12.5,
+            y: 34.25,
+            mimes: vec!["text/uri-list".to_owned()],
+            source_actions: WL_DND_ACTION_COPY,
+            selected_action: WL_DND_ACTION_COPY,
+        },
+        WaylandDndEvent::Motion {
+            window_id: 7,
+            time_ms: 120,
+            x: 20.0,
+            y: 40.0,
+        },
+        WaylandDndEvent::Drop { window_id: 7 },
+        WaylandDndEvent::Leave { window_id: 7 },
+    ];
+    for ev in &seq {
+        bridge.emit_event(ev.clone());
+    }
+
+    assert_eq!(*seen_a.lock().unwrap(), seq);
+    assert_eq!(*seen_b.lock().unwrap(), seq);
+    assert_eq!(*seen_cb.lock().unwrap(), seq);
+    assert_eq!(bridge.poll_events(), seq);
+    assert!(bridge.poll_events().is_empty());
+
+    assert!(bridge.remove_event_listener(id_a));
+    assert!(!bridge.remove_event_listener(id_a));
+    bridge.emit_event(WaylandDndEvent::Leave { window_id: 7 });
+    assert_eq!(seen_a.lock().unwrap().len(), 4);
+    assert_eq!(seen_b.lock().unwrap().len(), 5);
+    assert_eq!(seen_cb.lock().unwrap().len(), 5);
+    let _ = bridge.poll_events();
+
+    assert!(bridge.remove_event_listener(id_b));
+    bridge.set_event_callback(None);
+    for i in 0..1200u32 {
+        bridge.emit_event(WaylandDndEvent::Motion {
+            window_id: 7,
+            time_ms: i,
+            x: f64::from(i),
+            y: 0.0,
+        });
+    }
+    let drained = bridge.poll_events();
+    assert_eq!(drained.len(), 1024);
+    assert_eq!(
+        drained.first(),
+        Some(&WaylandDndEvent::Motion {
+            window_id: 7,
+            time_ms: 176,
+            x: 176.0,
+            y: 0.0,
+        })
+    );
 }

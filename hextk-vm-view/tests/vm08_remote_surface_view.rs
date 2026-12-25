@@ -224,3 +224,71 @@ fn pointer_capture_relative_motion_escape_combo_and_button_serial_tracking() {
         }
     );
 }
+
+#[test]
+fn remote_surface_view_toggles_per_vm_clipboard_sharing() {
+    use hextk_transfer::{
+        ClipboardOffer, HostRangeReader, OfferEpoch, PolicyRevocation, SessionHub, ShareDirection,
+        SharingPolicy, TransferPeer,
+    };
+    use std::io::Read;
+
+    struct DummyPeer;
+    impl TransferPeer for DummyPeer {
+        fn peer_name(&self) -> &str {
+            "dummy"
+        }
+        fn advertise_host_clipboard(&self, _offer: ClipboardOffer) -> hex_toolkit::ToolkitResult<()> {
+            Ok(())
+        }
+        fn clear_host_clipboard(&self) -> hex_toolkit::ToolkitResult<()> {
+            Ok(())
+        }
+        fn open_peer_clipboard_stream(
+            &self,
+            _epoch: OfferEpoch,
+            _mime: &str,
+        ) -> hex_toolkit::ToolkitResult<Box<dyn Read + Send>> {
+            Ok(Box::new(std::io::Cursor::new(Vec::new())))
+        }
+        fn advertise_host_files(&self, _reader: Arc<dyn HostRangeReader>) -> hex_toolkit::ToolkitResult<()> {
+            Ok(())
+        }
+        fn revoke_host_files(&self, _epoch: OfferEpoch) -> hex_toolkit::ToolkitResult<()> {
+            Ok(())
+        }
+        fn abort_active_transfers(&self, _revocation: PolicyRevocation) {}
+        fn notify_policy_changed(&self, _effective: SharingPolicy) {}
+    }
+
+    let hub = SessionHub::new(SharingPolicy::bidirectional());
+    let s1 = hub.create_session("win11", Arc::new(DummyPeer), SharingPolicy::bidirectional());
+    let s2 = hub.create_session(
+        "fedora",
+        Arc::new(DummyPeer),
+        SharingPolicy::bidirectional().with_clipboard(ShareDirection::GuestToHost),
+    );
+
+    let view1 = RemoteSurfaceView::for_wayland();
+    let view2 = RemoteSurfaceView::for_wayland();
+    assert!(!view1.is_clipboard_sharing_enabled());
+    assert_eq!(view1.toggle_clipboard_sharing(), None);
+
+    view1.set_transfer_session(Some(s1));
+    view2.set_transfer_session(Some(s2));
+    assert!(view1.is_clipboard_sharing_enabled());
+    assert_eq!(view1.clipboard_sharing_direction(), ShareDirection::Bidirectional);
+    assert_eq!(view2.clipboard_sharing_direction(), ShareDirection::GuestToHost);
+
+    // Disable clipboard on view1 without affecting view2.
+    assert_eq!(view1.toggle_clipboard_sharing(), Some(false));
+    assert!(!view1.is_clipboard_sharing_enabled());
+    assert!(view2.is_clipboard_sharing_enabled());
+
+    // Change direction on view2 and toggle off/on; remembers HostToGuest.
+    assert!(view2.set_clipboard_sharing_direction(ShareDirection::HostToGuest));
+    assert!(view2.set_clipboard_sharing_enabled(false));
+    assert!(!view2.is_clipboard_sharing_enabled());
+    assert_eq!(view2.toggle_clipboard_sharing(), Some(true));
+    assert_eq!(view2.clipboard_sharing_direction(), ShareDirection::HostToGuest);
+}

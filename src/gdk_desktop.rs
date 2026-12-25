@@ -1604,6 +1604,41 @@ impl GdkNativeDisplay {
 
     pub fn worker(&self) -> crate::x11_worker::X11Worker { self.0.worker.clone() }
     pub fn is_wayland(&self) -> bool { self.0.worker.is_wayland() }
+
+    #[cfg(target_os = "linux")]
+    pub fn poll_wayland_dnd_events(&self) -> Vec<crate::wayland::WaylandDndEvent> {
+        self.0
+            .worker
+            .wayland_dnd()
+            .map_or_else(Vec::new, |dnd| dnd.poll_events())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_wayland_dnd_event_callback(
+        &self,
+        callback: Option<std::sync::Arc<dyn Fn(crate::wayland::WaylandDndEvent) + Send + Sync>>,
+    ) {
+        if let Some(dnd) = self.0.worker.wayland_dnd() {
+            dnd.set_event_callback(callback);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn connect_wayland_dnd_event(
+        &self,
+        callback: impl Fn(crate::wayland::WaylandDndEvent) + Send + Sync + 'static,
+    ) -> Option<u64> {
+        let dnd = self.0.worker.wayland_dnd()?;
+        Some(dnd.add_event_listener(std::sync::Arc::new(callback)))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn disconnect_wayland_dnd_event(&self, id: u64) -> bool {
+        self.0
+            .worker
+            .wayland_dnd()
+            .is_some_and(|dnd| dnd.remove_event_listener(id))
+    }
     pub fn get_name(&self) -> &str { self.0.identity.name() }
     pub fn is_closed(&self) -> bool { self.0.identity.is_closed() || self.0.worker.is_closed() }
     fn ensure_open(&self) -> Result<(), GdkNativeDesktopError> { if self.is_closed() { Err(closed_error()) } else { Ok(()) } }

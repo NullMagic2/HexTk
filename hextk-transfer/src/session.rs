@@ -179,6 +179,47 @@ impl TransferSession {
         });
     }
 
+    /// Toggles clipboard sharing for this VM session, preserving its configured direction,
+    /// and returns the new configured clipboard enabled state.
+    pub fn toggle_clipboard(&self) -> bool {
+        let mut now_enabled = false;
+        self.update_configured(|state| {
+            let currently_enabled = !state.configured.clipboard.is_disabled();
+            if currently_enabled {
+                state.remembered_clipboard = state.configured.clipboard;
+                state.configured.clipboard = ShareDirection::Disabled;
+                now_enabled = false;
+            } else {
+                let restored = if state.remembered_clipboard.is_disabled() {
+                    ShareDirection::Bidirectional
+                } else {
+                    state.remembered_clipboard
+                };
+                state.configured.clipboard = restored;
+                now_enabled = true;
+            }
+        });
+        now_enabled
+    }
+
+    pub fn clipboard_sharing_enabled(&self) -> bool {
+        !self.effective_policy().clipboard.is_disabled()
+    }
+
+    pub fn clipboard_sharing_configured(&self) -> bool {
+        let p = self.configured_policy();
+        p.enabled && !p.clipboard.is_disabled()
+    }
+
+    pub fn clipboard_direction(&self) -> ShareDirection {
+        self.effective_policy().clipboard
+    }
+
+    pub fn is_clipboard_allowed(&self, direction: TransferDirection) -> bool {
+        self.effective_policy()
+            .allows(ShareChannel::Clipboard, direction)
+    }
+
     pub fn set_files(&self, direction: ShareDirection) {
         self.update_configured(|state| {
             state.configured.files = direction;
@@ -470,8 +511,66 @@ impl SessionHub {
         lock_read(&self.0.sessions).get(&id).cloned()
     }
 
+    pub fn session_by_name(&self, name: &str) -> Option<TransferSession> {
+        lock_read(&self.0.sessions)
+            .values()
+            .find(|s| s.name() == name)
+            .cloned()
+    }
+
     pub fn sessions(&self) -> Vec<TransferSession> {
         lock_read(&self.0.sessions).values().cloned().collect()
+    }
+
+    pub fn set_global_clipboard_direction(&self, direction: ShareDirection) {
+        let updated = {
+            let mut guard = lock_write(&self.0.global_policy);
+            guard.clipboard = direction;
+            *guard
+        };
+        self.propagate_global(updated);
+    }
+
+    pub fn set_global_clipboard_enabled(&self, enabled: bool) {
+        let direction = if enabled {
+            ShareDirection::Bidirectional
+        } else {
+            ShareDirection::Disabled
+        };
+        self.set_global_clipboard_direction(direction);
+    }
+
+    pub fn set_session_clipboard_enabled(&self, id: SessionId, enabled: bool) -> bool {
+        let Some(session) = self.session(id) else {
+            return false;
+        };
+        session.set_clipboard_enabled(enabled);
+        true
+    }
+
+    pub fn toggle_session_clipboard(&self, id: SessionId) -> Option<bool> {
+        let session = self.session(id)?;
+        Some(session.toggle_clipboard())
+    }
+
+    pub fn set_session_clipboard_direction(
+        &self,
+        id: SessionId,
+        direction: ShareDirection,
+    ) -> bool {
+        let Some(session) = self.session(id) else {
+            return false;
+        };
+        session.set_clipboard(direction);
+        true
+    }
+
+    pub fn is_session_clipboard_enabled(&self, id: SessionId) -> Option<bool> {
+        Some(self.session(id)?.clipboard_sharing_enabled())
+    }
+
+    pub fn session_clipboard_direction(&self, id: SessionId) -> Option<ShareDirection> {
+        Some(self.session(id)?.clipboard_direction())
     }
 
     pub fn session_count(&self) -> usize {

@@ -393,3 +393,71 @@ fn wayland_dnd_protocol_and_action_conversions_coexist_with_xdnd() {
     ];
     assert_eq!(events.len(), 9);
 }
+
+#[test]
+fn wayland_incoming_dnd_public_api_exports() {
+    use hex_toolkit::{
+        GdkDropContext, GdkDropSelectionService, GdkNativeDisplay, GdkWindow, GdkWindowDisplay,
+        accept_wayland_drop_enter,
+    };
+
+    let _poll_display: fn(&GdkNativeDisplay) -> Vec<WaylandDndEvent> =
+        GdkNativeDisplay::poll_wayland_dnd_events;
+    let _set_cb_display: fn(
+        &GdkNativeDisplay,
+        Option<std::sync::Arc<dyn Fn(WaylandDndEvent) + Send + Sync>>,
+    ) = GdkNativeDisplay::set_wayland_dnd_event_callback;
+    let _disconnect_display: fn(&GdkNativeDisplay, u64) -> bool =
+        GdkNativeDisplay::disconnect_wayland_dnd_event;
+
+    let _poll_win_display: fn(&GdkWindowDisplay) -> Vec<WaylandDndEvent> =
+        GdkWindowDisplay::poll_wayland_dnd_events;
+    let _is_wl_win_display: fn(&GdkWindowDisplay) -> bool = GdkWindowDisplay::is_wayland;
+    let _disconnect_win_display: fn(&GdkWindowDisplay, u64) -> bool =
+        GdkWindowDisplay::disconnect_wayland_dnd_event;
+
+    let _poll_window: fn(&GdkWindow) -> Vec<WaylandDndEvent> = GdkWindow::poll_wayland_dnd_events;
+    let _set_cb_window: fn(
+        &GdkWindow,
+        Option<std::sync::Arc<dyn Fn(WaylandDndEvent) + Send + Sync>>,
+    ) = GdkWindow::set_wayland_dnd_event_callback;
+    let _disconnect_window: fn(&GdkWindow, u64) -> bool = GdkWindow::disconnect_wayland_dnd_event;
+
+    let _svc_new: fn(&GdkDropContext) -> Result<GdkDropSelectionService, hex_toolkit::ToolkitError> =
+        GdkDropSelectionService::new;
+    let _svc_wl: fn(&GdkDropContext) -> Result<GdkDropSelectionService, hex_toolkit::ToolkitError> =
+        GdkDropSelectionService::for_wayland;
+    let _ctx_is_wl: fn(&GdkDropContext) -> bool = GdkDropContext::is_wayland;
+    let _ctx_pos: fn(&GdkDropContext) -> Option<(f64, f64)> = GdkDropContext::wayland_position;
+    let _ctx_set_pos: fn(&GdkDropContext, f64, f64) = GdkDropContext::set_wayland_position;
+    let _ctx_mime: fn(&GdkDropContext) -> Option<String> = GdkDropContext::wayland_accepted_mime;
+    let _ctx_set_mime: fn(&GdkDropContext, Option<&str>) = GdkDropContext::set_wayland_accepted_mime;
+    let _accept_enter = accept_wayland_drop_enter;
+}
+
+#[test]
+fn gdk_drag_offer_convenience_constructors_hide_x11_property_data() {
+    use hex_toolkit::GdkDragOffer;
+
+    let raw = GdkDragOffer::from_bytes("application/octet-stream", vec![1, 2, 3, 4])
+        .expect("from_bytes");
+    assert_eq!(raw.mime(), "application/octet-stream");
+    assert_eq!(raw.property_type.as_str(), "application/octet-stream");
+    assert_eq!(raw.bytes(), &[1, 2, 3, 4]);
+
+    let typed = GdkDragOffer::from_bytes_typed("text/plain", "UTF8_STRING", b"hello".to_vec())
+        .expect("from_bytes_typed");
+    assert_eq!(typed.mime(), "text/plain");
+    assert_eq!(typed.property_type.as_str(), "UTF8_STRING");
+    assert_eq!(typed.bytes(), b"hello");
+
+    let text = GdkDragOffer::from_text("text/plain;charset=utf-8", "HexTk")
+        .expect("from_text");
+    assert_eq!(text.mime(), "text/plain;charset=utf-8");
+    assert_eq!(text.bytes(), b"HexTk");
+
+    let uris = GdkDragOffer::from_uri_list(&["file:///tmp/a.txt", "file:///tmp/b.png"])
+        .expect("from_uri_list");
+    assert_eq!(uris.mime(), "text/uri-list");
+    assert_eq!(uris.bytes(), b"file:///tmp/a.txt\r\nfile:///tmp/b.png\r\n");
+}

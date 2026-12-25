@@ -644,7 +644,12 @@ pub use places_sidebar::{DesktopPlacesMonitor, DesktopVolume, DesktopVolumeMount
 pub use application::{get_debug_flags, set_debug_flags};
 
 
-pub use gdk_drag::{GdkDropContext, GdkDropPhase, WeakGdkDropContext, drag_status, drop_finish};
+pub use gdk_drag::{
+    GdkDragOffer, GdkDropContext, GdkDropPhase, GdkDropSelectionService, WeakGdkDropContext,
+    drag_status, drop_finish,
+};
+#[cfg(target_os = "linux")]
+pub use gdk_drag::accept_wayland_drop_enter;
 
 pub use gdk_drag::drag_finish;
 

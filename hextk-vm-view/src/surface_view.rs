@@ -15,6 +15,7 @@ use hex_toolkit::dmabuf::{DmabufContentFit, DmabufSurface};
 use hex_toolkit::widget::WidgetState;
 use hex_toolkit::widget_object::WidgetObject;
 use hex_toolkit::{ErrorDomain, ErrorKind, ToolkitError, ToolkitResult};
+use hextk_transfer::{ShareDirection, TransferSession};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -45,6 +46,7 @@ struct RemoteSurfaceViewInner {
     capture: InputCaptureController,
     source: RefCell<Option<Arc<dyn ScanoutSource>>>,
     dnd_bridge: RefCell<Option<SurfaceDndBridge>>,
+    transfer_session: RefCell<Option<TransferSession>>,
     last_sequence: Cell<u64>,
     logical_width: Cell<u32>,
     logical_height: Cell<u32>,
@@ -83,6 +85,7 @@ impl RemoteSurfaceView {
             capture: InputCaptureController::new(None),
             source: RefCell::new(None),
             dnd_bridge: RefCell::new(None),
+            transfer_session: RefCell::new(None),
             last_sequence: Cell::new(0),
             logical_width: Cell::new(1920),
             logical_height: Cell::new(1080),
@@ -143,11 +146,58 @@ impl RemoteSurfaceView {
     }
 
     pub fn set_dnd_bridge(&self, bridge: Option<SurfaceDndBridge>) {
+        if let Some(ref b) = bridge
+            && self.0.transfer_session.borrow().is_none()
+        {
+            *self.0.transfer_session.borrow_mut() = Some(b.session().clone());
+        }
         *self.0.dnd_bridge.borrow_mut() = bridge;
     }
 
     pub fn dnd_bridge(&self) -> Option<SurfaceDndBridge> {
         self.0.dnd_bridge.borrow().clone()
+    }
+
+    pub fn set_transfer_session(&self, session: Option<TransferSession>) {
+        *self.0.transfer_session.borrow_mut() = session;
+    }
+
+    pub fn transfer_session(&self) -> Option<TransferSession> {
+        self.0
+            .transfer_session
+            .borrow()
+            .clone()
+            .or_else(|| self.0.dnd_bridge.borrow().as_ref().map(|b| b.session().clone()))
+    }
+
+    pub fn set_clipboard_sharing_enabled(&self, enabled: bool) -> bool {
+        let Some(session) = self.transfer_session() else {
+            return false;
+        };
+        session.set_clipboard_enabled(enabled);
+        true
+    }
+
+    pub fn toggle_clipboard_sharing(&self) -> Option<bool> {
+        Some(self.transfer_session()?.toggle_clipboard())
+    }
+
+    pub fn is_clipboard_sharing_enabled(&self) -> bool {
+        self.transfer_session()
+            .is_some_and(|s| s.clipboard_sharing_enabled())
+    }
+
+    pub fn set_clipboard_sharing_direction(&self, direction: ShareDirection) -> bool {
+        let Some(session) = self.transfer_session() else {
+            return false;
+        };
+        session.set_clipboard(direction);
+        true
+    }
+
+    pub fn clipboard_sharing_direction(&self) -> ShareDirection {
+        self.transfer_session()
+            .map_or(ShareDirection::Disabled, |s| s.clipboard_direction())
     }
 
     /// Configures logical viewport size and fractional display scale (1000 = 100%, 1500 = 150%, 2000 = 200%).

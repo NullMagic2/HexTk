@@ -1715,11 +1715,100 @@ struct WidgetDropInfo {
     dropped: bool,
 }
 
+#[cfg(target_os = "linux")]
+struct WaylandDropQueueState {
+    events: VecDeque<crate::wayland::WaylandDndEvent>,
+    waker: Option<std::task::Waker>,
+    closed: bool,
+}
+
+#[cfg(target_os = "linux")]
+struct WaylandDropQueue {
+    state: std::sync::Mutex<WaylandDropQueueState>,
+}
+
+#[cfg(target_os = "linux")]
+impl WaylandDropQueue {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(WaylandDropQueueState {
+                events: VecDeque::new(),
+                waker: None,
+                closed: false,
+            }),
+        })
+    }
+
+    fn push(&self, event: crate::wayland::WaylandDndEvent) {
+        let waker = if let Ok(mut s) = self.state.lock() {
+            if s.closed {
+                return;
+            }
+            s.events.push_back(event);
+            s.waker.take()
+        } else {
+            None
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn close(&self) {
+        let waker = if let Ok(mut s) = self.state.lock() {
+            s.closed = true;
+            s.waker.take()
+        } else {
+            None
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn next(self: &std::sync::Arc<Self>) -> NextWaylandDropEvent {
+        NextWaylandDropEvent {
+            queue: std::sync::Arc::clone(self),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct NextWaylandDropEvent {
+    queue: std::sync::Arc<WaylandDropQueue>,
+}
+
+#[cfg(target_os = "linux")]
+impl std::future::Future for NextWaylandDropEvent {
+    type Output = Option<crate::wayland::WaylandDndEvent>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let Ok(mut s) = self.queue.state.lock() else {
+            return std::task::Poll::Ready(None);
+        };
+        if let Some(event) = s.events.pop_front() {
+            return std::task::Poll::Ready(Some(event));
+        }
+        if s.closed {
+            return std::task::Poll::Ready(None);
+        }
+        s.waker = Some(cx.waker().clone());
+        std::task::Poll::Pending
+    }
+}
+
 struct WidgetDropTracker {
     toplevel: WeakWidgetState,
     window: WeakGdkWindow,
     context: WeakMainContext,
     handler: Cell<Option<HandlerId>>,
+    #[cfg(target_os = "linux")]
+    wayland_listener: Cell<Option<u64>>,
+    #[cfg(target_os = "linux")]
+    wayland_queue: Option<std::sync::Arc<WaylandDropQueue>>,
     pending: RefCell<VecDeque<X11Event>>,
     running: Cell<bool>,
     enter_atom: Cell<Option<u32>>,
@@ -1729,6 +1818,15 @@ struct WidgetDropTracker {
 impl Drop for WidgetDropTracker {
     fn drop(&mut self) {
         if let (Some(w), Some(h)) = (self.window.upgrade(), self.handler.take()) { w.disconnect_event(h); }
+        #[cfg(target_os = "linux")]
+        {
+            if let (Some(w), Some(id)) = (self.window.upgrade(), self.wayland_listener.take()) {
+                w.disconnect_wayland_dnd_event(id);
+            }
+            if let Some(q) = &self.wayland_queue {
+                q.close();
+            }
+        }
     }
 }
 
@@ -1739,9 +1837,16 @@ impl WidgetDropTracker {
         }) {
             return;
         }
+        #[cfg(target_os = "linux")]
+        let wayland_queue = window.native_display().is_wayland().then(WaylandDropQueue::new);
         let tracker = Rc::new(Self {
             toplevel: toplevel.downgrade(), window: window.downgrade(), context: context.downgrade(),
-            handler: Cell::new(None), pending: RefCell::new(VecDeque::new()), running: Cell::new(false),
+            handler: Cell::new(None),
+            #[cfg(target_os = "linux")]
+            wayland_listener: Cell::new(None),
+            #[cfg(target_os = "linux")]
+            wayland_queue: wayland_queue.clone(),
+            pending: RefCell::new(VecDeque::new()), running: Cell::new(false),
             enter_atom: Cell::new(None), drop: RefCell::new(None),
         });
         let (weak, source) = (Rc::downgrade(&tracker), window.downgrade());
@@ -1751,6 +1856,22 @@ impl WidgetDropTracker {
             }
         });
         tracker.handler.set(Some(handler));
+        #[cfg(target_os = "linux")]
+        if let Some(queue) = wayland_queue {
+            let push_queue = std::sync::Arc::clone(&queue);
+            if let Some(listener_id) = window.connect_wayland_dnd_event(move |event| {
+                push_queue.push(event);
+            }) {
+                tracker.wayland_listener.set(Some(listener_id));
+                let weak_wl = Rc::downgrade(&tracker);
+                context.spawn_local(async move {
+                    while let Some(event) = queue.next().await {
+                        let Some(t) = weak_wl.upgrade() else { break; };
+                        t.process_wayland(&event).await;
+                    }
+                });
+            }
+        }
         drop(toplevel.inner.drag.drop_tracker.replace(Some(tracker)));
     }
 
@@ -1810,6 +1931,116 @@ impl WidgetDropTracker {
                     self.update(|i| i.widget = None);
                     if !dropped { let _ = info.context.drag_status(None, time).await; }
                 }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn process_wayland(&self, event: &crate::wayland::WaylandDndEvent) {
+        let (Some(window), Some(toplevel)) = (self.window.upgrade(), self.toplevel.upgrade()) else {
+            return;
+        };
+        let target_win = window.native_window().id();
+        match event {
+            crate::wayland::WaylandDndEvent::Enter {
+                window_id,
+                serial,
+                x,
+                y,
+                mimes,
+                source_actions,
+                selected_action,
+            } if *window_id == target_win => {
+                if let Some(prev) = self.drop.borrow().clone().filter(|p| !p.dropped) {
+                    self.leave_widget(&prev, prev.context.observation().time).await;
+                }
+                self.drop.replace(None);
+                let Ok((context, service)) = crate::gdk_drag::accept_wayland_drop_enter(
+                    &window,
+                    *serial,
+                    mimes,
+                    *source_actions,
+                    *selected_action,
+                )
+                .await
+                else {
+                    return;
+                };
+                context.set_wayland_position(*x, *y);
+                self.drop.replace(Some(WidgetDropInfo {
+                    context: context.clone(),
+                    service,
+                    widget: None,
+                    dropped: false,
+                }));
+                let point = GdkEventPoint { x: *x, y: *y };
+                let found = self
+                    .find_widget(&toplevel, point, WidgetDragDestinationKind::Motion, 0)
+                    .await;
+                if !found {
+                    let _ = context.drag_status(None, 0).await;
+                }
+            }
+            crate::wayland::WaylandDndEvent::Motion {
+                window_id,
+                x,
+                y,
+                ..
+            } if *window_id == target_win => {
+                let Some(info) = self.drop.borrow().clone() else {
+                    return;
+                };
+                let Ok(Some(obs)) = info.context.observe_wayland_event(event) else {
+                    return;
+                };
+                let time = obs.time;
+                let point = GdkEventPoint { x: *x, y: *y };
+                let found = self
+                    .find_widget(&toplevel, point, WidgetDragDestinationKind::Motion, time)
+                    .await;
+                if !found {
+                    if let Some(cur) = self.drop.borrow().clone() {
+                        self.leave_widget(&cur, time).await;
+                    }
+                    self.update(|i| i.widget = None);
+                    let _ = info.context.drag_status(None, time).await;
+                }
+            }
+            crate::wayland::WaylandDndEvent::Drop { window_id } if *window_id == target_win => {
+                let Some(info) = self.drop.borrow().clone() else {
+                    return;
+                };
+                let Ok(Some(obs)) = info.context.observe_wayland_event(event) else {
+                    return;
+                };
+                let time = obs.time;
+                self.update(|i| i.dropped = true);
+                if let Some(cur) = self.drop.borrow().clone() {
+                    self.leave_widget(&cur, time).await;
+                }
+                self.update(|i| i.widget = None);
+                let Some((x, y)) = info.context.wayland_position() else {
+                    let _ = info.context.drop_finish(false, time).await;
+                    return;
+                };
+                let point = GdkEventPoint { x, y };
+                let found = self
+                    .find_widget(&toplevel, point, WidgetDragDestinationKind::Drop, time)
+                    .await;
+                if !found {
+                    let _ = info.context.drop_finish(false, time).await;
+                }
+            }
+            crate::wayland::WaylandDndEvent::Leave { window_id } if *window_id == target_win => {
+                let Some(info) = self.drop.borrow().clone() else {
+                    return;
+                };
+                let Ok(Some(obs)) = info.context.observe_wayland_event(event) else {
+                    return;
+                };
+                self.leave_widget(&info, obs.time).await;
+                self.drop.replace(None);
             }
             _ => {}
         }
@@ -1904,8 +2135,10 @@ impl WidgetState {
                     if let Some(d) = self.inner.drag.destination.borrow_mut().as_mut() { d.have_drag = true; }
                     if site.defaults.contains(WidgetDragDefaults::HIGHLIGHT) { self.drag_highlight().map_err(err_drag_widget)?; }
                 }
+                context.set_wayland_accepted_mime(target.as_ref().map(|t| t.target.name()));
                 context.drag_status(action, time).await.map_err(err_drag_err)?;
             } else {
+                context.set_wayland_accepted_mime(None);
                 context.drag_status(None, time).await.map_err(err_drag_err)?;
                 if !site.track_motion { return Ok(true); }
             }
@@ -2058,5 +2291,76 @@ impl WidgetState {
     pub fn connect_drag_data_get_after(&self, cb: impl Fn(&WidgetDragDataRequest) + 'static) -> Result<HandlerId, ToolkitError> {
         self.ensure_live().map_err(err_drag_widget)?;
         Ok(self.inner.drag.data_get_after.connect(cb))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod wayland_drop_tests {
+    use super::WaylandDropQueue;
+    use crate::context::MainContext;
+    use crate::wayland::{WL_DND_ACTION_COPY, WaylandDndEvent};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn wayland_drop_queue_wakes_main_context_in_fifo_order() {
+        let context = MainContext::new();
+        let queue = WaylandDropQueue::new();
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let finished = Rc::new(std::cell::Cell::new(false));
+
+        let rx_queue = Arc::clone(&queue);
+        let rx_seen = Rc::clone(&received);
+        let rx_done = Rc::clone(&finished);
+        context.spawn_local(async move {
+            while let Some(ev) = rx_queue.next().await {
+                rx_seen.borrow_mut().push(ev);
+            }
+            rx_done.set(true);
+        });
+
+        let _ = context.iteration();
+        assert!(received.borrow().is_empty());
+
+        let expected = vec![
+            WaylandDndEvent::Enter {
+                window_id: 11,
+                serial: 42,
+                x: 15.5,
+                y: 25.0,
+                mimes: vec!["text/uri-list".to_owned()],
+                source_actions: WL_DND_ACTION_COPY,
+                selected_action: WL_DND_ACTION_COPY,
+            },
+            WaylandDndEvent::Motion {
+                window_id: 11,
+                time_ms: 500,
+                x: 18.0,
+                y: 29.5,
+            },
+            WaylandDndEvent::Drop { window_id: 11 },
+            WaylandDndEvent::Leave { window_id: 11 },
+        ];
+        let tx_queue = Arc::clone(&queue);
+        let tx_events = expected.clone();
+        let producer = std::thread::spawn(move || {
+            for ev in tx_events {
+                tx_queue.push(ev);
+            }
+            tx_queue.close();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !finished.get() && Instant::now() < deadline {
+            let _ = context.iteration();
+            if !finished.get() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        producer.join().expect("producer thread");
+        assert!(finished.get(), "consumer should exit cleanly on close");
+        assert_eq!(*received.borrow(), expected);
     }
 }
