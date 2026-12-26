@@ -1,0 +1,76 @@
+// Module: hex_toolkit.shaders.audio.mix_voices
+// Purpose: Parallel multi-voice audio mixer with per-voice gain, linear ramp
+// slope, constant-power stereo pan, and 4-bus send matrix.
+// Created: 2026-12-26
+// Architecture: Compiled offline with glslc -O --target-env=vulkan1.0 and
+// embedded as static SPIR-V words in src/gpu/audio_compute.rs.
+
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct VoiceParam {
+    uint sample_offset;
+    float gain;
+    float ramp_slope;
+    float pan;
+    vec4 bus_sends;
+};
+
+layout(push_constant) uniform MixPushConstants {
+    uint voice_count;
+    uint frame_count;
+    uint bus_count;
+    uint flags;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer VoiceParamsBuffer {
+    VoiceParam voices[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer VoiceSamplesBuffer {
+    float voice_samples[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer BusOutBuffer {
+    float bus_out[];
+};
+
+float flush_denormal(float x) {
+    return abs(x) < 1.1754944e-38 ? 0.0 : x;
+}
+
+void main() {
+    uint frame = gl_GlobalInvocationID.x;
+    if (frame >= pc.frame_count) {
+        return;
+    }
+
+    uint buses = min(pc.bus_count, 4u);
+    vec2 acc[4];
+    for (uint b = 0u; b < 4u; ++b) {
+        acc[b] = vec2(0.0, 0.0);
+    }
+
+    float f_idx = float(frame);
+    for (uint v = 0u; v < pc.voice_count; ++v) {
+        VoiceParam vp = voices[v];
+        float s = voice_samples[vp.sample_offset + frame];
+        float g = vp.gain + vp.ramp_slope * f_idx;
+        float p = clamp(vp.pan, -1.0, 1.0);
+        float gain_l = sqrt(0.5 * (1.0 - p)) * g;
+        float gain_r = sqrt(0.5 * (1.0 + p)) * g;
+        vec2 stereo = vec2(s * gain_l, s * gain_r);
+
+        acc[0] += stereo * vp.bus_sends.x;
+        acc[1] += stereo * vp.bus_sends.y;
+        acc[2] += stereo * vp.bus_sends.z;
+        acc[3] += stereo * vp.bus_sends.w;
+    }
+
+    for (uint b = 0u; b < buses; ++b) {
+        uint out_idx = (b * pc.frame_count + frame) * 2u;
+        bus_out[out_idx] = flush_denormal(acc[b].x);
+        bus_out[out_idx + 1u] = flush_denormal(acc[b].y);
+    }
+}

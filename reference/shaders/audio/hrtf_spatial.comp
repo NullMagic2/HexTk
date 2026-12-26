@@ -1,0 +1,86 @@
+// Module: hex_toolkit.shaders.audio.hrtf_spatial
+// Purpose: Batched binaural HRIR convolution for 128+ 3D audio sources with
+// fractional interaural time delay (ITD) interpolation in one dispatch.
+// Created: 2026-12-26
+// Architecture: Compiled offline with glslc -O --target-env=vulkan1.0 and
+// embedded as static SPIR-V words in src/gpu/audio_compute.rs.
+
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct HrtfSourceParam {
+    float gain;
+    float itd_delay_l;
+    float itd_delay_r;
+    uint enabled;
+};
+
+layout(push_constant) uniform HrtfPushConstants {
+    uint source_count;
+    uint frame_count;
+    uint hrir_len;
+    uint history_stride;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer SourceParamsBuffer {
+    HrtfSourceParam sources[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer SourceHistoryBuffer {
+    float history[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer HrirTableBuffer {
+    vec2 hrir[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer BinauralOutBuffer {
+    vec2 out_lr[];
+};
+
+float sample_delayed(uint base, uint stride, float pos) {
+    float clamped = clamp(pos, 0.0, float(stride - 1u));
+    uint i0 = uint(floor(clamped));
+    uint i1 = min(i0 + 1u, stride - 1u);
+    float frac = clamped - float(i0);
+    return mix(history[base + i0], history[base + i1], frac);
+}
+
+float flush_denormal(float x) {
+    return abs(x) < 1.1754944e-38 ? 0.0 : x;
+}
+
+void main() {
+    uint frame = gl_GlobalInvocationID.x;
+    if (frame >= pc.frame_count) {
+        return;
+    }
+
+    vec2 acc = vec2(0.0, 0.0);
+    uint pad = pc.hrir_len - 1u;
+
+    for (uint s = 0u; s < pc.source_count; ++s) {
+        HrtfSourceParam sp = sources[s];
+        if (sp.enabled == 0u || sp.gain == 0.0) {
+            continue;
+        }
+        uint hist_base = s * pc.history_stride;
+        uint ir_base = s * pc.hrir_len;
+        float sum_l = 0.0;
+        float sum_r = 0.0;
+
+        for (uint k = 0u; k < pc.hrir_len; ++k) {
+            float pos_base = float(pad + frame) - float(k);
+            float xl = sample_delayed(hist_base, pc.history_stride, pos_base - sp.itd_delay_l);
+            float xr = sample_delayed(hist_base, pc.history_stride, pos_base - sp.itd_delay_r);
+            vec2 tap = hrir[ir_base + k];
+            sum_l += xl * tap.x;
+            sum_r += xr * tap.y;
+        }
+        acc.x += sum_l * sp.gain;
+        acc.y += sum_r * sp.gain;
+    }
+
+    out_lr[frame] = vec2(flush_denormal(acc.x), flush_denormal(acc.y));
+}

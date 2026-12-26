@@ -1,6 +1,6 @@
 [package]
 name = "hex-toolkit"
-version = "0.8.1"
+version = "0.8.5"
 edition = "2024"
 license = "LGPL-2.0-or-later"
 publish = false

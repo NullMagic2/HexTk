@@ -209,6 +209,14 @@ impl AudioInventoryCard {
             .ok_or(AudioInventoryError::MissingNode)?
             .qualify_opened(opened)
     }
+
+    /// Returns true when the card reports an Intel SOF, AMD ACP, or ASoC DSP identifier.
+    pub fn is_sof_or_dsp_card(&self) -> bool {
+        let Some(id) = self.driver_card_id.as_deref() else {
+            return false;
+        };
+        crate::compress_offload::classify_sof_vendor(id, None).is_some()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -415,6 +423,29 @@ impl AudioInventory {
 
     pub fn snapshot(&self) -> &AudioInventorySnapshot {
         &self.snapshot
+    }
+
+    /// Scans the host for Intel SOF / ASoC DSP cards, /dev/snd/compr* nodes, and kcontrol hints.
+    pub fn scan_sof_dsp_topology() -> crate::compress_offload::SofDspTopology {
+        crate::compress_offload::discover_sof_dsp_topology()
+    }
+
+    /// Scans SOF DSP and compress offload topology from custom roots for offline testing.
+    pub fn scan_sof_dsp_topology_in(
+        dev_snd: &Path,
+        sys_sound: &Path,
+        proc_asound: Option<&Path>,
+    ) -> crate::compress_offload::SofDspTopology {
+        crate::compress_offload::discover_sof_dsp_topology_in(dev_snd, sys_sound, proc_asound)
+    }
+
+    /// Returns SOF/DSP cards currently visible in this inventory snapshot.
+    pub fn sof_dsp_cards(&self) -> Vec<&AudioInventoryCard> {
+        self.snapshot
+            .cards
+            .iter()
+            .filter(|card| card.is_sof_or_dsp_card())
+            .collect()
     }
 
     pub fn events(&self) -> impl Iterator<Item = &AudioInventoryEvent> {

@@ -5,6 +5,19 @@ widgets and desktop behavior on Linux (Wayland, X11, XWayland) and Windows (Win3
 hardware acceleration, smooth CPU fallback, exact fractional HiDPI scaling, and built-in
 audio playback, capture, routing and mixing—with no native GTK dependency and no runtime shader-compiler crates.
 
+## Highlights in 0.8.5
+
+- **Transparent Multi-Tier Sound Acceleration Architecture (SA01–SA08):**
+  - Enabled by default (`AudioAccelPolicy::Auto`) with one-call global & per-feature runtime toggles (`set_sound_acceleration`, `toggle_sound_acceleration`, `set_simd_acceleration`, `set_gpu_audio_acceleration`, `set_hardware_dsp_offload`, `set_spatial_hardware_acceleration`, `set_sound_acceleration_policy`), reactive `Observable<AudioAccelStatus>`, and zero-allocation lock-free `AudioAccelTelemetry`.
+  - **Explicit Multi-Arch SIMD DSP (`hextk-audio/src/simd/`, `audio_resample.rs`, `biquad.rs`):** Runtime-dispatched `AVX2+FMA`, `SSE4.2`, and `ARM NEON` kernels (`<= 1e-6` RMS vs scalar) for multi-stream mixing, linear gain ramping, stereo interleave/deinterleave, PCM encoding, 64-tap windowed-sinc resampling, and 8-lane `BiquadBank` EQ & distance air-absorption filtering.
+  - **Windows WASAPI Exclusive Mode & Hardware DSP Offload (`src/win32/wasapi.rs`, `hextk-audio/src/wasapi_offload.rs`):** Dynamic COM `IAudioClient2`/`IAudioClient3`/`ISimpleAudioVolume` + MMCSS `"Pro Audio"`, sub-3 ms event-driven exclusive mode with alignment retry, hardware offload buffer negotiation, and automatic shared-mode hot-unplug fallback.
+  - **Linux ALSA Compress Offload & Intel SOF DSP (`hextk-audio/src/compress_offload/`, `audio_inventory.rs`):** Zero-crate Linux UAPI bindings for `/dev/snd/comprC*D*` (`PCM`, `MP3`, `AAC`, `Vorbis`, `FLAC`, `ALAC`, `Opus`), `O_NONBLOCK` `poll()` pacing, hardware `TSTAMP`/`AVAIL`, zero-xrun gapless track handoff (`NEXT_TRACK` + `PARTIAL_DRAIN`), and Intel SOF / AMD ACP / ASoC DSP topology & hardware kcontrol discovery with automatic PCM fallback.
+  - **Vulkan Compute Audio Engine (`src/gpu/audio_compute.rs`, `hextk-audio/src/gpu_dsp.rs`):** Zero-shader-compiler static SPIR-V compute shaders (`mix_voices`, `fft_convolve` stereo reverb up to 4 s @ 48 kHz, and `hrtf_spatial`), dedicated compute queue selection, strict 60% real-time block-budget guard, and 64-sample cosine crossfade fallback to CPU SIMD on deadline overrun or `VK_ERROR_DEVICE_LOST`.
+  - **3D Spatial Audio & OpenAL / Windows Spatial Bridge (`hextk-audio/src/{spatial,hrtf,openal_bridge}.rs`, `src/win32/spatial_audio.rs`):** Unified `AudioScene` / `AudioListener` / `AudioSource3D` with embedded minimum-phase KEMAR HRIR + Woodworth ITD, Doppler shift, directional cones, distance rolloff, air absorption, and seamless live switching across built-in SIMD/GPU HRTF, dynamic `libopenal.so.1`/`OpenAL32.dll` (`ALC_SOFT_HRTF` + `AL_EXT_EFX`), and Windows Spatial Audio (`ISpatialAudioClient` / Windows Sonic / Dolby Atmos).
+  - **Verification & Demo:** Verified offline across all SA01–SA08 suites (36/36 tests, 0 warnings, 0 heap allocations on RT paths audited via counting `#[global_allocator]`, 60 s fault-injection soak) plus `hextk-audio/examples/spatial_gpu_mixer.rs`.
+- **Calendar Subpixel Layout & RTL Polish:**
+  - Improved subpixel text centering (`place_f64`), compact spacing, and RTL/hidden-section/disabled calendar tests in `src/calendar.rs`.
+
 ## Highlights in 0.8.1
 
 - **Native Windows (Win32) Backend Parity:**
@@ -176,7 +189,7 @@ The Cargo package is named `hex-toolkit`; its library crate is imported as `hex_
 On Ubuntu 26.04, install the development package and its system dependencies.
 
 ```sh
-sudo apt install ./libhextk-dev_0.8.1-1_amd64.deb
+sudo apt install ./libhextk-dev_0.8.5-1_amd64.deb
 ```
 
 ### Use the prebuilt library
@@ -188,7 +201,7 @@ to your application's Cargo.toml under `[dependencies]`:
 hex-toolkit = { path = "/usr/lib/x86_64-linux-gnu/hextk" }
 ```
 
-If your project already depends on the registry version `hex-toolkit = "=0.8.1"`,
+If your project already depends on the registry version `hex-toolkit = "=0.8.5"`,
 use the supplied Cargo configuration instead. This also covers transitive
 registry dependencies. It does not override an explicit source checkout path.
 
@@ -204,7 +217,7 @@ Use the source SDK for a different compiler, target or feature selection.
 ### Build from source
 
 Copy `/usr/share/doc/libhextk-dev/examples/cargo-config.toml` into your project's
-`.cargo/config.toml` and add `hex-toolkit = "=0.8.1"` to `Cargo.toml` to build completely
+`.cargo/config.toml` and add `hex-toolkit = "=0.8.5"` to `Cargo.toml` to build completely
 offline against `/usr/share/hextk/rust-vendor`.
 
 ## License

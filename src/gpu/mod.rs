@@ -3,6 +3,7 @@
 //! OpenGL/EGL APIs directly via `libloading`, with automatic fallback to CPU X11 PutImage.
 //! Zero extra crate dependencies (no `ash`, no `naga`, no runtime SPIR-V compiler).
 
+pub mod audio_compute;
 pub mod canvas;
 pub mod compositor;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -16,6 +17,16 @@ mod vulkan_2d;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod vulkan_shaders;
 
+pub use audio_compute::{
+    AUDIO_COMPUTE_DOUBLE_BUFFER_SLOTS, AudioComputeShaderKind, ComputeQueueFamilyInfo,
+    FFT_CONVOLVE_SPV, GpuFftConvolvePushConstants, GpuHrtfPushConstants, GpuHrtfSourceParamAbi,
+    GpuMixPushConstants, GpuVoiceParamAbi, HRTF_SPATIAL_SPV, MIX_VOICES_SPV, SPIRV_HEADER_WORDS,
+    SPIRV_MAGIC, SelectedComputeQueue, SpirvComputeModuleInfo, SpirvValidationError,
+    VK_ERROR_DEVICE_LOST, VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, VK_QUEUE_TRANSFER_BIT,
+    VK_SUCCESS, VK_TIMEOUT, VulkanAudioComputeDevice, VulkanAudioComputeError,
+    VulkanAudioComputeProbe, VulkanDispatchResult, probe_vulkan_audio_compute_caps,
+    select_compute_queue_family, validate_spirv_compute_module,
+};
 pub use canvas::{CanvasFrame, FrameProducer, GpuCanvas, WeakGpuCanvas};
 pub use compositor::{
     AnimationEvent, AnimationEventKind, AnimationId, CanvasStreamBinding, CaretBlinkSpec,

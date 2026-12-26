@@ -6,7 +6,7 @@ pkg=$(realpath "${1:?usage: install-prebuilt.sh PACKAGE_ROOT BUILD_DIR}")
 build=$(realpath -m "${2:?provide a build directory outside the package}")
 templates=$(dirname "$(realpath "$0")")/prebuilt
 vendor="$pkg/usr/share/hextk/rust-vendor"
-crate="$vendor/hex-toolkit-0.8.1"
+crate="$vendor/hex-toolkit-0.8.5"
 prefix="/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/hextk"
 dest="$pkg$prefix"
 mkdir -p "$build/home" "$dest/deps"

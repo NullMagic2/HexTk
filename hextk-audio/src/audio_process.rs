@@ -236,10 +236,24 @@ impl PcmProcessingPlan {
         self.validate_samples(input)
     }
 
+    fn uniform_gain(&self) -> Option<f64> {
+        let first = *self.gains.first()?;
+        self.gains[..self.channel_count]
+            .iter()
+            .all(|&g| g == first)
+            .then_some(first)
+    }
+
     /// Validates the whole request, then modifies complete interleaved frames; errors preserve
     /// every sample. Returns the frame count.
     pub fn process_in_place(&self, samples: &mut [f32]) -> Result<usize, PcmProcessingError> {
         let frames = self.validate_samples(samples)?;
+        if let Some(gain) = self.uniform_gain()
+            && crate::accel::simd_acceleration()
+        {
+            crate::simd::SimdDsp::scale_in_place(samples, gain as f32);
+            return Ok(frames);
+        }
         for frame in samples.chunks_exact_mut(self.channel_count) {
             for (sample, gain) in frame.iter_mut().zip(&self.gains) {
                 *sample = sample_at_gain(*sample, *gain);
@@ -255,6 +269,12 @@ impl PcmProcessingPlan {
         output: &mut [f32],
     ) -> Result<usize, PcmProcessingError> {
         let frames = self.validate_pair(input, output)?;
+        if let Some(gain) = self.uniform_gain()
+            && crate::accel::simd_acceleration()
+        {
+            crate::simd::SimdDsp::scale_into(output, input, gain as f32);
+            return Ok(frames);
+        }
         for (index, (sample, target)) in input.iter().zip(output.iter_mut()).enumerate() {
             *target = sample_at_gain(*sample, self.gains[index % self.channel_count]);
         }
@@ -745,6 +765,23 @@ impl PcmRoutingMatrix {
         (output < self.output.len() && input < self.input.len())
             .then(|| self.coefficients[output * self.input.len() + input])
     }
+
+    /// Returns true when this matrix maps each input channel 1:1 to the same output channel.
+    pub fn is_identity(&self) -> bool {
+        let count = self.input.len();
+        if count != self.output.len() {
+            return false;
+        }
+        for o in 0..count {
+            for i in 0..count {
+                let expected = if o == i { 1.0 } else { 0.0 };
+                if self.coefficients[o * count + i] != expected {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 /// One routed source with an extra normalized attenuation; zero silences the stream.
@@ -939,6 +976,10 @@ impl PcmMixer {
         for (input, source) in inputs.iter().zip(&self.plan.sources) {
             let gain = f64::from(source.gain.value());
             if gain == 0.0 {
+                continue;
+            }
+            if source.routing.is_identity() && crate::accel::simd_acceleration() {
+                crate::simd::SimdDsp::mix_add_scaled_f64(scratch, input.samples, gain);
                 continue;
             }
             let count = source.routing.input.len();

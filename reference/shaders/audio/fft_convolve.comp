@@ -1,0 +1,104 @@
+// Module: hex_toolkit.shaders.audio.fft_convolve
+// Purpose: Uniform partitioned FFT convolution reverb via shared-memory
+// radix-2 Cooley-Tukey FFT and complex spectral multiply-accumulate.
+// Created: 2026-12-26
+// Architecture: Compiled offline with glslc -O --target-env=vulkan1.0 and
+// embedded as static SPIR-V words in src/gpu/audio_compute.rs.
+
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint MAX_FFT_SIZE = 1024u;
+const float TWO_PI = 6.28318530717958647692;
+
+layout(push_constant) uniform FftConvolvePushConstants {
+    uint fft_size;
+    uint log2_fft_size;
+    uint partition_count;
+    uint mode;
+    uint fdl_slot;
+    uint channel_index;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuffer {
+    vec2 input_data[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer IrSpectraBuffer {
+    vec2 ir_spectra[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer OutputBuffer {
+    vec2 output_data[];
+};
+
+shared vec2 shared_fft[MAX_FFT_SIZE];
+
+vec2 cmul(vec2 a, vec2 b) {
+    return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+uint bit_reverse(uint x, uint bits) {
+    uint r = 0u;
+    for (uint i = 0u; i < bits; ++i) {
+        r = (r << 1u) | (x & 1u);
+        x >>= 1u;
+    }
+    return r;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+    uint n = min(pc.fft_size, MAX_FFT_SIZE);
+
+    if (pc.mode == 1u) {
+        // Complex spectral MAC across uniform partitions for one frequency bin.
+        if (gid >= n) {
+            return;
+        }
+        uint ch_offset = pc.channel_index * pc.partition_count * n;
+        vec2 sum = vec2(0.0, 0.0);
+        for (uint p = 0u; p < pc.partition_count; ++p) {
+            uint slot = (pc.fdl_slot + pc.partition_count - p) % pc.partition_count;
+            vec2 x_bin = input_data[ch_offset + slot * n + gid];
+            vec2 h_bin = ir_spectra[ch_offset + p * n + gid];
+            sum += cmul(x_bin, h_bin);
+        }
+        output_data[pc.channel_index * n + gid] = sum;
+        return;
+    }
+
+    // Mode 0 = forward radix-2 FFT, mode 2 = inverse radix-2 FFT (scaled by 1/N).
+    uint base = pc.channel_index * n;
+    for (uint idx = lid; idx < n; idx += 256u) {
+        uint rev = bit_reverse(idx, pc.log2_fft_size);
+        shared_fft[rev] = input_data[base + idx];
+    }
+    barrier();
+
+    float sign_dir = (pc.mode == 2u) ? 1.0 : -1.0;
+    uint half_n = n >> 1u;
+    for (uint stage = 0u; stage < pc.log2_fft_size; ++stage) {
+        uint step = 1u << stage;
+        uint group = step << 1u;
+        for (uint b = lid; b < half_n; b += 256u) {
+            uint k = b & (step - 1u);
+            uint i0 = (b >> stage) * group + k;
+            uint i1 = i0 + step;
+            float angle = sign_dir * TWO_PI * float(k) / float(group);
+            vec2 w = vec2(cos(angle), sin(angle));
+            vec2 u = shared_fft[i0];
+            vec2 v = cmul(shared_fft[i1], w);
+            shared_fft[i0] = u + v;
+            shared_fft[i1] = u - v;
+        }
+        barrier();
+    }
+
+    float scale = (pc.mode == 2u) ? (1.0 / float(n)) : 1.0;
+    for (uint idx = lid; idx < n; idx += 256u) {
+        output_data[base + idx] = shared_fft[idx] * scale;
+    }
+}

@@ -85,15 +85,22 @@ pub use island::{
 };
 pub mod localization;
 pub use gpu::{
-    AnimationEvent, AnimationEventKind, AnimationId, CanvasFrame, CanvasStreamBinding,
-    CaretBlinkSpec, CompositorAnimation, CompositorCurve, CssTiming, CursorBlinkPolicy,
-    FrameProducer, GpuBackendKind, GpuCanvas, GpuDeviceInfo, GpuError, GpuPreference,
-    GpuPresenter, KineticAxis, KineticPhase, KineticScroll2D, LayerId, LayerPropsPatch,
-    LayerTransform, PresentedFrame, RenderExecutor, RenderSurfaceHandle, RenderSurfaceId,
-    RenderSurfaceMeta, RenderWorker, RendererDiagnostics, SceneDiff, SceneLayer, SceneTree,
-    TransitionSpec, WeakGpuCanvas, available_gpu_backends, gpu_preference, hardware_acceleration,
-    is_compositor_safe_css_property, probe_gpu, reset_gpu_preference, set_gpu_preference,
-    set_hardware_acceleration,
+    AUDIO_COMPUTE_DOUBLE_BUFFER_SLOTS, AnimationEvent, AnimationEventKind, AnimationId,
+    AudioComputeShaderKind, CanvasFrame, CanvasStreamBinding, CaretBlinkSpec,
+    CompositorAnimation, CompositorCurve, ComputeQueueFamilyInfo, CssTiming, CursorBlinkPolicy,
+    FFT_CONVOLVE_SPV, FrameProducer, GpuBackendKind, GpuCanvas, GpuDeviceInfo, GpuError,
+    GpuFftConvolvePushConstants, GpuHrtfPushConstants, GpuHrtfSourceParamAbi, GpuMixPushConstants,
+    GpuPreference, GpuPresenter, GpuVoiceParamAbi, HRTF_SPATIAL_SPV, KineticAxis, KineticPhase,
+    KineticScroll2D, LayerId, LayerPropsPatch, LayerTransform, MIX_VOICES_SPV, PresentedFrame,
+    RenderExecutor, RenderSurfaceHandle, RenderSurfaceId, RenderSurfaceMeta, RenderWorker,
+    RendererDiagnostics, SPIRV_HEADER_WORDS, SPIRV_MAGIC, SceneDiff, SceneLayer, SceneTree,
+    SelectedComputeQueue, SpirvComputeModuleInfo, SpirvValidationError, TransitionSpec,
+    VK_ERROR_DEVICE_LOST, VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, VK_QUEUE_TRANSFER_BIT,
+    VK_SUCCESS, VK_TIMEOUT, VulkanAudioComputeDevice, VulkanAudioComputeError,
+    VulkanAudioComputeProbe, VulkanDispatchResult, WeakGpuCanvas, available_gpu_backends,
+    gpu_preference, hardware_acceleration, is_compositor_safe_css_property, probe_gpu,
+    probe_vulkan_audio_compute_caps, reset_gpu_preference, select_compute_queue_family,
+    set_gpu_preference, set_hardware_acceleration, validate_spirv_compute_module,
 };
 pub mod popover;
 pub use application::{
@@ -307,6 +314,35 @@ pub use wayland::{
     WaylandDndEvent, probe_wayland_display,
 };
 pub(crate) mod win32;
+pub use win32::spatial_audio::{
+    AUDIO_OBJECT_TYPE_7_1_4_BED, AUDIO_OBJECT_TYPE_BACK_LEFT, AUDIO_OBJECT_TYPE_BACK_RIGHT,
+    AUDIO_OBJECT_TYPE_DYNAMIC, AUDIO_OBJECT_TYPE_FRONT_CENTER, AUDIO_OBJECT_TYPE_FRONT_LEFT,
+    AUDIO_OBJECT_TYPE_FRONT_RIGHT, AUDIO_OBJECT_TYPE_LOW_FREQUENCY, AUDIO_OBJECT_TYPE_NONE,
+    AUDIO_OBJECT_TYPE_SIDE_LEFT, AUDIO_OBJECT_TYPE_SIDE_RIGHT, AUDIO_OBJECT_TYPE_STEREO_BED,
+    AUDIO_OBJECT_TYPE_TOP_BACK_LEFT, AUDIO_OBJECT_TYPE_TOP_BACK_RIGHT,
+    AUDIO_OBJECT_TYPE_TOP_FRONT_LEFT, AUDIO_OBJECT_TYPE_TOP_FRONT_RIGHT,
+    IID_IAUDIO_FORMAT_ENUMERATOR, IID_ISPATIAL_AUDIO_CLIENT, IID_ISPATIAL_AUDIO_OBJECT,
+    IID_ISPATIAL_AUDIO_OBJECT_RENDER_STREAM, SpatialAudioClientCapabilities,
+    SpatialAudioObjectRenderStreamActivationParams, WindowsSpatialObjectDescriptor,
+    WindowsSpatialPassReport, clamp_dynamic_object_budget, probe_windows_spatial_audio_caps,
+};
+pub use win32::wasapi::{
+    AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED,
+    AUDCLNT_E_OUT_OF_OFFLOAD_RESOURCES, AUDCLNT_E_RAW_MODE_UNSUPPORTED,
+    AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_EXCLUSIVE,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    AUDCLNT_STREAMOPTIONS_AMBISONICS, AUDCLNT_STREAMOPTIONS_MATCH_FORMAT,
+    AUDCLNT_STREAMOPTIONS_NONE, AUDCLNT_STREAMOPTIONS_RAW, AVRT_PRIORITY_CRITICAL,
+    AudioClientProperties, AudioStreamCategory, CLSID_MMDEVICE_ENUMERATOR,
+    DEFAULT_BUFFER_DURATION_HNS, E_CONSOLE, E_RENDER, Guid, HNS_PER_MILLISECOND, HNS_PER_SECOND,
+    IID_IAUDIO_CLIENT, IID_IAUDIO_CLIENT2, IID_IAUDIO_CLIENT3, IID_IAUDIO_RENDER_CLIENT,
+    IID_IMMDEVICE_ENUMERATOR, IID_ISIMPLE_AUDIO_VOLUME, WASAPI_EXCLUSIVE_TARGET_PERIOD_HNS,
+    WAVE_FORMAT_PCM, WasapiOpenOutcome, WasapiProbeResult, WaveFormatEx,
+    align_exclusive_period_hns, build_pcm_wave_format, clamp_offload_duration_hns, frames_to_hns,
+    hns_to_frames, play_raw_pcm_wasapi_with_mode, probe_wasapi_offload_caps,
+};
 pub use win32::{Win32SurfaceHandles, probe_win32_display};
 pub mod x11;
 pub(crate) mod x11_input;

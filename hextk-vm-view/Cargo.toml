@@ -5,7 +5,7 @@
 # zero-copy GPU scanout and native surface DnD for any out-of-process display producer.
 [package]
 name = "hextk-vm-view"
-version = "0.8.1"
+version = "0.8.5"
 edition = "2024"
 rust-version = "1.88"
 license = "LGPL-2.0-or-later"

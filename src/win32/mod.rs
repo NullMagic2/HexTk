@@ -19,6 +19,7 @@ pub(crate) mod ime;
 pub(crate) mod input;
 pub(crate) mod monitors;
 pub(crate) mod shell;
+pub(crate) mod spatial_audio;
 pub(crate) mod theme_sync;
 pub(crate) mod wasapi;
 

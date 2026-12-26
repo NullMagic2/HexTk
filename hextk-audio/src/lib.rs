@@ -6,6 +6,15 @@
 pub use hex_toolkit::audio;
 pub use hex_toolkit::pulse_native;
 
+pub mod accel;
+pub mod biquad;
+pub mod compress_offload;
+pub mod gpu_dsp;
+pub mod hrtf;
+pub mod openal_bridge;
+pub mod simd;
+pub mod spatial;
+pub mod wasapi_offload;
 pub mod audio_channel_map;
 pub mod audio_device;
 pub mod audio_device_worker;
@@ -200,6 +209,95 @@ pub use native_mixer::{
     NativeMixerControlCommit, NativeMixerControlRole, NativeMixerError, NativeMixerFailure,
     NativeMixerFuture, NativeMixerGain, NativeMixerMuteCapability, NativeMixerMuteObservation,
     NativeMixerMuteScope, NativeMixerSnapshot, NativeMixerUpdate, NativeMixerVolumeObservation,
+};
+pub use accel::{
+    ACCEL_LATENCY_WINDOW, AlsaCompressCaps, AudioAccelCapabilities, AudioAccelConfig,
+    AudioAccelController, AudioAccelFeatures, AudioAccelPlan, AudioAccelPolicy, AudioAccelStats,
+    AudioAccelStatus, AudioAccelTelemetry, AudioDspBackend, AudioFallbackReason, AudioOutputMode,
+    AudioParityError, AudioParityReport, AudioSpatialBackend, AudioWorkloadHint,
+    DEFAULT_GPU_COMPUTE_VOICE_THRESHOLD, DEFAULT_GPU_MAX_RMS_DRIFT, DEFAULT_SIMD_MAX_RMS_DRIFT,
+    SimdIsa, SpatialAudioCaps, VulkanAudioComputeCaps, WasapiAccelCaps, gpu_audio_acceleration,
+    hardware_dsp_offload, reset_sound_acceleration, resolve_accel_plan, resolve_global_accel_plan,
+    set_gpu_audio_acceleration, set_hardware_dsp_offload, set_simd_acceleration,
+    set_sound_acceleration, set_sound_acceleration_config, set_sound_acceleration_policy,
+    set_spatial_hardware_acceleration, simd_acceleration, sound_acceleration,
+    sound_acceleration_config, sound_acceleration_observable, spatial_hardware_acceleration,
+    toggle_sound_acceleration, verify_rms_drift,
+};
+pub use biquad::{
+    BiquadBank, BiquadCascade, BiquadCoefficients, BiquadFilterType, MAX_BIQUAD_LANES,
+};
+pub use compress_offload::{
+    CompressAvail, CompressBackend, CompressCaps, CompressCodec, CompressCodecCaps,
+    CompressDirection, CompressError, CompressGaplessMetadata, CompressOffloadSession,
+    CompressParams, CompressStreamState, CompressTimestamp, CompressUapiLayout,
+    CompressWriteReport, DEFAULT_COMPRESS_FRAGMENT_SIZE, DEFAULT_COMPRESS_FRAGMENTS,
+    MAX_NUM_BITRATES, MAX_NUM_CODEC_DESCRIPTORS, MAX_NUM_CODECS, MAX_NUM_SAMPLE_RATES,
+    MockCompressBackend, MockCompressOp, NativeLinuxCompressBackend, NativePollOutcome,
+    SND_AUDIOCODEC_AAC, SND_AUDIOCODEC_ALAC, SND_AUDIOCODEC_FLAC, SND_AUDIOCODEC_MP3,
+    SND_AUDIOCODEC_OPUS_RAW, SND_AUDIOCODEC_PCM, SND_AUDIOCODEC_VORBIS, SND_COMPRESS_ACCEL,
+    SND_COMPRESS_CAPTURE, SND_COMPRESS_PLAYBACK, SNDRV_COMPRESS_AVAIL, SNDRV_COMPRESS_AVAIL64,
+    SNDRV_COMPRESS_DRAIN, SNDRV_COMPRESS_ENCODER_DELAY, SNDRV_COMPRESS_ENCODER_PADDING,
+    SNDRV_COMPRESS_GET_CAPS, SNDRV_COMPRESS_GET_CODEC_CAPS, SNDRV_COMPRESS_GET_METADATA,
+    SNDRV_COMPRESS_GET_PARAMS, SNDRV_COMPRESS_IOCTL_VERSION, SNDRV_COMPRESS_NEXT_TRACK,
+    SNDRV_COMPRESS_PARTIAL_DRAIN, SNDRV_COMPRESS_PAUSE, SNDRV_COMPRESS_RESUME,
+    SNDRV_COMPRESS_SET_METADATA, SNDRV_COMPRESS_SET_PARAMS, SNDRV_COMPRESS_START,
+    SNDRV_COMPRESS_STOP, SNDRV_COMPRESS_TSTAMP, SNDRV_COMPRESS_TSTAMP64, SNDRV_COMPRESS_VERSION,
+    SofCompressNode, SofControlKind, SofDspCardInfo, SofDspTopology, SofDspVendor,
+    SofHardwareControlHint, classify_sof_kcontrols, discover_sof_dsp_topology,
+    discover_sof_dsp_topology_in, parse_compress_node_name, uapi_layout,
+};
+pub use gpu_dsp::{
+    DEFAULT_CONVOLVE_PARTITION_SIZE, GPU_DEADLINE_BUDGET_RATIO, GPU_FALLBACK_CROSSFADE_FRAMES,
+    GpuAudioBackend, GpuAudioBackendError, GpuAudioEngine, GpuDispatchReport, GpuHrtfSourceInput,
+    GpuMixVoiceInput, MAX_GPU_CONVOLVE_FFT_SIZE, MAX_GPU_CONVOLVE_IR_SECONDS, MAX_GPU_MIX_BUSES,
+    MockGpuAudioBackend, SimulatedVulkanGpuBackend, UniformPartitionedConvolver,
+    VulkanGpuAudioBackend, apply_cosine_crossfade_interleaved, apply_cosine_crossfade_planar,
+    compute_gpu_block_budget_us, direct_time_domain_convolve, hrtf_convolve_batch_cpu_simd,
+    hrtf_convolve_batch_scalar, mix_voices_cpu_simd, mix_voices_scalar_reference,
+    radix2_fft_in_place,
+};
+pub use hrtf::{
+    HRTF_AZIMUTH_COUNT, HRTF_ELEVATION_COUNT, HRTF_ELEVATIONS_DEG, HRTF_TAP_COUNT, HrtfDataset,
+    HrtfSample, KEMAR_HEAD_RADIUS_METERS, SPEED_OF_SOUND_MPS, woodworth_itd_samples,
+};
+pub use openal_bridge::{
+    AL_AIR_ABSORPTION_FACTOR, AL_AUXILIARY_SEND_FILTER, AL_CONE_INNER_ANGLE, AL_CONE_OUTER_ANGLE,
+    AL_CONE_OUTER_GAIN, AL_DIRECTION, AL_DOPPLER_FACTOR, AL_EFFECT_REVERB, AL_EXPONENT_DISTANCE,
+    AL_EXPONENT_DISTANCE_CLAMPED, AL_GAIN, AL_INVERSE_DISTANCE, AL_INVERSE_DISTANCE_CLAMPED,
+    AL_LINEAR_DISTANCE, AL_LINEAR_DISTANCE_CLAMPED, AL_MAX_DISTANCE, AL_ORIENTATION, AL_POSITION,
+    AL_REFERENCE_DISTANCE, AL_ROLLOFF_FACTOR, AL_SPEED_OF_SOUND, AL_VELOCITY,
+    ALC_HRTF_DENIED_SOFT, ALC_HRTF_DISABLED_SOFT, ALC_HRTF_ENABLED_SOFT, ALC_HRTF_SOFT,
+    ALC_HRTF_STATUS_SOFT, ALC_MONO_SOURCES, ALC_STEREO_SOURCES, MockOpenAlBridge,
+    NativeOpenAlBridge, OpenAlBridgeBackend, OpenAlBridgeError, OpenAlCaps, OpenAlListenerState,
+    OpenAlSourceState, probe_openal_caps,
+};
+pub use simd::{SimdDsp, SimdDspVtable};
+pub use spatial::{
+    AudioListener, AudioScene, AudioSource3D, DistanceModel, MAX_SPATIAL_ITD_FRAMES,
+    MockWindowsSpatialBackend, NativeWindowsSpatialBackend, SoundCone, SpatialBackendMode,
+    SpatialRenderReport, SpatialSourceEval, Vec3, WindowsSpatialBackend, evaluate_source_3d,
+};
+pub use wasapi_offload::{
+    AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED,
+    AUDCLNT_E_OUT_OF_OFFLOAD_RESOURCES, AUDCLNT_E_RAW_MODE_UNSUPPORTED,
+    AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_EXCLUSIVE,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    AUDCLNT_STREAMOPTIONS_AMBISONICS, AUDCLNT_STREAMOPTIONS_MATCH_FORMAT,
+    AUDCLNT_STREAMOPTIONS_NONE, AUDCLNT_STREAMOPTIONS_RAW, AVRT_PRIORITY_CRITICAL,
+    AudioClientProperties, AudioStreamCategory, CLSID_MMDEVICE_ENUMERATOR,
+    DEFAULT_BUFFER_DURATION_HNS, Guid, HNS_PER_MILLISECOND, HNS_PER_SECOND, IID_IAUDIO_CLIENT,
+    IID_IAUDIO_CLIENT2, IID_IAUDIO_CLIENT3, IID_IAUDIO_RENDER_CLIENT, IID_IMMDEVICE_ENUMERATOR,
+    IID_ISIMPLE_AUDIO_VOLUME, MockWasapiBackend, WASAPI_DEFAULT_OFFLOAD_BUFFER_HNS,
+    WASAPI_DEFAULT_SHARED_BUFFER_HNS, WASAPI_EXCLUSIVE_MAX_TARGET_PERIOD_HNS,
+    WASAPI_EXCLUSIVE_TARGET_PERIOD_HNS, WASAPI_MAX_VOLUME, WASAPI_MIN_VOLUME, WAVE_FORMAT_PCM,
+    WasapiBackendError, WasapiEndpointCaps, WasapiOffloadSession, WasapiOpenAttempt,
+    WasapiOpenOutcome, WasapiOpenedStream, WasapiProbeResult, WasapiPumpReport,
+    WasapiStreamBackend, WasapiStreamConfig, WasapiStreamMode, WaveFormatEx,
+    align_exclusive_period_hns, build_pcm_wave_format, clamp_offload_duration_hns, frames_to_hns,
+    hns_to_frames,
 };
 pub use native_routes::{
     NativeRouteBinding, NativeRouteChoice, NativeRouteError, NativeRouteFailure, NativeRouteFuture,

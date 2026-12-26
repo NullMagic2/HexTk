@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "hex-toolkit"
-version = "0.8.1"
+version = "0.8.5"
 dependencies = [
  "harfrust",
  "libloading",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "hextk-transfer"
-version = "0.8.1"
+version = "0.8.5"
 dependencies = [
  "hex-toolkit",
 ]

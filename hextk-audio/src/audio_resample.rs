@@ -138,14 +138,19 @@ pub enum PcmResampleRateChange {
     DiscardHistory,
 }
 
+const PLANAR_RING_STRIDE: usize = PCM_RESAMPLE_FILTER_TAPS * 2;
+
 /// Unique streaming CPU converter; construction allocates all state, processing allocates, locks
-/// and calls nothing. f64 sums round once to f32. No realtime guarantee.
+/// and calls nothing. Transparently uses SIMD 64-tap FMA convolution when sound/SIMD acceleration
+/// is enabled, falling back to exact f64 scalar reference otherwise.
 pub struct PcmResampler {
     config: PcmResampleConfig,
     channels: Vec<ChannelPosition>,
     filter: PcmResampleFilterInfo,
     coefficients: Vec<f64>,
+    coefficients_f32: Vec<f32>,
     history: Vec<f32>,
+    planar_history: Vec<f32>,
     history_head: usize,
     history_frames: usize,
     history_start: u64,
@@ -191,6 +196,8 @@ impl PcmResampler {
             return Err(PcmResampleError::TooManyPhases);
         }
         let cutoff = CUTOFF_ROLLOFF * (f64::from(destination) / f64::from(source)).min(1.0);
+        let coefficients = filter_bank(phases, cutoff);
+        let coefficients_f32: Vec<f32> = coefficients.iter().map(|&c| c as f32).collect();
         Ok(Self {
             config,
             channels: channels.to_vec(),
@@ -202,8 +209,10 @@ impl PcmResampler {
                 initial_padding_frames: LEFT_SUPPORT,
                 tail_center_frames: LEFT_SUPPORT,
             },
-            coefficients: filter_bank(phases, cutoff),
+            coefficients,
+            coefficients_f32,
             history: vec![0.0; PCM_RESAMPLE_FILTER_TAPS * channels.len()],
+            planar_history: vec![0.0; PLANAR_RING_STRIDE * channels.len()],
             history_head: 0,
             history_frames: 0,
             history_start: 0,
@@ -390,8 +399,22 @@ impl PcmResampler {
             let channels = self.channels.len();
             let destination = &mut self.history[slot * channels..][..channels];
             match frame {
-                Some(frame) => destination.copy_from_slice(frame),
-                None => destination.fill(0.0),
+                Some(frame) => {
+                    destination.copy_from_slice(frame);
+                    for (ch, &val) in frame.iter().enumerate() {
+                        let base = ch * PLANAR_RING_STRIDE;
+                        self.planar_history[base + slot] = val;
+                        self.planar_history[base + slot + PCM_RESAMPLE_FILTER_TAPS] = val;
+                    }
+                }
+                None => {
+                    destination.fill(0.0);
+                    for ch in 0..channels {
+                        let base = ch * PLANAR_RING_STRIDE;
+                        self.planar_history[base + slot] = 0.0;
+                        self.planar_history[base + slot + PCM_RESAMPLE_FILTER_TAPS] = 0.0;
+                    }
+                }
             }
             if self.history_frames == 0 {
                 self.history_start = self.loaded_frames;
@@ -414,20 +437,48 @@ impl PcmResampler {
     /// Writes one output frame, advances the exact phase and returns the clipped sample count.
     fn output_frame(&mut self, output: &mut [f32]) -> usize {
         let start = self.phase.numerator as usize * PCM_RESAMPLE_FILTER_TAPS;
-        let coefficients = &self.coefficients[start..start + PCM_RESAMPLE_FILTER_TAPS];
         let mut clipped = 0;
-        for (channel, destination) in output.iter_mut().enumerate() {
-            let mut sum: f64 = coefficients
-                .iter()
-                .enumerate()
-                .map(|(tap, coefficient)| coefficient * self.source_sample(tap, channel))
-                .sum();
-            if self.config.output == PcmResampleOutput::ClampNormalized {
-                let limited = sum.clamp(f64::from(SAMPLE_MINIMUM), f64::from(SAMPLE_MAXIMUM));
-                clipped += usize::from(limited != sum);
-                sum = limited;
+        let use_simd = crate::accel::simd_acceleration()
+            && self.phase.source_frame >= LEFT_SUPPORT as u64
+            && self.history_frames == PCM_RESAMPLE_FILTER_TAPS
+            && self.history_start == self.phase.source_frame - LEFT_SUPPORT as u64;
+
+        if use_simd {
+            let vt = crate::simd::SimdDsp::active();
+            let coeffs_64: &[f32; PCM_RESAMPLE_FILTER_TAPS] = self.coefficients_f32
+                [start..start + PCM_RESAMPLE_FILTER_TAPS]
+                .try_into()
+                .expect("64-tap coefficient slice");
+            let head = self.history_head;
+            for (channel, destination) in output.iter_mut().enumerate() {
+                let win_start = channel * PLANAR_RING_STRIDE + head;
+                let window_64: &[f32; PCM_RESAMPLE_FILTER_TAPS] = self.planar_history
+                    [win_start..win_start + PCM_RESAMPLE_FILTER_TAPS]
+                    .try_into()
+                    .expect("64-tap mirrored history window");
+                let mut sum = f64::from((vt.dot_product_64)(coeffs_64, window_64));
+                if self.config.output == PcmResampleOutput::ClampNormalized {
+                    let limited = sum.clamp(f64::from(SAMPLE_MINIMUM), f64::from(SAMPLE_MAXIMUM));
+                    clipped += usize::from(limited != sum);
+                    sum = limited;
+                }
+                *destination = sum as f32;
             }
-            *destination = sum as f32;
+        } else {
+            let coefficients = &self.coefficients[start..start + PCM_RESAMPLE_FILTER_TAPS];
+            for (channel, destination) in output.iter_mut().enumerate() {
+                let mut sum: f64 = coefficients
+                    .iter()
+                    .enumerate()
+                    .map(|(tap, coefficient)| coefficient * self.source_sample(tap, channel))
+                    .sum();
+                if self.config.output == PcmResampleOutput::ClampNormalized {
+                    let limited = sum.clamp(f64::from(SAMPLE_MINIMUM), f64::from(SAMPLE_MAXIMUM));
+                    clipped += usize::from(limited != sum);
+                    sum = limited;
+                }
+                *destination = sum as f32;
+            }
         }
         self.output_frames += 1;
         let numerator = u64::from(self.phase.numerator) + u64::from(self.source_step);
