@@ -74,6 +74,7 @@ impl QuadPixels {
         (0..height as usize).map(move |row| &pixels[first + row * stride..][..width as usize])
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn covers(&self, width: u32, height: u32) -> bool {
         match self {
             Self::Owned(pixels) => pixels.len() >= width as usize * height as usize,

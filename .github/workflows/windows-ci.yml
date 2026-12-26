@@ -1,0 +1,72 @@
+name: HexTk Cross-Platform & Windows Parity CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  linux-and-windows-cross-gate:
+    name: Linux Tests + Windows Cross-Compile & SDK Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & Windows GNU target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Install MinGW-w64 cross-linker & zip
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 zip
+
+      - name: Check & test Linux (lib + integration tests + examples)
+        run: |
+          cargo check --lib --tests --examples
+          cargo test --lib
+          cargo test --test render_thread --test regression_fixes --test windows_parity
+
+      - name: Cross-check Windows target (lib + tests + examples, -D warnings)
+        run: cargo check --lib --tests --examples --target x86_64-pc-windows-gnu
+
+      - name: Build & smoke-link prebuilt Windows SDK archive
+        env:
+          HEXTK_OFFLINE: "0"
+        run: |
+          chmod +x packaging/windows/build-windows-sdk.sh
+          packaging/windows/build-windows-sdk.sh target/windows-sdk x86_64-pc-windows-gnu
+
+      - name: Upload Windows SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hextk-windows-sdk-gnu
+          path: |
+            target/windows-sdk/hextk-windows-sdk-*.zip
+            target/windows-sdk/hextk-windows-sdk-*.sha256
+            target/windows-sdk/smoke.exe
+
+  windows-native-verify:
+    name: Windows 11 Native Verification (${{ matrix.target }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-pc-windows-msvc
+          - x86_64-pc-windows-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Run full Windows verification & rendering-tier smoke suite
+        shell: pwsh
+        run: |
+          packaging/windows/run-vm-smoke.ps1 -RepoRoot (Get-Location).Path

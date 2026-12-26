@@ -25,6 +25,7 @@ const MAX_FALLBACK_ORDERS: usize = 64;
 
 struct GenericFamily { aliases: &'static [&'static str], preferred: &'static [&'static str] }
 
+#[cfg(not(target_os = "windows"))]
 const GENERIC_FAMILIES: [GenericFamily; 3] = [
     GenericFamily {
         aliases: &[DEFAULT_SANS_FAMILY, "sans", "system-ui"],
@@ -41,6 +42,22 @@ const GENERIC_FAMILIES: [GenericFamily; 3] = [
         preferred: &["DejaVu Sans Mono", "Bitstream Vera Sans Mono", "Inconsolata", "Andale Mono", "Courier New",
             "Cumberland AMT", "Luxi Mono", "Nimbus Mono L", "Nimbus Mono", "Nimbus Mono PS", "Courier",
             "Noto Sans Mono", "Liberation Mono", "FreeMono"],
+    },
+];
+
+#[cfg(target_os = "windows")]
+const GENERIC_FAMILIES: [GenericFamily; 3] = [
+    GenericFamily {
+        aliases: &[DEFAULT_SANS_FAMILY, "sans", "system-ui"],
+        preferred: crate::win32::fonts::WINDOWS_SANS_PREFERRED,
+    },
+    GenericFamily {
+        aliases: &["serif"],
+        preferred: crate::win32::fonts::WINDOWS_SERIF_PREFERRED,
+    },
+    GenericFamily {
+        aliases: &["monospace", "mono"],
+        preferred: crate::win32::fonts::WINDOWS_MONO_PREFERRED,
     },
 ];
 
@@ -98,6 +115,16 @@ impl SystemFontIndex {
         };
         let mut files = Vec::new();
         for dir in directories { collect_font_files(&dir, 0, &mut files); }
+        #[cfg(target_os = "windows")]
+        for reg_path in crate::win32::fonts::windows_registry_font_paths() {
+            if files.len() >= MAX_INDEXED_FONT_FILES { break; }
+            if reg_path.extension().and_then(|e| e.to_str()).is_some_and(|e| FONT_FILE_EXTENSIONS.iter().any(|k| k.eq_ignore_ascii_case(e))) {
+                let key = reg_path.to_string_lossy().to_ascii_lowercase();
+                if !files.iter().any(|p| p.to_string_lossy().to_ascii_lowercase() == key) {
+                    files.push(reg_path);
+                }
+            }
+        }
         let mut faces = Vec::new();
         for path in files {
             let Ok(mut file) = std::fs::File::open(&path) else { continue };
@@ -112,8 +139,12 @@ impl SystemFontIndex {
                 if m.last() != Some(&idx) { m.push(idx); }
             }
         }
+        #[cfg(target_os = "windows")]
+        let language = crate::win32::fonts::windows_default_language().unwrap_or_else(default_language);
+        #[cfg(not(target_os = "windows"))]
+        let language = default_language();
         let mut index = Self {
-            faces, by_family, config, language: default_language(),
+            faces, by_family, config, language,
             generic: Vec::new(), families: OnceLock::new(), fallback: Mutex::new(Vec::new()),
         };
         for generic in &GENERIC_FAMILIES {
@@ -182,9 +213,21 @@ impl SystemFontIndex {
     }
 
     pub(crate) fn emoji_font(&self, primary: &Arc<Font>, ch: char) -> Option<Arc<Font>> {
-        self.config?;
-        let font = self.face_font(self.decide(primary, EMOJI_LANGUAGE, ch)?)?;
-        (!Arc::ptr_eq(&font, primary)).then_some(font)
+        if self.config.is_some() {
+            let font = self.face_font(self.decide(primary, EMOJI_LANGUAGE, ch)?)?;
+            return (!Arc::ptr_eq(&font, primary)).then_some(font);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let idx = self.faces.iter().position(|f| f.color && f.covers(ch))?;
+            let font = self.face_font(idx)?;
+            return (!Arc::ptr_eq(&font, primary)).then_some(font);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (primary, ch);
+            None
+        }
     }
 
     fn decide(&self, primary: &Arc<Font>, language: &str, ch: char) -> Option<usize> {
@@ -255,9 +298,13 @@ impl SystemFontIndex {
         let primary = desc.family.as_deref().unwrap_or(DEFAULT_SANS_FAMILY);
         let class = generic_class(primary);
         let preferred = GENERIC_FAMILIES[class].preferred.iter().filter_map(|n| families.iter().position(|f| f.name.eq_ignore_ascii_case(n)));
+        #[cfg(target_os = "windows")]
+        let extra = crate::win32::fonts::WINDOWS_FALLBACK_PREFERRED.iter().filter_map(|n| families.iter().position(|f| f.name.eq_ignore_ascii_case(n)));
+        #[cfg(not(target_os = "windows"))]
+        let extra = std::iter::empty::<usize>();
         let same_class = (0..families.len()).filter(|&i| generic_class(&families[i].name) == class);
         let (mut seen, mut order) = (vec![false; families.len()], Vec::with_capacity(families.len()));
-        for idx in preferred.chain(same_class).chain(0..families.len()) {
+        for idx in preferred.chain(same_class).chain(extra).chain(0..families.len()) {
             let fam = &families[idx];
             if std::mem::replace(&mut seen[idx], true) || fam.name.eq_ignore_ascii_case(primary) { continue; }
             order.extend(fam.faces.iter().copied().min_by_key(|&f| (style_distance(&self.faces[f].description, desc), f)));
@@ -318,18 +365,25 @@ pub(crate) fn default_text_services() -> Arc<LabelRenderServices> {
 }
 
 fn font_directories() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut dirs = Vec::new();
-    match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        Some(data) => dirs.push(PathBuf::from(data).join("fonts")),
-        None => dirs.extend(home.iter().map(|h| h.join(".local/share/fonts"))),
+    #[cfg(target_os = "windows")]
+    {
+        return crate::win32::fonts::windows_font_directories();
     }
-    let system = std::env::var("XDG_DATA_DIRS").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
-    dirs.extend(system.split(':').filter(|e| !e.is_empty()).map(|e| Path::new(e).join("fonts")));
-    dirs.extend(home.map(|h| h.join(".fonts")));
-    let mut unique = Vec::with_capacity(dirs.len());
-    for dir in dirs { if !unique.contains(&dir) { unique.push(dir); } }
-    unique
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let mut dirs = Vec::new();
+        match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            Some(data) => dirs.push(PathBuf::from(data).join("fonts")),
+            None => dirs.extend(home.iter().map(|h| h.join(".local/share/fonts"))),
+        }
+        let system = std::env::var("XDG_DATA_DIRS").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
+        dirs.extend(system.split(':').filter(|e| !e.is_empty()).map(|e| Path::new(e).join("fonts")));
+        dirs.extend(home.map(|h| h.join(".fonts")));
+        let mut unique = Vec::with_capacity(dirs.len());
+        for dir in dirs { if !unique.contains(&dir) { unique.push(dir); } }
+        unique
+    }
 }
 
 fn collect_font_files(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {

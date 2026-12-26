@@ -67,6 +67,7 @@ pub struct PresentedFrame {
 
 /// Specification sent to the live render thread to initialize a native GPU presenter.
 pub(crate) enum RenderSurfaceSpec {
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     X11 {
         display_name: Option<String>,
         window_id: u32,
@@ -77,6 +78,13 @@ pub(crate) enum RenderSurfaceSpec {
     #[cfg(target_os = "linux")]
     Wayland {
         handles: crate::wayland::WaylandSurfaceHandles,
+        width: u32,
+        height: u32,
+        preference: GpuPreference,
+    },
+    #[cfg(target_os = "windows")]
+    Win32 {
+        handles: crate::win32::Win32SurfaceHandles,
         width: u32,
         height: u32,
         preference: GpuPreference,
@@ -150,6 +158,13 @@ impl RenderExecutor for LiveGpuExecutor {
                 height,
                 preference,
             } => GpuPresenter::for_wayland_surface(handles, width, height, preference)?,
+            #[cfg(target_os = "windows")]
+            RenderSurfaceSpec::Win32 {
+                handles,
+                width,
+                height,
+                preference,
+            } => GpuPresenter::for_win32_window(handles, width, height, preference)?,
         };
         let meta = RenderSurfaceMeta {
             backend: presenter.backend(),
@@ -1163,6 +1178,7 @@ fn live_render_worker() -> Result<&'static RenderWorker<RenderSurfaceSpec>, GpuE
     }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) fn create_x11_render_surface(
     display_name: Option<String>,
     window_id: u32,
@@ -1187,6 +1203,21 @@ pub(crate) fn create_wayland_render_surface(
     preference: GpuPreference,
 ) -> Result<LiveRenderSurface, GpuError> {
     live_render_worker()?.create_surface(RenderSurfaceSpec::Wayland {
+        handles,
+        width,
+        height,
+        preference,
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn create_win32_render_surface(
+    handles: crate::win32::Win32SurfaceHandles,
+    width: u32,
+    height: u32,
+    preference: GpuPreference,
+) -> Result<LiveRenderSurface, GpuError> {
+    live_render_worker()?.create_surface(RenderSurfaceSpec::Win32 {
         handles,
         width,
         height,

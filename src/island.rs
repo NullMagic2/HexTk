@@ -54,6 +54,7 @@ impl IslandId {
 pub enum IslandSurfaceKey {
     X11(u32),
     Wayland(u64),
+    Win32(usize),
     Custom(u64),
 }
 

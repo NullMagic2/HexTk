@@ -51,7 +51,7 @@ fn wrong_reply() -> ToolkitError { derr(ErrorKind::InvalidArgument, "gdk drag: w
 fn invalid_offer() -> ToolkitError { derr(ErrorKind::InvalidArgument, "gdk drag: invalid offer") }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GdkDragProtocol { None, Xdnd, RootWindow, Wayland }
+pub enum GdkDragProtocol { None, Xdnd, RootWindow, Wayland, Ole }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct GdkDragProtocolInfo {

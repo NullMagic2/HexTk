@@ -13,6 +13,7 @@ pub(crate) const MAX_DESKTOP_BUS_HEADER_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_DESKTOP_BUS_VALUES: usize = 262_144;
 pub(crate) const MAX_DESKTOP_BUS_PENDING_MESSAGES: usize = 64;
 pub(crate) const MAX_DESKTOP_BUS_PENDING_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(unix)]
 pub(crate) const MAX_DESKTOP_BUS_IMMEDIATE_READS: usize = 1024;
 pub(crate) const DESKTOP_BUS_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const MAX_DESKTOP_BUS_TIMEOUT: Duration = Duration::from_secs(60);
@@ -730,6 +731,7 @@ impl DesktopBusConnection {
         self.send_deadline(message, Instant::now() + DESKTOP_BUS_TIMEOUT)
     }
 
+    #[allow(unused_mut)]
     fn send_deadline(&mut self, mut message: BusMessage, deadline: Instant) -> BusResult<u32> {
         #[cfg(not(unix))] { let _ = (message, deadline); Err(unsup_platform()) }
         #[cfg(unix)] {

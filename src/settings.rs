@@ -962,6 +962,16 @@ button.titlebutton:backdrop { color: #929595; }
 button.titlebutton:hover { border-color: #cdc7c2; background-color: #f6f5f4; }
 button.titlebutton:active { border-color: #cdc7c2; background-color: #d6d1cd; }
 headerbar.default-decoration button.titlebutton { min-width: 26px; min-height: 26px; padding: 0; margin: 0; }
+calendar { background-color: #f4f6f9; color: #1b1e25; border: 1px solid #b5bcc7; border-radius: 10px; padding: 8px; }
+calendar.header { background-color: transparent; border: 0; color: #1b1e25; font-weight: bold; }
+calendar.button { background-color: transparent; border: 0; border-radius: 6px; color: #1b1e25; }
+calendar.button:hover { background-color: #e4ebf5; }
+calendar.highlight { background-color: transparent; color: #1b1e25; }
+calendar:selected { background-color: #2b67d1; color: #ffffff; border-radius: 6px; }
+calendar:hover { background-color: #e4ebf5; color: #1b1e25; border-radius: 6px; }
+calendar:indeterminate { color: #6e7582; }
+calendar:focus { outline-color: #2b67d1; outline-style: solid; outline-width: 2px; }
+calendar:disabled { background-color: #f3f4f6; border-color: #d0d5dd; color: #9aa1ad; }
 "#;
 
 const BUILTIN_GTK4_DARK_CSS: &str = r#"
@@ -1007,6 +1017,16 @@ button.titlebutton:backdrop { color: #919190; }
 button.titlebutton:hover { border-color: #1b1b1b; background-color: #353535; }
 button.titlebutton:active { border-color: #1b1b1b; background-color: #1e1e1e; }
 headerbar.default-decoration button.titlebutton { min-width: 26px; min-height: 26px; padding: 0; margin: 0; }
+calendar { background-color: #242830; color: #eceff4; border: 1px solid #454b56; border-radius: 10px; padding: 8px; }
+calendar.header { background-color: transparent; border: 0; color: #eceff4; font-weight: bold; }
+calendar.button { background-color: transparent; border: 0; border-radius: 6px; color: #eceff4; }
+calendar.button:hover { background-color: #343d4d; }
+calendar.highlight { background-color: transparent; color: #eceff4; }
+calendar:selected { background-color: #3574e2; color: #ffffff; border-radius: 6px; }
+calendar:hover { background-color: #323b4a; color: #eceff4; border-radius: 6px; }
+calendar:indeterminate { color: #7c8494; }
+calendar:focus { outline-color: #73baff; outline-style: solid; outline-width: 2px; }
+calendar:disabled { background-color: #2a2e36; border-color: #3a404a; color: #6a7180; }
 "#;
 
 impl StyleBindingInner {

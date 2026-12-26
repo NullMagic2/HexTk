@@ -13,11 +13,13 @@ use hex_toolkit::clipboard::{
 };
 use hex_toolkit::context::MainContext;
 use hex_toolkit::gdk_desktop::GdkDisplay;
+#[cfg(target_os = "linux")]
 use hex_toolkit::gdk_drag::{
     GdkDragAction, GdkDragActions, GdkDragProtocol, gdk_actions_to_wayland, wayland_action_to_gdk,
     wayland_actions_to_gdk,
 };
 use hex_toolkit::selection_data::{SelectionData, SelectionFormat, SelectionTarget};
+#[cfg(target_os = "linux")]
 use hex_toolkit::{
     WL_DND_ACTION_ASK, WL_DND_ACTION_COPY, WL_DND_ACTION_MOVE, WL_DND_ACTION_NONE, WaylandDndEvent,
 };
@@ -343,6 +345,7 @@ fn clipboard_lazy_stream_claim_does_zero_work_and_streams_on_paste() {
     let _ = SelectionFormat::Bits8;
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn wayland_dnd_protocol_and_action_conversions_coexist_with_xdnd() {
     assert_ne!(GdkDragProtocol::Wayland, GdkDragProtocol::Xdnd);
@@ -394,6 +397,7 @@ fn wayland_dnd_protocol_and_action_conversions_coexist_with_xdnd() {
     assert_eq!(events.len(), 9);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn wayland_incoming_dnd_public_api_exports() {
     use hex_toolkit::{

@@ -11,7 +11,7 @@ autoexamples = false
 autotests = false
 autobenches = false
 build = false
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 rust-version = "1.88"
 license = "LGPL-2.0-or-later"
@@ -62,6 +62,10 @@ path = "tests/stress_mt08.rs"
 [[test]]
 name = "vm01_transfer_core"
 path = "tests/vm01_transfer_core.rs"
+
+[[test]]
+name = "windows_parity"
+path = "tests/windows_parity.rs"
 
 [[example]]
 name = "audio_gpu_visualizer"

@@ -2321,6 +2321,7 @@ impl GdkNativeDisplayManager {
         opening.claim()?;
         let backends = self.0.program.prepare_opening().map_err(nd_program)?;
         let looks_like_x11 = name.contains(':') || name.starts_with("/tmp/.X11-unix/");
+        #[cfg(target_os = "linux")]
         let x11_allowed = backends.contains(&crate::gdk_program::GdkBackendKind::X11);
         let missing_name = || nd_program(err_new(ErrorKind::Unavailable, "gdk program: missing display name"));
         let mut last_error: Option<GdkNativeDesktopError> = None;
@@ -2328,6 +2329,16 @@ impl GdkNativeDisplayManager {
         for (index, backend) in backends.iter().copied().enumerate() {
             let has_fallback = index + 1 < backends.len();
             match backend {
+                crate::gdk_program::GdkBackendKind::Win32 => {
+                    let win_name = if name.is_empty() { "win32".to_owned() } else { name.to_owned() };
+                    match crate::x11_worker::X11Worker::with_win32(Some(win_name.clone())) {
+                        Ok((worker, _)) => {
+                            let identity = GdkDisplay::new(&win_name).map_err(nd_desktop)?;
+                            return self.finish_open(worker, &identity, opening).await;
+                        }
+                        Err(err) => { last_error = Some(nd_worker(err)); if has_fallback { continue; } }
+                    }
+                }
                 crate::gdk_program::GdkBackendKind::Wayland => {
                     #[cfg(target_os = "linux")]
                     {
@@ -3985,9 +3996,12 @@ fn cursor_resource_parse(bytes: &[u8], file: Option<&std::path::Path>, depth: us
 }
 
 fn cursor_resource_include(name: &[u8], base: Option<&std::path::Path>, depth: usize, parse: &mut XrmParse, values: &mut CursorResourceValues) -> Result<(), ToolkitError> {
-    use std::os::unix::ffi::OsStrExt;
     if name.is_empty() || depth >= XRM_MAX_INCLUDE_DEPTH { return Ok(()); }
-    let name = std::path::Path::new(std::ffi::OsStr::from_bytes(name));
+    #[cfg(unix)]
+    let name_buf = { use std::os::unix::ffi::OsStrExt; std::path::PathBuf::from(std::ffi::OsStr::from_bytes(name)) };
+    #[cfg(not(unix))]
+    let name_buf = std::path::PathBuf::from(String::from_utf8_lossy(name).into_owned());
+    let name = name_buf.as_path();
     let path = match base.and_then(std::path::Path::parent).filter(|d| !d.as_os_str().is_empty()) {
         Some(dir) if !name.is_absolute() => dir.join(name),
         _ => name.to_owned(),
@@ -4032,9 +4046,11 @@ impl XrmCodeset {
 }
 
 fn cursor_resource_file_path(home: &Option<std::ffi::OsString>, suffix: &[u8]) -> Result<std::path::PathBuf, ToolkitError> {
-    use std::os::unix::ffi::OsStrExt;
     let mut path = home.clone().unwrap_or_default();
-    path.push(std::ffi::OsStr::from_bytes(suffix));
+    #[cfg(unix)]
+    { use std::os::unix::ffi::OsStrExt; path.push(std::ffi::OsStr::from_bytes(suffix)); }
+    #[cfg(not(unix))]
+    path.push(String::from_utf8_lossy(suffix).as_ref());
     Ok(std::path::PathBuf::from(path))
 }
 
@@ -4053,20 +4069,28 @@ fn cursor_resource_read_file(path: &std::path::Path, limit: usize) -> Result<Opt
 }
 
 fn cursor_resource_home(home: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
-    use std::os::unix::ffi::OsStringExt;
     if home.is_some() { return home; }
-    let (key, by_name) = match std::env::var_os("USER") {
-        Some(u) => (u.into_vec(), true),
-        None => (current_user_id()?.to_string().into_bytes(), false),
-    };
-    let entry = std::process::Command::new("getent").arg("passwd").arg(std::ffi::OsString::from_vec(key.clone()))
-        .stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
-        .or_else(|| std::fs::read("/etc/passwd").ok())?;
-    let field = if by_name { 0 } else { 2 };
-    entry.split(|b| *b == b'\n').map(|l| l.split(|b| *b == b':').collect::<Vec<_>>())
-        .find(|f| f.len() > 5 && f[field] == key.as_slice()).map(|f| std::ffi::OsString::from_vec(f[5].to_vec()))
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let (key, by_name) = match std::env::var_os("USER") {
+            Some(u) => (u.into_vec(), true),
+            None => (current_user_id()?.to_string().into_bytes(), false),
+        };
+        let entry = std::process::Command::new("getent").arg("passwd").arg(std::ffi::OsString::from_vec(key.clone()))
+            .stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
+            .or_else(|| std::fs::read("/etc/passwd").ok())?;
+        let field = if by_name { 0 } else { 2 };
+        entry.split(|b| *b == b'\n').map(|l| l.split(|b| *b == b':').collect::<Vec<_>>())
+            .find(|f| f.len() > 5 && f[field] == key.as_slice()).map(|f| std::ffi::OsString::from_vec(f[5].to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    }
 }
 
+#[cfg(unix)]
 fn current_user_id() -> Option<u32> {
     std::fs::read_to_string("/proc/self/status").ok()?.lines()
         .find_map(|l| l.strip_prefix("Uid:"))?.split_whitespace().next()?.parse().ok()

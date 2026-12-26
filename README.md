@@ -1,9 +1,22 @@
 # HexTk
 
 **HexTk (Hex Toolkit)** is a lightweight pure-Rust GUI toolkit implementing GTK 3-style
-widgets and desktop behavior on X11, XWayland and Wayland, with direct system Vulkan and OpenGL/EGL 2D
+widgets and desktop behavior on Linux (Wayland, X11, XWayland) and Windows (Win32), with direct system Vulkan and OpenGL/EGL/WGL 2D
 hardware acceleration, smooth CPU fallback, exact fractional HiDPI scaling, and built-in
 audio playback, capture, routing and mixing—with no native GTK dependency and no runtime shader-compiler crates.
+
+## Highlights in 0.8.1
+
+- **Native Windows (Win32) Backend Parity:**
+  - Full pure-Rust Win32 backend (`src/win32/`): native Win32 windows, CSD chrome, DirectComposition, GDI fallback, OpenGL (WGL) and Vulkan (`VK_KHR_win32_surface`) 2D rendering, WASAPI audio, OLE clipboard & drag-and-drop, IME, multi-monitor DPI scaling, cursors, shell/URI/places integration, and live Windows theme sync.
+  - Added `packaging/windows/` SDK builder + smoke scripts, `.github/workflows/windows-ci.yml`, and `tests/windows_parity.rs`.
+- **Backend-Agnostic Wayland & X11 Drag-and-Drop:**
+  - `WidgetDropTracker` now consumes `WaylandDndEvent` natively alongside X11 `XDND`, and `widget.drag_begin_with_coordinates` serves `Deferred` offers on Wayland without X11 `AcquireDragGrab`.
+  - Exposed public incoming Wayland DnD hooks on `GdkNativeDisplay`, `GdkWindowDisplay`, and `GdkWindow`, public `GdkDropSelectionService::{new, for_wayland}` + `accept_wayland_drop_enter`, and zero-boilerplate `GdkDragOffer::{from_bytes, from_bytes_typed, from_text, from_uri_list}` constructors.
+- **Per-VM Clipboard Sharing Toggle API:**
+  - Added one-call per-VM clipboard sharing controls (`toggle_clipboard`, `set_session_clipboard_enabled`, `toggle_session_clipboard`, `set_clipboard_sharing_enabled`, `toggle_clipboard_sharing`) across `TransferSession`, `SessionHub`, `SelectionBroker`, and `RemoteSurfaceView` / `VmSurfaceView` with preserved directions and instant revocation.
+- **Widget & Theme Polish:**
+  - Refined `Calendar` layout, hover/today/focus rendering, and CSS theme/settings integration.
 
 ## Highlights in 0.8.0
 
@@ -163,7 +176,7 @@ The Cargo package is named `hex-toolkit`; its library crate is imported as `hex_
 On Ubuntu 26.04, install the development package and its system dependencies.
 
 ```sh
-sudo apt install ./libhextk-dev_0.8.0-1_amd64.deb
+sudo apt install ./libhextk-dev_0.8.1-1_amd64.deb
 ```
 
 ### Use the prebuilt library
@@ -175,7 +188,7 @@ to your application's Cargo.toml under `[dependencies]`:
 hex-toolkit = { path = "/usr/lib/x86_64-linux-gnu/hextk" }
 ```
 
-If your project already depends on the registry version `hex-toolkit = "=0.8.0"`,
+If your project already depends on the registry version `hex-toolkit = "=0.8.1"`,
 use the supplied Cargo configuration instead. This also covers transitive
 registry dependencies. It does not override an explicit source checkout path.
 
@@ -191,7 +204,7 @@ Use the source SDK for a different compiler, target or feature selection.
 ### Build from source
 
 Copy `/usr/share/doc/libhextk-dev/examples/cargo-config.toml` into your project's
-`.cargo/config.toml` and add `hex-toolkit = "=0.8.0"` to `Cargo.toml` to build completely
+`.cargo/config.toml` and add `hex-toolkit = "=0.8.1"` to `Cargo.toml` to build completely
 offline against `/usr/share/hextk/rust-vendor`.
 
 ## License

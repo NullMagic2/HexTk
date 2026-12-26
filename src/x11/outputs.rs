@@ -47,7 +47,6 @@ fn x11_closed() -> X11Error { ToolkitError::new(ErrorDomain::Native, ErrorKind::
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct X11OutputId { owner: OwnerId, root: u32, output: u32 }
 impl X11OutputId {
-    #[cfg(target_os = "linux")]
     pub(crate) const fn from_parts(owner: OwnerId, root: u32, output: u32) -> Self { Self { owner, root, output } }
     pub const fn native_id(self) -> u32 { self.output }
     pub(crate) const fn whole_screen(root: X11PeerWindow) -> Self { Self { owner: root.owner, root: root.id, output: 0 } }
@@ -188,11 +187,9 @@ pub(super) struct OutputWatchState {
 }
 
 impl X11OutputWatch {
-    #[cfg(target_os = "linux")]
     pub(crate) const fn from_parts(owner: OwnerId, root: u32, first_event: u8) -> Self {
         Self { owner, root, first_event, desktop_manager: None, desktop_property: None, root_properties: [0; ROOT_NAMES.len()] }
     }
-    #[cfg(target_os = "linux")]
     pub(crate) fn screen_change(self) -> X11EventKind {
         let mut bytes = [0; crate::x11::SERVER_PACKET_BYTES];
         bytes[12..16].copy_from_slice(&self.root.to_ne_bytes());

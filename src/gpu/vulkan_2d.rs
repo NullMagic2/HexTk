@@ -4,6 +4,7 @@
 //! preserving pixels outside `list.clip` via `VK_ATTACHMENT_LOAD_OP_LOAD` + dynamic scissor.
 
 #![allow(unsafe_code)]
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use super::scene::{GpuDrawList, GpuDrawOp};
 use super::vulkan::{
@@ -20,6 +21,7 @@ use crate::geometry::PixelRect;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::mem::{size_of, zeroed};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::ptr;
 
@@ -1364,6 +1366,12 @@ impl Vulkan2dState {
         res
     }
 
+    #[cfg(not(unix))]
+    fn cached_or_import_dmabuf(&mut self, _win: &VulkanWindow, _dmabuf: &crate::dmabuf::DmabufFrame, _linear_filter: bool) -> Result<VkDescriptorSet, String> {
+        Err("Vulkan DMA-BUF import requires Linux".into())
+    }
+
+    #[cfg(unix)]
     fn cached_or_import_dmabuf(&mut self, win: &VulkanWindow, dmabuf: &crate::dmabuf::DmabufFrame, linear_filter: bool) -> Result<VkDescriptorSet, String> {
         if !win.dmabuf_caps.external_memory_dmabuf || self.dmabuf_desc_pool == 0 {
             return Err("VK_EXT_external_memory_dma_buf unavailable on this Vulkan device".into());

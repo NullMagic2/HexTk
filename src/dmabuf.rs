@@ -10,6 +10,7 @@ use crate::widget::{WidgetClass, WidgetDraw, WidgetNativeClassFuture, WidgetStat
 use crate::widget_object::WidgetObject;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
@@ -136,8 +137,14 @@ fn notify_surface_listener(id: u64, err: &ToolkitError) {
 }
 
 #[derive(Clone, Debug)]
-pub struct DmabufPlane { pub fd: Arc<OwnedFd>, pub offset: u32, pub stride: u32 }
+pub struct DmabufPlane {
+    #[cfg(unix)]
+    pub fd: Arc<OwnedFd>,
+    pub offset: u32,
+    pub stride: u32,
+}
 
+#[cfg(unix)]
 impl DmabufPlane {
     pub fn new(fd: OwnedFd, offset: u32, stride: u32) -> Self { Self { fd: Arc::new(fd), offset, stride } }
     pub fn from_shared_fd(fd: Arc<OwnedFd>, offset: u32, stride: u32) -> Self { Self { fd, offset, stride } }
@@ -149,7 +156,9 @@ impl DmabufPlane {
 #[derive(Clone, Debug)]
 pub struct DmabufFrame {
     buffer_id: u64, generation: u64, width: u32, height: u32, fourcc: u32, modifier: u64,
-    y_inverted: bool, src_crop: Option<PixelRect>, planes: Arc<[DmabufPlane]>, acquire_fence: Option<Arc<OwnedFd>>,
+    y_inverted: bool, src_crop: Option<PixelRect>, planes: Arc<[DmabufPlane]>,
+    #[cfg(unix)]
+    acquire_fence: Option<Arc<OwnedFd>>,
     corner_radii: [f32; 4], require_zero_copy: bool,
     import_status: Arc<Mutex<Option<Result<(), ToolkitError>>>>,
     surface_listener_id: u64,
@@ -171,7 +180,9 @@ impl DmabufFrame {
         }
         Ok(Self {
             buffer_id: next_dmabuf_buffer_id(), generation: 0, width, height, fourcc, modifier,
-            y_inverted: false, src_crop: None, planes, acquire_fence: None,
+            y_inverted: false, src_crop: None, planes,
+            #[cfg(unix)]
+            acquire_fence: None,
             corner_radii: [0.0; 4], require_zero_copy: false,
             import_status: Arc::new(Mutex::new(None)), surface_listener_id: 0,
         })
@@ -183,6 +194,7 @@ impl DmabufFrame {
     pub fn with_generation(mut self, generation: u64) -> Self { self.generation = generation; self }
     pub fn with_y_inverted(mut self, y_inverted: bool) -> Self { self.y_inverted = y_inverted; self }
     pub fn with_crop(mut self, crop: Option<PixelRect>) -> Self { self.src_crop = crop; self }
+    #[cfg(unix)]
     pub fn with_acquire_fence(mut self, fence: Option<Arc<OwnedFd>>) -> Self { self.acquire_fence = fence; self }
     pub fn with_corner_radius(self, radius: f32) -> Self { self.with_corner_radii([radius; 4]) }
     pub fn with_corner_radii(mut self, radii: [f32; 4]) -> Self {
@@ -204,6 +216,7 @@ impl DmabufFrame {
     pub const fn y_inverted(&self) -> bool { self.y_inverted }
     pub const fn src_crop(&self) -> Option<PixelRect> { self.src_crop }
     pub fn planes(&self) -> &[DmabufPlane] { &self.planes }
+    #[cfg(unix)]
     pub fn acquire_fence(&self) -> Option<&Arc<OwnedFd>> { self.acquire_fence.as_ref() }
     pub const fn has_alpha(&self) -> bool { has_alpha(self.fourcc) }
     pub const fn corner_radii(&self) -> [f32; 4] { self.corner_radii }
@@ -258,9 +271,11 @@ impl DmabufFrame {
     }
 
     pub fn wait_acquire_fence(&self, timeout_ms: i32) -> Result<bool, ToolkitError> {
-        let Some(fence) = &self.acquire_fence else { return Ok(true) };
-        #[cfg(target_os = "linux")] { mmap_fallback::poll_readable(fence.as_ref(), timeout_ms) }
-        #[cfg(not(target_os = "linux"))] { let _ = (fence, timeout_ms); Ok(true) }
+        #[cfg(target_os = "linux")] {
+            let Some(fence) = &self.acquire_fence else { return Ok(true) };
+            mmap_fallback::poll_readable(fence.as_ref(), timeout_ms)
+        }
+        #[cfg(not(target_os = "linux"))] { let _ = timeout_ms; Ok(true) }
     }
 }
 
@@ -755,15 +770,24 @@ mod mmap_fallback {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::geometry::PixelDimensions;
+    #[cfg(unix)]
     use crate::gpu::{GpuDrawList, GpuDrawOp};
+    #[cfg(unix)]
     use crate::widget::WidgetDrawContext;
+    #[cfg(unix)]
     use crate::window::OffscreenWindow;
+    #[cfg(unix)]
     use crate::window_group::WindowEnvironment;
+    #[cfg(unix)]
     use std::io::{Seek, SeekFrom, Write};
+    #[cfg(unix)]
     use std::os::fd::AsFd;
+    #[cfg(unix)]
     use std::sync::atomic::AtomicU32;
 
+    #[cfg(unix)]
     fn make_linear_file(w: u32, h: u32, stride: u32, bytes: &[u8]) -> std::fs::File {
         static SEQ: AtomicU32 = AtomicU32::new(1);
         let path = std::env::temp_dir().join(format!("hextk-dmabuf-{}-{}.raw", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
@@ -786,6 +810,7 @@ mod tests {
         assert_eq!(decode_drm_pixel(DRM_FORMAT_XBGR8888, 0x0033_2211u32.to_le_bytes()), Some(RgbaPixel::new(0x11, 0x22, 0x33, 0xFF)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn dmabuf_frame_validates_dimensions_planes_and_preserves_stable_buffer_id() {
         let f = make_linear_file(4, 4, 16, &[0u8; 64]);
@@ -811,6 +836,7 @@ mod tests {
         assert_eq!(compute_content_fit(DmabufContentFit::OneToOne, small, dst), Some((PixelRect::new(570, 320, 800, 600).unwrap(), small)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn dmabuf_surface_maps_partial_damage_and_records_gpu_dmabuf_quad() {
         let (win, surface, dims) = (OffscreenWindow::with_environment(&WindowEnvironment::new()).unwrap(), DmabufSurface::new(), PixelDimensions::new(400, 300).unwrap());
@@ -830,6 +856,7 @@ mod tests {
         assert_eq!(dmabufs, vec![(PixelRect::new(0, 50, 400, 200).unwrap(), 42)]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn dmabuf_surface_linear_cpu_fallback_renders_xrgb_and_y_inverted_frames() {
         let mut raw = vec![0u8; 32];
@@ -864,6 +891,7 @@ mod tests {
         assert!(list.borrow().ops.iter().any(|op| matches!(op, GpuDrawOp::DmabufQuad { frame, .. } if frame.buffer_id() == 99)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn dmabuf_rounded_corners_clip_cpu_pixels_scale_gpu_radii_and_inherit_css_border_radius() {
         let raw = vec![0xFFu8; 32 * 32 * 4];
@@ -906,6 +934,7 @@ mod tests {
         assert_eq!(css_radii, vec![[6.0, 6.0, 6.0, 6.0]]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn dmabuf_import_failure_reports_errors_via_try_import_frame_status_and_signal() {
         let file = make_linear_file(4, 4, 16, &[0u8; 64]);

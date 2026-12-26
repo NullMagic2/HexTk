@@ -776,26 +776,36 @@ fn unescape_mount_field(field: &str) -> String {
 }
 
 fn current_user() -> (Option<u32>, Option<String>) {
-    use std::os::unix::fs::MetadataExt;
-    let uid = std::fs::metadata("/proc/self").ok().map(|m| m.uid());
-    let name = uid.and_then(|uid| {
-        std::fs::read_to_string("/etc/passwd").ok()?.lines().find_map(|line| {
-            let f: Vec<&str> = line.split(':').collect();
-            (f.get(2)?.parse::<u32>().ok()? == uid).then(|| f[0].to_owned())
-        })
-    }).or_else(|| std::env::var("USER").ok());
-    (uid, name)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata("/proc/self").ok().map(|m| m.uid());
+        let name = uid.and_then(|uid| {
+            std::fs::read_to_string("/etc/passwd").ok()?.lines().find_map(|line| {
+                let f: Vec<&str> = line.split(':').collect();
+                (f.get(2)?.parse::<u32>().ok()? == uid).then(|| f[0].to_owned())
+            })
+        }).or_else(|| std::env::var("USER").ok());
+        (uid, name)
+    }
+    #[cfg(not(unix))]
+    {
+        (None, std::env::var("USERNAME").or_else(|_| std::env::var("USER")).ok())
+    }
 }
 
 fn user_mounts(table: &str, home: Option<&Path>) -> Vec<DesktopMount> {
-    use std::os::unix::fs::FileTypeExt;
     let (uid, user) = current_user();
     let accessible = |p: &Path| std::fs::read_dir(p).is_ok();
     let mut mounts: Vec<DesktopMount> = Vec::new();
     for line in table.lines() {
         let mut f = line.split_whitespace();
         let (Some(dev), Some(path), Some(fs)) = (f.next(), f.next(), f.next()) else { continue; };
-        let (dev, mp) = (unescape_mount_field(dev), unescape_mount_field(path));
+        #[cfg(unix)]
+        let dev = unescape_mount_field(dev);
+        #[cfg(not(unix))]
+        let _ = dev;
+        let mp = unescape_mount_field(path);
         if SYSTEM_FS.contains(&fs) || mp.split('/').any(|p| p.starts_with('.')) { continue; }
         let runtime = match (uid, &user) {
             (Some(0), _) => mp.starts_with("/run/media/"),
@@ -806,7 +816,13 @@ fn user_mounts(table: &str, home: Option<&Path>) -> Vec<DesktopMount> {
         let shown = if runtime || mp.starts_with("/media/") {
             let parent = path.parent().unwrap_or(Path::new("/"));
             let parent_ok = !parent.to_string_lossy().starts_with("/media/") || accessible(parent);
-            let block = dev.starts_with('/') && std::fs::metadata(&dev).is_ok_and(|m| m.file_type().is_block_device());
+            #[cfg(unix)]
+            let block = {
+                use std::os::unix::fs::FileTypeExt;
+                dev.starts_with('/') && std::fs::metadata(&dev).is_ok_and(|m| m.file_type().is_block_device())
+            };
+            #[cfg(not(unix))]
+            let block = false;
             parent_ok && (!block || accessible(&path))
         } else {
             home.is_some_and(|h| path.starts_with(h) && path != h)
@@ -937,9 +953,12 @@ fn udisks_volumes(fstab: &[FstabEntry]) -> Result<Vec<DesktopVolume>, crate::des
 
 type FileStamp = Option<(Option<std::time::SystemTime>, u64, u64)>;
 fn file_stamp(path: &Path) -> FileStamp {
-    use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(path).ok()?;
-    Some((m.modified().ok(), m.len(), m.ino()))
+    #[cfg(unix)]
+    let ino = { use std::os::unix::fs::MetadataExt; m.ino() };
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some((m.modified().ok(), m.len(), ino))
 }
 
 #[derive(Eq, PartialEq)]

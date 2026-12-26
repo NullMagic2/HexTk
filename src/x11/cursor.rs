@@ -49,7 +49,6 @@ impl X11CursorImage {
     }
     pub fn dimensions(&self) -> [u16; 2] { [self.width, self.height] }
     pub fn hotspot(&self) -> [u16; 2] { self.hotspot }
-    #[cfg(target_os = "linux")]
     pub(crate) fn pixels(&self) -> &[RgbaPixel] { &self.pixels }
 }
 
@@ -59,7 +58,6 @@ pub struct X11CursorAnimationFrame { pub image: X11CursorImage, pub delay_ms: u3
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct X11CursorLease { owner: crate::identity::OwnerId, id: u32 }
 impl X11CursorLease {
-    #[cfg(target_os = "linux")]
     pub(crate) const fn from_parts(owner: crate::identity::OwnerId, id: u32) -> Self { Self { owner, id } }
     pub fn id(self) -> u32 { self.id }
 }

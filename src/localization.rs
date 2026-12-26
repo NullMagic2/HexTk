@@ -111,6 +111,7 @@ pub(crate) struct RuntimeCharsetSnapshot {
 
 #[derive(Clone, Debug)]
 enum CharsetAliasSource {
+    #[cfg_attr(windows, allow(dead_code))]
     File(PathBuf),
     #[cfg(windows)]
     Windows,
@@ -463,6 +464,7 @@ pub(crate) struct FilenameCharsets {
 impl FilenameCharsets {
     pub fn utf8() -> Self { Self { names: vec!["UTF-8".to_owned()], is_utf8: true } }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn from_names(names: &[&str]) -> Self {
         let Some(&first) = names.first() else { return Self::utf8(); };
         Self { names: names.iter().map(|&n| n.to_owned()).collect(), is_utf8: first == "UTF-8" }

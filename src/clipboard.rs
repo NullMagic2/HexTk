@@ -1297,9 +1297,363 @@ impl ClipboardBackend for WaylandClipboardBackend {
     fn store(&self, _: Vec<SelectionTarget>) -> ClipboardFuture<()> { Box::pin(async { Ok(()) }) }
 }
 
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+pub(crate) struct Win32ClipboardBackend {
+    context: WeakMainContext,
+    primary: Rc<RefCell<Option<ClipboardServer>>>,
+    local_claim: Rc<RefCell<Option<(u64, ClipboardServer)>>>,
+    bridge: crate::win32::clipboard::Win32ClipboardBridge,
+}
+
+#[cfg(target_os = "windows")]
+impl Win32ClipboardBackend {
+    pub(crate) fn new(
+        context: WeakMainContext,
+        bridge: crate::win32::clipboard::Win32ClipboardBridge,
+    ) -> Self {
+        Self {
+            context,
+            bridge,
+            primary: Rc::default(),
+            local_claim: Rc::default(),
+        }
+    }
+
+    fn target_to_win32_mimes(name: &str) -> Vec<String> {
+        match name {
+            "UTF8_STRING" | "COMPOUND_TEXT" | "TEXT" | "STRING" | "text/plain" | "text/plain;charset=utf-8" => {
+                vec!["text/plain;charset=utf-8".into()]
+            }
+            other => vec![other.to_ascii_lowercase()],
+        }
+    }
+
+    fn match_local_target(targets: &[SelectionTarget], mime: &str) -> Option<SelectionTarget> {
+        if let Some(exact) = targets.iter().find(|t| t.name().eq_ignore_ascii_case(mime)) {
+            return Some(exact.clone());
+        }
+        let canon = crate::win32::clipboard::canonical_mime(mime);
+        targets
+            .iter()
+            .find(|t| crate::win32::clipboard::canonical_mime(t.name()) == canon)
+            .cloned()
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl ClipboardBackend for Win32ClipboardBackend {
+    fn supports_owner_change_notifications(&self, _display: &GdkDisplay) -> bool {
+        self.bridge.has_attached_window()
+    }
+
+    fn owns(&self, sel: SelectionTarget) -> ClipboardFuture<bool> {
+        let owned = if sel.name() == "PRIMARY" {
+            self.primary.borrow().is_some()
+        } else {
+            self.bridge.owns_selection()
+        };
+        Box::pin(async move { Ok(owned) })
+    }
+
+    fn claim(&self, sel: SelectionTarget, server: ClipboardServer) -> ClipboardFuture<bool> {
+        if sel.name() == "PRIMARY" {
+            self.primary.replace(Some(server));
+            return Box::pin(async { Ok(true) });
+        }
+        let b = self.clone();
+        Box::pin(async move {
+            let mut mimes = Vec::new();
+            for tgt in &server.targets {
+                for mime in Self::target_to_win32_mimes(tgt.name()) {
+                    if !mimes.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&mime)) {
+                        mimes.push(mime);
+                    }
+                }
+            }
+
+            let delayed = b.bridge.has_attached_window();
+            let mut eager_payloads = std::collections::HashMap::new();
+            if !delayed {
+                for mime in &mimes {
+                    if let Some(matched) = Self::match_local_target(&server.targets, mime)
+                        && let Ok(data) = (server.get)(&matched)
+                        && let Some(bytes) = data.data()
+                    {
+                        eager_payloads.insert(mime.clone(), bytes.to_vec());
+                    }
+                }
+            }
+
+            let loop_handle = live_context(&b.context)
+                .ok()
+                .and_then(|c| c.default_main_loop())
+                .map(|m| m.handle());
+
+            // Route delayed WM_RENDERFORMAT callbacks to the UI MainContext (or directly to stream_open).
+            let render_queue: Arc<
+                Mutex<(
+                    VecDeque<(String, std::sync::mpsc::SyncSender<ToolkitResult<Vec<u8>>>)>,
+                    Option<Waker>,
+                    bool,
+                )>,
+            > = Arc::new(Mutex::new((VecDeque::new(), None, false)));
+            let lost_queue: Arc<Mutex<(Option<u64>, Option<Waker>)>> =
+                Arc::new(Mutex::new((None, None)));
+
+            let provider: crate::win32::clipboard::Win32RenderProvider =
+                if let Some(open) = server.stream_open.clone() {
+                    let targets = server.targets.clone();
+                    Arc::new(move |mime: &str| {
+                        let matched = Win32ClipboardBackend::match_local_target(&targets, mime)
+                            .ok_or_else(unavail)?;
+                        let mut reader = open(&matched)?;
+                        let mut out = Vec::new();
+                        let mut buf = [0u8; PIPE_CHUNK_BYTES];
+                        loop {
+                            let n = reader.read(&mut buf).map_err(|e| {
+                                ToolkitError::message(
+                                    ErrorDomain::Io,
+                                    ErrorKind::Io,
+                                    format!("clipboard: stream: {e}"),
+                                )
+                            })?;
+                            if n == 0 {
+                                break;
+                            }
+                            if out.len().saturating_add(n) > STREAM_DRAIN_LIMIT_BYTES {
+                                return Err(ToolkitError::new(
+                                    ErrorDomain::Io,
+                                    ErrorKind::Overflow,
+                                    "clipboard: payload exceeds limit",
+                                ));
+                            }
+                            out.extend_from_slice(&buf[..n]);
+                        }
+                        Ok(out)
+                    })
+                } else {
+                    let rq = render_queue.clone();
+                    let lh = loop_handle.clone();
+                    Arc::new(move |mime: &str| {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        let waker = if let Ok(mut q) = rq.lock() {
+                            q.0.push_back((mime.to_owned(), tx));
+                            q.1.take()
+                        } else {
+                            None
+                        };
+                        if let Some(w) = waker {
+                            w.wake();
+                        }
+                        if let Some(handle) = &lh {
+                            let _ = handle.post(|| {});
+                        }
+                        rx.recv_timeout(Duration::from_secs(2))
+                            .map_err(|_| unavail())?
+                    })
+                };
+
+            let lq = lost_queue.clone();
+            let lh_lost = loop_handle.clone();
+            let lost_handler: crate::win32::clipboard::Win32LostHandler = Arc::new(move |lost_gen| {
+                let waker = if let Ok(mut g) = lq.lock() {
+                    g.0 = Some(lost_gen);
+                    g.1.take()
+                } else {
+                    None
+                };
+                if let Some(w) = waker {
+                    w.wake();
+                }
+                if let Some(handle) = &lh_lost {
+                    let _ = handle.post(|| {});
+                }
+            });
+
+            let generation = b
+                .bridge
+                .set_local_offer(mimes, delayed, eager_payloads, Some(provider), Some(lost_handler))
+                .map_err(native)?;
+            b.local_claim.replace(Some((generation, server)));
+
+            if let Ok(ctx) = live_context(&b.context) {
+                let claim_ref = b.local_claim.clone();
+                let bridge_ref = b.bridge.clone();
+                ctx.spawn_local(async move {
+                    loop {
+                        let next_item = std::future::poll_fn(|cx| {
+                            let Ok(mut q) = render_queue.lock() else {
+                                return Poll::Ready(None);
+                            };
+                            if let Some(item) = q.0.pop_front() {
+                                return Poll::Ready(Some(item));
+                            }
+                            if q.2 || !bridge_ref.owns_generation(generation) {
+                                return Poll::Ready(None);
+                            }
+                            q.1 = Some(cx.waker().clone());
+                            Poll::Pending
+                        })
+                        .await;
+                        let Some((mime, reply)) = next_item else {
+                            break;
+                        };
+                        let active = claim_ref.borrow().clone();
+                        let res = match active {
+                            Some((cur_gen, srv)) if cur_gen == generation => {
+                                match Win32ClipboardBackend::match_local_target(&srv.targets, &mime) {
+                                    Some(matched) => match (srv.get)(&matched) {
+                                        Ok(data) => data
+                                            .data()
+                                            .map(|bytes| bytes.to_vec())
+                                            .ok_or_else(unavail),
+                                        Err(e) => Err(e),
+                                    },
+                                    None => Err(unavail()),
+                                }
+                            }
+                            _ => Err(stale()),
+                        };
+                        let _ = reply.send(res);
+                    }
+                });
+
+                let claim_ref_lost = b.local_claim.clone();
+                ctx.spawn_local(async move {
+                    let lost_gen = std::future::poll_fn(|cx| {
+                        let Ok(mut g) = lost_queue.lock() else {
+                            return Poll::Ready(None);
+                        };
+                        if let Some(lg) = g.0.take() {
+                            return Poll::Ready(Some(lg));
+                        }
+                        g.1 = Some(cx.waker().clone());
+                        Poll::Pending
+                    })
+                    .await;
+                    if let Some(lg) = lost_gen {
+                        let retired = {
+                            let mut slot = claim_ref_lost.borrow_mut();
+                            if slot.as_ref().is_some_and(|(cur, _)| *cur == lg) {
+                                slot.take().map(|(_, srv)| srv)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(srv) = retired {
+                            (srv.lost)();
+                        }
+                    }
+                });
+            }
+
+            Ok(true)
+        })
+    }
+
+    fn release(&self, sel: SelectionTarget) -> ClipboardFuture<()> {
+        if sel.name() == "PRIMARY" {
+            self.primary.take();
+            return Box::pin(async { Ok(()) });
+        }
+        let b = self.clone();
+        Box::pin(async move {
+            b.local_claim.take();
+            b.bridge.release_local_selection().map_err(native)?;
+            Ok(())
+        })
+    }
+
+    fn set_store_targets(
+        &self,
+        _: SelectionTarget,
+        _: Option<Vec<SelectionTarget>>,
+    ) -> ClipboardFuture<()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn request(&self, sel: SelectionTarget, tgt: SelectionTarget) -> ClipboardFuture<SelectionData> {
+        if sel.name() == "PRIMARY" {
+            let p = self.primary.borrow().clone();
+            return Box::pin(async move { (p.ok_or_else(unavail)?.get)(&tgt) });
+        }
+        let b = self.clone();
+        Box::pin(async move {
+            if b.bridge.owns_selection()
+                && let Some((_, srv)) = b.local_claim.borrow().clone()
+                && let Some(matched) = Self::match_local_target(&srv.targets, tgt.name())
+            {
+                return (srv.get)(&matched);
+            }
+            let bytes = b.bridge.read_mime(tgt.name()).map_err(native)?;
+            let mut data = SelectionData::new(sel, tgt.clone());
+            data.set(tgt, SelectionFormat::Bits8, &bytes);
+            Ok(data)
+        })
+    }
+
+    fn targets(&self, sel: SelectionTarget) -> ClipboardFuture<Vec<SelectionTarget>> {
+        if sel.name() == "PRIMARY" {
+            let t = self
+                .primary
+                .borrow()
+                .as_ref()
+                .map(|s| s.targets.clone())
+                .unwrap_or_default();
+            return Box::pin(async move { Ok(t) });
+        }
+        let b = self.clone();
+        Box::pin(async move {
+            let mut out = Vec::new();
+            let mut has_utf8 = false;
+            for m in b.bridge.available_mimes() {
+                if m.eq_ignore_ascii_case("text/plain;charset=utf-8")
+                    || m.eq_ignore_ascii_case("text/plain")
+                {
+                    has_utf8 = true;
+                }
+                if let Ok(s) = SelectionTarget::new(&m)
+                    && !out.contains(&s)
+                {
+                    out.push(s);
+                }
+            }
+            if has_utf8 {
+                for alias in ["UTF8_STRING", "text/plain;charset=utf-8", "STRING"] {
+                    if let Ok(s) = SelectionTarget::new(alias)
+                        && !out.contains(&s)
+                    {
+                        out.push(s);
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn store(&self, _: Vec<SelectionTarget>) -> ClipboardFuture<()> {
+        let b = self.clone();
+        Box::pin(async move {
+            let _ = b.bridge.handle_render_all_formats();
+            Ok(())
+        })
+    }
+}
+
 impl ClipboardRuntime {
     pub fn new(context: MainContext, backend: Rc<dyn ClipboardBackend>) -> Self {
         Self::with_text_locale(context, backend, SelectionTextLocale::default())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[allow(dead_code)]
+    pub(crate) fn with_win32_bridge(
+        context: MainContext,
+        bridge: crate::win32::clipboard::Win32ClipboardBridge,
+    ) -> Self {
+        let backend = Rc::new(Win32ClipboardBackend::new(context.downgrade(), bridge));
+        Self::new(context, backend)
     }
 
     pub(crate) fn with_text_locale(context: MainContext, backend: Rc<dyn ClipboardBackend>, locale: SelectionTextLocale) -> Self {
@@ -1333,16 +1687,24 @@ impl ClipboardRuntime {
             return Ok(b);
         }
         #[cfg(target_os = "linux")]
-        let wl: Option<Rc<dyn ClipboardBackend>> = display.native_display().and_then(|n| {
+        let native_backend: Option<Rc<dyn ClipboardBackend>> = display.native_display().and_then(|n| {
             let w = n.worker();
             w.wayland_clipboard().map(|br| {
                 Rc::new(WaylandClipboardBackend::new(svc.context.clone(), w, br))
                     as Rc<dyn ClipboardBackend>
             })
         });
-        #[cfg(not(target_os = "linux"))]
-        let wl: Option<Rc<dyn ClipboardBackend>> = None;
-        let b: Rc<dyn ClipboardBackend> = match wl {
+        #[cfg(target_os = "windows")]
+        let native_backend: Option<Rc<dyn ClipboardBackend>> = {
+            let bridge = display
+                .native_display()
+                .and_then(|n| n.worker().win32_clipboard())
+                .unwrap_or_default();
+            Some(Rc::new(Win32ClipboardBackend::new(svc.context.clone(), bridge)))
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let native_backend: Option<Rc<dyn ClipboardBackend>> = None;
+        let b: Rc<dyn ClipboardBackend> = match native_backend {
             Some(b) => b,
             None => Rc::new(X11ClipboardBackend::connect(self.0.context.clone(), display, svc.timestamp.clone())?),
         };

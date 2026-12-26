@@ -60,7 +60,6 @@ fn check_reply(reply: &X11Reply, expected: X11Request, opcode: u8) -> Result<u32
 }
 
 impl X11CoreKeymap {
-    #[cfg(target_os = "linux")]
     pub(crate) fn from_parts(query: X11KeyboardMappingRequest, columns: u8, symbols: Vec<u32>) -> Self { Self { query, columns, symbols } }
     pub(crate) fn from_reply(query: X11KeyboardMappingRequest, expected: X11Request, reply: &X11Reply) -> Result<Self, ToolkitError> {
         let length = check_reply(reply, expected, X11_GET_KEYBOARD_MAPPING_OPCODE)?;
@@ -98,7 +97,6 @@ impl X11CoreModifierSlot { pub const fn mask(self) -> u16 { 1 << (self as u8) } 
 #[derive(Debug)]
 pub struct X11CoreModifierMap { range: X11KeyboardRange, per_modifier: u8, keycodes: Vec<u8> }
 impl X11CoreModifierMap {
-    #[cfg(target_os = "linux")]
     pub(crate) fn from_parts(range: X11KeyboardRange, per_modifier: u8, keycodes: Vec<u8>) -> Self { Self { range, per_modifier, keycodes } }
     pub(crate) fn from_reply(query: X11ModifierMappingRequest, expected: X11Request, reply: &X11Reply) -> Result<Self, ToolkitError> {
         let words = check_reply(reply, expected, X11_GET_MODIFIER_MAPPING_OPCODE)?;

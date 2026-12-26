@@ -7,17 +7,19 @@ use std::rc::Rc;
 
 const WAYLAND_BACKEND: &str = "wayland";
 const X11_BACKEND: &str = "x11";
+const WIN32_BACKEND: &str = "win32";
 const ALL_BACKENDS: &str = "*";
 
 fn err_invalid_text() -> ToolkitError { ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidText, "gdk program: invalid text") }
 fn err_no_backend() -> ToolkitError { ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk program: no allowed backend") }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum GdkBackendKind { Wayland, X11 }
+#[allow(dead_code)]
+pub(crate) enum GdkBackendKind { Wayland, X11, Win32 }
 
 impl GdkBackendKind {
     pub const fn as_str(self) -> &'static str {
-        match self { Self::Wayland => WAYLAND_BACKEND, Self::X11 => X11_BACKEND }
+        match self { Self::Wayland => WAYLAND_BACKEND, Self::X11 => X11_BACKEND, Self::Win32 => WIN32_BACKEND }
     }
 }
 
@@ -25,7 +27,7 @@ pub(crate) fn resolve_allowed_backends(allowed: &str, env_value: Option<&str>) -
     let allow_any = allowed.split(',').any(|t| t.trim() == ALL_BACKENDS);
     let allows = |k: GdkBackendKind| allow_any || allowed.split(',').any(|t| t.trim().eq_ignore_ascii_case(k.as_str()));
     let list = match env_value {
-        Some("help") => { let _ = writeln!(std::io::stderr().lock(), "Supported GDK backends: wayland, x11"); allowed }
+        Some("help") => { let _ = writeln!(std::io::stderr().lock(), "Supported GDK backends: wayland, x11, win32"); allowed }
         Some(l) => l,
         None => allowed,
     };
@@ -34,13 +36,20 @@ pub(crate) fn resolve_allowed_backends(allowed: &str, env_value: Option<&str>) -
     for raw in list.split(',') {
         let tok = raw.trim();
         if tok == ALL_BACKENDS {
+            #[cfg(target_os = "windows")]
+            push(GdkBackendKind::Win32);
             #[cfg(target_os = "linux")]
             push(GdkBackendKind::Wayland);
+            #[cfg(unix)]
             push(GdkBackendKind::X11);
+        } else if tok.eq_ignore_ascii_case(WIN32_BACKEND) {
+            #[cfg(target_os = "windows")]
+            push(GdkBackendKind::Win32);
         } else if tok.eq_ignore_ascii_case(WAYLAND_BACKEND) {
             #[cfg(target_os = "linux")]
             push(GdkBackendKind::Wayland);
         } else if tok.eq_ignore_ascii_case(X11_BACKEND) {
+            #[cfg(unix)]
             push(GdkBackendKind::X11);
         }
     }
@@ -232,10 +241,22 @@ impl GdkProgram {
     pub(crate) fn preferred_env_display_name(&self) -> Option<String> {
         let env_backend = std::env::var("GDK_BACKEND").ok();
         let backends = resolve_allowed_backends(&self.snapshot().allowed_backends, env_backend.as_deref())
-            .unwrap_or_else(|_| vec![GdkBackendKind::Wayland, GdkBackendKind::X11]);
+            .unwrap_or_else(|_| {
+                #[cfg(target_os = "windows")]
+                { vec![GdkBackendKind::Win32] }
+                #[cfg(not(target_os = "windows"))]
+                { vec![GdkBackendKind::Wayland, GdkBackendKind::X11] }
+            });
         for b in backends {
-            let var = match b { GdkBackendKind::Wayland => "WAYLAND_DISPLAY", GdkBackendKind::X11 => "DISPLAY" };
-            if let Ok(name) = std::env::var(var) { if !name.is_empty() { return Some(name); } }
+            match b {
+                GdkBackendKind::Win32 => return Some(WIN32_BACKEND.to_owned()),
+                GdkBackendKind::Wayland => {
+                    if let Ok(name) = std::env::var("WAYLAND_DISPLAY") && !name.is_empty() { return Some(name); }
+                }
+                GdkBackendKind::X11 => {
+                    if let Ok(name) = std::env::var("DISPLAY") && !name.is_empty() { return Some(name); }
+                }
+            }
         }
         None
     }
@@ -435,15 +456,29 @@ mod tests {
 
     #[test]
     fn backend_resolution_respects_order_and_intersection() {
-        assert_eq!(resolve_allowed_backends("*", None).unwrap(), vec![GdkBackendKind::Wayland, GdkBackendKind::X11]);
-        assert_eq!(resolve_allowed_backends("*", Some("x11")).unwrap(), vec![GdkBackendKind::X11]);
-        assert_eq!(resolve_allowed_backends("*", Some("wayland")).unwrap(), vec![GdkBackendKind::Wayland]);
-        assert_eq!(resolve_allowed_backends("*", Some("x11,wayland")).unwrap(), vec![GdkBackendKind::X11, GdkBackendKind::Wayland]);
-        assert_eq!(resolve_allowed_backends("x11", Some("wayland,x11")).unwrap(), vec![GdkBackendKind::X11]);
-        assert_eq!(
-            resolve_allowed_backends("wayland", Some("x11")),
-            Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk program: no allowed backend"))
-        );
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(resolve_allowed_backends("*", None).unwrap(), vec![GdkBackendKind::Wayland, GdkBackendKind::X11]);
+            assert_eq!(resolve_allowed_backends("*", Some("x11")).unwrap(), vec![GdkBackendKind::X11]);
+            assert_eq!(resolve_allowed_backends("*", Some("wayland")).unwrap(), vec![GdkBackendKind::Wayland]);
+            assert_eq!(resolve_allowed_backends("*", Some("x11,wayland")).unwrap(), vec![GdkBackendKind::X11, GdkBackendKind::Wayland]);
+            assert_eq!(resolve_allowed_backends("x11", Some("wayland,x11")).unwrap(), vec![GdkBackendKind::X11]);
+            assert_eq!(
+                resolve_allowed_backends("wayland", Some("x11")),
+                Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk program: no allowed backend"))
+            );
+            assert_eq!(
+                resolve_allowed_backends("*", Some("win32")),
+                Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk program: no allowed backend"))
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(resolve_allowed_backends("*", None).unwrap(), vec![GdkBackendKind::Win32]);
+            assert_eq!(resolve_allowed_backends("*", Some("win32")).unwrap(), vec![GdkBackendKind::Win32]);
+            assert_eq!(resolve_allowed_backends("win32", Some("wayland,win32")).unwrap(), vec![GdkBackendKind::Win32]);
+        }
+        assert_eq!(GdkBackendKind::Win32.as_str(), "win32");
         assert_eq!(
             resolve_allowed_backends("*", Some("unknown")),
             Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk program: no allowed backend"))

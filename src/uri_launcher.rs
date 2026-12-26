@@ -54,17 +54,45 @@ impl UriParent {
         }
         Ok(Self(format!("x11:{:x}", window.native_window().id())))
     }
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn win32(window: &crate::gdk_window::GdkWindow) -> Result<Self, ToolkitError> {
+        if window.is_destroyed() || window.get_display().is_closed() {
+            return Err(err(ErrorKind::Stale, "uri launch: stale parent"));
+        }
+        let hwnd = window
+            .native_display()
+            .worker()
+            .win32_surface(window.native_window().id())
+            .map_or(0, |h| h.hwnd);
+        Ok(Self(format!("win32:{hwnd:x}")))
+    }
     pub fn as_str(&self) -> &str { &self.0 }
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn win32_hwnd(&self) -> usize {
+        let raw = self.0.trim();
+        let Some(rest) = raw.strip_prefix("win32:") else {
+            return 0;
+        };
+        let hex = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")).unwrap_or(rest);
+        usize::from_str_radix(hex, 16).unwrap_or(0)
+    }
+    #[cfg(not(target_os = "windows"))]
     fn unrealized_x11() -> Self { Self("x11:0".to_owned()) }
+    #[cfg(target_os = "windows")]
+    fn unrealized_win32() -> Self { Self("win32:0".to_owned()) }
 }
 
 #[derive(Clone, Debug)]
 pub struct UriLaunchRequest {
     uri: String,
     parent: UriParent,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     ask: bool,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     activation_token: Option<String>,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     timeout: Duration,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     await_response: bool,
 }
 
@@ -89,6 +117,7 @@ impl UriLaunchRequest {
         Ok(Self::from_uri(uri))
     }
 
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     fn forwarded(uri: &str) -> Result<Self, ToolkitError> {
         if uri.contains('\0') { return Err(err(ErrorKind::InvalidText, "uri launch: invalid uri")); }
         if uri.split_once(':').is_some_and(|(s, _)| s.eq_ignore_ascii_case("file")) {
@@ -99,8 +128,10 @@ impl UriLaunchRequest {
 
     pub fn uri(&self) -> &str { &self.uri }
     pub fn parent(&self) -> &UriParent { &self.parent }
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(crate) fn with_parent(mut self, parent: UriParent) -> Self { self.parent = parent; self }
     pub fn with_timeout(mut self, timeout: Duration) -> Self { self.timeout = timeout; self }
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(crate) fn with_response_wait(mut self, await_response: bool) -> Self {
         self.await_response = await_response;
         self
@@ -227,6 +258,7 @@ pub(crate) struct PortalCall {
     pub await_response: bool,
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) enum PortalOutcome {
     Unavailable(ToolkitError),
     Failed(ToolkitError),
@@ -235,6 +267,17 @@ pub(crate) enum PortalOutcome {
 
 pub(crate) fn portal_option(key: &str, value: BusValue) -> BusValue { dict(key, value) }
 
+#[cfg(target_os = "windows")]
+fn launch(req: &UriLaunchRequest, cancelled: &AtomicBool) -> Result<UriLaunchResponse, ToolkitError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(err(ErrorKind::Unavailable, "uri launch: cancelled"));
+    }
+    let owner_hwnd = req.parent.win32_hwnd();
+    crate::win32::shell::open_uri_native(&req.uri, owner_hwnd)?;
+    Ok(UriLaunchResponse::Success)
+}
+
+#[cfg(not(target_os = "windows"))]
 fn launch(req: &UriLaunchRequest, cancelled: &AtomicBool) -> Result<UriLaunchResponse, ToolkitError> {
     let mut options = Vec::new();
     if req.ask { options.push(dict("ask", BusValue::Bool(true))); }
@@ -579,11 +622,13 @@ impl DesktopApp {
 }
 
 fn find_program(program: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     let executable = |p: &Path| {
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) }
+        #[cfg(not(unix))]
+        { std::fs::metadata(p).is_ok_and(|m| m.is_file()) }
     };
-    if program.contains('/') {
+    if program.contains('/') || (cfg!(windows) && program.contains('\\')) {
         let p = PathBuf::from(program);
         return executable(&p).then_some(p);
     }
@@ -832,7 +877,6 @@ fn glob_match(pat: &[u8], name: &[u8]) -> bool {
 }
 
 pub fn file_uri_path(uri: &str) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
     let (scheme, rest) = uri.split_once(':')?;
     if !scheme.eq_ignore_ascii_case("file") { return None; }
     let rest = rest.strip_prefix("//")?;
@@ -848,7 +892,14 @@ pub fn file_uri_path(uri: &str) -> Option<PathBuf> {
             i += 3;
         } else { decoded.push(bytes[i]); i += 1; }
     }
-    Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
+    #[cfg(unix)]
+    { use std::os::unix::ffi::OsStringExt; Some(PathBuf::from(std::ffi::OsString::from_vec(decoded))) }
+    #[cfg(not(unix))]
+    {
+        let text = String::from_utf8(decoded).ok()?;
+        let trimmed = if text.as_bytes().get(2) == Some(&b':') && text.starts_with('/') { &text[1..] } else { text.as_str() };
+        Some(PathBuf::from(trimmed))
+    }
 }
 
 pub fn query_file_content_type(directories: &DesktopDirectories, path: &Path) -> std::io::Result<String> {
@@ -858,14 +909,21 @@ pub fn query_file_content_type(directories: &DesktopDirectories, path: &Path) ->
 }
 
 fn local_content_type(db: &MimeDatabase, path: &Path) -> Option<String> {
-    use std::os::unix::fs::FileTypeExt;
     let meta = std::fs::metadata(path).ok()?;
     let k = meta.file_type();
-    let fixed = if k.is_dir() { Some("inode/directory") }
+    #[cfg(unix)]
+    let fixed = {
+        use std::os::unix::fs::FileTypeExt;
+        if k.is_dir() { Some("inode/directory") }
         else if k.is_char_device() { Some("inode/chardevice") }
         else if k.is_block_device() { Some("inode/blockdevice") }
         else if k.is_fifo() { Some("inode/fifo") }
         else if k.is_socket() { Some("inode/socket") }
+        else if meta.len() == 0 { Some("application/x-zerosize") }
+        else { None }
+    };
+    #[cfg(not(unix))]
+    let fixed = if k.is_dir() { Some("inode/directory") }
         else if meta.len() == 0 { Some("application/x-zerosize") }
         else { None };
     if let Some(f) = fixed { return Some(f.to_owned()); }
@@ -1197,6 +1255,7 @@ pub fn launch_default_for_uri(
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn should_use_portal() -> bool {
     std::env::var("GIO_USE_PORTALS").is_ok_and(|v| v.starts_with('1'))
         || Path::new("/.flatpak-info").exists()
@@ -1216,6 +1275,15 @@ fn validate_uri(uri: &str) -> Result<(), ToolkitError> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn launch_default(uri: &str, env: UriLaunchEnvironment) -> Result<UriLaunchFuture, ToolkitError> {
+    validate_uri(uri)?;
+    let owner_hwnd = env.parent.as_ref().map_or(0, UriParent::win32_hwnd);
+    crate::win32::shell::open_uri_native(uri, owner_hwnd)?;
+    Ok(UriLaunchFuture::ready(Ok(UriLaunchResponse::Success)))
+}
+
+#[cfg(not(target_os = "windows"))]
 fn launch_default(uri: &str, env: UriLaunchEnvironment) -> Result<UriLaunchFuture, ToolkitError> {
     let local = validate_uri(uri)
         .and_then(|()| launch_default_for_uri(uri, &DesktopDirectories::from_environment(), &env));
@@ -1246,9 +1314,17 @@ pub(crate) fn show_uri_on_window(
                     .map_err(|e| err_msg(ErrorKind::InvalidArgument, format!("uri launch: display: {e:?}")))?;
                 ctx.set_timestamp(timestamp);
                 env.display = Some(ctx.launch_display_name());
-                UriParent::x11(&native)?
+                #[cfg(target_os = "windows")]
+                { UriParent::win32(&native)? }
+                #[cfg(not(target_os = "windows"))]
+                { UriParent::x11(&native)? }
             }
-            None => UriParent::unrealized_x11(),
+            None => {
+                #[cfg(target_os = "windows")]
+                { UriParent::unrealized_win32() }
+                #[cfg(not(target_os = "windows"))]
+                { UriParent::unrealized_x11() }
+            }
         });
     }
     let exported = env.parent.is_some();

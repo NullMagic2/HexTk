@@ -273,7 +273,9 @@ mod driver {
     const EGL_CONTEXT_OPENGL_DEBUG: i32 = 0x31b0;
     const EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE: i32 = 0x31b1;
     const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT: i32 = 0x0001;
+#[cfg(unix)]
     const EGL_GL_TEXTURE_2D_KHR: u32 = 0x30b1;
+    #[cfg(unix)]
     const EGL_GL_TEXTURE_LEVEL_KHR: i32 = 0x30bc;
     const GL_VERSION: u32 = 0x1f02;
     const GL_FRAMEBUFFER: u32 = 0x8d40;
@@ -309,6 +311,7 @@ mod driver {
     type GlGetInteger = unsafe extern "system" fn(u32, *mut i32);
 
     #[derive(Clone, Copy)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct DmabufExportDispatch {
         create_image: unsafe extern "system" fn(Handle, Handle, u32, Handle, *const i32) -> Handle,
         destroy_image: unsafe extern "system" fn(Handle, Handle) -> u32,
@@ -594,6 +597,7 @@ mod driver {
         bind_buf: unsafe extern "system" fn(u32, u32),
         read_pixels: unsafe extern "system" fn(i32, i32, i32, i32, u32, u32, *mut c_void),
         viewport: unsafe extern "system" fn(i32, i32, i32, i32),
+        #[cfg_attr(not(unix), allow(dead_code))]
         flush: unsafe extern "system" fn(),
         get_error: unsafe extern "system" fn() -> u32,
     }
@@ -668,7 +672,9 @@ mod driver {
         color: u32,
         depth_stencil: u32,
         exported: RefCell<Option<(usize, crate::dmabuf::DmabufFrame)>>,
+        #[cfg_attr(not(unix), allow(dead_code))]
         export_gen: Cell<u64>,
+        #[cfg_attr(not(unix), allow(dead_code))]
         export_unsupported: Cell<bool>,
     }
 
@@ -770,6 +776,12 @@ mod driver {
             CpuSurface::from_pixels(dim, pixels).map_err(|_| gl_err(ErrorKind::InvalidGeometry, "gdk gl: invalid dimensions"))
         }
 
+        #[cfg(not(unix))]
+        pub(super) fn export_dmabuf(&self) -> Result<Option<crate::dmabuf::DmabufFrame>, ToolkitError> {
+            Ok(None)
+        }
+
+        #[cfg(unix)]
         pub(super) fn export_dmabuf(&self) -> Result<Option<crate::dmabuf::DmabufFrame>, ToolkitError> {
             use crate::dmabuf::{DRM_FORMAT_MOD_INVALID, DmabufFrame, DmabufPlane, fourcc_without_alpha};
             use std::os::fd::{FromRawFd, OwnedFd};

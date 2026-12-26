@@ -5,6 +5,7 @@
 
 # Cargo output and local development/install scratch space.
 /target/
+hextk-*/target/
 /work/
 /dist/
 

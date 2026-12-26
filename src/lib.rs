@@ -219,7 +219,6 @@ pub mod system_fonts;
 pub mod image;
 pub mod jpeg;
 pub mod png;
-#[cfg(unix)]
 pub(crate) mod resource_registry;
 pub mod style_context;
 pub mod svg;
@@ -307,22 +306,16 @@ pub use wayland::{
     WL_DND_ACTION_ASK, WL_DND_ACTION_COPY, WL_DND_ACTION_MOVE, WL_DND_ACTION_NONE,
     WaylandDndEvent, probe_wayland_display,
 };
-#[cfg(unix)]
+pub(crate) mod win32;
+pub use win32::{Win32SurfaceHandles, probe_win32_display};
 pub mod x11;
-#[cfg(unix)]
 pub(crate) mod x11_input;
-#[cfg(unix)]
 pub mod x11_keyboard;
-#[cfg(unix)]
-#[cfg(unix)]
 pub mod x11_selection;
-#[cfg(unix)]
-#[cfg(unix)]
 pub mod x11_worker;
 
 pub mod identity;
 
-#[cfg(unix)]
 pub use x11_selection::{
     X11SelectionLargeTarget, X11SelectionOffer, X11SelectionOperation, X11SelectionPayload,
     X11SelectionReply, X11SelectionSession, X11SelectionStoreOutcome, X11SelectionStoreTargets,
@@ -397,8 +390,6 @@ pub use widget_layout::{
     Border, WidgetAlignment, WidgetLayoutAxis, WidgetLayoutDirection, WidgetMargins,
     WidgetSizeRequest,
 };
-#[cfg(unix)]
-#[cfg(unix)]
 pub use x11_keyboard::{X11CoreKeymap, X11CoreModifierMap, X11CoreModifierSlot};
 
 pub use adjustment::{Adjustment, AdjustmentDomain};
@@ -416,7 +407,6 @@ pub use entry::{
     EntryMovementStep, EntryProgressGeometry, EntryScrollGeometry, WeakEntry,
 };
 pub use icc::{IccError, IccProfile, MAX_ICC_CURVE_SAMPLES, MAX_ICC_PROFILE_BYTES};
-#[cfg(unix)]
 pub use x11::outputs::{
     MAX_X11_OUTPUTS, X11DesktopSettings, X11Output as X11MonitorOutput, X11OutputOptions,
     X11OutputRule, X11OutputScaleSource,
@@ -465,28 +455,20 @@ pub use window::{
     WindowDefaultTarget, WindowFocusBinding, WindowFocusId, WindowGeometrySpec, WindowPosition,
     WindowSlot, WindowType, WindowWmClass,
 };
-#[cfg(unix)]
-#[cfg(unix)]
 pub use x11::{
     MAX_X11_IMAGE_READBACK_BYTES, MAX_X11_IMAGE_REQUEST_BYTES, X11ImageFormat, X11ImagePosition,
     X11ImageReadback, X11ImageReadbackError, X11ImageTarget,
 };
-#[cfg(unix)]
 pub use x11::{X11_NORMAL_SIZE_HINT_WORDS, X11WindowControl};
-#[cfg(unix)]
 pub use x11::{
     X11Atom, X11AtomName, X11PeerWindow, X11PropertyData, X11PropertyReply, X11PropertyState,
     X11SelectionNotifyEvent, X11SelectionRequestEvent, X11WindowTitle,
 };
-#[cfg(unix)]
 pub use x11::{
     X11Connection, X11Display, X11Error, X11Event, X11EventKind, X11EventMask, X11InputEvent,
     X11InputKind, X11PixmapFormat, X11ServerMessage, X11Visual, X11Window, X11WindowGeometry,
 };
-#[cfg(target_os = "linux")]
-#[cfg(unix)]
 pub use x11::{X11FocusDestination, X11FocusRevert, X11FocusTime, X11ObservedFocus};
-#[cfg(unix)]
 pub use x11_worker::{X11Operation, X11OperationResult, X11Worker};
 
 // Continuous notified transport shares the existing explicit native PCM worker.

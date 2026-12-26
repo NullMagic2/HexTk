@@ -3,12 +3,15 @@
 //! hardware `vkCmdCopyBufferToImage` / `vkCmdBlitImage` — zero `ash` or `naga` crates.
 
 #![allow(unsafe_code)]
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use super::{GpuBackendKind, GpuDeviceInfo, GpuError};
 use crate::geometry::PixelRect;
 use crate::surface::RgbaPixel;
 use libloading::Library;
-use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
+#[cfg(target_os = "linux")]
+use std::ffi::{CString, c_ulong};
 use std::mem::{size_of, zeroed};
 use std::ptr;
 
@@ -50,8 +53,12 @@ const VK_STYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 const VK_STYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
 const VK_STYPE_SWAPCHAIN_CREATE_INFO_KHR: u32 = 1_000_001_000;
 const VK_STYPE_PRESENT_INFO_KHR: u32 = 1_000_001_001;
+#[cfg(target_os = "linux")]
 const VK_STYPE_XLIB_SURFACE_CREATE_INFO_KHR: u32 = 1_000_004_000;
+#[cfg(target_os = "linux")]
 const VK_STYPE_WAYLAND_SURFACE_CREATE_INFO_KHR: u32 = 1_000_006_000;
+#[cfg(target_os = "windows")]
+const VK_STYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = 1_000_009_000;
 
 const VK_API_VERSION_1_0: u32 = 1 << 22;
 const VK_API_VERSION_1_1: u32 = (1 << 22) | (1 << 12);
@@ -112,6 +119,7 @@ struct VkInstanceCreateInfo {
     pp_enabled_extension_names: *const *const c_char,
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct VkXlibSurfaceCreateInfoKHR {
     s_type: u32,
@@ -121,6 +129,7 @@ struct VkXlibSurfaceCreateInfoKHR {
     window: c_ulong,
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct VkWaylandSurfaceCreateInfoKHR {
     s_type: u32,
@@ -129,6 +138,18 @@ struct VkWaylandSurfaceCreateInfoKHR {
     display: *mut c_void,
     surface: *mut c_void,
 }
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[repr(C)]
+struct VkWin32SurfaceCreateInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: VkFlags,
+    hinstance: *mut c_void,
+    hwnd: *mut c_void,
+}
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<VkWin32SurfaceCreateInfoKHR>() == 40);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -491,15 +512,24 @@ type PfnGetPhysicalDeviceMemoryProperties =
     unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryPropertiesRaw);
 type PfnGetPhysicalDeviceQueueFamilyProperties =
     unsafe extern "C" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties);
+#[cfg(target_os = "linux")]
 type PfnCreateXlibSurfaceKHR = unsafe extern "C" fn(
     VkInstance,
     *const VkXlibSurfaceCreateInfoKHR,
     *const c_void,
     *mut VkSurfaceKHR,
 ) -> VkResult;
+#[cfg(target_os = "linux")]
 type PfnCreateWaylandSurfaceKHR = unsafe extern "C" fn(
     VkInstance,
     *const VkWaylandSurfaceCreateInfoKHR,
+    *const c_void,
+    *mut VkSurfaceKHR,
+) -> VkResult;
+#[cfg(target_os = "windows")]
+type PfnCreateWin32SurfaceKHR = unsafe extern "system" fn(
+    VkInstance,
+    *const VkWin32SurfaceCreateInfoKHR,
     *const c_void,
     *mut VkSurfaceKHR,
 ) -> VkResult;
@@ -636,8 +666,19 @@ type PfnResetFences = unsafe extern "C" fn(VkDevice, u32, *const VkFence) -> VkR
 type PfnQueueSubmit =
     unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> VkResult;
 
+#[cfg(target_os = "linux")]
 type PfnXOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type PfnXCloseDisplay = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+#[derive(Clone, Copy)]
+enum VkSurfaceKind {
+    #[cfg(target_os = "linux")]
+    Xlib,
+    #[cfg(target_os = "linux")]
+    Wayland,
+    #[cfg(target_os = "windows")]
+    Win32,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct VkFns {
@@ -646,8 +687,12 @@ pub(super) struct VkFns {
     get_physical_device_properties: PfnGetPhysicalDeviceProperties,
     get_physical_device_memory_properties: PfnGetPhysicalDeviceMemoryProperties,
     get_physical_device_queue_family_properties: PfnGetPhysicalDeviceQueueFamilyProperties,
+    #[cfg(target_os = "linux")]
     create_xlib_surface: Option<PfnCreateXlibSurfaceKHR>,
+    #[cfg(target_os = "linux")]
     create_wayland_surface: Option<PfnCreateWaylandSurfaceKHR>,
+    #[cfg(target_os = "windows")]
+    create_win32_surface: Option<PfnCreateWin32SurfaceKHR>,
     destroy_surface: PfnDestroySurfaceKHR,
     get_surface_support: PfnGetPhysicalDeviceSurfaceSupportKHR,
     get_surface_capabilities: PfnGetPhysicalDeviceSurfaceCapabilitiesKHR,
@@ -747,8 +792,13 @@ fn create_instance_raw(
     type EnumInstanceExts =
         unsafe extern "C" fn(*const c_char, *mut u32, *mut ExtProp) -> VkResult;
 
-    let lib = unsafe { Library::new("libvulkan.so.1") }
-        .map_err(|e| GpuError(format!("libvulkan.so.1 unavailable: {e}")))?;
+    #[cfg(target_os = "windows")]
+    const VULKAN_LIB: &str = "vulkan-1.dll";
+    #[cfg(not(target_os = "windows"))]
+    const VULKAN_LIB: &str = "libvulkan.so.1";
+
+    let lib = unsafe { Library::new(VULKAN_LIB) }
+        .map_err(|e| GpuError(format!("{VULKAN_LIB} unavailable: {e}")))?;
     let get_proc: PfnGetInstanceProcAddr = unsafe {
         *lib.get::<PfnGetInstanceProcAddr>(b"vkGetInstanceProcAddr\0")
             .map_err(|e| GpuError(format!("vkGetInstanceProcAddr missing: {e}")))?
@@ -931,7 +981,7 @@ impl VulkanSharedDevice {
     fn load_fns(
         get_proc: PfnGetInstanceProcAddr,
         instance: VkInstance,
-        wayland: bool,
+        kind: VkSurfaceKind,
     ) -> Result<VkFns, GpuError> {
         unsafe {
             Ok(VkFns {
@@ -940,13 +990,21 @@ impl VulkanSharedDevice {
                 get_physical_device_properties: load_proc(get_proc, instance, b"vkGetPhysicalDeviceProperties\0")?,
                 get_physical_device_memory_properties: load_proc(get_proc, instance, b"vkGetPhysicalDeviceMemoryProperties\0")?,
                 get_physical_device_queue_family_properties: load_proc(get_proc, instance, b"vkGetPhysicalDeviceQueueFamilyProperties\0")?,
-                create_xlib_surface: if !wayland {
+                #[cfg(target_os = "linux")]
+                create_xlib_surface: if matches!(kind, VkSurfaceKind::Xlib) {
                     Some(load_proc(get_proc, instance, b"vkCreateXlibSurfaceKHR\0")?)
                 } else {
                     None
                 },
-                create_wayland_surface: if wayland {
+                #[cfg(target_os = "linux")]
+                create_wayland_surface: if matches!(kind, VkSurfaceKind::Wayland) {
                     Some(load_proc(get_proc, instance, b"vkCreateWaylandSurfaceKHR\0")?)
+                } else {
+                    None
+                },
+                #[cfg(target_os = "windows")]
+                create_win32_surface: if matches!(kind, VkSurfaceKind::Win32) {
+                    Some(load_proc(get_proc, instance, b"vkCreateWin32SurfaceKHR\0")?)
                 } else {
                     None
                 },
@@ -1175,6 +1233,7 @@ impl VulkanSharedDevice {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     fn acquire(
         display_name: Option<&str>,
         first_window_id: u32,
@@ -1202,7 +1261,7 @@ impl VulkanSharedDevice {
         }
 
         let (vk_lib, instance, get_proc) = create_instance_raw(Some(b"VK_KHR_xlib_surface\0"))?;
-        let fns = Self::load_fns(get_proc, instance, false)?;
+        let fns = Self::load_fns(get_proc, instance, VkSurfaceKind::Xlib)?;
 
         let x11_lib = unsafe { Library::new("libX11.so.6") }.map_err(|e| {
             unsafe { (fns.destroy_instance)(instance, ptr::null()) };
@@ -1264,6 +1323,7 @@ impl VulkanSharedDevice {
         )
     }
 
+    #[cfg(target_os = "linux")]
     fn acquire_wayland(
         wl_display: *mut c_void,
         wl_surface: *mut c_void,
@@ -1294,7 +1354,7 @@ impl VulkanSharedDevice {
         }
 
         let (vk_lib, instance, get_proc) = create_instance_raw(Some(b"VK_KHR_wayland_surface\0"))?;
-        let fns = Self::load_fns(get_proc, instance, true)?;
+        let fns = Self::load_fns(get_proc, instance, VkSurfaceKind::Wayland)?;
         let create_wl = fns
             .create_wayland_surface
             .ok_or_else(|| GpuError("vkCreateWaylandSurfaceKHR missing".into()))?;
@@ -1317,6 +1377,61 @@ impl VulkanSharedDevice {
             None,
             None,
             wl_display,
+            key,
+            get_proc,
+            instance,
+            fns,
+            surface,
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    fn acquire_win32(
+        hinstance: usize,
+        hwnd: usize,
+    ) -> Result<(std::sync::Arc<Self>, VkSurfaceKHR), GpuError> {
+        if hinstance == 0 || hwnd == 0 {
+            return Err(GpuError("null Win32 hinstance or hwnd".into()));
+        }
+        let key = format!("win32:{hinstance:#x}");
+        let surf_ci = VkWin32SurfaceCreateInfoKHR {
+            s_type: VK_STYPE_WIN32_SURFACE_CREATE_INFO_KHR,
+            p_next: ptr::null(),
+            flags: 0,
+            hinstance: hinstance as *mut c_void,
+            hwnd: hwnd as *mut c_void,
+        };
+        if let Some(existing) = Self::existing(&key) {
+            let create_w32 = existing
+                .fns
+                .create_win32_surface
+                .ok_or_else(|| GpuError("shared Vulkan instance has no Win32 WSI".into()))?;
+            let mut surface = 0u64;
+            let res = unsafe { create_w32(existing.instance, &surf_ci, ptr::null(), &mut surface) };
+            if res != VK_SUCCESS || surface == 0 {
+                return Err(GpuError(format!("vkCreateWin32SurfaceKHR failed ({res})")));
+            }
+            Self::verify_existing_surface(&existing, surface)?;
+            return Ok((existing, surface));
+        }
+
+        let (vk_lib, instance, get_proc) = create_instance_raw(Some(b"VK_KHR_win32_surface\0"))?;
+        let fns = Self::load_fns(get_proc, instance, VkSurfaceKind::Win32)?;
+        let create_w32 = fns
+            .create_win32_surface
+            .ok_or_else(|| GpuError("vkCreateWin32SurfaceKHR missing".into()))?;
+        let mut surface = 0u64;
+        let res = unsafe { create_w32(instance, &surf_ci, ptr::null(), &mut surface) };
+        if res != VK_SUCCESS || surface == 0 {
+            unsafe { (fns.destroy_instance)(instance, ptr::null()) };
+            return Err(GpuError(format!("vkCreateWin32SurfaceKHR failed ({res})")));
+        }
+
+        Self::finish_device(
+            vk_lib,
+            None,
+            None,
+            hinstance as *mut c_void,
             key,
             get_proc,
             instance,
@@ -1432,6 +1547,7 @@ impl VulkanWindow {
         Ok((win, info))
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn new(
         display_name: Option<&str>,
         window_id: u32,
@@ -1442,6 +1558,7 @@ impl VulkanWindow {
         Self::from_shared(shared, surface, width, height)
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn new_wayland(
         wl_display: *mut c_void,
         wl_surface: *mut c_void,
@@ -1449,6 +1566,17 @@ impl VulkanWindow {
         height: u32,
     ) -> Result<(Self, GpuDeviceInfo), GpuError> {
         let (shared, surface) = VulkanSharedDevice::acquire_wayland(wl_display, wl_surface)?;
+        Self::from_shared(shared, surface, width, height)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn new_win32(
+        hinstance: usize,
+        hwnd: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<(Self, GpuDeviceInfo), GpuError> {
+        let (shared, surface) = VulkanSharedDevice::acquire_win32(hinstance, hwnd)?;
         Self::from_shared(shared, surface, width, height)
     }
 

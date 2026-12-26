@@ -5,15 +5,15 @@
 
 pub mod canvas;
 pub mod compositor;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod opengl;
 pub mod render_thread;
 pub mod scene;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod vulkan;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod vulkan_2d;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod vulkan_shaders;
 
 pub use canvas::{CanvasFrame, FrameProducer, GpuCanvas, WeakGpuCanvas};
@@ -214,6 +214,7 @@ pub(crate) fn is_software_driver_name(name: &str) -> bool {
 /// Clamps an optional dirty rectangle to `(width, height)` for partial texture/staging upload.
 /// Returns `Some((x0, y0, rw, rh))` only when the backing image already holds the previous frame
 /// (`initialized == true`) and the clamped dirty region is a strict non-empty sub-rectangle.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 pub(crate) fn clamp_dirty_region(
     width: u32,
     height: u32,
@@ -231,9 +232,9 @@ pub(crate) fn clamp_dirty_region(
     })
 }
 
-/// Probes all available system GPU backends (Vulkan and OpenGL/EGL) in preference order.
+/// Probes all available system GPU backends (Vulkan and OpenGL) in preference order.
 pub fn available_gpu_backends() -> Vec<GpuDeviceInfo> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let mut out = Vec::with_capacity(2);
         if let Some(vk) = vulkan::probe() {
@@ -244,7 +245,7 @@ pub fn available_gpu_backends() -> Vec<GpuDeviceInfo> {
         }
         out
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         Vec::new()
     }
@@ -290,6 +291,7 @@ impl std::error::Error for GpuError {}
 
 /// Under `GpuPreference::Auto`, only real hardware GPUs qualify (Vulkan preferred over OpenGL).
 /// Software rasterizers return `None` so callers fall back cleanly to smooth CPU rendering.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 fn select_auto_probe(
     vk: Option<GpuDeviceInfo>,
     gl: Option<GpuDeviceInfo>,
@@ -307,7 +309,7 @@ fn select_auto_probe(
 /// Returns `None` when CPU mode is requested, when no system GPU driver is available, or when
 /// `GpuPreference::Auto` finds only software rasterizers (which fall back cleanly to CPU).
 pub fn probe_gpu(preference: GpuPreference) -> Option<GpuDeviceInfo> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         match preference {
             GpuPreference::Cpu => None,
@@ -316,7 +318,7 @@ pub fn probe_gpu(preference: GpuPreference) -> Option<GpuDeviceInfo> {
             GpuPreference::Auto => select_auto_probe(vulkan::probe(), opengl::probe()),
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = preference;
         None
@@ -324,14 +326,15 @@ pub fn probe_gpu(preference: GpuPreference) -> Option<GpuDeviceInfo> {
 }
 
 enum PresenterBackend {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     Vulkan(vulkan::VulkanWindow),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     OpenGl(opengl::OpenGlWindow),
 }
 
-/// Per-window hardware-accelerated RGBA presenter bound directly to a native X11 Window ID.
+/// Per-window hardware-accelerated RGBA presenter bound directly to a native window surface.
 pub struct GpuPresenter {
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     backend: PresenterBackend,
     info: GpuDeviceInfo,
 }
@@ -477,6 +480,59 @@ impl GpuPresenter {
         }
     }
 
+    /// Creates a GPU presenter attached to a native Win32 `(HINSTANCE, HWND)` pair.
+    /// Under `GpuPreference::Auto`, tries hardware Vulkan (`VK_KHR_win32_surface`) first,
+    /// then hardware WGL OpenGL (`opengl32.dll`), falling back smoothly to GDI CPU rendering.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn for_win32_window(
+        handles: crate::win32::Win32SurfaceHandles,
+        width: u32,
+        height: u32,
+        preference: GpuPreference,
+    ) -> Result<Self, GpuError> {
+        match preference {
+            GpuPreference::Cpu => Err(GpuError("GPU disabled by preference".into())),
+            GpuPreference::Vulkan => {
+                let (win, info) =
+                    vulkan::VulkanWindow::new_win32(handles.hinstance, handles.hwnd, width, height)?;
+                Ok(Self { backend: PresenterBackend::Vulkan(win), info })
+            }
+            GpuPreference::OpenGl => {
+                let (win, info) =
+                    opengl::OpenGlWindow::new_win32(handles.hinstance, handles.hwnd, width, height)?;
+                Ok(Self { backend: PresenterBackend::OpenGl(win), info })
+            }
+            GpuPreference::Auto => {
+                let vk_reason = match vulkan::VulkanWindow::new_win32(
+                    handles.hinstance,
+                    handles.hwnd,
+                    width,
+                    height,
+                ) {
+                    Ok((win, info)) if info.is_hardware() => {
+                        return Ok(Self { backend: PresenterBackend::Vulkan(win), info });
+                    }
+                    Ok((_, info)) => {
+                        format!("Vulkan device '{}' is a software rasterizer", info.name)
+                    }
+                    Err(err) => format!("Vulkan unavailable: {err}"),
+                };
+                match opengl::OpenGlWindow::new_win32(handles.hinstance, handles.hwnd, width, height) {
+                    Ok((win, info)) if info.is_hardware() => {
+                        Ok(Self { backend: PresenterBackend::OpenGl(win), info })
+                    }
+                    Ok((_, info)) => Err(GpuError(format!(
+                        "no hardware Win32 GPU available ({vk_reason}; WGL OpenGL renderer '{}' is a software rasterizer); falling back to GDI CPU rendering",
+                        info.name
+                    ))),
+                    Err(gl_err) => Err(GpuError(format!(
+                        "no hardware Win32 GPU available ({vk_reason}; WGL OpenGL unavailable: {gl_err}); falling back to GDI CPU rendering"
+                    ))),
+                }
+            }
+        }
+    }
+
     pub fn backend(&self) -> GpuBackendKind {
         self.info.backend
     }
@@ -487,12 +543,12 @@ impl GpuPresenter {
 
     /// True when the active GPU backend can execute 2D widget draw lists directly on the GPU.
     pub fn supports_draw_list(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         match &self.backend {
             PresenterBackend::Vulkan(win) => win.supports_draw_list(),
             PresenterBackend::OpenGl(_) => true,
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             false
         }
@@ -500,12 +556,12 @@ impl GpuPresenter {
 
     /// True when the GPU backend's persistent framebuffer must be repainted in full (initial frame or resize).
     pub fn needs_full_redraw(&self, width: u32, height: u32) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         match &self.backend {
             PresenterBackend::Vulkan(win) => win.needs_full_redraw(width, height),
             PresenterBackend::OpenGl(win) => win.needs_full_redraw(width, height),
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = (width, height);
             false
@@ -521,12 +577,12 @@ impl GpuPresenter {
     /// DMA-BUF texture cache on success) and returns an explicit error if the device, format,
     /// or DRM modifier is rejected.
     pub fn try_import_dmabuf(&mut self, frame: &crate::dmabuf::DmabufFrame) -> Result<(), GpuError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         match &mut self.backend {
             PresenterBackend::Vulkan(win) => win.try_import_dmabuf(frame),
             PresenterBackend::OpenGl(win) => win.try_import_dmabuf(frame),
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = frame;
             Err(GpuError("DMA-BUF GPU import is only supported on Linux".into()))
@@ -535,12 +591,12 @@ impl GpuPresenter {
 
     /// Reports the DMA-BUF zero-copy capabilities of this presenter's active GPU backend.
     pub fn dmabuf_capabilities(&self) -> crate::dmabuf::DmabufCapabilities {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         match &self.backend {
             PresenterBackend::Vulkan(win) => win.dmabuf_capabilities(&self.info.name),
             PresenterBackend::OpenGl(win) => win.dmabuf_capabilities(&self.info.name),
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             crate::dmabuf::DmabufCapabilities::cpu()
         }
@@ -551,15 +607,15 @@ impl GpuPresenter {
         &mut self, list: &GpuDrawList, present: bool,
         cuts: Option<&[crate::geometry::PixelRect]>, damage: &[crate::geometry::PixelRect],
     ) -> Result<(), GpuError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         match &mut self.backend {
             PresenterBackend::Vulkan(win) => win.render_draw_list(list, present, cuts, damage),
             PresenterBackend::OpenGl(win) => win.render_draw_list(list, present, cuts.unwrap_or_default()),
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = (list, present, cuts, damage);
-            Err(GpuError("GPU 2D rendering is only supported on Linux".into()))
+            Err(GpuError("GPU 2D rendering is not supported on this platform".into()))
         }
     }
 
@@ -589,7 +645,7 @@ impl GpuPresenter {
         if width == 0 || height == 0 || pixels.len() < expected {
             return Err(GpuError("invalid RGBA frame dimensions".into()));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         match &mut self.backend {
             PresenterBackend::Vulkan(win) => {
                 win.present_rgba(&pixels[..expected], width, height, alpha, dirty)
@@ -598,7 +654,7 @@ impl GpuPresenter {
                 win.present_rgba(&pixels[..expected], width, height, alpha, dirty)
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = (pixels, width, height, alpha, dirty);
             unreachable!()

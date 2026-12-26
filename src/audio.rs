@@ -6,8 +6,10 @@ use crate::signal::Signal;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::future::Future;
+#[cfg(not(target_os = "windows"))]
 use std::io::Write;
 use std::pin::Pin;
+#[cfg(not(target_os = "windows"))]
 use std::process::{Command, Stdio};
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
@@ -112,27 +114,34 @@ pub fn play_raw_pcm(format: AudioFormat, bytes: &[u8]) -> Result<(), ToolkitErro
         return Err(io_err(ErrorKind::InvalidArgument, "audio: unaligned buffer"));
     }
     if bytes.is_empty() { return Ok(()); }
-    let (rate, ch) = (format.sample_rate.to_string(), format.channels.to_string());
-    let backends: [(&str, &[&str]); 2] = [
-        ("paplay", &["--raw", "--format=s16le", "--rate", &rate, "--channels", &ch]),
-        ("aplay", &["-q", "-t", "raw", "-f", "S16_LE", "-r", &rate, "-c", &ch]),
-    ];
-    for (program, args) in backends {
-        match Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-            Ok(mut child) => {
-                if let Some(mut stdin) = child.stdin.take() { stdin.write_all(bytes)?; }
-                let status = child.wait()?;
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(ToolkitError::message(ErrorDomain::Io, ErrorKind::InvalidArgument, format!("audio: playback failed: {:?}", status.code().unwrap_or(-1))))
-                };
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(ToolkitError::from(e)),
-        }
+    #[cfg(target_os = "windows")]
+    {
+        return crate::win32::wasapi::play_raw_pcm_wasapi(format, bytes);
     }
-    Err(io_err(ErrorKind::Unavailable, "audio: no backend available"))
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (rate, ch) = (format.sample_rate.to_string(), format.channels.to_string());
+        let backends: [(&str, &[&str]); 2] = [
+            ("paplay", &["--raw", "--format=s16le", "--rate", &rate, "--channels", &ch]),
+            ("aplay", &["-q", "-t", "raw", "-f", "S16_LE", "-r", &rate, "-c", &ch]),
+        ];
+        for (program, args) in backends {
+            match Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                Ok(mut child) => {
+                    if let Some(mut stdin) = child.stdin.take() { stdin.write_all(bytes)?; }
+                    let status = child.wait()?;
+                    return if status.success() {
+                        Ok(())
+                    } else {
+                        Err(ToolkitError::message(ErrorDomain::Io, ErrorKind::InvalidArgument, format!("audio: playback failed: {:?}", status.code().unwrap_or(-1))))
+                    };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(ToolkitError::from(e)),
+            }
+        }
+        Err(io_err(ErrorKind::Unavailable, "audio: no backend available"))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

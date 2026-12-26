@@ -3555,7 +3555,9 @@ impl GdkWindow {
         let had_gpu = self.0.raster.gpu.borrow_mut().take().is_some();
         #[cfg(target_os = "linux")]
         if had_gpu { self.0.display.0.worker.clear_wayland_gpu_bound(self.native_window().id()); }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        if had_gpu { self.0.display.0.worker.clear_win32_gpu_bound(self.native_window().id()); }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = had_gpu;
         self.0.raster.gpu_applied.set(None);
         self.0.raster.gpu_epoch.set(0);
@@ -3630,6 +3632,8 @@ impl GdkWindow {
             *slot = None;
             #[cfg(target_os = "linux")]
             self.0.display.0.worker.clear_wayland_gpu_bound(self.native_window().id());
+            #[cfg(target_os = "windows")]
+            self.0.display.0.worker.clear_win32_gpu_bound(self.native_window().id());
             self.0.raster.gpu_failed.set(false);
             self.0.raster.gpu_fallback_reason.borrow_mut().take();
             self.mark_tree_full_damage();
@@ -3644,23 +3648,31 @@ impl GdkWindow {
                 return false;
             }
             #[cfg(target_os = "linux")]
-            let (presenter_result, wayland_win_id) = if let Some(handles) = self.0.display.0.worker.wayland_surface(self.native_window().id()) {
+            let (presenter_result, bound_win_id) = if let Some(handles) = self.0.display.0.worker.wayland_surface(self.native_window().id()) {
                 (crate::gpu::render_thread::create_wayland_render_surface(handles, width, height, pref), Some(self.native_window().id()))
             } else {
                 let name = self.0.display.0.display.name();
                 (crate::gpu::render_thread::create_x11_render_surface((!name.is_empty()).then(|| name.to_owned()), self.native_window().id(), width, height, pref), None)
             };
-            #[cfg(not(target_os = "linux"))]
-            let (presenter_result, wayland_win_id) = {
+            #[cfg(target_os = "windows")]
+            let (presenter_result, bound_win_id) = if let Some(handles) = self.0.display.0.worker.win32_surface(self.native_window().id()) {
+                (crate::gpu::render_thread::create_win32_render_surface(handles, width, height, pref), Some(self.native_window().id()))
+            } else {
+                (Err(crate::gpu::GpuError("win32 window has no native HWND".into())), None)
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            let (presenter_result, bound_win_id) = {
                 let name = self.0.display.0.display.name();
                 (crate::gpu::render_thread::create_x11_render_surface((!name.is_empty()).then(|| name.to_owned()), self.native_window().id(), width, height, pref), None::<u32>)
             };
             match presenter_result {
                 Ok(presenter) => {
                     #[cfg(target_os = "linux")]
-                    if let Some(wl_id) = wayland_win_id { self.0.display.0.worker.mark_wayland_gpu_bound(wl_id); }
-                    #[cfg(not(target_os = "linux"))]
-                    let _ = wayland_win_id;
+                    if let Some(wl_id) = bound_win_id { self.0.display.0.worker.mark_wayland_gpu_bound(wl_id); }
+                    #[cfg(target_os = "windows")]
+                    if let Some(w32_id) = bound_win_id { self.0.display.0.worker.mark_win32_gpu_bound(w32_id); }
+                    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                    let _ = bound_win_id;
                     self.0.raster.gpu_fallback_reason.borrow_mut().take();
                     *slot = Some(GpuWindowSlot::Active(presenter));
                 }
@@ -3748,6 +3760,8 @@ impl GdkWindow {
             if failed_before {
                 #[cfg(target_os = "linux")]
                 self.0.display.0.worker.clear_wayland_gpu_bound(self.native_window().id());
+                #[cfg(target_os = "windows")]
+                self.0.display.0.worker.clear_win32_gpu_bound(self.native_window().id());
                 *self.0.raster.gpu_fallback_reason.borrow_mut() = Some(format!(
                     "GPU frame presentation failed ({reason}); falling back to CPU rendering"
                 ));

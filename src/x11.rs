@@ -10,6 +10,7 @@
 //! Reference: https://xorg.freedesktop.org/archive/X11R7.7/doc/xproto/x11protocol.html
 
 #![deny(unsafe_code)]
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 pub mod composite;
@@ -44,7 +45,28 @@ use report::X11HintRequest;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+type X11Stream = UnixStream;
+#[cfg(not(unix))]
+struct X11Stream;
+#[cfg(not(unix))]
+impl X11Stream {
+    fn set_nonblocking(&self, _: bool) -> io::Result<()> { Err(io::Error::from(io::ErrorKind::Unsupported)) }
+    fn read_timeout(&self) -> io::Result<Option<Duration>> { Ok(None) }
+    fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> { Err(io::Error::from(io::ErrorKind::Unsupported)) }
+    fn set_write_timeout(&self, _: Option<Duration>) -> io::Result<()> { Err(io::Error::from(io::ErrorKind::Unsupported)) }
+}
+#[cfg(not(unix))]
+impl Read for X11Stream {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { Err(io::Error::from(io::ErrorKind::Unsupported)) }
+}
+#[cfg(not(unix))]
+impl Write for X11Stream {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> { Err(io::Error::from(io::ErrorKind::Unsupported)) }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -57,7 +79,6 @@ pub(crate) const MAX_X11_IO_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const MAX_X11_BARRIER_ERRORS: usize = 256;
 pub(crate) const MAX_X11_PROTOCOL_EPOCHS: usize = 256;
 pub(crate) const MAX_X11_WM_PROTOCOL_ATOMS: usize = 64;
-#[cfg(target_os = "linux")]
 const OPCODE_FREE_PIXMAP: u8 = 54;
 
 const PROTOCOL_MAJOR: u16 = 11;
@@ -313,7 +334,6 @@ pub struct X11PixmapFormat { pub depth: u8, pub bits_per_pixel: u8, pub scanline
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct X11GraphicsContext { owner: OwnerId, id: u32, root: u32, depth: u8 }
 impl X11GraphicsContext {
-    #[cfg(target_os = "linux")]
     pub(crate) const fn from_parts(owner: OwnerId, id: u32, root: u32, depth: u8) -> Self { Self { owner, id, root, depth } }
     pub const fn id(self) -> u32 { self.id }
 }
@@ -351,7 +371,6 @@ impl X11AtomName {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct X11Atom { owner: OwnerId, id: u32 }
 impl X11Atom {
-    #[cfg(target_os = "linux")]
     pub(crate) const fn from_parts(owner: OwnerId, id: u32) -> Self { Self { owner, id } }
     pub const fn id(self) -> u32 { self.id }
 }
@@ -359,7 +378,6 @@ impl X11Atom {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct X11PeerWindow { owner: OwnerId, id: u32 }
 impl X11PeerWindow {
-    #[cfg(target_os = "linux")]
     pub(crate) const fn from_parts(owner: OwnerId, id: u32) -> Self { Self { owner, id } }
     pub const fn id(self) -> u32 { self.id }
 }
@@ -595,7 +613,6 @@ impl X11EventMask {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct X11Window { owner: OwnerId, id: u32 }
 impl X11Window {
-    #[cfg(target_os = "linux")]
     pub(crate) const fn from_parts(owner: OwnerId, id: u32) -> Self { Self { owner, id } }
     pub const fn id(self) -> u32 { self.id }
 }
@@ -603,7 +620,6 @@ impl X11Window {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct X11RequestSerial { owner: OwnerId, next: u64 }
 impl X11RequestSerial {
-    #[cfg(target_os = "linux")]
     pub(crate) const fn from_parts(owner: OwnerId, next: u64) -> Self { Self { owner, next } }
     pub const fn next_sequence(self) -> u64 { self.next }
     pub(crate) fn is_for_window(self, window: X11Window) -> bool { self.owner == window.owner }
@@ -848,7 +864,7 @@ pub struct X11ReportFailure { pub stage: X11ReportStage, pub error: X11Error }
 impl X11ReportFailure { pub fn new(stage: X11ReportStage, error: X11Error) -> Self { Self { stage, error } } }
 
 pub struct X11Connection {
-    stream: Option<UnixStream>,
+    stream: Option<X11Stream>,
     owner: OwnerId,
     setup: X11Setup,
     screen: usize,
@@ -890,10 +906,17 @@ pub struct X11Connection {
 struct ImageTargetFormat { format: X11ImageFormat, root: u32, depth: u8 }
 
 impl X11Connection {
+    #[cfg(unix)]
     pub fn connect(display: X11Display, cookie: Option<&X11Cookie>, timeout: Duration) -> Result<Self, X11Error> {
         Self::from_stream(UnixStream::connect(display.socket_path())?, display.screen, cookie, timeout)
     }
 
+    #[cfg(not(unix))]
+    pub fn connect(_display: X11Display, _cookie: Option<&X11Cookie>, _timeout: Duration) -> Result<Self, X11Error> {
+        Err(err_unsupported("x11 unix socket unsupported on this platform"))
+    }
+
+    #[cfg(unix)]
     pub fn from_stream(
         mut stream: UnixStream,
         screen: u16,

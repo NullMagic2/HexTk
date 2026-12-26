@@ -29,9 +29,7 @@ use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "linux")]
-use std::sync::mpsc::TryRecvError;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
@@ -315,7 +313,8 @@ struct Shared {
     sender: SyncSender<()>,
     #[cfg(target_os = "linux")]
     interrupt: Option<(UnixStream, UnixStream)>,
-    event_watch: Mutex<Option<Waker>>,
+    win32_wake: Mutex<Option<crate::win32::Win32WakeHandle>>,
+    event_watch: Arc<Mutex<Option<Waker>>>,
 }
 
 impl Shared {
@@ -327,7 +326,8 @@ impl Shared {
             sender,
             #[cfg(target_os = "linux")]
             interrupt: interrupt_pair(),
-            event_watch: Mutex::new(None),
+            win32_wake: Mutex::new(None),
+            event_watch: Arc::new(Mutex::new(None)),
         });
         (shared, receiver)
     }
@@ -358,8 +358,26 @@ impl Shared {
     }
 
     fn wait_for_work(&self, receiver: &Receiver<()>, connection: &NativeConnection, last_input: Option<Instant>) -> bool {
+        if let NativeConnection::Win32(c) = connection {
+            match receiver.try_recv() {
+                Ok(()) => return true,
+                Err(TryRecvError::Disconnected) => return false,
+                Err(TryRecvError::Empty) => {}
+            }
+            if self.closing.load(Ordering::Acquire) { return false; }
+            let timeout = if lock(&self.event_watch).is_some() {
+                X11_EVENT_WATCH_INTERVAL
+            } else {
+                Duration::from_millis(50)
+            };
+            c.wait_for_work(timeout);
+            return !matches!(receiver.try_recv(), Err(TryRecvError::Disconnected));
+        }
         if lock(&self.event_watch).is_none() { return receiver.recv().is_ok(); }
+        #[allow(unused_mut)]
         let mut pause = X11_EVENT_WATCH_INTERVAL;
+        #[cfg(not(target_os = "linux"))]
+        let _ = (connection, last_input);
         #[cfg(target_os = "linux")]
         if let Some((wake, _)) = &self.interrupt {
             let (fd, ready_now) = match connection {
@@ -371,6 +389,7 @@ impl Shared {
                     if c.has_active_pipe_pumps() { pause = Duration::from_millis(1); (None, false) }
                     else { (c.display_fd(), true) }
                 }
+                NativeConnection::Win32(_) => (None, false),
             };
             if ready_now {
                 match receiver.try_recv() {
@@ -400,6 +419,7 @@ impl Shared {
             #[cfg(target_os = "linux")]
             if let Some((_, interrupt)) = &self.interrupt { let _ = (&*interrupt).write(&[0]); }
         }
+        if let Some(wake) = lock(&self.win32_wake).as_ref() { wake.signal(); }
     }
 
     fn retire(&self, id: u64) {
@@ -441,6 +461,11 @@ struct WorkerHandle {
     wayland_clipboard: Option<crate::wayland::WaylandClipboardBridge>,
     #[cfg(target_os = "linux")]
     wayland_dnd: Option<crate::wayland::WaylandDndBridge>,
+    win32_surfaces: Option<crate::win32::Win32SurfaceRegistry>,
+    win32_clipboard: Option<crate::win32::Win32ClipboardBridge>,
+    win32_ime: Option<crate::win32::Win32ImeBridge>,
+    win32_dnd: Option<crate::win32::Win32DndBridge>,
+    win32_theme_sync: Option<crate::win32::Win32ThemeSyncBridge>,
 }
 impl Drop for WorkerHandle {
     fn drop(&mut self) { self.shared.close(); }
@@ -609,13 +634,20 @@ enum NativeConnection {
     X11(X11Connection),
     #[cfg(target_os = "linux")]
     Wayland(crate::wayland::WaylandConnection),
+    Win32(crate::win32::Win32Connection),
 }
 impl NativeConnection {
+    fn pump_native(&mut self) {
+        if let Self::Win32(c) = self {
+            c.pump_events();
+        }
+    }
     fn has_pending_input(&mut self) -> bool {
         match self {
             Self::X11(c) => c.has_pending_input(),
             #[cfg(target_os = "linux")]
             Self::Wayland(c) => c.has_pending_input(),
+            Self::Win32(c) => c.has_pending_input(),
         }
     }
     fn execute(&mut self, op: X11Operation) -> (Result<X11OperationResult, X11WorkerError>, bool) {
@@ -623,6 +655,7 @@ impl NativeConnection {
             Self::X11(c) => execute(c, op),
             #[cfg(target_os = "linux")]
             Self::Wayland(c) => c.execute(op),
+            Self::Win32(c) => c.execute(op),
         }
     }
 }
@@ -652,6 +685,7 @@ fn run_worker(shared: &Shared, receiver: Receiver<()>, mut conn: NativeConnectio
             complete(&job.completion, result);
             if let Some(err) = terminal_error { terminate(shared, err); return; }
         }
+        conn.pump_native();
         if shared.check_event_watch(&mut conn) { last_input = Some(Instant::now()); }
     }
     terminate(shared, closed_err());
@@ -721,8 +755,71 @@ impl X11Worker {
                 #[cfg(target_os = "linux")] wayland_surfaces: None,
                 #[cfg(target_os = "linux")] wayland_clipboard: None,
                 #[cfg(target_os = "linux")] wayland_dnd: None,
+                win32_surfaces: None,
+                win32_clipboard: None,
+                win32_ime: None,
+                win32_dnd: None,
+                win32_theme_sync: None,
             }),
         })
+    }
+
+    pub(crate) fn with_win32(display_name: Option<String>) -> Result<(Self, crate::x11::X11Setup), X11WorkerError> {
+        let (shared, receiver) = Shared::new();
+        let surfaces = crate::win32::Win32SurfaceRegistry::default();
+        let clipboard = crate::win32::Win32ClipboardBridge::default();
+        let ime = crate::win32::Win32ImeBridge::default();
+        let dnd = crate::win32::Win32DndBridge::default();
+        let theme_sync = crate::win32::Win32ThemeSyncBridge::default();
+        let (ws, wsurf, wclip, wime, wdnd, wtheme) = (
+            Arc::clone(&shared),
+            surfaces.clone(),
+            clipboard.clone(),
+            ime.clone(),
+            dnd.clone(),
+            theme_sync.clone(),
+        );
+        let (init_tx, init_rx) = sync_channel::<Result<crate::x11::X11Setup, Arc<X11Error>>>(1);
+        let thread = thread::Builder::new().name("hex-toolkit-win32".into()).spawn(move || {
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                match crate::win32::Win32Connection::connect(
+                    display_name.as_deref(),
+                    wsurf,
+                    wclip,
+                    wime,
+                    wdnd,
+                    wtheme,
+                    Arc::clone(&ws.event_watch),
+                ) {
+                    Ok((c, wake)) => {
+                        *lock(&ws.win32_wake) = Some(wake);
+                        let _ = init_tx.send(Ok(c.setup()));
+                        run_worker(&ws, receiver, NativeConnection::Win32(c));
+                    }
+                    Err(e) => { let e = Arc::new(e); let _ = init_tx.send(Err(Arc::clone(&e))); terminate(&ws, conn_err(e)); }
+                }
+            }));
+            if res.is_err() { terminate(&ws, panicked_err()); }
+        }).map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 worker: worker spawn: {:?}", Arc::new(e))))?;
+        let setup = match init_rx.recv() {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => { let _ = thread.join(); return Err(conn_err(e)); }
+            Err(_) => { let _ = thread.join(); return Err(panicked_err()); }
+        };
+        let thread_id = thread.thread().id();
+        Ok((Self {
+            handle: Arc::new(WorkerHandle {
+                shared, thread_id, thread: Mutex::new(Some(thread)),
+                #[cfg(target_os = "linux")] wayland_surfaces: None,
+                #[cfg(target_os = "linux")] wayland_clipboard: None,
+                #[cfg(target_os = "linux")] wayland_dnd: None,
+                win32_surfaces: Some(surfaces),
+                win32_clipboard: Some(clipboard),
+                win32_ime: Some(ime),
+                win32_dnd: Some(dnd),
+                win32_theme_sync: Some(theme_sync),
+            }),
+        }, setup))
     }
 
     #[cfg(target_os = "linux")]
@@ -752,6 +849,11 @@ impl X11Worker {
             handle: Arc::new(WorkerHandle {
                 shared, thread_id, thread: Mutex::new(Some(thread)),
                 wayland_surfaces: Some(surfaces), wayland_clipboard: Some(clipboard), wayland_dnd: Some(dnd),
+                win32_surfaces: None,
+                win32_clipboard: None,
+                win32_ime: None,
+                win32_dnd: None,
+                win32_theme_sync: None,
             }),
         }, setup))
     }
@@ -760,6 +862,22 @@ impl X11Worker {
         #[cfg(target_os = "linux")] { self.handle.wayland_surfaces.is_some() }
         #[cfg(not(target_os = "linux"))] { false }
     }
+    #[allow(dead_code)]
+    pub(crate) fn is_win32(&self) -> bool { self.handle.win32_surfaces.is_some() }
+    #[allow(dead_code)]
+    pub(crate) fn win32_surface(&self, id: u32) -> Option<crate::win32::Win32SurfaceHandles> { self.handle.win32_surfaces.as_ref()?.get(id) }
+    #[allow(dead_code)]
+    pub(crate) fn mark_win32_gpu_bound(&self, id: u32) { if let Some(s) = self.handle.win32_surfaces.as_ref() { s.mark_gpu_bound(id); } }
+    #[allow(dead_code)]
+    pub(crate) fn clear_win32_gpu_bound(&self, id: u32) { if let Some(s) = self.handle.win32_surfaces.as_ref() { s.clear_gpu_bound(id); } }
+    #[allow(dead_code)]
+    pub(crate) fn win32_clipboard(&self) -> Option<crate::win32::Win32ClipboardBridge> { self.handle.win32_clipboard.clone() }
+    #[allow(dead_code)]
+    pub(crate) fn win32_ime(&self) -> Option<crate::win32::Win32ImeBridge> { self.handle.win32_ime.clone() }
+    #[allow(dead_code)]
+    pub(crate) fn win32_dnd(&self) -> Option<crate::win32::Win32DndBridge> { self.handle.win32_dnd.clone() }
+    #[allow(dead_code)]
+    pub(crate) fn win32_theme_sync(&self) -> Option<crate::win32::Win32ThemeSyncBridge> { self.handle.win32_theme_sync.clone() }
     #[cfg(target_os = "linux")]
     pub(crate) fn begin_wayland_frame(&self) -> Option<crate::wayland::WaylandFrameBatch> { self.handle.wayland_surfaces.as_ref()?.begin_frame() }
     #[cfg(target_os = "linux")]

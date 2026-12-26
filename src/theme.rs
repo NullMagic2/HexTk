@@ -593,8 +593,16 @@ menuitem:hover, menuitem:selected {{ background-color: @accent_soft; color: @on_
 menuitem:disabled, menuitem:disabled label {{ color: @text_disabled; }}
 menubar {{ background-color: @surface_panel; color: @text_primary; border-bottom: {bw}px solid @border_divider; }}
 separator, menu separator {{ background-color: @border_divider; min-height: 1px; min-width: 1px; }}
-calendar, .calendar {{ background-color: @surface_popup; color: @text_primary; border: {bw}px solid @border_default; border-radius: {card_r}px; }}
-calendar:selected, .calendar label.calendar-today {{ background-color: @accent; color: @on_accent; }}
+calendar, .calendar {{ background-color: @surface_popup; color: @text_primary; border: {bw}px solid @border_default; border-radius: {card_r}px; padding: 8px; }}
+calendar.header {{ background-color: transparent; border-width: 0px; color: @text_primary; font-weight: bold; }}
+calendar.button {{ background-color: transparent; border-width: 0px; border-radius: {item_r}px; color: @text_primary; }}
+calendar.button:hover {{ background-color: @accent_soft_hover; }}
+calendar.highlight {{ background-color: transparent; color: @text_primary; }}
+calendar:selected, .calendar label.calendar-today {{ background-color: @accent; color: @on_accent; border-radius: {item_r}px; }}
+calendar:hover {{ background-color: @accent_soft_hover; color: @text_primary; border-radius: {item_r}px; }}
+calendar:indeterminate {{ color: @text_muted; }}
+calendar:focus {{ outline-color: @focus_ring; outline-style: solid; outline-width: {fw}px; }}
+calendar:disabled {{ background-color: @surface_window; border-color: @border_subtle; color: @text_disabled; }}
 .calendar label.calendar-reached {{ border-color: @focus_ring; }}
 scale trough, progressbar trough {{ background-color: @surface_inset; border: {bw}px solid @border_subtle; border-radius: {pill_r}px; min-height: 8px; min-width: 8px; }}
 scale highlight, progressbar progress {{ background-color: @accent; border-radius: {pill_r}px; }}
@@ -826,6 +834,11 @@ fn format_css_num(value: f64) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn global_theme_test_lock() -> &'static std::sync::Mutex<()> {
+    &tests::GLOBAL_TEST_LOCK
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::css::CssState;
@@ -836,7 +849,7 @@ mod tests {
     use crate::widget_path::WidgetPathState;
     use std::sync::Mutex;
 
-    static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn make_screen() -> (GdkScreen, StyleEnvironment) {
         let display = GdkDisplay::new(":99").unwrap();
