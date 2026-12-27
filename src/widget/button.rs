@@ -5,6 +5,7 @@
 //! through widget_object and route activation through actions and focus.
 
 use super::*;
+use crate::accessibility::AccessibleRole;
 use crate::accelerator::{
     ACCEL_ALT, ACCEL_CONTROL, ACCEL_HYPER, ACCEL_META, ACCEL_MOD4, ACCEL_SHIFT, ACCEL_SUPER,
     AcceleratorLabel, AcceleratorPolicy,
@@ -27,6 +28,10 @@ use crate::menu::MenuItemLayoutCapture;
 use crate::misc::{Arrow, Misc};
 use crate::model_button::ModelButtonLayout;
 use crate::style_values::StyleValue;
+use crate::toggle_style::{
+    TOGGLE_CLIP_EXPANSION_PX, TOGGLE_TOUCH_TARGET_PX, ToggleStyle, ToggleVisualState,
+    paint_classic_toggle_button,
+};
 use crate::widget_box::{WidgetBox, WidgetBoxChangeKind};
 use crate::widget_layout::{
     NO_WIDGET_BASELINE, WidgetAxisSize, WidgetLayoutDirection, WidgetRequestMode,
@@ -247,6 +252,8 @@ pub struct ButtonInner {
     actions: BTreeMap<ButtonAction, ButtonActionSignal>,
     pub(super) native_event_window: RefCell<Option<ButtonEventWindow>>,
     native_task: RefCell<Option<WidgetNativeTask>>,
+    toggle_visual: RefCell<Option<ToggleVisualState>>,
+    touch_target: Cell<bool>,
 }
 
 impl Drop for ButtonInner {
@@ -345,6 +352,7 @@ impl Button {
             actions: [ButtonAction::Activate, ButtonAction::Enter, ButtonAction::Leave, ButtonAction::Pressed, ButtonAction::Released]
                 .into_iter().map(|k| (k, ButtonActionSignal { ordinary: Signal::new(), after: Signal::new() })).collect(),
             native_event_window: RefCell::new(None), native_task: RefCell::new(None),
+            toggle_visual: RefCell::new(None), touch_target: Cell::new(false),
         });
         let button = Self { inner };
         let w = button.widget();
@@ -438,9 +446,46 @@ impl Button {
         Ok(())
     }
 
-    pub fn alignment(&self) -> (f32, f32) { (self.inner.xalign.get(), self.inner.yalign.get()) }
-    pub fn xalign(&self) -> f32 { self.inner.xalign.get() }
-    pub fn yalign(&self) -> f32 { self.inner.yalign.get() }
+    fn default_alignment(&self) -> (f32, f32) {
+        let indicator_mode = self
+            .widget()
+            .check_button_owner()
+            .is_some_and(|check| check.presentation().draw_indicator);
+        if indicator_mode {
+            (0.0, 0.5)
+        } else {
+            (BUTTON_CENTER_ALIGNMENT, BUTTON_CENTER_ALIGNMENT)
+        }
+    }
+
+    pub fn alignment(&self) -> (f32, f32) {
+        if self.inner.alignment_set.get() {
+            (self.inner.xalign.get(), self.inner.yalign.get())
+        } else {
+            self.default_alignment()
+        }
+    }
+    pub fn xalign(&self) -> f32 { self.alignment().0 }
+    pub fn yalign(&self) -> f32 { self.alignment().1 }
+
+    pub(crate) fn refresh_default_alignment(&self) {
+        if self.widget().is_destroyed() || self.inner.alignment_set.get() {
+            return;
+        }
+        if self.inner.caption_kind.get() == ButtonCaptionKind::Accelerator {
+            return;
+        }
+        let (x, y) = self.default_alignment();
+        if let Some(tree) = self.inner.content_tree.borrow().as_ref() {
+            tree.root.set(x, y, 0.0, 0.0);
+        } else if self.inner.custom_child.borrow().is_none()
+            && let Some(label) = self.caption_label()
+        {
+            label.set_xalign(x);
+            label.set_yalign(y);
+        }
+        let _ = self.widget().queue_resize();
+    }
 
     pub fn set_alignment(&self, xalign: f32, yalign: f32) {
         if self.widget().is_destroyed() { return; }
@@ -1129,7 +1174,18 @@ impl Button {
             pres.set_alignment(WidgetLayoutAxis::Horizontal, WidgetAlignment::Fill);
         }
         self.bind_content_direction(&pres)?;
-        if !has_image { self.apply_child_alignment(&object)?; }
+        if let Some(dir) = self.widget().inner.direction.get() {
+            let _ = pres.set_direction(Some(dir));
+        }
+        if !has_image {
+            if self.inner.alignment_set.get() {
+                self.apply_child_alignment(&object)?;
+            } else if !accelerator {
+                let (x, y) = self.default_alignment();
+                label.set_xalign(x);
+                label.set_yalign(y);
+            }
+        }
         label.set_use_underline(underline)?;
         label.set_mnemonic_widget(Some(self.widget()))?;
         pres.set_alignment(WidgetLayoutAxis::Vertical, if accelerator { WidgetAlignment::Center } else { WidgetAlignment::Baseline });
@@ -1217,11 +1273,7 @@ impl Button {
         };
         let spacing = i32::try_from(self.image_spacing()).map_err(content_error)?;
         let content_box = WidgetBox::new_with_spacing(orientation, spacing).map_err(content_error)?;
-        let (x, y) = if self.inner.alignment_set.get() {
-            self.alignment()
-        } else {
-            (BUTTON_CENTER_ALIGNMENT, BUTTON_CENTER_ALIGNMENT)
-        };
+        let (x, y) = self.alignment();
         let root = Alignment::new(x, y, 0.0, 0.0).map_err(content_error)?;
         let root_w = root.widget();
         self.bind_content_direction(&root_w)?;
@@ -1399,10 +1451,73 @@ impl Button {
             (None, None, Some(owner)) => CheckButtonLayout::capture(&owner)?,
             _ => None,
         };
+        let classic_toggle = menu_item.is_none()
+            && model.is_none()
+            && check.is_none()
+            && self.uses_classic_toggle_chrome();
         Ok(ButtonLayout {
             child, child_visible, image, managed, style, menu_item, model, check,
             position: self.image_position(), spacing: self.image_spacing(),
+            classic_toggle, touch_target: self.inner.touch_target.get(),
         })
+    }
+
+    pub(crate) fn is_classic_toggle_owner(&self) -> bool {
+        self.inner.toggle_visual.borrow().is_some()
+    }
+
+    pub(crate) fn disable_classic_toggle_chrome(&self) {
+        self.inner.toggle_visual.replace(None);
+    }
+
+    pub(crate) fn uses_classic_toggle_chrome(&self) -> bool {
+        if self.inner.toggle_visual.borrow().is_none() || self.relief() == ButtonRelief::None {
+            return false;
+        }
+        if let Ok(ctx) = self.widget().get_style_context() {
+            for cls in [
+                BUTTON_FLAT_CLASS,
+                "titlebutton",
+                "suggested-action",
+                "warning-action",
+                "destructive-action",
+            ] {
+                if ctx.has_class(cls) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn sync_toggle_visual(&self, allow_animation: bool) {
+        let mut slot = self.inner.toggle_visual.borrow_mut();
+        let Some(visual) = slot.as_mut() else { return; };
+        let flags = self.widget().get_state_flags();
+        let changed = visual.sync_flags(flags, allow_animation);
+        let animating = visual.is_animating();
+        drop(slot);
+        if changed {
+            let _ = self.widget().queue_draw();
+        }
+        if animating && self.widget().attached_frame_clock().is_some() {
+            let weak = self.downgrade();
+            let last_ms = Cell::new(None::<u64>);
+            let _ = self.widget().add_tick_callback(move |tick| {
+                let Some(btn) = weak.upgrade() else { return false; };
+                let now_ms = (tick.clock.get_frame_time().unwrap_or(0).max(0) as u64) / 1000;
+                let dt = match last_ms.replace(Some(now_ms)) {
+                    Some(prev) => now_ms.saturating_sub(prev).clamp(1, 100) as f32,
+                    None => 16.0,
+                };
+                let still = {
+                    let mut slot = btn.inner.toggle_visual.borrow_mut();
+                    slot.as_mut().is_some_and(|v| v.step(dt))
+                };
+                let _ = btn.widget().queue_draw();
+                still
+            });
+        }
     }
 }
 
@@ -1430,6 +1545,8 @@ struct ButtonLayout {
     check: Option<CheckButtonLayout>,
     position: ButtonImagePosition,
     spacing: u32,
+    classic_toggle: bool,
+    touch_target: bool,
 }
 
 fn pixel_rect(r: GdkRectangle) -> Result<PixelRect, ToolkitError> {
@@ -1527,9 +1644,14 @@ impl ButtonLayout {
             let v = if sum_axis && img_axis.is_some() { c.checked_add(img).and_then(|v| v.checked_add(gap)) } else { Some(c.max(img)) };
             finish(v.ok_or_else(err_invalid_req)?)
         };
+        let touch_min = if self.classic_toggle && self.touch_target {
+            i32::try_from(TOGGLE_TOUCH_TARGET_PX).map_err(|_| err_invalid_req())?
+        } else {
+            0
+        };
         Ok(WidgetAxisSize {
-            minimum: combine(child.minimum, img_axis.map_or(0, |s| s.minimum()))?,
-            natural: combine(child.natural, img_axis.map_or(0, |s| s.natural()))?,
+            minimum: combine(child.minimum, img_axis.map_or(0, |s| s.minimum()))?.max(touch_min),
+            natural: combine(child.natural, img_axis.map_or(0, |s| s.natural()))?.max(touch_min),
         })
     }
 
@@ -1607,13 +1729,23 @@ impl ButtonLayout {
             };
             alloc(&child.widget_state(), r, bl)?;
         }
+        if self.classic_toggle {
+            let pad = TOGGLE_CLIP_EXPANSION_PX;
+            let expanded = GdkRectangle {
+                x: rect.x.saturating_sub(pad),
+                y: rect.y.saturating_sub(pad),
+                width: rect.width.saturating_add(pad * 2),
+                height: rect.height.saturating_add(pad * 2),
+            };
+            button.widget().set_allocation_clip(expanded)?;
+        }
         Ok(())
     }
 
     fn draw(&self, button: &Button, draw: &WidgetDraw) -> Result<(), ToolkitError> {
         let alloc = button.widget().allocation();
         let bounds = pixel_rect(alloc)?;
-        let clip_bounds = if self.menu_item.is_some() || self.check.is_some() {
+        let clip_bounds = if self.menu_item.is_some() || self.check.is_some() || self.classic_toggle {
             pixel_rect(button.widget().clip())?
         } else {
             bounds
@@ -1621,15 +1753,35 @@ impl ButtonLayout {
         let Some(clip) = draw.context.clip.intersection(clip_bounds) else { return Ok(()); };
         if bounds.is_empty() { return Ok(()); }
         let ctx = WidgetDrawContext { clip, ..draw.context.clone() };
+        let mut content_dy = 0_i64;
         if let Some(frame) = event_window_geometry(alloc, self.style.margin).ok().map(pixel_rect).transpose()? {
-            crate::css_paint::paint_css_box(&self.style, &ctx, frame).map_err(class_error)?;
+            if self.classic_toggle {
+                let flags = button.widget().get_state_flags();
+                let visual = {
+                    let mut slot = button.inner.toggle_visual.borrow_mut();
+                    let v = slot.get_or_insert_with(|| ToggleVisualState::new(flags.contains(WidgetStateFlags::CHECKED)));
+                    if !v.is_animating() {
+                        v.sync_flags(flags, false);
+                    }
+                    *v
+                };
+                let style = ToggleStyle::current();
+                content_dy = paint_classic_toggle_button(&ctx, frame, flags, &visual, &style)?;
+            } else {
+                crate::css_paint::paint_css_box(&self.style, &ctx, frame).map_err(class_error)?;
+            }
         }
-        if let Some(mi) = &self.menu_item { mi.draw(&ctx, alloc)?; }
-        else if let Some(model) = &self.model { model.draw(&ctx)?; }
-        else if let Some(check) = &self.check { check.draw(&ctx)?; }
-        else if let Some(img) = &self.image { img.widget_state().draw(&ctx)?; }
+        let content_ctx = if content_dy != 0 {
+            ctx.translated(0, content_dy).map_err(class_error)?
+        } else {
+            ctx
+        };
+        if let Some(mi) = &self.menu_item { mi.draw(&content_ctx, alloc)?; }
+        else if let Some(model) = &self.model { model.draw(&content_ctx)?; }
+        else if let Some(check) = &self.check { check.draw(&content_ctx)?; }
+        else if let Some(img) = &self.image { img.widget_state().draw(&content_ctx)?; }
         if let Some(child) = self.child.as_ref().filter(|_| self.child_visible) {
-            child.widget_state().draw(&ctx)?;
+            child.widget_state().draw(&content_ctx)?;
         }
         Ok(())
     }
@@ -1648,13 +1800,19 @@ impl WidgetClass for ButtonWidgetClass {
 
     fn direction_changed(&self, widget: &WidgetState, _previous: WidgetLayoutDirection) {
         if let Some(item) = widget.inner.menu_item.borrow().as_ref() { item.direction_changed(widget.direction()); }
+        if let Some(b) = self.button()
+            && b.inner.custom_child.borrow().is_none()
+            && let Some(label) = b.caption_label()
+        {
+            let _ = label.widget().set_direction(widget.inner.direction.get());
+        }
         let _ = widget.queue_resize();
     }
 
     fn state_flags_changed(&self, change: &WidgetStateFlagsChange) {
+        let Some(b) = self.button() else { return; };
         if change.current.contains(WidgetStateFlags::BACKDROP)
             && !change.previous.contains(WidgetStateFlags::BACKDROP)
-            && let Some(b) = self.button()
         {
             b.inner.pointer_owned.set(false);
             let mut s = b.interaction();
@@ -1662,6 +1820,17 @@ impl WidgetClass for ButtonWidgetClass {
                 s.inside = false;
                 s.pressed = false;
                 b.interaction_changed(s);
+            }
+        }
+        if b.is_classic_toggle_owner() {
+            let visual_mask = WidgetStateFlags::CHECKED.bits()
+                | WidgetStateFlags::INCONSISTENT.bits()
+                | WidgetStateFlags::PRELIGHT.bits()
+                | WidgetStateFlags::ACTIVE.bits()
+                | WidgetStateFlags::INSENSITIVE.bits();
+            if (change.previous.bits() & visual_mask) != (change.current.bits() & visual_mask) {
+                let allow_anim = b.widget().is_visible();
+                b.sync_toggle_visual(allow_anim);
             }
         }
     }
@@ -1754,6 +1923,16 @@ impl ToggleButton {
         };
         toggle.inner.button.set_class(Some(Rc::new(ToggleClickClass(toggle.downgrade())))).expect("fresh ToggleButton is live");
         toggle.widget().install_button_subtype_metadata(ButtonSubtype::Toggle);
+        toggle.inner.button.inner.toggle_visual.replace(Some(ToggleVisualState::new(false)));
+        toggle.widget().style_class().set_accessible_role(AccessibleRole::TOGGLE_BUTTON);
+        if let Ok(acc) = toggle.widget().get_accessible() {
+            acc.set_role(AccessibleRole::TOGGLE_BUTTON);
+            let label_text = toggle.label();
+            if !label_text.is_empty() {
+                acc.set_name(Some(&label_text));
+            }
+            acc.set_value(Some("unpressed"));
+        }
         let weak = toggle.downgrade();
         toggle.widget().connect_changed(move |c| {
             if let (WidgetChange::Destroyed, Some(t)) = (c, weak.upgrade()) { t.inner.toggled.disconnect_all(); }
@@ -1786,7 +1965,16 @@ impl ToggleButton {
     pub fn button(&self) -> Button { self.inner.button.clone() }
     pub fn downgrade(&self) -> WeakToggleButton { crate::handle::RcHandle::downgrade(self) }
     pub fn label(&self) -> String { self.inner.button.label() }
-    pub fn set_label(&self, label: impl Into<String>) -> Result<(), WidgetError> { self.inner.button.set_label(label) }
+    pub fn set_label(&self, label: impl Into<String>) -> Result<(), WidgetError> {
+        let text = label.into();
+        self.inner.button.set_label(text.clone())?;
+        if self.inner.button.is_classic_toggle_owner()
+            && let Ok(acc) = self.widget().get_accessible()
+        {
+            acc.set_name(if text.is_empty() { None } else { Some(text.as_str()) });
+        }
+        Ok(())
+    }
     pub fn connect_label_changed(&self, cb: impl Fn(&PropertyChange<String>) + 'static) -> Result<HandlerId, WidgetError> {
         self.inner.button.connect_label_changed(cb)
     }
@@ -1811,7 +1999,24 @@ impl ToggleButton {
         self.widget().ensure_live()?;
         let previous = self.inner.active.replace(active);
         set_state_flag(self.widget(), WidgetStateFlags::CHECKED, active)?;
+        self.sync_toggle_accessible_value();
         Ok((previous != active).then_some(PropertyChange { previous, current: active }))
+    }
+
+    fn sync_toggle_accessible_value(&self) {
+        if !self.inner.button.is_classic_toggle_owner() {
+            return;
+        }
+        if let Ok(acc) = self.widget().get_accessible() {
+            let val = if self.inner.inconsistent.get() {
+                "mixed"
+            } else if self.inner.active.get() {
+                "pressed"
+            } else {
+                "unpressed"
+            };
+            acc.set_value(Some(val));
+        }
     }
 
     fn emit_toggled_signal(&self, change: &PropertyChange<bool>) {
@@ -1856,14 +2061,55 @@ impl ToggleButton {
         self.widget().ensure_live()?;
         if self.inner.inconsistent.replace(value) == value { return Ok(()); }
         set_state_flag(self.widget(), WidgetStateFlags::INCONSISTENT, value)?;
+        self.sync_toggle_accessible_value();
         self.widget().queue_draw()?;
         self.widget().notify_property("inconsistent");
         Ok(())
     }
 
+    pub fn set_touch_target(&self, enabled: bool) {
+        if self.inner.button.inner.touch_target.replace(enabled) != enabled {
+            let _ = self.widget().queue_resize();
+        }
+    }
+
+    pub fn touch_target(&self) -> bool {
+        self.inner.button.inner.touch_target.get()
+    }
+
+    pub fn step_transitions(&self, dt_ms: f32) -> bool {
+        let still = {
+            let mut slot = self.inner.button.inner.toggle_visual.borrow_mut();
+            slot.as_mut().is_some_and(|v| v.step(dt_ms))
+        };
+        let _ = self.widget().queue_draw();
+        still
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.inner
+            .button
+            .inner
+            .toggle_visual
+            .borrow()
+            .as_ref()
+            .is_some_and(ToggleVisualState::is_animating)
+    }
+
+    pub fn visual_checked_progress(&self) -> f32 {
+        self.inner
+            .button
+            .inner
+            .toggle_visual
+            .borrow()
+            .as_ref()
+            .map_or(if self.is_active() { 1.0 } else { 0.0 }, ToggleVisualState::checked_progress)
+    }
+
     pub fn set_mode(&self, value: bool) -> Result<(), WidgetError> {
         self.widget().ensure_live()?;
         if self.inner.draw_indicator.replace(value) == value { return Ok(()); }
+        self.inner.button.refresh_default_alignment();
         self.widget().queue_resize()?;
         self.widget().queue_draw()?;
         self.widget().notify_property("draw-indicator");

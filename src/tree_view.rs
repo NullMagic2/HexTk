@@ -49,6 +49,21 @@ const TREE_COLUMN_DROP_MARKER_WIDTH: u32 = 2;
 const TREE_SEPARATOR_LINE_HEIGHT: u32 = 2;
 const TREE_FOCUS_PADDING: u32 = 1;
 const INITIAL_TREE_HEADER_HEIGHT: u32 = 1;
+const TREE_GUIDE_LIGHT_COLOR: u32 = 0x92a4bc;
+const TREE_GUIDE_ELBOW_RADIUS_PX: f64 = 7.5;
+const TREE_GUIDE_LABEL_GAP_PX: f64 = 8.0;
+const TREE_GUIDE_ARROW_GAP_PX: f64 = 6.0;
+const TREE_GUIDE_PARENT_ICON_GAP_PX: f64 = 7.0;
+const TREE_GUIDE_FLATTEN_TOLERANCE: f64 = 0.05;
+const TREE_GUIDE_FLATTEN_DEPTH: u8 = 16;
+const TREE_GUIDE_STROKE_ARC_TOLERANCE: f64 = 0.05;
+const TREE_GUIDE_STROKE_MITER_LIMIT: f64 = 4.0;
+const TREE_GUIDE_SELECTED_MIX_LIGHT: f64 = 0.14;
+const TREE_GUIDE_SELECTED_MIX_DARK: f64 = 0.18;
+const TREE_GUIDE_DARK_TEXT_MIX: f64 = 0.25;
+const TREE_GUIDE_INSENSITIVE_ALPHA: f64 = 0.55;
+const TREE_GUIDE_MIN_BRANCH_RUN_PX: f64 = 3.0;
+const TREE_GUIDE_MIN_CONTENT_GAP_PX: f64 = 2.0;
 const TREE_NATIVE_MAIN: usize = 0;
 const TREE_NATIVE_BIN: usize = 1;
 const TREE_NATIVE_HEADER: usize = 2;
@@ -126,7 +141,31 @@ struct TreeRowPress { x: i64, y: i64, state: u32, time: u32, double: bool }
 struct TreeViewFrame { context: CellRenderContext, bounds: PixelRect, heights: TreeRowHeights, header_height: u32 }
 
 #[derive(Default)]
-struct TreeRowCache { key: Option<TreeMeasureKey>, heights: BTreeMap<ColumnIter, u32>, paddings: Vec<u32> }
+struct TreeRowCache {
+    key: Option<TreeMeasureKey>,
+    heights: BTreeMap<ColumnIter, u32>,
+    paddings: Vec<u32>,
+    summaries: BTreeMap<ColumnIter, crate::cell_area::CellAreaLeadingSummary>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TreeAncestorGuide {
+    stem_logical_x: f64,
+    has_next_sibling: bool,
+    is_immediate_parent: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TreeRowLane {
+    expander_logical_start: u32,
+    expander_logical_width: u32,
+    cell_indent: u32,
+    has_children: bool,
+    leading_icon: Option<crate::cell_renderer::CellLeadingIconMetrics>,
+    first_content_inset: u32,
+    own_stem_logical_x: f64,
+    ancestors: Vec<TreeAncestorGuide>,
+}
 
 #[derive(Clone)]
 struct TreeMeasureKey {
@@ -644,6 +683,7 @@ impl TreeView {
         body.widget().set_can_focus(true).map_err(service)?;
         body.widget().get_style_context().map_err(service)?.add_class("view").map_err(service)?;
         let (headers, rows) = (WidgetBox::new(BoxOrientation::Horizontal, 0), WidgetBox::new(BoxOrientation::Vertical, 0));
+        headers.widget().set_css_node_name(Some("header")).map_err(service)?;
         headers.widget().set_visible(true).map_err(service)?;
         rows.widget().set_visible(true).map_err(service)?;
         body.pack_start(OwnedWidget::new(headers.clone()), false, true, 0).map_err(service)?;
@@ -1200,7 +1240,8 @@ impl TreeView {
         }
         self.stop_cell_editing(true);
         *self.0.pending_editor.borrow_mut() = Some((iter, col, renderer.cloned()));
-        if let Some(frame) = self.0.frame.borrow().clone() {
+        let frame = self.0.frame.borrow().clone();
+        if let Some(frame) = frame {
             if self.allocation().is_err() { self.layout_frame(&frame)?; } else { self.start_pending_editor()?; }
         }
         Ok(())
@@ -1555,7 +1596,11 @@ impl TreeView {
             if count == -1 || count == 1 {
                 self.set_column_cell_data(col, &model, &iter)?;
                 last_focus = area.get_focus_cell();
-                if area.focus(dir).map_err(service)? { return Ok(()); }
+                if area.is_activatable() {
+                    if area.focus(dir).map_err(service)? { return Ok(()); }
+                } else {
+                    area.set_focus_cell(None);
+                }
             }
         }
         let sel = self.get_selection();
@@ -1696,7 +1741,8 @@ impl TreeView {
     }
 
     fn ensure_layout(&self) -> Result<(), ToolkitError> {
-        if let Some(frame) = self.0.frame.borrow().clone() {
+        let frame = self.0.frame.borrow().clone();
+        if let Some(frame) = frame {
             if self.allocation().is_err() { self.layout_frame(&frame)?; }
         }
         Ok(())
@@ -2133,7 +2179,7 @@ impl TreeSelection {
     }
     fn count_selected_rows(&self) -> usize { self.get_selected_rows().map_or(0, |(_, r)| r.len()) }
 
-    fn get_selected_rows(&self) -> Result<(Option<ColumnModel>, Vec<TreePath>), ToolkitError> {
+    pub fn get_selected_rows(&self) -> Result<(Option<ColumnModel>, Vec<TreePath>), ToolkitError> {
         let model = self.view()?.get_model();
         let selected = self.0.state.borrow().selected.clone();
         let mut paths = Vec::new();
@@ -2305,8 +2351,8 @@ impl TreeSelection {
         Ok(rows[a.min(b)..=a.max(b)].iter().map(|(i, _)| *i).collect())
     }
 
-    fn select_iter(&self, iter: &ColumnIter) -> Result<(), ToolkitError> { self.change_iters(&[*iter], true, false) }
-    fn unselect_iter(&self, iter: &ColumnIter) -> Result<(), ToolkitError> { self.change_iters(&[*iter], false, false) }
+    pub fn select_iter(&self, iter: &ColumnIter) -> Result<(), ToolkitError> { self.change_iters(&[*iter], true, false) }
+    pub fn unselect_iter(&self, iter: &ColumnIter) -> Result<(), ToolkitError> { self.change_iters(&[*iter], false, false) }
     pub fn select_path(&self, path: &TreePath) -> Result<(), ToolkitError> { let (_, i) = self.view()?.resolve(path)?; self.select_iter(&i) }
     pub fn unselect_path(&self, path: &TreePath) -> Result<(), ToolkitError> { let (_, i) = self.view()?.resolve(path)?; self.unselect_iter(&i) }
 
@@ -2425,27 +2471,34 @@ impl TreeView {
         }
         if let (0, Some(last)) = (expandable, widths.last_mut()) { *last += extra; }
         let width: u32 = widths.iter().sum();
+        let rtl = self.widget().direction() == WidgetLayoutDirection::RightToLeft;
+        let mut visual: Vec<(TreeViewColumn, u32)> = cols.iter().cloned().zip(widths.iter().copied()).collect();
+        if rtl { visual.reverse(); }
         let mut col_off = 0_i64;
-        for (c, &w) in cols.iter().zip(&widths) {
-            c.set_view_allocation(col_off, w).map_err(service)?;
-            col_off += i64::from(w);
+        for (c, w) in &visual {
+            c.set_view_allocation(col_off, *w).map_err(service)?;
+            col_off += i64::from(*w);
         }
         let height = row_heights.iter().try_fold(0_u32, |t, &h| t.checked_add(h))
             .filter(|&t| t <= i32::MAX as u32).ok_or_else(invalid)?;
         let header = if self.get_headers_visible() { header_height.min(bounds.height()) } else { 0 };
         let expander = self.get_expander_column();
         let seps = self.tree_separators()?;
-        let rtl = self.widget().direction() == WidgetLayoutDirection::RightToLeft;
         let model = self.get_model();
-        let mut cells = Vec::with_capacity(rows.len() * cols.len());
+        let mut cells = Vec::with_capacity(rows.len() * visual.len());
         let mut y = 0_i64;
         for ((iter, path), &rh) in rows.iter().zip(&row_heights) {
             let sep = model.as_ref().is_some_and(|m| self.is_separator(m, iter));
             let mut x = 0_i64;
-            for (c, &w) in cols.iter().zip(&widths) {
+            for (c, w) in &visual {
+                let w = *w;
                 let background = PixelRect::new(x, y, w, rh).map_err(service)?;
                 let indent = if expander.as_ref().is_some_and(|e| Self::same_column(e, c)) {
-                    self.expander_indentation(path.depth(), seps.expander)?
+                    if let Some(m) = model.as_ref() {
+                        self.row_lane_layout(ctx, c, m, iter, &seps)?.cell_indent
+                    } else {
+                        self.expander_indentation(path.depth(), seps.expander)?
+                    }
                 } else { 0 };
                 let cw = w.saturating_sub(seps.horizontal.unsigned_abs()).saturating_sub(indent);
                 let cx = x + i64::from(seps.horizontal / 2) + if rtl { 0 } else { i64::from(indent) };
@@ -2461,7 +2514,7 @@ impl TreeView {
         v.configure(v.get_value(), 0.0, f64::from(height), f64::from(row_height), f64::from(bounds.height() - header), f64::from(bounds.height() - header)).map_err(service)?;
         self.cache_vertical_origin();
         let alloc = TreeViewAllocation { bounds, header_height: header, row_height, content_width: width, content_height: height, cells };
-        if header > 0 { self.allocate_headers(&cols, &widths, header)?; }
+        if header > 0 { self.allocate_headers(&visual, header)?; }
         self.0.state.borrow_mut().allocation = Some(alloc.clone());
         self.allocate_editor()?;
         *self.0.frame.borrow_mut() = Some(TreeViewFrame { context: ctx.clone(), bounds, heights, header_height });
@@ -2488,13 +2541,19 @@ impl TreeView {
     }
 
     fn invalidate_row_cache(&self) { let _ = std::mem::take(&mut self.0.state.borrow_mut().row_cache); }
-    fn invalidate_row(&self, iter: &ColumnIter) { self.0.state.borrow_mut().row_cache.heights.remove(iter); }
+    fn invalidate_row(&self, iter: &ColumnIter) {
+        let mut s = self.0.state.borrow_mut();
+        s.row_cache.heights.remove(iter);
+        s.row_cache.summaries.remove(iter);
+    }
 
     fn invalidate_rows_for(&self, event: &ColumnModelEvent) {
         match (event.kind, event.iter) {
             (ColumnSignalKind::RowChanged | ColumnSignalKind::RowHasChildToggled, Some(i)) => self.invalidate_row(&i),
             (ColumnSignalKind::RowDeleted, _) => if let Some(m) = self.get_model() {
-                self.0.state.borrow_mut().row_cache.heights.retain(|i, _| m.iter_is_valid(i));
+                let mut s = self.0.state.borrow_mut();
+                s.row_cache.heights.retain(|i, _| m.iter_is_valid(i));
+                s.row_cache.summaries.retain(|i, _| m.iter_is_valid(i));
             },
             _ => {}
         }
@@ -2510,7 +2569,10 @@ impl TreeView {
             let fresh = !cacheable || s.row_cache.key.as_ref() != Some(&key);
             if fresh {
                 s.row_cache = TreeRowCache {
-                    key: Some(key), heights: BTreeMap::new(), paddings: vec![seps.horizontal.unsigned_abs(); cols.len()],
+                    key: Some(key),
+                    heights: BTreeMap::new(),
+                    paddings: vec![seps.horizontal.unsigned_abs(); cols.len()],
+                    summaries: BTreeMap::new(),
                 };
             }
             fresh
@@ -2546,15 +2608,23 @@ impl TreeView {
     ) -> Result<(), ToolkitError> {
         let expander = self.get_expander_column();
         let horiz = seps.horizontal.unsigned_abs();
-        for (iter, path) in pending {
+        for (iter, _) in pending {
             let expanded = self.0.state.borrow().expanded.contains(iter);
             let has_child = model.iter_has_child(iter).map_err(service)?;
-            for (idx, col) in cols.iter().enumerate() {
+            for col in cols {
                 col.cell_set_cell_data(model, iter, has_child, expanded).map_err(service)?;
                 col.requested_width(ctx).map_err(service)?;
-                if expander.as_ref().is_some_and(|e| Self::same_column(e, col)) {
-                    let pad = horiz.saturating_add(self.expander_indentation(path.depth(), seps.expander)?);
-                    if let Some(slot) = self.0.state.borrow_mut().row_cache.paddings.get_mut(idx) { *slot = (*slot).max(pad); }
+            }
+        }
+        if let Some(exp_col) = expander.as_ref() {
+            if let Some(exp_idx) = cols.iter().position(|c| Self::same_column(exp_col, c)) {
+                self.0.state.borrow_mut().row_cache.summaries.clear();
+                for (iter, _) in pending {
+                    let lane = self.row_lane_layout(ctx, exp_col, model, iter, seps)?;
+                    let pad = horiz.saturating_add(lane.cell_indent);
+                    if let Some(slot) = self.0.state.borrow_mut().row_cache.paddings.get_mut(exp_idx) {
+                        *slot = (*slot).max(pad);
+                    }
                 }
             }
         }
@@ -2634,16 +2704,25 @@ impl TreeView {
         Ok(true)
     }
 
-    fn allocate_headers(&self, cols: &[TreeViewColumn], widths: &[u32], header: u32) -> Result<(), ToolkitError> {
+    fn allocate_headers(&self, cols: &[(TreeViewColumn, u32)], header: u32) -> Result<(), ToolkitError> {
         let mut x = 0_i64;
-        for (c, &w) in cols.iter().zip(widths) {
-            if w > 0 {
-                let rect = GdkRectangle { x: narrow(x)?, y: 0, width: narrow(i64::from(w))?, height: narrow(i64::from(header))? };
+        let last_idx = cols.iter().rposition(|(_, w)| *w > 0);
+        for (idx, (c, w)) in cols.iter().enumerate() {
+            let is_last = Some(idx) == last_idx;
+            if let Ok(sc) = c.get_button().widget().get_style_context() {
+                if is_last {
+                    let _ = sc.add_class("treeview-header-last");
+                } else {
+                    sc.remove_class("treeview-header-last");
+                }
+            }
+            if *w > 0 {
+                let rect = GdkRectangle { x: narrow(x)?, y: 0, width: narrow(i64::from(*w))?, height: narrow(i64::from(header))? };
                 c.header().widget().set_allocation_unchecked(rect).map_err(service)?;
                 c.get_button().widget().set_allocation_unchecked(rect).map_err(service)?;
                 c.allocate_header_child(rect, -1).map_err(service)?;
             }
-            x += i64::from(w);
+            x += i64::from(*w);
         }
         Ok(())
     }
@@ -2765,6 +2844,133 @@ impl TreeView {
         Ok(Some((model.get_path(&iter).map_err(service)?, col, cx, cy)))
     }
 
+    fn row_leading_summary(
+        &self,
+        ctx: &CellRenderContext,
+        expander_col: &TreeViewColumn,
+        model: &ColumnModel,
+        iter: &ColumnIter,
+    ) -> Result<crate::cell_area::CellAreaLeadingSummary, ToolkitError> {
+        if let Some(hit) = self.0.state.borrow().row_cache.summaries.get(iter).copied() {
+            return Ok(hit);
+        }
+        self.set_column_cell_data(expander_col, model, iter)?;
+        let summary = expander_col.leading_cell_summary(ctx).map_err(service)?;
+        self.0.state.borrow_mut().row_cache.summaries.insert(*iter, summary);
+        Ok(summary)
+    }
+
+    fn row_lane_layout(
+        &self,
+        ctx: &CellRenderContext,
+        expander_col: &TreeViewColumn,
+        model: &ColumnModel,
+        iter: &ColumnIter,
+        seps: &TreeSeparators,
+    ) -> Result<TreeRowLane, ToolkitError> {
+        let mut chain = vec![*iter];
+        let mut cur = *iter;
+        loop {
+            let mut parent = ColumnIter::invalid();
+            if !model.iter_parent(&mut parent, &cur).map_err(service)? {
+                break;
+            }
+            chain.push(parent);
+            cur = parent;
+        }
+        chain.reverse();
+        let depth = chain.len();
+        let show_expanders = self.get_show_expanders();
+        let level_indent = self.get_level_indentation();
+        let indent_expanders = match self.widget().style_get_property("indent-expanders").map_err(service)? {
+            StyleValue::Bool(b) => b,
+            _ => return Err(invalid()),
+        };
+        let horiz_half = (seps.horizontal / 2).max(0) as u32;
+        let exp_w = seps.expander;
+        let col_spacing = expander_col.get_spacing().max(0) as u32;
+        let mut ancestors = Vec::with_capacity(depth.saturating_sub(1));
+        let mut lane_origin = 0_u32;
+        let mut parent_had_icon = false;
+        let mut final_expander_start = 0_u32;
+        let mut final_cell_indent = 0_u32;
+        let mut final_has_children = false;
+        let mut final_summary = crate::cell_area::CellAreaLeadingSummary::default();
+        let mut final_own_stem = f64::from(exp_w) * 0.5;
+        for (idx, row_iter) in chain.iter().enumerate() {
+            let is_target = idx + 1 == depth;
+            let has_children = model.iter_has_child(row_iter).map_err(service)?;
+            let summary = self.row_leading_summary(ctx, expander_col, model, row_iter)?;
+            let (expander_start, cell_indent) = if !show_expanders {
+                (0, (idx as u32).saturating_mul(level_indent))
+            } else if idx == 0 {
+                (0, exp_w)
+            } else if parent_had_icon {
+                if has_children {
+                    (lane_origin.saturating_add(horiz_half), lane_origin.saturating_add(exp_w))
+                } else {
+                    (lane_origin, lane_origin)
+                }
+            } else {
+                (lane_origin, lane_origin.saturating_add(exp_w))
+            };
+            let cell_start = horiz_half.saturating_add(cell_indent);
+            let own_stem = match summary.leading_icon {
+                Some(icon) => f64::from(cell_start) + icon.center_offset,
+                None => f64::from(expander_start) + f64::from(exp_w) * 0.5,
+            };
+            if is_target {
+                final_expander_start = expander_start;
+                final_cell_indent = cell_indent;
+                final_has_children = has_children;
+                final_summary = summary;
+                final_own_stem = own_stem;
+            } else {
+                let mut sib = chain[idx + 1];
+                let has_next_sibling = model.iter_next(&mut sib).map_err(service)?;
+                ancestors.push(TreeAncestorGuide {
+                    stem_logical_x: own_stem,
+                    has_next_sibling,
+                    is_immediate_parent: idx + 2 == depth,
+                });
+                if let Some(icon) = summary.leading_icon {
+                    let after_icon = cell_start.saturating_add(icon.slot_width).saturating_add(col_spacing);
+                    lane_origin = after_icon.saturating_sub(horiz_half).saturating_add(level_indent);
+                    parent_had_icon = true;
+                } else {
+                    lane_origin = expander_start
+                        .saturating_add(if indent_expanders { exp_w } else { 0 })
+                        .saturating_add(level_indent);
+                    parent_had_icon = false;
+                }
+            }
+        }
+        Ok(TreeRowLane {
+            expander_logical_start: final_expander_start,
+            expander_logical_width: exp_w,
+            cell_indent: final_cell_indent,
+            has_children: final_has_children,
+            leading_icon: final_summary.leading_icon,
+            first_content_inset: final_summary.first_content_inset,
+            own_stem_logical_x: final_own_stem,
+            ancestors,
+        })
+    }
+
+    fn slot_range_for_direction(
+        &self,
+        logical_start: u32,
+        logical_width: u32,
+        column_width: u32,
+        direction: WidgetLayoutDirection,
+    ) -> std::ops::Range<i64> {
+        let off = i64::from(logical_start);
+        let extent = i64::from(logical_width);
+        let w = i64::from(column_width);
+        let start = if direction == WidgetLayoutDirection::RightToLeft { w - off - extent } else { off };
+        start.max(0)..(start + extent).min(w)
+    }
+
     fn expander_slot(&self, depth: usize, width: u32) -> Result<std::ops::Range<i64>, ToolkitError> {
         let extent = i64::from(self.tree_separators()?.expander);
         let indent = match self.widget().style_get_property("indent-expanders").map_err(service)? {
@@ -2782,7 +2988,24 @@ impl TreeView {
             return Ok(false);
         }
         let area = self.column_background_area(col)?;
-        Ok(self.expander_slot(path.depth(), area.width())?.contains(&(x - area.x())))
+        let slot = if let (Some(model), Ok(ctx)) = (self.get_model(), self.layout_context()) {
+            let mut iter = ColumnIter::invalid();
+            if model.get_iter(&mut iter, path).map_err(service)? {
+                let seps = self.tree_separators()?;
+                let lane = self.row_lane_layout(&ctx, col, &model, &iter, &seps)?;
+                self.slot_range_for_direction(
+                    lane.expander_logical_start,
+                    lane.expander_logical_width,
+                    area.width(),
+                    self.widget().direction(),
+                )
+            } else {
+                self.expander_slot(path.depth(), area.width())?
+            }
+        } else {
+            self.expander_slot(path.depth(), area.width())?
+        };
+        Ok(slot.contains(&(x - area.x())))
     }
 
     pub(crate) fn column_background_area(&self, col: &TreeViewColumn) -> Result<PixelRect, ToolkitError> {
@@ -2817,12 +3040,18 @@ impl TreeView {
         let sep = self.is_separator(model, &iter);
         area.y = narrow(y + i64::from(if sep { 0 } else { vert / 2 }))?;
         area.height = if sep { rh } else { rh.max(expander) - vert };
-        if col.is_some_and(|c| self.get_expander_column().is_some_and(|e| Self::same_column(c, &e))) {
-            let d = path.depth() as i64;
-            let mut indent = (d - 1) * i64::from(self.get_level_indentation());
-            if self.get_show_expanders() && model.get_flags() & COLUMN_MODEL_LIST_ONLY == 0 {
-                indent += d * i64::from(expander);
-            }
+        if let Some(c) = col.filter(|c| self.get_expander_column().is_some_and(|e| Self::same_column(c, &e))) {
+            let indent = if self.get_show_expanders() && model.get_flags() & COLUMN_MODEL_LIST_ONLY == 0 {
+                if let Ok(ctx) = self.layout_context() {
+                    let seps = self.tree_separators()?;
+                    i64::from(self.row_lane_layout(&ctx, c, model, &iter, &seps)?.cell_indent)
+                } else {
+                    let d = path.depth() as i64;
+                    (d - 1) * i64::from(self.get_level_indentation()) + d * i64::from(expander)
+                }
+            } else {
+                (path.depth() as i64 - 1) * i64::from(self.get_level_indentation())
+            };
             if self.widget().direction() != WidgetLayoutDirection::RightToLeft { area.x = narrow(i64::from(area.x) + indent)?; }
             area.width = narrow((i64::from(area.width) - indent).max(0))?;
         }
@@ -2940,6 +3169,12 @@ impl TreeView {
             let (x, y) = self.convert_tree_to_widget_coords(r.x(), r.y())?;
             PixelRect::new(x + alloc.bounds.x(), y + alloc.bounds.y(), r.width(), r.height()).map_err(service)
         };
+        // In the single-column browser, inset the highlight without shrinking the hit area.
+        let style = self.widget().get_style_context()?;
+        let selection = if style.has_class("preview-list") && self.get_columns().iter().filter(|col| col.get_visible()).count() == 1 {
+            Some(style.capture()?.computed_for_state_classes(
+                ctx.state.union(crate::widget_path::WidgetPathState::SELECTED), &[], &[])?)
+        } else { None };
         for cell in &alloc.cells {
             if cell.background.intersection(visible).is_none() { continue; }
             if self.is_separator(&model, &cell.iter) {
@@ -2957,7 +3192,16 @@ impl TreeView {
             if self.get_selection().iter_is_selected(&cell.iter) {
                 flags = flags.union(CellRendererFlags::SELECTED);
                 let pal = if ctx.widget.is_effectively_sensitive() { ctx.style.active } else { ctx.style.active_disabled };
-                append_tree_rectangle(&mut paint, bg, pal.background, ctx, clip)?;
+                if let Some(css) = &selection {
+                    let area = css.margin.inner_box(bg)?;
+                    let mut fills = crate::css_paint::CssBoxPainter::rounded_fills(css, area, bg, 0)?;
+                    for fill in &mut fills {
+                        fill.clip = Some(fill.clip.map_or(clip, |c| c.intersection(clip)));
+                    }
+                    paint.clipped_fills.extend(fills);
+                } else {
+                    append_tree_rectangle(&mut paint, bg, pal.background, ctx, clip)?;
+                }
             }
             let cursor = self.0.state.borrow().cursor == Some(cell.iter);
             if cursor { flags = flags.union(CellRendererFlags::FOCUSED); }
@@ -2982,67 +3226,108 @@ impl TreeView {
     ) -> Result<(), ToolkitError> {
         if !self.get_show_expanders() { return Ok(()); }
         let Some(expander) = self.get_expander_column() else { return Ok(()); };
+        let seps = self.tree_separators()?;
         for cell in &alloc.cells {
             if cell.background.intersection(visible).is_none() || !Self::same_column(&expander, &cell.column)
                 || self.is_separator(model, &cell.iter) { continue; }
             let (tx, ty) = self.convert_tree_to_widget_coords(cell.background.x(), cell.background.y())?;
             let row = PixelRect::new(tx + alloc.bounds.x(), ty + alloc.bounds.y(), cell.background.width(), cell.background.height()).map_err(service)?;
-            self.paint_branch(paint, model, &cell.iter, row, ctx, clip)?;
+            self.paint_branch(paint, model, &expander, &cell.iter, row, &seps, ctx, clip)?;
         }
         Ok(())
     }
 
     fn paint_branch(
-        &self, paint: &mut CellPaint, model: &ColumnModel, iter: &ColumnIter,
-        row: PixelRect, ctx: &CellRenderContext, clip: VectorClipRect,
+        &self, paint: &mut CellPaint, model: &ColumnModel, expander_col: &TreeViewColumn, iter: &ColumnIter,
+        row: PixelRect, seps: &TreeSeparators, ctx: &CellRenderContext, clip: VectorClipRect,
     ) -> Result<(), ToolkitError> {
-        let depth = model.get_path(iter).map_err(service)?.depth();
-        let children = model.iter_has_child(iter).map_err(service)?;
+        if row.is_empty() { return Ok(()); }
+        let lane = self.row_lane_layout(ctx, expander_col, model, iter, seps)?;
+        let children = lane.has_children;
         let expanded = children && self.0.state.borrow().expanded.contains(iter);
         let rtl = ctx.direction == WidgetLayoutDirection::RightToLeft;
-        let slot = self.expander_slot(depth, row.width())?;
-        if slot.is_empty() || row.is_empty() { return Ok(()); }
+        let slot = self.slot_range_for_direction(
+            lane.expander_logical_start,
+            lane.expander_logical_width,
+            row.width(),
+            ctx.direction,
+        );
         let clip = clip.intersection(VectorClipRect::from_rect(row).map_err(service)?);
-        let size = i64::from(self.get_expander_size()?).min(slot.end - slot.start).min(i64::from(row.height()));
-        let (x, y) = (row.x() + (slot.start + slot.end) / 2, row.y() + i64::from(row.height() / 2));
-        let pal = match (ctx.widget.is_effectively_sensitive(), self.get_selection().iter_is_selected(iter)) {
+        let sensitive = ctx.widget.is_effectively_sensitive();
+        let selected = self.get_selection().iter_is_selected(iter);
+        let pal = match (sensitive, selected) {
             (true, false) => ctx.style.normal,
             (true, true) => ctx.style.active,
             (false, false) => ctx.style.disabled,
             (false, true) => ctx.style.active_disabled,
         };
-        if children && size > 0 {
-            let bounds = PixelRect::new(x - size / 2, y - size / 2, size as u32, size as u32).map_err(service)?;
+        let size = i64::from(self.get_expander_size()?).min(slot.end - slot.start).min(i64::from(row.height()));
+        let row_mid_i = row.y() + i64::from(row.height() / 2);
+        if children && size > 0 && !slot.is_empty() {
+            let arrow_cx = row.x() + (slot.start + slot.end) / 2;
+            let bounds = PixelRect::new(arrow_cx - size / 2, row_mid_i - size / 2, size as u32, size as u32).map_err(service)?;
             let orient = if expanded { BoxOrientation::Vertical } else { BoxOrientation::Horizontal };
             let arrow = crate::widget_paint::directional_arrow_fill(bounds, orient, !expanded && rtl, pal.text, ctx.flatten).map_err(service)?;
             paint.clipped_fills.push(arrow.with_clip(clip).into());
         }
-        if !self.get_enable_tree_lines() || (depth == 1 && !expanded) { return Ok(()); }
+        if !self.get_enable_tree_lines() || (lane.ancestors.is_empty() && !expanded) { return Ok(()); }
         let style = TreeLineStyle::from_widget(&self.widget(), "tree-line-width", "tree-line-pattern")?;
-        let color = crate::color::ProfiledColor::new(pal.text.channels(), pal.text.alpha() * 0.32, pal.text.profile()).map_err(service)?;
-        let mut line = |x1: i64, y1: i64, x2: i64, y2: i64| -> Result<(), ToolkitError> {
-            for r in style.dash_rectangles((x1 as f64, y1 as f64), (x2 as f64, y2 as f64)) {
-                append_tree_fraction(paint, r, color, ctx, clip)?;
+        if style.width <= 0.0 { return Ok(()); }
+        let scale = ctx.widget.get_scale_factor().unwrap_or_default();
+        let sf = f64::from(scale.numerator()) / f64::from(scale.denominator());
+        let dev_w = (style.width * sf).round().max(1.0);
+        let stroke_w = dev_w / sf;
+        let half_w = stroke_w * 0.5;
+        let dash = style.stroke_dash()?;
+        let color = tree_guide_color(selected, sensitive, pal)?;
+        let to_screen_x = |lx: f64| if rtl { row.right() as f64 - lx } else { row.x() as f64 + lx };
+        let row_mid_f = row.y() as f64 + f64::from(row.height()) * 0.5;
+        let mid_y = snap_guide_axis(row_mid_f, dev_w, sf);
+        let dir = if rtl { -1.0 } else { 1.0 };
+        if expanded {
+            let stem_x = snap_guide_axis(to_screen_x(lane.own_stem_logical_x), dev_w, sf);
+            let stub_top = if let Some(icon) = lane.leading_icon {
+                row_mid_f + f64::from(icon.graphic_height) * 0.5 + TREE_GUIDE_PARENT_ICON_GAP_PX
+            } else {
+                row_mid_f + ((size + 3) / 4 + 2) as f64
+            };
+            if stub_top < row.bottom() as f64 {
+                append_vertical_guide(paint, stem_x, stub_top, row.bottom() as f64, stroke_w, dash.as_ref(), color, clip)?;
             }
-            Ok(())
-        };
-        let gap = (size + 3) / 4 + 2;
-        if expanded && y + gap < row.bottom() { line(x, y + gap, x, row.bottom())?; }
-        let mut child = *iter;
-        for level in (1..depth).rev() {
-            let parent = self.expander_slot(level, row.width())?;
-            let stem = row.x() + (parent.start + parent.end) / 2;
-            let mut sib = child;
-            let cont = model.iter_next(&mut sib).map_err(service)?;
-            if level == depth - 1 {
-                let end = if !children { x } else if rtl { x + gap } else { x - gap };
-                line(stem, y, end, y)?;
-                line(stem, row.y(), stem, if cont { row.bottom() } else { y })?;
-            } else if cont { line(stem, row.y(), stem, row.bottom())?; }
-            if level > 1 {
-                let mut anc = ColumnIter::invalid();
-                if !model.iter_parent(&mut anc, &child).map_err(service)? { break; }
-                child = anc;
+        }
+        let horiz_half = (seps.horizontal / 2).max(0) as u32;
+        for anc in &lane.ancestors {
+            let stem_x = snap_guide_axis(to_screen_x(anc.stem_logical_x), dev_w, sf);
+            if anc.is_immediate_parent {
+                let target_logical = if children {
+                    let arrow_visual_w = size.max(0) as f64 * 0.5;
+                    let arrow_lead = f64::from(lane.expander_logical_start)
+                        + (f64::from(lane.expander_logical_width) - arrow_visual_w) * 0.5;
+                    arrow_lead - TREE_GUIDE_ARROW_GAP_PX - half_w
+                } else {
+                    let content_x = f64::from(horiz_half.saturating_add(lane.cell_indent).saturating_add(lane.first_content_inset));
+                    let desired = content_x - TREE_GUIDE_LABEL_GAP_PX - half_w;
+                    let min_tip = anc.stem_logical_x + TREE_GUIDE_MIN_BRANCH_RUN_PX;
+                    if desired >= min_tip {
+                        desired
+                    } else {
+                        (content_x - TREE_GUIDE_MIN_CONTENT_GAP_PX - half_w).max(anc.stem_logical_x + 1.0)
+                    }
+                };
+                let end_x = to_screen_x(target_logical);
+                let run = (end_x - stem_x) * dir;
+                if anc.has_next_sibling {
+                    append_vertical_guide(paint, stem_x, row.y() as f64, row.bottom() as f64, stroke_w, dash.as_ref(), color, clip)?;
+                    if run > half_w + 0.5 {
+                        append_horizontal_branch(paint, stem_x, end_x, mid_y, dir, stroke_w, dash.as_ref(), color, row, clip)?;
+                    }
+                } else if run > 0.5 {
+                    append_curved_elbow(paint, stem_x, row.y() as f64, mid_y, end_x, dir, stroke_w, dash.as_ref(), color, clip)?;
+                } else {
+                    append_vertical_guide(paint, stem_x, row.y() as f64, mid_y, stroke_w, dash.as_ref(), color, clip)?;
+                }
+            } else if anc.has_next_sibling {
+                append_vertical_guide(paint, stem_x, row.y() as f64, row.bottom() as f64, stroke_w, dash.as_ref(), color, clip)?;
             }
         }
         Ok(())
@@ -3075,11 +3360,187 @@ impl TreeView {
     }
 }
 
+fn tree_guide_color(
+    selected: bool,
+    sensitive: bool,
+    pal: crate::widget_paint::WidgetPaintPalette,
+) -> Result<crate::color::ProfiledColor, ToolkitError> {
+    let theme = crate::theme::current_theme();
+    let base = match theme.variant {
+        crate::theme::ThemeVariant::Light => crate::theme::ThemeColor::from_hex(TREE_GUIDE_LIGHT_COLOR),
+        crate::theme::ThemeVariant::Dark => {
+            theme.palette.borders.strong.mix(theme.palette.text.muted, TREE_GUIDE_DARK_TEXT_MIX)
+        }
+    };
+    let toned = if selected {
+        let mix = match theme.variant {
+            crate::theme::ThemeVariant::Light => TREE_GUIDE_SELECTED_MIX_LIGHT,
+            crate::theme::ThemeVariant::Dark => TREE_GUIDE_SELECTED_MIX_DARK,
+        };
+        base.mix(crate::theme::ThemeColor::from(pal.text), mix)
+    } else {
+        base
+    };
+    let profiled = toned.profiled_in(pal.text.profile());
+    if sensitive {
+        Ok(profiled)
+    } else {
+        crate::color::ProfiledColor::new(
+            profiled.channels(),
+            profiled.alpha() * TREE_GUIDE_INSENSITIVE_ALPHA,
+            profiled.profile(),
+        )
+        .map_err(service)
+    }
+}
+
+fn snap_guide_axis(center: f64, dev_w: f64, sf: f64) -> f64 {
+    let dev = center * sf;
+    let snapped = if (dev_w as i64) % 2 != 0 {
+        dev.floor() + 0.5
+    } else {
+        dev.round()
+    };
+    snapped / sf
+}
+
+fn append_guide_stroke(
+    paint: &mut CellPaint,
+    path: crate::vector_path::PathBuilder,
+    stroke_w: f64,
+    cap: crate::vector_stroke::StrokeCap,
+    dash: Option<&crate::vector_stroke::StrokeDash>,
+    color: crate::color::ProfiledColor,
+    clip: VectorClipRect,
+) -> Result<(), ToolkitError> {
+    let flatten = crate::vector_path::FlattenOptions {
+        tolerance: TREE_GUIDE_FLATTEN_TOLERANCE,
+        maximum_depth: TREE_GUIDE_FLATTEN_DEPTH,
+    };
+    let flattened = path.snapshot().flatten(flatten).map_err(service)?;
+    let options = crate::vector_stroke::StrokeOptions {
+        width: stroke_w,
+        cap,
+        join: crate::vector_stroke::StrokeJoin::Round,
+        miter_limit: TREE_GUIDE_STROKE_MITER_LIMIT,
+        arc_tolerance: TREE_GUIDE_STROKE_ARC_TOLERANCE,
+        dash: dash.cloned(),
+    };
+    let stroke = crate::vector_stroke::StrokeGeometry::prepare(&flattened, &options).map_err(service)?;
+    let fill = crate::vector_render::VectorFill::from_stroke(stroke, color);
+    paint.clipped_fills.push(fill.with_clip(clip).into());
+    Ok(())
+}
+
+fn append_vertical_guide(
+    paint: &mut CellPaint,
+    stem_x: f64,
+    y_top: f64,
+    y_bottom: f64,
+    stroke_w: f64,
+    dash: Option<&crate::vector_stroke::StrokeDash>,
+    color: crate::color::ProfiledColor,
+    clip: VectorClipRect,
+) -> Result<(), ToolkitError> {
+    if y_bottom <= y_top + 1.0e-4 || stroke_w <= 0.0 {
+        return Ok(());
+    }
+    if dash.is_none() {
+        let half = stroke_w * 0.5;
+        return append_tree_fraction(
+            paint,
+            [stem_x - half, y_top, stroke_w, y_bottom - y_top],
+            color,
+            clip,
+        );
+    }
+    use crate::vector_path::{PathBuilder, PathCommand, PathPoint};
+    let mut path = PathBuilder::new();
+    path.push(PathCommand::Move(PathPoint::new(stem_x, y_top).map_err(service)?)).map_err(service)?;
+    path.push(PathCommand::Line(PathPoint::new(stem_x, y_bottom).map_err(service)?)).map_err(service)?;
+    append_guide_stroke(paint, path, stroke_w, crate::vector_stroke::StrokeCap::Butt, dash, color, clip)
+}
+
+fn append_horizontal_branch(
+    paint: &mut CellPaint,
+    stem_x: f64,
+    end_x: f64,
+    mid_y: f64,
+    dir: f64,
+    stroke_w: f64,
+    dash: Option<&crate::vector_stroke::StrokeDash>,
+    color: crate::color::ProfiledColor,
+    row: PixelRect,
+    clip: VectorClipRect,
+) -> Result<(), ToolkitError> {
+    use crate::vector_path::{PathBuilder, PathCommand, PathPoint};
+    let half = stroke_w * 0.5;
+    let arm_clip = if dir > 0.0 {
+        let left = (stem_x + half).min(row.right() as f64);
+        clip.intersection(VectorClipRect::new(left, row.y() as f64, row.right() as f64, row.bottom() as f64).map_err(service)?)
+    } else {
+        let right = (stem_x - half).max(row.x() as f64);
+        clip.intersection(VectorClipRect::new(row.x() as f64, row.y() as f64, right, row.bottom() as f64).map_err(service)?)
+    };
+    if arm_clip.is_empty() {
+        return Ok(());
+    }
+    let mut path = PathBuilder::new();
+    path.push(PathCommand::Move(PathPoint::new(stem_x, mid_y).map_err(service)?)).map_err(service)?;
+    path.push(PathCommand::Line(PathPoint::new(end_x, mid_y).map_err(service)?)).map_err(service)?;
+    append_guide_stroke(paint, path, stroke_w, crate::vector_stroke::StrokeCap::Round, dash, color, arm_clip)
+}
+
+fn append_curved_elbow(
+    paint: &mut CellPaint,
+    stem_x: f64,
+    y_top: f64,
+    mid_y: f64,
+    end_x: f64,
+    dir: f64,
+    stroke_w: f64,
+    dash: Option<&crate::vector_stroke::StrokeDash>,
+    color: crate::color::ProfiledColor,
+    clip: VectorClipRect,
+) -> Result<(), ToolkitError> {
+    use crate::vector_path::{PathBuilder, PathCommand, PathPoint};
+    let horiz_len = (end_x - stem_x) * dir;
+    let vert_len = (mid_y - y_top).max(0.0);
+    if horiz_len <= 0.01 && vert_len <= 0.01 {
+        return Ok(());
+    }
+    let r = TREE_GUIDE_ELBOW_RADIUS_PX.min(vert_len).min(horiz_len).max(0.0);
+    let mut path = PathBuilder::new();
+    path.push(PathCommand::Move(PathPoint::new(stem_x, y_top).map_err(service)?)).map_err(service)?;
+    if r >= 0.5 {
+        let turn_y = mid_y - r;
+        if turn_y > y_top + 0.01 {
+            path.push(PathCommand::Line(PathPoint::new(stem_x, turn_y).map_err(service)?)).map_err(service)?;
+        }
+        let turn_end_x = stem_x + dir * r;
+        path.push(PathCommand::Quadratic {
+            control: PathPoint::new(stem_x, mid_y).map_err(service)?,
+            end: PathPoint::new(turn_end_x, mid_y).map_err(service)?,
+        }).map_err(service)?;
+        if (end_x - turn_end_x) * dir > 0.01 {
+            path.push(PathCommand::Line(PathPoint::new(end_x, mid_y).map_err(service)?)).map_err(service)?;
+        }
+    } else {
+        if vert_len > 0.01 {
+            path.push(PathCommand::Line(PathPoint::new(stem_x, mid_y).map_err(service)?)).map_err(service)?;
+        }
+        if horiz_len > 0.01 {
+            path.push(PathCommand::Line(PathPoint::new(end_x, mid_y).map_err(service)?)).map_err(service)?;
+        }
+    }
+    append_guide_stroke(paint, path, stroke_w, crate::vector_stroke::StrokeCap::Round, dash, color, clip)
+}
+
 fn append_tree_fraction(
     paint: &mut CellPaint, [x, y, w, h]: [f64; 4], color: crate::color::ProfiledColor,
-    ctx: &CellRenderContext, clip: VectorClipRect,
+    clip: VectorClipRect,
 ) -> Result<(), ToolkitError> {
-    use crate::vector_path::{PathBuilder, PathCommand, PathFillRule, PathPoint};
+    use crate::vector_path::{FlattenOptions, PathBuilder, PathCommand, PathFillRule, PathPoint};
     let mut path = PathBuilder::new();
     for (i, (px, py)) in [(x, y), (x + w, y), (x + w, y + h), (x, y + h)].into_iter().enumerate() {
         let pt = PathPoint::new(px, py).map_err(service)?;
@@ -3087,7 +3548,7 @@ fn append_tree_fraction(
     }
     path.push(PathCommand::Close).map_err(service)?;
     let fill = crate::vector_render::VectorFill {
-        path: std::sync::Arc::new(path.snapshot().flatten(ctx.flatten).map_err(service)?),
+        path: std::sync::Arc::new(path.snapshot().flatten(FlattenOptions::default()).map_err(service)?),
         color, rule: PathFillRule::NonZero,
     };
     paint.clipped_fills.push(fill.with_clip(clip).into());
@@ -3119,36 +3580,13 @@ impl TreeLineStyle {
         Ok(Self { width, dashes: (on > 0.0).then_some((on, off)) })
     }
 
-    fn dash_rectangles(&self, start: (f64, f64), finish: (f64, f64)) -> Vec<[f64; 4]> {
-        let ((x1, y1), (x2, y2)) = ((start.0 + 0.5, start.1 + 0.5), (finish.0 + 0.5, finish.1 + 0.5));
-        let len = (x2 - x1).abs() + (y2 - y1).abs();
-        if len <= 0.0 || self.width <= 0.0 { return Vec::new(); }
-        let mut spans = Vec::new();
+    fn stroke_dash(&self) -> Result<Option<crate::vector_stroke::StrokeDash>, ToolkitError> {
         match self.dashes {
-            Some((on, off)) if off > 0.0 => {
-                let period = on + off;
-                let (mut pos, mut t) = (0.5 % period, 0.0);
-                while t < len {
-                    if pos < on {
-                        let stop = (t + on - pos).min(len);
-                        spans.push((t, stop));
-                        t = stop;
-                        pos = on;
-                    } else { t += period - pos; pos = 0.0; }
-                }
+            Some((on, off)) if on > 0.0 && off > 0.0 => {
+                crate::vector_stroke::StrokeDash::new(&[on, off], 0.5).map(Some).map_err(service)
             }
-            _ => spans.push((0.0, len)),
+            _ => Ok(None),
         }
-        let half = self.width / 2.0;
-        let horiz = y1 == y2;
-        let dir = if horiz { (x2 - x1).signum() } else { (y2 - y1).signum() };
-        spans.into_iter().map(|(a, b)| if horiz {
-            let (p, q) = (x1 + dir * a, x1 + dir * b);
-            [p.min(q), y1 - half, (q - p).abs(), self.width]
-        } else {
-            let (p, q) = (y1 + dir * a, y1 + dir * b);
-            [x1 - half, p.min(q), self.width, (q - p).abs()]
-        }).collect()
     }
 }
 
@@ -3381,7 +3819,13 @@ impl TreeViewWidgetClass {
             || i64::from(frame.bounds.width()) != i64::from(actual.width)
             || i64::from(frame.bounds.height()) != i64::from(actual.height)
         { return Err(class_stale()); }
-        let wins = if draw.widget.get_realized() { Some(view.native_window_set().map_err(native_class_error)?) } else { None };
+        let wins = if draw.widget.get_realized()
+            && (!draw.widget.in_raster_toplevel() || view.0.native_windows.borrow().is_some())
+        {
+            Some(view.native_window_set().map_err(native_class_error)?)
+        } else {
+            None
+        };
         let target = draw.context.target_window()?;
         let is_target = |idx: usize| target.as_ref().is_none_or(|t| wins.as_ref().is_some_and(|ws| ws[idx].shares_object_with(t)));
         let mut ctx = frame.context.clone();
@@ -3403,7 +3847,7 @@ impl TreeViewWidgetClass {
             for batch in paint.clipped_fills.chunks(crate::vector_render::MAX_VECTOR_FILL_JOBS) {
                 draw.context.paint_vector_paints(batch).map_err(drawing_error)?;
             }
-            self.draw_bin_children(&view, draw, &frame)?;
+            self.draw_bin_children(&view, &draw.context, &frame)?;
         } else if is_target(TREE_NATIVE_MAIN) {
             let clip = VectorClipRect::from_rect(frame.bounds).map_err(drawing_error)?;
             let mut paint = CellPaint::default();
@@ -3412,20 +3856,33 @@ impl TreeViewWidgetClass {
         }
         if is_target(TREE_NATIVE_HEADER) && view.get_headers_visible() {
             let shift = tree_native_coordinate(-view.get_hadjustment().get_value()).map_err(native_class_error)?;
-            let hctx = draw.context.translated(i64::from(shift) + frame.bounds.x(), frame.bounds.y()).map_err(drawing_error)?;
-            for col in view.get_columns() {
-                let hdr = col.header();
-                if col.get_visible() && hdr.widget().is_drawable() { hdr.widget().draw_checked(&hctx)?; }
+            let header_clip = PixelRect::new(
+                frame.bounds.x(), frame.bounds.y(), frame.bounds.width(),
+                view.effective_header_height().min(frame.bounds.height()),
+            ).map_err(drawing_error)?;
+            if let Some(vis_clip) = draw.context.clip.intersection(header_clip) {
+                let mut hctx = draw.context.translated(i64::from(shift) + frame.bounds.x(), frame.bounds.y()).map_err(drawing_error)?;
+                let shifted_clip = PixelRect::new(
+                    vis_clip.x() - i64::from(shift) - frame.bounds.x(),
+                    vis_clip.y() - frame.bounds.y(),
+                    vis_clip.width(),
+                    vis_clip.height(),
+                ).map_err(drawing_error)?;
+                hctx.clip = hctx.clip.intersection(shifted_clip).unwrap_or(shifted_clip);
+                for col in view.get_columns() {
+                    let hdr = col.header();
+                    if col.get_visible() && hdr.widget().is_drawable() { hdr.widget().draw_checked(&hctx)?; }
+                }
             }
         }
         Ok(false)
     }
 
-    fn draw_bin_children(&self, view: &TreeView, draw: &WidgetDraw, frame: &TreeViewFrame) -> Result<(), ToolkitError> {
+    fn draw_bin_children(&self, view: &TreeView, draw_ctx: &crate::widget::WidgetDrawContext, frame: &TreeViewFrame) -> Result<(), ToolkitError> {
         let Some(ed) = view.get_edit_widget().map(|e| e.widget()) else { return Ok(()); };
         if !ed.is_visible() || !ed.get_mapped() { return Ok(()); }
         let Some(o) = view.child_window_origin(&ed) else { return Ok(()); };
-        let ctx = draw.context.translated(frame.bounds.x() + i64::from(o.x), frame.bounds.y() + i64::from(o.y)).map_err(drawing_error)?;
+        let ctx = draw_ctx.translated(frame.bounds.x() + i64::from(o.x), frame.bounds.y() + i64::from(o.y)).map_err(drawing_error)?;
         ed.draw_checked(&ctx).map(drop)
     }
 
@@ -3873,5 +4330,41 @@ mod branch_tests {
         assert_eq!(tree.expander_slot(3, 200).unwrap().start, child.end);
         tree.set_enable_tree_lines(false).unwrap();
         assert!(tree.get_show_expanders());
+    }
+
+    #[test]
+    fn curved_guide_axis_snapping_and_theme_colors_are_deterministic() {
+        assert_eq!(snap_guide_axis(37.0, 1.0, 1.0), 37.5);
+        assert!((snap_guide_axis(37.0, 2.0, 1.5) * 1.5 - 56.0).abs() < 1.0e-9);
+        assert_eq!(snap_guide_axis(37.0, 2.0, 2.0), 37.0);
+
+        let to_u8_rgb = |c: crate::color::ProfiledColor| {
+            let [r, g, b] = c.channels();
+            (
+                (r * 255.0).round() as u8,
+                (g * 255.0).round() as u8,
+                (b * 255.0).round() as u8,
+            )
+        };
+        let pal_for = |t: &crate::theme::Theme| crate::widget_paint::WidgetPaintPalette {
+            background: t.palette.surfaces.canvas.profiled_in(crate::color::RgbProfile::Srgb),
+            border: t.palette.borders.strong.profiled_in(crate::color::RgbProfile::Srgb),
+            text: t.palette.text.primary.profiled_in(crate::color::RgbProfile::Srgb),
+        };
+
+        let light = crate::theme::Theme::light();
+        crate::theme::set_theme(light.clone());
+        let light_guide = to_u8_rgb(tree_guide_color(false, true, pal_for(&light)).unwrap());
+        assert_eq!(light_guide, (0x92, 0xa4, 0xbc));
+
+        let dark = crate::theme::Theme::dark();
+        crate::theme::set_theme(dark.clone());
+        let dark_guide = to_u8_rgb(tree_guide_color(false, true, pal_for(&dark)).unwrap());
+        let dark_bg = to_u8_rgb(dark.palette.surfaces.canvas.profiled_in(crate::color::RgbProfile::Srgb));
+        let lift = (i32::from(dark_guide.0) - i32::from(dark_bg.0))
+            + (i32::from(dark_guide.1) - i32::from(dark_bg.1))
+            + (i32::from(dark_guide.2) - i32::from(dark_bg.2));
+        assert!(lift >= 45, "dark guide should be subtly brighter than canvas, got lift {lift}");
+        crate::theme::set_theme(light);
     }
 }

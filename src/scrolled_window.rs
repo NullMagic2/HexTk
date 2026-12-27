@@ -521,6 +521,7 @@ impl ScrolledWindow {
         };
         self.inner.child.replace(Some(BinChild { widget, auto_viewport, handler }));
         tr.publish_now()?;
+        self.update_use_indicators();
         if st.is_visible() { self.widget().queue_resize()?; }
         self.internal_changed(ScrolledWindowBody::Child, false, false);
         Ok(())
@@ -536,6 +537,7 @@ impl ScrolledWindow {
         st.disconnect_changed(bin.handler);
         st.release_container_parent(self.inner.owner);
         if let Some(tr) = tr { tr.publish_now()?; }
+        self.update_use_indicators();
         if st.is_visible() && !self.widget().is_destroyed() { self.widget().queue_resize()?; }
         self.internal_changed(ScrolledWindowBody::Child, false, false);
         Ok(())
@@ -580,7 +582,12 @@ impl ScrolledWindow {
         Ok(())
     }
 
+    fn reserves_scrollbar_space(&self) -> bool {
+        self.child().is_some_and(|c| c.widget_state().has_style_type("GtkTreeView"))
+    }
+
     pub fn use_overlay_indicators(&self) -> bool {
+        if self.reserves_scrollbar_space() { return false; }
         let setting = self.widget().setting_boolean(OVERLAY_SCROLLING_SETTING, DEFAULT_OVERLAY_SCROLLING);
         let vetoed = std::env::var_os("GTK_OVERLAY_SCROLLING").as_deref() == Some(std::ffi::OsStr::new("0"));
         self.get_overlay_scrolling() && setting && !vetoed

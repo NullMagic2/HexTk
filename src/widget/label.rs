@@ -5,6 +5,7 @@
 //! LabelRenderServices; mnemonic registration uses the focus module.
 
 use super::*;
+use crate::accessibility::AccessibleRole;
 use crate::accelerator::{
     ACCEL_ALT, ACCEL_CONTROL, ACCEL_HYPER, ACCEL_META, ACCEL_MOD4, ACCEL_SHIFT, ACCEL_SUPER,
 };
@@ -23,6 +24,11 @@ use crate::gesture::{
     EventSequenceState, GESTURE_ANY_BUTTON, Gesture, GestureDrag, GestureMultiPress, GesturePress,
 };
 use crate::keysym::{KEYVAL_VOID_SYMBOL, lower_keyval, unicode_to_keyval};
+use crate::label_decoration::{
+    LabelAlignment, LabelDecoration, LabelDecorationInsets, LabelDecorationLayout,
+    LabelDecorationStyle, LabelRole, LabelRuleStyle, ResolvedLabelDecorationStyle,
+    SECTION_HEADING_STYLE_CLASS, paint_label_decoration,
+};
 use crate::menu::Menu;
 use crate::scaling::ScaleFactor;
 use crate::selection_data::{SelectionData, SelectionTarget, SharedTargetList, TEXT_ENCODING_TARGETS};
@@ -246,6 +252,10 @@ pub struct LabelSnapshot {
     pub width_chars: i32,
     pub max_width_chars: i32,
     pub justification: LabelJustification,
+    pub role: LabelRole,
+    pub decoration: LabelDecoration,
+    pub rule_style: LabelRuleStyle,
+    pub decoration_style: LabelDecorationStyle,
 }
 
 impl LabelSnapshot {
@@ -634,6 +644,9 @@ struct PaintedLabel {
     flags: WidgetStateFlags,
     fills: Vec<VectorClippedFill>,
     linear: bool,
+    text_rect: Option<[f64; 4]>,
+    theme_gen: u64,
+    effects_gen: u64,
 }
 
 struct LabelRender {
@@ -711,11 +724,33 @@ impl LabelRender {
         })
     }
 
+    fn decoration_resolved(&self) -> ResolvedLabelDecorationStyle {
+        ResolvedLabelDecorationStyle::current(self.source.role, &self.source.decoration_style)
+    }
+
+    fn decoration_insets(&self) -> LabelDecorationInsets {
+        if self.source.decoration.is_none() {
+            return LabelDecorationInsets::default();
+        }
+        let resolved = self.decoration_resolved();
+        LabelDecorationInsets::for_decoration(self.source.decoration, self.source.rule_style, &resolved)
+    }
+
     fn insets(&self) -> Result<[i32; 4], ToolkitError> {
         let css = self.style.computed();
+        let deco = self.decoration_insets();
+        let deco_sides = [deco.left, deco.top, deco.right, deco.bottom];
         let mut out = [0; 4];
-        for (dst, pad) in out.iter_mut().zip([css.padding.left, css.padding.top, css.padding.right, css.padding.bottom]) {
-            *dst = pad.checked_add(css.border_width).and_then(|v| i32::try_from(v).ok()).ok_or_else(err_overflow)?;
+        for ((dst, pad), extra) in out
+            .iter_mut()
+            .zip([css.padding.left, css.padding.top, css.padding.right, css.padding.bottom])
+            .zip(deco_sides)
+        {
+            *dst = pad
+                .checked_add(css.border_width)
+                .and_then(|v| i32::try_from(v).ok())
+                .and_then(|v| v.checked_add(extra))
+                .ok_or_else(err_overflow)?;
         }
         Ok(out)
     }
@@ -839,7 +874,16 @@ impl LabelRender {
         };
         let along = along.ok_or_else(err_overflow)?;
         let add = |v: u32| i32::try_from(v.max(css_min)).ok().and_then(|v| v.checked_add(along)).ok_or_else(err_overflow);
-        Ok((WidgetAxisSize { minimum: add(minimum)?, natural: add(natural)? }, baseline))
+        let mut size = WidgetAxisSize { minimum: add(minimum)?, natural: add(natural)? };
+        if axis == WidgetLayoutAxis::Vertical {
+            let deco_min = self.decoration_insets().min_height;
+            if deco_min > 0 {
+                let min_h = i32::try_from(deco_min).map_err(|_| err_overflow())?;
+                size.minimum = size.minimum.max(min_h);
+                size.natural = size.natural.max(min_h);
+            }
+        }
+        Ok((size, baseline))
     }
 
     fn link_regions(&self, layout: Option<&ShapedTextLayout>) -> Result<Vec<(usize, GdkWindowRegion)>, ToolkitError> {
@@ -905,7 +949,58 @@ impl LabelRender {
         Ok(self.geometry(self.link_regions(Some(&layout))?))
     }
 
-    fn paint_frame(&self, draw: &WidgetDraw, bounds: PixelRect, text: &[VectorClippedFill], linear: bool) -> Result<(), ToolkitError> {
+    fn fallback_text_rect(&self, bounds: PixelRect) -> Result<[f64; 4], ToolkitError> {
+        let content = crate::widget_paint::inset(bounds, self.padding()?).map_err(stage("layout content"))?;
+        let xalign = match self.label.widget().direction() {
+            WidgetLayoutDirection::LeftToRight => f64::from(self.source.xalign),
+            WidgetLayoutDirection::RightToLeft => 1.0 - f64::from(self.source.xalign),
+        };
+        let x = content.x() as f64 + f64::from(content.width()) * xalign;
+        let y = content.y() as f64 + f64::from(content.height()) * f64::from(self.source.yalign);
+        Ok([x, y, 0.0, 0.0])
+    }
+
+    fn decoration_layout(&self) -> Result<Option<LabelDecorationLayout>, ToolkitError> {
+        if self.source.decoration.is_none() || self.source.effective_angle() != 0.0 {
+            return Ok(None);
+        }
+        let bounds = self.bounds()?;
+        if bounds.is_empty() {
+            return Ok(None);
+        }
+        let [tx, ty, tw, th] = if let Some(rich) = &self.rich {
+            let placement = self.rich_placement(rich)?;
+            let [lx, lw, lh] = Self::rich_extents(&placement.layout);
+            [placement.origin.0 as f64 + lx, placement.origin.1 as f64, lw, lh]
+        } else if self.source.text.is_empty() {
+            self.fallback_text_rect(bounds)?
+        } else {
+            let placed = self.placed_layout()?;
+            let origin = placed.options().origin;
+            [origin.x(), origin.y(), Self::layout_width(&placed), placed.height()]
+        };
+        let resolved = self.decoration_resolved();
+        Ok(Some(LabelDecorationLayout::compute(
+            self.source.decoration,
+            self.label.widget().direction(),
+            bounds,
+            tx,
+            ty,
+            tw,
+            th,
+            self.source.rule_style,
+            &resolved,
+        )))
+    }
+
+    fn paint_frame(
+        &self,
+        draw: &WidgetDraw,
+        bounds: PixelRect,
+        text_rect: Option<[f64; 4]>,
+        text: &[VectorClippedFill],
+        linear: bool,
+    ) -> Result<(), ToolkitError> {
         let css = self.style.computed();
         let context = WidgetDrawContext {
             clip: draw.context.clip.intersection(bounds).expect("visible bounds were checked above"),
@@ -926,6 +1021,33 @@ impl LabelRender {
                     }
                 }
             }
+        }
+        let has_deco = !self.source.decoration.is_none() && self.source.effective_angle() == 0.0;
+        if has_deco {
+            if !fills.is_empty() {
+                context
+                    .paint_vector_fills_with_compositing(&fills, VectorCompositing::QuantizedLayers)
+                    .map_err(stage("background paint"))?;
+                fills.clear();
+            }
+            let [tx, ty, tw, th] = match text_rect {
+                Some(rect) => rect,
+                None => self.fallback_text_rect(bounds)?,
+            };
+            let resolved = self.decoration_resolved();
+            let deco_layout = LabelDecorationLayout::compute(
+                self.source.decoration,
+                self.label.widget().direction(),
+                bounds,
+                tx,
+                ty,
+                tw,
+                th,
+                self.source.rule_style,
+                &resolved,
+            );
+            paint_label_decoration(&context, &deco_layout, self.source.rule_style, &resolved)
+                .map_err(stage("label decoration"))?;
         }
         if !linear && context.paint_text_masks(&fills, text).map_err(stage("grayscale text"))? {
             return Ok(());
@@ -949,13 +1071,17 @@ impl LabelRender {
         };
         if let Some(rich) = &self.rich {
             let placement = self.rich_placement(rich)?;
+            let [lx, lw, lh] = Self::rich_extents(&placement.layout);
+            let text_rect = Some([placement.origin.0 as f64 + lx, placement.origin.1 as f64, lw, lh]);
             let (text, linear) = self.rich_fills(rich, &placement)?;
             let geometry = (!self.source.links.is_empty()).then(|| self.rich_link_regions(&placement).ok().map(|r| self.geometry(r))).flatten();
-            self.paint_frame(draw, bounds, &text, linear)?;
+            self.paint_frame(draw, bounds, text_rect, &text, linear)?;
             self.label.inner.link_geometry.replace(geometry);
             return Ok(());
         }
         let widget = self.label.widget();
+        let theme_gen = crate::theme::theme_generation();
+        let effects_gen = crate::effects::effect_generation();
         let reusable = !self.source.selectable && self.source.links.is_empty();
         if reusable
             && let Some(last) = self.label.inner.layouts.borrow().paint.clone()
@@ -970,8 +1096,9 @@ impl LabelRender {
             && last.scale == draw.context.device_scale()
             && last.description == self.base_font_description
             && last.css == css
+            && (self.source.decoration.is_none() || (last.theme_gen == theme_gen && last.effects_gen == effects_gen))
         {
-            return self.paint_frame(draw, bounds, &last.fills, last.linear);
+            return self.paint_frame(draw, bounds, last.text_rect, &last.fills, last.linear);
         }
         let painted = WidgetPaintSnapshot::capture_label_with_direction(&self.label, bounds, widget.direction())
             .map_err(stage("paint capture"))?
@@ -982,6 +1109,10 @@ impl LabelRender {
                 self.font.clone(), style, self.services.flatten, self.direction, &self.services.shaping, 0.0, self.selection_policy()?,
             )
             .map_err(stage("text paint"))?;
+        let text_rect = painted.shaped_text_layout().map(|layout| {
+            let origin = layout.options().origin;
+            [origin.x(), origin.y(), Self::layout_width(layout), layout.height()]
+        });
         let text: Vec<_> = painted
             .fills()
             .iter()
@@ -989,13 +1120,14 @@ impl LabelRender {
             .map(|(i, f)| VectorClippedFill { fill: f.clone(), clip: painted.clips().and_then(|c| c.get(i)).copied().flatten() })
             .collect();
         let linear = painted.requires_linear_samples();
-        self.paint_frame(draw, bounds, &text, linear)?;
+        self.paint_frame(draw, bounds, text_rect, &text, linear)?;
         if reusable {
             self.label.inner.layouts.borrow_mut().paint = Some(Rc::new(PaintedLabel {
                 source: self.source.clone(), services: self.services.clone(), font: self.font.clone(),
                 base_font: self.base_font.clone(), description: self.base_font_description.clone(),
                 css, bounds, baseline: widget.allocated_baseline(), direction: widget.direction(),
                 scale: draw.context.device_scale(), flags: widget.get_state_flags(), fills: text, linear,
+                text_rect, theme_gen, effects_gen,
             }));
         }
         let geometry = (!self.source.links.is_empty())
@@ -1233,7 +1365,14 @@ impl LabelRender {
                 let ascent = layout.lines().first().map_or(0.0, |l| l.body.line_metrics().ascent);
                 let baseline = label_render_pixels(ascent.floor())?.checked_add(top as u32).and_then(|v| i32::try_from(v).ok()).ok_or_else(err_overflow)?;
                 let h = layout.height();
-                Ok((pair(h, h)?, baseline))
+                let mut size = pair(h, h)?;
+                let deco_min = self.decoration_insets().min_height;
+                if deco_min > 0 {
+                    let min_h = i32::try_from(deco_min).map_err(|_| err_overflow())?;
+                    size.minimum = size.minimum.max(min_h);
+                    size.natural = size.natural.max(min_h);
+                }
+                Ok((size, baseline))
             }
         }
     }
@@ -1855,6 +1994,8 @@ impl Label {
             selectable: false, selection: LabelSelection::default(), ellipsize: TextEllipsizeMode::None,
             lines: LABEL_DEFAULT_LINES, width_chars: LABEL_DEFAULT_WIDTH_CHARS,
             max_width_chars: LABEL_DEFAULT_WIDTH_CHARS, justification: LabelJustification::Left,
+            role: LabelRole::Label, decoration: LabelDecoration::None,
+            rule_style: LabelRuleStyle::Single, decoration_style: LabelDecorationStyle::default(),
         };
         let label = Self {
             inner: Rc::new_cyclic(|weak| LabelInner {
@@ -1872,6 +2013,7 @@ impl Label {
         };
         let widget = label.widget();
         widget.set_has_window(false).expect("fresh windowless Label");
+        widget.style_class().set_accessible_role(AccessibleRole::LABEL);
         let body = label.downgrade();
         widget.set_owned_body_capture(move || body.upgrade().map(OwnedWidget::new)).expect("fresh label body capture");
         widget.inner.label_body.replace(Some(label.downgrade()));
@@ -1924,6 +2066,51 @@ impl Label {
     pub fn width_chars(&self) -> i32 { self.snapshot().width_chars }
     pub fn max_width_chars(&self) -> i32 { self.snapshot().max_width_chars }
     pub fn justify(&self) -> LabelJustification { self.snapshot().justification }
+    pub fn role(&self) -> LabelRole { self.snapshot().role }
+    pub fn decoration(&self) -> LabelDecoration { self.snapshot().decoration }
+    pub fn rule_style(&self) -> LabelRuleStyle { self.snapshot().rule_style }
+    pub fn decoration_style(&self) -> LabelDecorationStyle { self.snapshot().decoration_style }
+    pub fn alignment(&self) -> LabelAlignment { LabelAlignment::from_xalign(self.snapshot().xalign) }
+
+    pub fn decoration_layout(&self) -> Result<Option<LabelDecorationLayout>, ToolkitError> {
+        self.render_with(LabelRender::decoration_layout)
+    }
+
+    pub fn set_role(&self, role: LabelRole) {
+        if self.widget().is_destroyed() { return; }
+        let widget = self.widget();
+        if let Ok(ctx) = widget.get_style_context() {
+            match role {
+                LabelRole::SectionHeading => { let _ = ctx.add_class(SECTION_HEADING_STYLE_CLASS); }
+                LabelRole::Label => ctx.remove_class(SECTION_HEADING_STYLE_CLASS),
+            }
+        }
+        let acc_role = role.accessible_role();
+        widget.style_class().set_accessible_role(acc_role);
+        if let Some(acc) = widget.inner.styling.accessible.borrow().clone() {
+            acc.set_role(acc_role);
+        }
+        let _ = self.update(|n| n.role = role);
+    }
+
+    pub fn set_decoration(&self, decoration: LabelDecoration) {
+        if self.widget().is_destroyed() { return; }
+        let _ = self.update(|n| n.decoration = decoration);
+    }
+
+    pub fn set_rule_style(&self, style: LabelRuleStyle) {
+        if self.widget().is_destroyed() { return; }
+        let _ = self.update(|n| n.rule_style = style);
+    }
+
+    pub fn set_decoration_style(&self, style: LabelDecorationStyle) {
+        if self.widget().is_destroyed() { return; }
+        let _ = self.update(|n| n.decoration_style = style);
+    }
+
+    pub fn set_alignment(&self, alignment: LabelAlignment) {
+        self.set_xalign(alignment.to_xalign());
+    }
 
     pub fn set_attributes(&self, attributes: Option<&LabelAttributes>) -> Result<(), WidgetError> {
         let mut next = (*self.snapshot()).clone();
@@ -1972,6 +2159,16 @@ impl Label {
             return Ok(());
         }
         let display = (before.text != next.text).then(|| PropertyChange { previous: before.text.to_string(), current: next.text.to_string() });
+        let deco_resize = before.role != next.role
+            || ((before.decoration != next.decoration
+                || before.rule_style != next.rule_style
+                || before.decoration_style != next.decoration_style)
+                && {
+                    let prev_res = ResolvedLabelDecorationStyle::current(before.role, &before.decoration_style);
+                    let next_res = ResolvedLabelDecorationStyle::current(next.role, &next.decoration_style);
+                    LabelDecorationInsets::for_decoration(before.decoration, before.rule_style, &prev_res)
+                        != LabelDecorationInsets::for_decoration(next.decoration, next.rule_style, &next_res)
+                });
         let resize = before.label != next.label || before.use_underline != next.use_underline
             || before.use_markup != next.use_markup || before.markup_attributes != next.markup_attributes
             || before.links != next.links || before.angle != next.angle
@@ -1979,7 +2176,8 @@ impl Label {
             || before.wrap != next.wrap || before.wrap_mode != next.wrap_mode
             || before.single_line_mode != next.single_line_mode || before.ellipsize != next.ellipsize
             || before.lines != next.lines || before.width_chars != next.width_chars
-            || before.max_width_chars != next.max_width_chars || before.justification != next.justification;
+            || before.max_width_chars != next.max_width_chars || before.justification != next.justification
+            || deco_resize;
         let after = Rc::new(next);
         self.inner.snapshot.replace(after.clone());
         if policy == LabelCommit::Justification { self.notify("justify"); }

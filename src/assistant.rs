@@ -201,10 +201,7 @@ impl Assistant {
         root.pack_end(OwnedWidget::new(action_area.clone()), false, true, 0)?;
         window.set_child(Some(&OwnedWidget::new(root.clone())))?;
         let header = if use_header_bar {
-            let h = HeaderBar::new().map_err(chrome)?;
-            h.set_show_close_button(false);
-            window.set_titlebar(Some(&OwnedWidget::new(h.clone())))?;
-            h.widget().set_visible(true)?;
+            let h = window.install_base_header_bar(None, false).map_err(chrome)?;
             Some(h)
         } else { None };
         let translations = crate::localization::TranslationContext::new();

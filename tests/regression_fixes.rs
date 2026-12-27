@@ -175,14 +175,14 @@ fn all_four_rounded_window_corners_resolve_css_and_produce_transparent_cuts() {
         "all 4 CSD corners must be rounded, got {csd_radii:?}"
     );
 
-    // Explicit set_rounded_corners(true) must not be shadowed by titled CSD windows.
+    // Explicit set_rounded_corners(true) resolves to the unified 20 px base window corner radius.
     window.set_rounded_corners(true);
     let rounded_radii = window.corner_radii(400, 300);
-    assert_eq!(rounded_radii, [12.0, 12.0, 12.0, 12.0]);
+    assert_eq!(rounded_radii, [20.0, 20.0, 20.0, 20.0]);
 
     // Larger CSS border-radius on window must override the smaller fallback across all 4 corners.
     let css = hex_toolkit::css::CssProvider::new();
-    css.load_from_data("window { border-radius: 16px; }", 1000)
+    css.load_from_data("window { border-radius: 24px; }", 1000)
         .expect("load window css");
     window
         .widget()
@@ -190,11 +190,11 @@ fn all_four_rounded_window_corners_resolve_css_and_produce_transparent_cuts() {
         .unwrap()
         .add_provider(css.stylesheet());
     let css_radii = window.corner_radii(400, 300);
-    assert_eq!(css_radii, [16.0, 16.0, 16.0, 16.0]);
+    assert_eq!(css_radii, [24.0, 24.0, 24.0, 24.0]);
 
     // Undecorated window with set_rounded_corners(true) keeps all four rounded corners.
     let _ = window.set_decorated(false);
-    assert_eq!(window.corner_radii(400, 300), [16.0, 16.0, 16.0, 16.0]);
+    assert_eq!(window.corner_radii(400, 300), [24.0, 24.0, 24.0, 24.0]);
 
     // Corner cuts must cover all four outer corner pixels (TL, TR, BR, BL).
     let cuts = hex_toolkit::gdk_window::rounded_corner_cuts(100, 80, [14.0; 4]);

@@ -12,12 +12,14 @@ use crate::effects::{
 use crate::surface::RgbaPixel;
 use std::ptr;
 
-/// Logical reach of the shadow, and the corner radius it follows at the top.
-const REACH: i32 = 16;
-const RADIUS: i32 = 8;
-/// GTK's decoration rules: offset, spread, blur and opacity, then the opacity of the border.
-const ACTIVE: [f64; 5] = [3.0, 1.0, 9.0, 0.5, 0.23];
-const BACKDROP: [f64; 5] = [2.0, 2.0, 6.0, 0.2, 0.18];
+/// Logical reach of the shadow, and the corner radius it follows on restored windows.
+const REACH: i32 = 34;
+const RADIUS: i32 = 20;
+/// Base window decoration rules: offset, spread, blur and opacity, then border opacity.
+/// Matches Gemini Neon Classic Light (#171524 at 32%, offset 0/12, blur 26, spread -7).
+const ACTIVE: [f64; 5] = [12.0, -7.0, 26.0, 0.32, 0.14];
+const BACKDROP: [f64; 5] = [8.0, -7.0, 18.0, 0.16, 0.10];
+const SHADOW_RGB: (u8, u8, u8) = (0x17, 0x15, 0x24);
 
 struct Side {
     surface: *mut WlProxy,
@@ -299,7 +301,12 @@ fn pixels_with_plan(
                 0.0
             };
             let alpha = 1.0 - (1.0 - plan.shade * across * down) * (1.0 - plan.border * line);
-            result.push(RgbaPixel::new(0, 0, 0, (alpha * 255.0).round() as u8));
+            result.push(RgbaPixel::new(
+                SHADOW_RGB.0,
+                SHADOW_RGB.1,
+                SHADOW_RGB.2,
+                (alpha * 255.0).round() as u8,
+            ));
         }
     }
     result
@@ -325,22 +332,26 @@ fn distance([x, y]: [f64; 2], [width, height]: [f64; 2], radius: f64) -> f64 {
 
 #[test]
 fn shadow_fades_outward_and_has_a_border() {
-    let window = [100, 60];
+    let window = [140, 100];
     let strips = strips(window[0], window[1]);
     let left = pixels(strips[2], window, 1, true);
-    let row = &left[20 * REACH as usize..21 * REACH as usize];
+    let reach = REACH as usize;
+    let row = &left[20 * reach..21 * reach];
     assert!(row.windows(2).all(|pair| pair[0].alpha <= pair[1].alpha));
-    assert!(row[0].alpha <= 1);
+    assert!(row[0].alpha <= 4);
     // The border pixel is clearly darker than the shadow beside it.
-    assert!(row[15].alpha > row[14].alpha + 25);
+    assert!(row[reach - 1].alpha > row[reach - 2].alpha + 20);
     let below = pixels(strips[1], window, 1, true);
     let above = pixels(strips[0], window, 1, true);
     let width = strips[0][2] as usize;
     // The shadow falls downward.
-    assert!(below[(RADIUS as usize + 4) * width + width / 2].alpha > above[11 * width + width / 2].alpha);
+    assert!(
+        below[(RADIUS as usize + 8) * width + width / 2].alpha
+            > above[(REACH as usize - 8) * width + width / 2].alpha
+    );
     // The backdrop shadow is lighter.
     let backdrop = pixels(strips[2], window, 1, false);
-    assert!(backdrop[20 * 16 + 12].alpha < row[12].alpha);
+    assert!(backdrop[20 * reach + (reach - 4)].alpha < row[reach - 4].alpha);
 }
 
 #[test]

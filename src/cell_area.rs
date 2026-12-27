@@ -102,6 +102,12 @@ pub struct CellAreaAllocation {
     pub background: PixelRect,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct CellAreaLeadingSummary {
+    pub leading_icon: Option<crate::cell_renderer::CellLeadingIconMetrics>,
+    pub first_content_inset: u32,
+}
+
 #[derive(Clone)]
 pub struct CellAreaApply {
     pub model: ColumnModel,
@@ -433,6 +439,56 @@ impl CellArea {
         self.measure(ctx, host, BoxOrientation::Horizontal, Some(height))
     }
 
+    pub(crate) fn leading_cell_summary(
+        &self,
+        context: &CellAreaContext,
+        host: &CellRenderContext,
+    ) -> Result<CellAreaLeadingSummary, ToolkitError> {
+        self.validate_context(context)?;
+        let edge_pad = if host.direction == WidgetLayoutDirection::RightToLeft {
+            host.style.padding.right
+        } else {
+            host.style.padding.left
+        };
+        let pad_total = host.style.padding.left.saturating_add(host.style.padding.right);
+        let groups = self.cell_groups()?;
+        let cached = context.group_requests(self.orientation(), None, &groups);
+        for (group_idx, group) in groups.iter().enumerate() {
+            for (r, p) in &group.cells {
+                if !r.is_effectively_visible() {
+                    continue;
+                }
+                if let Some(mut icon) = r.leading_icon_metrics(host)? {
+                    let natural_slot = icon.slot_width.saturating_add(pad_total);
+                    let allocated_slot = if p.fixed_size && group.cells.len() == 1 {
+                        cached.get(group_idx).map_or(natural_slot, |req| req.natural.max(natural_slot))
+                    } else {
+                        natural_slot
+                    };
+                    let (xpad, _) = r.get_padding();
+                    let snap = r.snapshot();
+                    let inner_w = allocated_slot
+                        .saturating_sub(pad_total)
+                        .saturating_sub(u32::from(xpad) * 2);
+                    let align_pad = (f64::from(inner_w.saturating_sub(icon.graphic_width)) * f64::from(snap.xalign)).round() as u32;
+                    icon.slot_width = allocated_slot;
+                    icon.graphic_start = edge_pad.saturating_add(u32::from(xpad)).saturating_add(align_pad);
+                    icon.center_offset = f64::from(icon.graphic_start) + f64::from(icon.graphic_width) * 0.5;
+                    return Ok(CellAreaLeadingSummary {
+                        leading_icon: Some(icon),
+                        first_content_inset: icon.graphic_start,
+                    });
+                }
+                let (xpad, _) = r.get_padding();
+                return Ok(CellAreaLeadingSummary {
+                    leading_icon: None,
+                    first_content_inset: edge_pad.saturating_add(u32::from(xpad)),
+                });
+            }
+        }
+        Ok(CellAreaLeadingSummary { leading_icon: None, first_content_inset: edge_pad })
+    }
+
     fn inner_cell_area(&self, host: &CellRenderContext, rect: PixelRect) -> Result<PixelRect, ToolkitError> {
         let p = host.style.padding;
         let (l, r) = clipped_insets(p.left, p.right, rect.width());
@@ -531,7 +587,7 @@ impl CellArea {
     ) -> Result<Vec<CellRequest>, ToolkitError> {
         let mut out = Vec::new();
         for (r, p) in cells {
-            if r.get_visible() {
+            if r.is_effectively_visible() {
                 out.push((r.clone(), *p, self.request_renderer(r, self.orientation(), host, cross)?));
             }
         }
@@ -554,7 +610,7 @@ impl CellArea {
             for (idx, group) in groups.iter().enumerate() {
                 let mut gr = CellRequisition::default();
                 for (r, _) in &group.cells {
-                    if !r.get_visible() { continue; }
+                    if !r.is_effectively_visible() { continue; }
                     let req = self.request_renderer(r, axis, host, for_size)?;
                     accumulate_request(&mut total, req, axis == main, spacing)?;
                     accumulate_request(&mut gr, req, axis == main, spacing)?;
@@ -572,7 +628,11 @@ impl CellArea {
         for ((idx, _), sz) in selected.into_iter().zip(sizes) {
             let group = &groups[idx];
             let req = if group.cells.len() == 1 {
-                self.request_renderer(&group.cells[0].0, axis, host, Some(sz))?
+                if !group.cells[0].0.is_effectively_visible() {
+                    CellRequisition::default()
+                } else {
+                    self.request_renderer(&group.cells[0].0, axis, host, Some(sz))?
+                }
             } else {
                 let cells = self.current_requests(&group.cells, host, None)?;
                 let sub = allocate_main(&cells, i64::from(sz), spacing, group.expand_cells)?;
@@ -632,7 +692,7 @@ impl CellArea {
             let mut pos = 0_i64;
             for (group, start, sz) in spans {
                 if let [(r, p)] = group.cells.as_slice() {
-                    if !r.get_visible() { continue; }
+                    if !r.is_effectively_visible() { continue; }
                     if p.align { pos = start; }
                     let s = if p.fixed_size { sz } else {
                         self.request_renderer(r, self.orientation(), host, Some(cross_size))?.natural.min(sz)
@@ -921,7 +981,7 @@ struct BoxCellGroup {
 
 impl BoxCellGroup {
     fn visible(&self) -> bool { self.flagged }
-    fn renderers_visible(&self) -> bool { self.cells.iter().any(|(c, _)| c.get_visible()) }
+    fn renderers_visible(&self) -> bool { self.cells.iter().any(|(c, _)| c.is_effectively_visible()) }
     fn signature(&self) -> Vec<CellRendererId> { self.cells.iter().map(|(c, _)| c.id()).collect() }
 }
 
@@ -1055,7 +1115,7 @@ impl CellAreaContext {
     fn selected_groups(&self, axis: BoxOrientation, for_size: Option<u32>, groups: &[BoxCellGroup]) -> Vec<(usize, CellRequisition)> {
         let last = last_visible_aligned(groups);
         self.group_requests(axis, for_size, groups).into_iter().enumerate()
-            .filter(|(i, r)| r.natural != 0 && (*i <= last || groups[*i].visible()))
+            .filter(|(i, r)| r.natural != 0 && (last.is_some_and(|l| *i <= l) || groups[*i].visible()))
             .collect()
     }
 
@@ -1105,7 +1165,7 @@ fn advance(position: i64, size: u32, spacing: i32) -> Result<i64, ToolkitError> 
 }
 
 fn expand_groups(groups: &[BoxCellGroup]) -> usize { groups.iter().filter(|g| g.expand_cells != 0).count() }
-fn last_visible_aligned(groups: &[BoxCellGroup]) -> usize { groups.iter().rposition(|g| g.aligned && g.visible()).unwrap_or(0) }
+fn last_visible_aligned(groups: &[BoxCellGroup]) -> Option<usize> { groups.iter().rposition(|g| g.aligned && g.visible()) }
 
 fn accumulate_request(total: &mut CellRequisition, req: CellRequisition, sum: bool, spacing: i32) -> Result<(), ToolkitError> {
     if sum {
@@ -1126,7 +1186,7 @@ fn sum_groups(groups: &[BoxCellGroup], reqs: &[CellRequisition], main: bool, spa
     let mut total = CellRequisition::default();
     for (idx, req) in reqs.iter().enumerate() {
         if main {
-            if idx > last && !groups[idx].visible() { continue; }
+            if last.is_none_or(|l| idx > l) && !groups[idx].visible() { continue; }
             let gap = if total.minimum > 0 && req.natural > 0 { i64::from(spacing) } else { 0 };
             total = checked_signed_request(
                 i64::from(total.minimum) + gap + i64::from(req.minimum),

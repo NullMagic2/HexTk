@@ -86,8 +86,9 @@ const WINDOW_ARROW_KEYS: [(u32, WidgetFocusDirection); 8] = [
 const WINDOW_MENU_BAR_ACCEL_SETTING: &str = "gtk-menu-bar-accel";
 const WINDOW_MENU_BAR_ACCEL_DEFAULT: &str = "F10";
 const WINDOW_CSD_STYLE_CLASS: &str = "csd";
-const CSD_CORNER_RADIUS: f64 = 8.0;
+const CSD_CORNER_RADIUS: f64 = crate::window_chrome::CLASSIC_CORNER_RADIUS_PX;
 const WINDOW_SOLID_CSD_STYLE_CLASS: &str = "solid-csd";
+const WINDOW_DEFAULT_DECORATION_CLASS: &str = "default-decoration";
 const WINDOW_TITLEBAR_STYLE_CLASS: &str = "titlebar";
 const WINDOW_ICON_FALLBACK_SIZE: u32 = 48;
 const WINDOW_STARTUP_TIME_MARKER: &str = "_TIME";
@@ -635,6 +636,7 @@ pub struct WindowRuntimeState {
     subclass_map: RefCell<Option<WindowSubclassMapStep>>,
     dialog_action_area: RefCell<Option<WeakWidgetState>>,
     popovers: RefCell<Vec<WindowPopover>>,
+    active_combo_popup: RefCell<Option<crate::combo_box::WeakComboBox>>,
     flags: WindowFlags,
 }
 
@@ -729,6 +731,7 @@ impl WidgetClass for WindowWidgetClass {
                 o.observe_wm_focus_state(*new_window_state & GDK_WINDOW_STATE_FOCUSED != 0);
             }
             if *changed_mask & (GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN) != 0 {
+                o.sync_window_state_classes();
                 let _ = o.update_titlebar();
                 o.sync_window_shape();
             }
@@ -838,11 +841,61 @@ impl WidgetClass for WindowWidgetClass {
     }
     fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         let Some(owner) = self.owner_of(&draw.widget) else { return Ok(false); };
-        if owner.inner.flags.offscreen.get() { return Ok(false); }
+        let use_base_chrome = owner.uses_unified_base_chrome();
+        if owner.inner.flags.offscreen.get() && !use_base_chrome { return Ok(false); }
+        let alloc = draw.widget.allocation();
+        let max_or_full = owner.is_maximized_or_fullscreen();
+        let titlebar_height = owner
+            .snapshot()
+            .titlebar
+            .as_ref()
+            .filter(|tb| tb.widget.is_child_visible() && tb.widget.is_visible())
+            .filter(|tb| {
+                tb.widget
+                    .get_style_context()
+                    .is_ok_and(|s| s.has_class(WINDOW_DEFAULT_DECORATION_CLASS))
+            })
+            .map_or(0, |tb| tb.widget.allocation().height);
+        let radii = if use_base_chrome && !draw.widget.get_app_paintable() {
+            owner.resolved_corner_radii(
+                alloc.width.max(1) as u32,
+                alloc.height.max(1) as u32,
+            )
+        } else {
+            [0.0; 4]
+        };
+        let chrome_style = if use_base_chrome && !draw.widget.get_app_paintable() {
+            Some(crate::window_chrome::WindowChromeStyle::current())
+        } else {
+            None
+        };
         if !draw.widget.get_app_paintable() {
-            crate::container::draw_css_box(&draw.widget, &draw.context, draw.widget.allocation())?;
+            if let Some(style) = chrome_style.as_ref() {
+                crate::window_chrome::paint_window_chrome_background(
+                    &draw.context,
+                    alloc,
+                    titlebar_height,
+                    radii,
+                    max_or_full,
+                    style,
+                )?;
+            } else {
+                crate::container::draw_css_box(&draw.widget, &draw.context, alloc)?;
+            }
         }
-        crate::container::draw_container_children(draw)
+        let drawn = crate::container::draw_container_children(draw)?;
+        owner.draw_active_combo_popup(&draw.context)?;
+        if let Some(style) = chrome_style.as_ref() {
+            crate::window_chrome::paint_window_chrome_overlay(
+                &draw.context,
+                alloc,
+                titlebar_height,
+                radii,
+                style,
+                max_or_full,
+            )?;
+        }
+        Ok(drawn)
     }
 }
 
@@ -1243,6 +1296,43 @@ impl Window {
             *slot = None;
         }
     }
+
+    pub(crate) fn set_active_combo_popup(&self, combo: Option<crate::combo_box::WeakComboBox>) {
+        let previous = self.inner.active_combo_popup.replace(combo.clone());
+        if let Some(prev) = previous.and_then(|w| w.upgrade()) {
+            let same = combo
+                .as_ref()
+                .and_then(crate::combo_box::WeakComboBox::upgrade)
+                .is_some_and(|next| prev.widget().shares_state_with(&next.widget()));
+            if !same {
+                let _ = prev.close_popup();
+            }
+        }
+    }
+
+    pub(crate) fn clear_active_combo_popup(&self, widget: &WidgetState) {
+        let mut slot = self.inner.active_combo_popup.borrow_mut();
+        if slot
+            .as_ref()
+            .and_then(crate::combo_box::WeakComboBox::upgrade)
+            .is_some_and(|c| c.widget().shares_state_with(widget))
+        {
+            *slot = None;
+        }
+    }
+
+    pub(crate) fn draw_active_combo_popup(&self, ctx: &WidgetDrawContext) -> Result<(), ToolkitError> {
+        let active = self
+            .inner
+            .active_combo_popup
+            .borrow()
+            .as_ref()
+            .and_then(crate::combo_box::WeakComboBox::upgrade);
+        if let Some(combo) = active {
+            combo.draw_popup_overlay(ctx, self.widget().allocation())?;
+        }
+        Ok(())
+    }
     pub(crate) fn popdown_active_widget_menu(&self) {
         let menu = self.inner.active_widget_menu.take().and_then(|a| a.menu.upgrade());
         if let Some(menu) = menu {
@@ -1553,7 +1643,40 @@ impl Window {
         Ok(())
     }
     fn observe_maximized(&self, maximized: bool) {
-        if self.inner.flags.maximized.replace(maximized) != maximized { self.notify_property("is-maximized"); }
+        if self.inner.flags.maximized.replace(maximized) != maximized {
+            self.sync_window_state_classes();
+            self.notify_property("is-maximized");
+        }
+    }
+
+    fn sync_window_state_classes(&self) {
+        if let Ok(style) = self.widget().get_style_context() {
+            if self.is_maximized() {
+                if !style.has_class("maximized") { let _ = style.add_class("maximized"); }
+            } else if style.has_class("maximized") {
+                style.remove_class("maximized");
+            }
+            if self.is_fullscreen() {
+                if !style.has_class("fullscreen") { let _ = style.add_class("fullscreen"); }
+            } else if style.has_class("fullscreen") {
+                style.remove_class("fullscreen");
+            }
+        }
+    }
+
+    pub(crate) fn uses_unified_base_chrome(&self) -> bool {
+        self.widget()
+            .get_style_context()
+            .is_ok_and(|s| s.has_class(WINDOW_DEFAULT_DECORATION_CLASS))
+            || (self.is_dialog_window() && self.snapshot().titlebar.is_some())
+    }
+
+    pub(crate) fn is_maximized_or_fullscreen(&self) -> bool {
+        self.is_maximized()
+            || self.is_fullscreen()
+            || self.widget().get_style_context().is_ok_and(|s| {
+                s.has_class("maximized") || s.has_class("fullscreen")
+            })
     }
 
     pub fn close(&self, runtime: &EventRuntime) -> Result<Option<TaskId>, ToolkitError> {
@@ -2249,14 +2372,20 @@ impl Window {
             None => {
                 style.remove_class(WINDOW_CSD_STYLE_CLASS);
                 style.remove_class(WINDOW_SOLID_CSD_STYLE_CLASS);
+                style.remove_class(WINDOW_DEFAULT_DECORATION_CLASS);
                 self.inner.flags.csd_rgba.set(false);
             }
             Some(tb) => {
                 let shadow = self.get_screen().is_some_and(|s| s.is_composited() && s.get_rgba_visual().is_some());
                 self.inner.flags.csd_rgba.set(shadow);
                 style.add_class(if shadow { WINDOW_CSD_STYLE_CLASS } else { WINDOW_SOLID_CSD_STYLE_CLASS }).map_err(|_| widget_unavail())?;
-                tb.widget_state().get_style_context().map_err(|_| widget_unavail())?
-                    .add_class(WINDOW_TITLEBAR_STYLE_CLASS).map_err(|_| widget_unavail())?;
+                let tb_style = tb.widget_state().get_style_context().map_err(|_| widget_unavail())?;
+                tb_style.add_class(WINDOW_TITLEBAR_STYLE_CLASS).map_err(|_| widget_unavail())?;
+                if tb_style.has_class(WINDOW_DEFAULT_DECORATION_CLASS) {
+                    style.add_class(WINDOW_DEFAULT_DECORATION_CLASS).map_err(|_| widget_unavail())?;
+                } else {
+                    style.remove_class(WINDOW_DEFAULT_DECORATION_CLASS);
+                }
             }
         }
         if let Some(a) = self.native_adapter() { a.queue_chrome(); }
@@ -2330,14 +2459,32 @@ impl Window {
             (WidgetLayoutAxis::Vertical, width) => w.get_preferred_height_for_width(width),
         }
     }
+    // A native child surface can cover its parent's overlay. Keep it inside the
+    // frame on all three exposed edges. The title bar already covers the top.
+    fn content_insets(&self) -> (i32, i32, i32) {
+        let border = i32::from(self.widget().container_border_width());
+        if self.widget().get_app_paintable() || !self.uses_unified_base_chrome()
+            || self.is_maximized_or_fullscreen()
+            || !crate::effects::current_effect_settings().effective_border_highlights().needs_rim_pass()
+        {
+            return (border, border, border);
+        }
+        let edge = border.max(crate::window_chrome::CLASSIC_OUTER_RIM_WIDTH_PX.ceil() as i32);
+        let top = if self.layout_child(WindowSlot::Titlebar).is_some() { border } else { edge };
+        (edge, top, edge)
+    }
     pub fn measure_children(&self, axis: WidgetLayoutAxis, constraint: i32) -> Result<WidgetAxisSize, ToolkitError> {
         if constraint < -1 { return Err(invalid_req()); }
-        let pad = i32::from(self.widget().container_border_width()) * crate::container::CONTAINER_BORDER_EDGES as i32;
+        let (side, top, bottom) = self.content_insets();
+        let (pad, cross_pad) = match axis {
+            WidgetLayoutAxis::Horizontal => (side * 2, top + bottom),
+            WidgetLayoutAxis::Vertical => (top + bottom, side * 2),
+        };
         let (title, child_c) = if axis == WidgetLayoutAxis::Horizontal && constraint >= 0 {
             let h = self.measure_child(WindowSlot::Titlebar, WidgetLayoutAxis::Vertical, -1)?.natural;
-            (self.measure_child(WindowSlot::Titlebar, axis, h)?, constraint.saturating_sub(h).saturating_sub(pad).max(0))
+            (self.measure_child(WindowSlot::Titlebar, axis, h)?, constraint.saturating_sub(h).saturating_sub(cross_pad).max(0))
         } else {
-            let inner = if constraint >= 0 { constraint.saturating_sub(pad).max(0) } else { constraint };
+            let inner = if constraint >= 0 { constraint.saturating_sub(cross_pad).max(0) } else { constraint };
             (self.measure_child(WindowSlot::Titlebar, axis, constraint)?, inner)
         };
         let mut content = self.measure_child(WindowSlot::Content, axis, child_c)?;
@@ -2364,12 +2511,11 @@ impl Window {
             tb.size_allocate(GdkRectangle { x: 0, y: 0, width: bounds.width, height: title_h.max(1) })?;
         }
         if let Some(content) = self.layout_child(WindowSlot::Content) {
-            let border = i32::from(self.widget().container_border_width());
-            let pad = border * crate::container::CONTAINER_BORDER_EDGES as i32;
+            let (side, top, bottom) = self.content_insets();
             content.size_allocate(GdkRectangle {
-                x: border, y: title_h.saturating_add(border),
-                width: bounds.width.saturating_sub(pad).max(1),
-                height: bounds.height.saturating_sub(title_h).saturating_sub(pad).max(1),
+                x: side, y: title_h.saturating_add(top),
+                width: bounds.width.saturating_sub(2 * side).max(1),
+                height: bounds.height.saturating_sub(title_h).saturating_sub(top + bottom).max(1),
             })?;
         }
         Ok(())
@@ -2820,7 +2966,7 @@ impl Window {
     }
 
     pub(crate) fn resolved_corner_radii(&self, width: u32, height: u32) -> [f64; 4] {
-        if self.is_maximized() || self.is_fullscreen() {
+        if self.is_maximized_or_fullscreen() {
             return [0.0; 4];
         }
         let snap = self.snapshot();
@@ -2834,9 +2980,10 @@ impl Window {
         let corners_enabled = crate::effects::current_effect_settings().effective_corners().enabled;
         let fallback = if !corners_enabled {
             [0.0; 4]
-        } else if self.inner.flags.rounded_corners.get() || self.is_dialog_window() {
-            [12.0; 4]
-        } else if titled && self.get_decorated() {
+        } else if self.inner.flags.rounded_corners.get()
+            || self.is_dialog_window()
+            || (titled && self.get_decorated())
+        {
             [CSD_CORNER_RADIUS; 4]
         } else {
             [0.0; 4]
@@ -2866,16 +3013,102 @@ impl Window {
         }
         let _ = native.queue_rounded_bounding_shape(w, h, radii);
     }
-    fn install_default_csd_titlebar(&self) -> Result<(), ToolkitError> {
+
+    /// Installs the unified HexTk base window HeaderBar decoration (shared by Window,
+    /// DialogWindow, Assistant, AboutDialog, FileChooserDialog, and all Window subclasses).
+    pub fn install_base_header_bar(
+        &self,
+        title: Option<&str>,
+        show_close_button: bool,
+    ) -> Result<HeaderBar, ToolkitError> {
         let bar = HeaderBar::new().map_err(|_| widget_unavail())?;
         bar.set_has_subtitle(false).map_err(|_| widget_unavail())?;
-        bar.set_title(self.snapshot().title.as_deref()).map_err(|_| widget_unavail())?;
-        bar.set_show_close_button(true);
+        bar.set_spacing(crate::window_chrome::CLASSIC_BUTTON_GAP_PX);
+        bar.set_title(title).map_err(|_| widget_unavail())?;
         let w = bar.widget();
-        if let Ok(style) = w.get_style_context() { let _ = style.add_class("default-decoration"); }
+        if let Ok(style) = w.get_style_context() {
+            let _ = style.add_class(WINDOW_DEFAULT_DECORATION_CLASS);
+        }
+        bar.set_show_close_button(show_close_button);
         w.set_visible(true)?;
-        self.set_titlebar(Some(&OwnedWidget::new(bar)))?;
+        self.set_titlebar(Some(&OwnedWidget::new(bar.clone())))?;
+        Ok(bar)
+    }
+
+    /// Installs the default base window decoration if no title bar has been installed yet.
+    pub fn install_default_csd_titlebar(&self) -> Result<(), ToolkitError> {
+        if self.snapshot().titlebar.is_some() {
+            return Ok(());
+        }
+        let title = self.snapshot().title.clone();
+        self.install_base_header_bar(title.as_deref(), true)?;
         Ok(())
+    }
+
+    /// Renders this window (including its unified base window chrome, title bar, controls,
+    /// and children) into an offscreen RGBA CpuSurface at the given logical size and scale.
+    pub fn render_offscreen_surface(
+        &self,
+        width: u32,
+        height: u32,
+        scale: ScaleFactor,
+    ) -> Result<CpuSurface, ToolkitError> {
+        let logical = PixelDimensions::new(width.max(1), height.max(1))?;
+        let phys_w = scale
+            .snap_edge(i64::from(logical.width()))
+            .unwrap_or(i64::from(logical.width()))
+            .max(1) as u32;
+        let phys_h = scale
+            .snap_edge(i64::from(logical.height()))
+            .unwrap_or(i64::from(logical.height()))
+            .max(1) as u32;
+        let phys = PixelDimensions::new(phys_w, phys_h)?;
+        let widget = self.widget();
+        self.inner.flags.raster_scale.set(scale);
+        let was_realized = widget.get_realized();
+        let prev_offscreen = self.inner.flags.offscreen.replace(true);
+        let res = (|| -> Result<CpuSurface, ToolkitError> {
+            widget.show_all()?;
+            widget.size_allocate(GdkRectangle {
+                x: 0,
+                y: 0,
+                width: logical.width() as i32,
+                height: logical.height() as i32,
+            })?;
+            if !widget.get_realized() {
+                widget.set_realized(true)?;
+            }
+            if !widget.get_mapped() {
+                drive_raster(widget.map())?;
+            }
+            drive_raster(widget.sync_raster_descendants())?;
+            widget.refresh_scale_subtree()?;
+            let staged = Rc::new(RefCell::new(CpuSurface::new(phys, RgbaPixel::TRANSPARENT)?));
+            let ctx = WidgetDrawContext::new(staged.clone(), logical.bounds())
+                .with_scale(scale)?
+                .with_direct_surface(true);
+            widget.draw_checked(&ctx)?;
+            let mut frame = staged.borrow().clone();
+            // Native uploads clip the composed frame. Apply the same coverage
+            // here so overlapping title, body and rim layers cannot fill the arc.
+            if self.uses_unified_base_chrome() && !widget.get_app_paintable() {
+                let factor = f64::from(scale.numerator()) / f64::from(scale.denominator());
+                let radii = self.resolved_corner_radii(logical.width(), logical.height()).map(|r| r * factor);
+                if radii.iter().any(|&r| r > 0.0) {
+                    let mut pixels = frame.into_pixels();
+                    crate::gdk_window::clip_rounded_pixels(
+                        &mut pixels, phys_w as usize, 0, 0, phys_w as i32, phys_h as i32, radii,
+                    );
+                    frame = CpuSurface::from_pixels(phys, pixels)?;
+                }
+            }
+            Ok(frame)
+        })();
+        if !was_realized && widget.get_realized() {
+            let _ = drive_raster(widget.unrealize());
+        }
+        self.inner.flags.offscreen.set(prev_offscreen);
+        res
     }
 
     fn realize_native_toplevel(&self) -> Result<(), ToolkitError> {

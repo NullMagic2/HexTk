@@ -343,9 +343,30 @@ pub struct CellEditingStarted {
     pub path: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellLeadingIconMetrics {
+    pub slot_width: u32,
+    pub graphic_width: u32,
+    pub graphic_height: u32,
+    pub graphic_start: u32,
+    pub center_offset: f64,
+}
+
 pub trait CellRendererClass {
     fn get_request_mode(&self, _renderer: &CellRenderer) -> CellRequestMode {
         CellRequestMode::HeightForWidth
+    }
+
+    fn is_collapsed_empty(&self, _renderer: &CellRenderer) -> bool {
+        false
+    }
+
+    fn leading_icon_metrics(
+        &self,
+        _renderer: &CellRenderer,
+        _context: &CellRenderContext,
+    ) -> Result<Option<CellLeadingIconMetrics>, ToolkitError> {
+        Ok(None)
     }
 
     fn get_size(&self, _renderer: &CellRenderer, _context: &CellRenderContext) -> Result<CellDimensions, ToolkitError> {
@@ -679,25 +700,51 @@ impl CellRenderer {
         self.inner.class.get_request_mode(self)
     }
 
+    pub(crate) fn is_effectively_visible(&self) -> bool {
+        self.get_visible() && !self.inner.class.is_collapsed_empty(self)
+    }
+
+    pub(crate) fn leading_icon_metrics(
+        &self,
+        context: &CellRenderContext,
+    ) -> Result<Option<CellLeadingIconMetrics>, ToolkitError> {
+        if !self.is_effectively_visible() {
+            return Ok(None);
+        }
+        self.inner.class.leading_icon_metrics(self, context)
+    }
+
     pub fn get_preferred_width(&self, context: &CellRenderContext) -> Result<CellRequisition, ToolkitError> {
+        if !self.is_effectively_visible() {
+            return Ok(CellRequisition::default());
+        }
         let w = self.get_fixed_size().0;
         if w >= 0 { return Ok(CellRequisition::fixed(w as u32)); }
         self.inner.class.get_preferred_width(self, context)?.validate()
     }
 
     pub fn get_preferred_height(&self, context: &CellRenderContext) -> Result<CellRequisition, ToolkitError> {
+        if !self.is_effectively_visible() {
+            return Ok(CellRequisition::default());
+        }
         let h = self.get_fixed_size().1;
         if h >= 0 { return Ok(CellRequisition::fixed(h as u32)); }
         self.inner.class.get_preferred_height(self, context)?.validate()
     }
 
     pub fn get_preferred_height_for_width(&self, context: &CellRenderContext, width: u32) -> Result<CellRequisition, ToolkitError> {
+        if !self.is_effectively_visible() {
+            return Ok(CellRequisition::default());
+        }
         let h = self.get_fixed_size().1;
         if h >= 0 { return Ok(CellRequisition::fixed(h as u32)); }
         self.inner.class.get_preferred_height_for_width(self, context, width)?.validate()
     }
 
     pub fn get_preferred_width_for_height(&self, context: &CellRenderContext, height: u32) -> Result<CellRequisition, ToolkitError> {
+        if !self.is_effectively_visible() {
+            return Ok(CellRequisition::default());
+        }
         let w = self.get_fixed_size().0;
         if w >= 0 { return Ok(CellRequisition::fixed(w as u32)); }
         self.inner.class.get_preferred_width_for_height(self, context, height)?.validate()
@@ -757,6 +804,9 @@ impl CellRenderer {
 
     pub fn render(&self, context: &CellRenderContext, background: PixelRect, cell: PixelRect, flags: CellRendererFlags) -> Result<CellPaint, ToolkitError> {
         let snapshot = self.snapshot();
+        if !snapshot.visible || self.inner.class.is_collapsed_empty(self) {
+            return Ok(CellPaint::default());
+        }
         let clip = VectorClipRect::from_rect(background).map_err(source)?;
         let request = CellActivation { event: None, path: String::new(), background_area: background, cell_area: cell, flags };
         let mut render_context = context.clone();
@@ -2965,9 +3015,22 @@ impl CellPixbufSource {
     }
 }
 
-const CELL_PIXBUF_PROPERTIES: [&str; 8] = [
-    "pixbuf", "pixbuf-expander-open", "pixbuf-expander-closed", "icon-name", "gicon", "surface", "stock-size", "follow-state",
+const CELL_PIXBUF_PROPERTIES: [&str; 10] = [
+    "pixbuf",
+    "pixbuf-expander-open",
+    "pixbuf-expander-closed",
+    "icon-name",
+    "gicon",
+    "surface",
+    "stock-size",
+    "follow-state",
+    "pixel-size",
+    "collapse-when-empty",
 ];
+
+const CELL_PIXBUF_UNSET_PIXEL_SIZE: i32 = -1;
+const CELL_PIXBUF_MAX_PIXEL_SIZE: i32 = 512;
+const CELL_PIXBUF_SCALED_CACHE_LIMIT: usize = 64;
 
 #[derive(Clone, Debug)]
 struct CellPixbufState {
@@ -2976,16 +3039,36 @@ struct CellPixbufState {
     expander_closed: Option<Arc<crate::image::ImagePixels>>,
     stock_size: u32,
     follow_state: bool,
+    pixel_size: i32,
+    collapse_when_empty: bool,
+}
+
+struct ScaledPixbufCacheEntry {
+    source: std::sync::Weak<crate::image::ImagePixels>,
+    target_px: u32,
+    scaled: Arc<crate::image::ImagePixels>,
 }
 
 struct PixbufCellClass {
     state: RefCell<CellPixbufState>,
     provider: RefCell<Option<Rc<dyn crate::image::ImageIconProvider>>>,
+    scaled_cache: RefCell<Vec<ScaledPixbufCacheEntry>>,
 }
 
 cell_wrapper!(CellRendererPixbuf, PixbufCellClass);
 
 impl CellRendererPixbuf {
+    pub const ICON_SIZE_COMPACT: u32 = 16;
+    pub const ICON_SIZE_STANDARD: u32 = 24;
+    pub const ICON_SIZE_SPACIOUS: u32 = 32;
+    pub const ICON_SIZE_DETAILED: u32 = 48;
+    pub const STANDARD_ICON_SIZES: [u32; 4] = [
+        Self::ICON_SIZE_COMPACT,
+        Self::ICON_SIZE_STANDARD,
+        Self::ICON_SIZE_SPACIOUS,
+        Self::ICON_SIZE_DETAILED,
+    ];
+
     pub fn new() -> Self {
         let class = Rc::new(PixbufCellClass {
             state: RefCell::new(CellPixbufState {
@@ -2994,8 +3077,11 @@ impl CellRendererPixbuf {
                 expander_closed: None,
                 stock_size: crate::icon_set::IconSize::MENU.0 as u32,
                 follow_state: true,
+                pixel_size: CELL_PIXBUF_UNSET_PIXEL_SIZE,
+                collapse_when_empty: false,
             }),
             provider: RefCell::new(None),
+            scaled_cache: RefCell::new(Vec::new()),
         });
         Self { renderer: CellRenderer::new(class.clone()), class }
     }
@@ -3005,9 +3091,170 @@ impl CellRendererPixbuf {
         self.renderer.notify(vec!["icon-name", "gicon"]);
         drop(retired);
     }
+
+    pub fn set_pixel_size(&self, pixel_size: i32) -> Result<(), ToolkitError> {
+        self.renderer.set_property("pixel-size", CellValue::I32(pixel_size))
+    }
+
+    pub fn get_pixel_size(&self) -> i32 {
+        self.class.state.borrow().pixel_size
+    }
+
+    pub fn set_standard_size(&self, size_px: u32) -> Result<(), ToolkitError> {
+        if !Self::STANDARD_ICON_SIZES.contains(&size_px) {
+            return Err(invalid_value());
+        }
+        self.set_pixel_size(size_px as i32)
+    }
+
+    pub fn set_collapse_when_empty(&self, collapse: bool) -> Result<(), ToolkitError> {
+        self.renderer.set_property("collapse-when-empty", CellValue::Bool(collapse))
+    }
+
+    pub fn get_collapse_when_empty(&self) -> bool {
+        self.class.state.borrow().collapse_when_empty
+    }
+
+    pub fn scaled_cache_len(&self) -> usize {
+        self.class.scaled_cache.borrow().len()
+    }
+
+    pub fn set_pixbuf(&self, pixels: Option<Arc<crate::image::ImagePixels>>) -> Result<(), ToolkitError> {
+        self.renderer
+            .set_property("pixbuf", CellValue::Resource(CellResource::Pixels(pixels)))
+    }
+}
+
+fn aspect_fit_dimensions(src_w: u32, src_h: u32, target: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 || target == 0 {
+        return (0, 0);
+    }
+    if src_w >= src_h {
+        let h = ((u64::from(src_h) * u64::from(target) + u64::from(src_w) / 2) / u64::from(src_w)).max(1) as u32;
+        (target, h)
+    } else {
+        let w = ((u64::from(src_w) * u64::from(target) + u64::from(src_h) / 2) / u64::from(src_h)).max(1) as u32;
+        (w, target)
+    }
+}
+
+fn scale_image_pixels(
+    pixels: &Arc<crate::image::ImagePixels>,
+    target: u32,
+) -> Result<Arc<crate::image::ImagePixels>, ToolkitError> {
+    let dims = pixels.dimensions();
+    let (sw, sh) = (dims.width(), dims.height());
+    let (tw, th) = aspect_fit_dimensions(sw, sh, target);
+    if tw == 0 || th == 0 || (sw == tw && sh == th) {
+        return Ok(pixels.clone());
+    }
+    let out_dims = crate::geometry::PixelDimensions::new(tw, th).map_err(source)?;
+    let mut out = crate::surface::CpuSurface::new(out_dims, crate::surface::RgbaPixel::TRANSPARENT).map_err(source)?;
+    let profile = pixels.profile();
+    let downscale = tw < sw || th < sh;
+    let scale_x = f64::from(sw) / f64::from(tw);
+    let scale_y = f64::from(sh) / f64::from(th);
+    for dy in 0..th {
+        for dx in 0..tw {
+            let px = if downscale {
+                let (sx0, sx1) = (f64::from(dx) * scale_x, f64::from(dx + 1) * scale_x);
+                let (sy0, sy1) = (f64::from(dy) * scale_y, f64::from(dy + 1) * scale_y);
+                let (y_start, y_end) = (sy0.floor() as u32, (sy1.ceil() as u32).min(sh));
+                let (x_start, x_end) = (sx0.floor() as u32, (sx1.ceil() as u32).min(sw));
+                let mut accum_rgb = [0.0_f64; 3];
+                let (mut accum_a, mut total_w) = (0.0_f64, 0.0_f64);
+                for py in y_start..y_end {
+                    let wy = (f64::from(py + 1).min(sy1) - f64::from(py).max(sy0)).max(0.0);
+                    if wy <= 0.0 { continue; }
+                    for px_i in x_start..x_end {
+                        let wx = (f64::from(px_i + 1).min(sx1) - f64::from(px_i).max(sx0)).max(0.0);
+                        let w = wx * wy;
+                        if w <= 0.0 { continue; }
+                        total_w += w;
+                        let Some(sample) = pixels.surface().pixel(px_i, py) else { continue; };
+                        if sample.alpha == 0 { continue; }
+                        let a = f64::from(sample.alpha) / 255.0;
+                        let lin = ProfiledColor::linear_pixel(sample);
+                        accum_a += a * w;
+                        for (dst, val) in accum_rgb.iter_mut().zip(lin) {
+                            *dst += val * a * w;
+                        }
+                    }
+                }
+                let alpha = if total_w > 0.0 { (accum_a / total_w).clamp(0.0, 1.0) } else { 0.0 };
+                if alpha <= 1.0e-6 || accum_a <= 1.0e-12 {
+                    crate::surface::RgbaPixel::TRANSPARENT
+                } else {
+                    let lin = [
+                        (accum_rgb[0] / accum_a).clamp(0.0, 1.0),
+                        (accum_rgb[1] / accum_a).clamp(0.0, 1.0),
+                        (accum_rgb[2] / accum_a).clamp(0.0, 1.0),
+                    ];
+                    ProfiledColor::encode_output(lin, alpha, profile).color.to_pixel()
+                }
+            } else {
+                let sample = pixels
+                    .sample_linear((f64::from(dx) + 0.5) * scale_x, (f64::from(dy) + 0.5) * scale_y, profile)
+                    .map_err(source)?;
+                if sample.alpha <= 1.0e-6 {
+                    crate::surface::RgbaPixel::TRANSPARENT
+                } else {
+                    let lin = [
+                        (sample.premultiplied[0] / sample.alpha).clamp(0.0, 1.0),
+                        (sample.premultiplied[1] / sample.alpha).clamp(0.0, 1.0),
+                        (sample.premultiplied[2] / sample.alpha).clamp(0.0, 1.0),
+                    ];
+                    ProfiledColor::encode_output(lin, sample.alpha.clamp(0.0, 1.0), profile).color.to_pixel()
+                }
+            };
+            out.set_pixel(dx, dy, px).map_err(source)?;
+        }
+    }
+    Ok(Arc::new(crate::image::ImagePixels::new(out, profile)))
 }
 
 impl PixbufCellClass {
+    fn scaled_pixels(&self, pixels: &Arc<crate::image::ImagePixels>, pixel_size: i32) -> Result<Arc<crate::image::ImagePixels>, ToolkitError> {
+        if pixel_size <= 0 {
+            return Ok(pixels.clone());
+        }
+        let target = pixel_size as u32;
+        let dims = pixels.dimensions();
+        let (tw, th) = aspect_fit_dimensions(dims.width(), dims.height(), target);
+        if tw == dims.width() && th == dims.height() {
+            return Ok(pixels.clone());
+        }
+        {
+            let cache = self.scaled_cache.borrow();
+            if let Some(hit) = cache.iter().find(|e| {
+                e.target_px == target && e.source.upgrade().is_some_and(|s| Arc::ptr_eq(&s, pixels))
+            }) {
+                return Ok(hit.scaled.clone());
+            }
+        }
+        let scaled = scale_image_pixels(pixels, target)?;
+        let mut cache = self.scaled_cache.borrow_mut();
+        cache.retain(|e| e.source.strong_count() > 0);
+        if cache.len() >= CELL_PIXBUF_SCALED_CACHE_LIMIT {
+            cache.remove(0);
+        }
+        cache.push(ScaledPixbufCacheEntry {
+            source: Arc::downgrade(pixels),
+            target_px: target,
+            scaled: scaled.clone(),
+        });
+        Ok(scaled)
+    }
+
+    fn has_active_source(&self, base: &CellRendererSnapshot, s: &CellPixbufState) -> bool {
+        if s.pixel_size == 0 {
+            return false;
+        }
+        let has_expander = base.is_expander
+            && if base.is_expanded { s.expander_open.is_some() } else { s.expander_closed.is_some() };
+        has_expander || !matches!(s.source, CellPixbufSource::Empty)
+    }
+
     fn image(&self, renderer: &CellRenderer, context: &CellRenderContext, use_expander: bool) -> Result<crate::image::Image, ToolkitError> {
         let s = self.state.borrow().clone();
         let base = renderer.snapshot();
@@ -3023,18 +3270,36 @@ impl PixbufCellClass {
             None => context.widget.containing_window().map_err(source)?.map(|w| Rc::new(w.environment().icon_theme()) as Rc<dyn crate::image::ImageIconProvider>),
         };
         image.set_icon_provider(provider).map_err(source)?;
-        if let Some(pixels) = expander {
-            image.set_from_pixels(Some(pixels)).map_err(source)?;
+        if s.pixel_size == 0 {
+            image.set_pixel_size(0).map_err(source)?;
+        } else if let Some(pixels) = expander {
+            let resolved = self.scaled_pixels(&pixels, s.pixel_size)?;
+            image.set_from_pixels(Some(resolved)).map_err(source)?;
         } else {
             let size = crate::icon_set::IconSize(i32::try_from(s.stock_size).map_err(|_| invalid_value())?);
             match &s.source {
                 CellPixbufSource::Empty => {}
-                CellPixbufSource::Pixels(p) => image.set_from_pixels(Some(p.clone())).map_err(source)?,
-                CellPixbufSource::IconName(n) => image.set_from_icon_name(Some(n), size).map_err(source)?,
-                CellPixbufSource::Gicon(g) => image.set_from_gicon(Some(g.clone()), size).map_err(source)?,
+                CellPixbufSource::Pixels(p) => {
+                    let resolved = self.scaled_pixels(p, s.pixel_size)?;
+                    image.set_from_pixels(Some(resolved)).map_err(source)?;
+                }
+                CellPixbufSource::IconName(n) => {
+                    image.set_from_icon_name(Some(n), size).map_err(source)?;
+                    if s.pixel_size > 0 {
+                        image.set_pixel_size(s.pixel_size).map_err(source)?;
+                    }
+                }
+                CellPixbufSource::Gicon(g) => {
+                    image.set_from_gicon(Some(g.clone()), size).map_err(source)?;
+                    if s.pixel_size > 0 {
+                        image.set_pixel_size(s.pixel_size).map_err(source)?;
+                    }
+                }
                 CellPixbufSource::Surface(surf) => {
                     let copy = crate::surface::CpuSurface::from_pixels(surf.dimensions(), surf.pixels().to_vec()).map_err(source)?;
-                    image.set_from_pixels(Some(Arc::new(crate::image::ImagePixels::new(copy, RgbProfile::Srgb)))).map_err(source)?;
+                    let wrapped = Arc::new(crate::image::ImagePixels::new(copy, RgbProfile::Srgb));
+                    let resolved = self.scaled_pixels(&wrapped, s.pixel_size)?;
+                    image.set_from_pixels(Some(resolved)).map_err(source)?;
                 }
             }
         }
@@ -3045,13 +3310,66 @@ impl PixbufCellClass {
 }
 
 impl CellRendererClass for PixbufCellClass {
-    fn get_size(&self, renderer: &CellRenderer, context: &CellRenderContext) -> Result<CellDimensions, ToolkitError> {
-        let req = self.image(renderer, context, false)?.snapshot().measure().map_err(source)?;
+    fn is_collapsed_empty(&self, renderer: &CellRenderer) -> bool {
         let s = self.state.borrow();
+        let base = renderer.snapshot();
+        !base.visible || (s.collapse_when_empty && !self.has_active_source(&base, &s))
+    }
+
+    fn leading_icon_metrics(
+        &self,
+        renderer: &CellRenderer,
+        context: &CellRenderContext,
+    ) -> Result<Option<CellLeadingIconMetrics>, ToolkitError> {
+        let base = renderer.snapshot();
+        if !base.visible {
+            return Ok(None);
+        }
+        let s = self.state.borrow().clone();
+        if !self.has_active_source(&base, &s) {
+            return Ok(None);
+        }
+        let image = self.image(renderer, context, true)?;
+        let req = image.snapshot().measure().map_err(source)?;
+        let (gw, gh) = (req.horizontal.natural(), req.vertical.natural());
+        if gw == 0 || gh == 0 {
+            return Ok(None);
+        }
+        let (xpad, _) = renderer.get_padding();
+        let fixed_w = base.width;
+        let slot_width = if fixed_w >= 0 {
+            fixed_w as u32
+        } else {
+            self.get_size(renderer, context)?.width
+        };
+        let inner_w = slot_width.saturating_sub(u32::from(xpad) * 2);
+        let align_pad = (f64::from(inner_w.saturating_sub(gw)) * f64::from(base.xalign)).round() as u32;
+        let graphic_start = u32::from(xpad).saturating_add(align_pad);
+        let center_offset = f64::from(graphic_start) + f64::from(gw) * 0.5;
+        Ok(Some(CellLeadingIconMetrics {
+            slot_width,
+            graphic_width: gw,
+            graphic_height: gh,
+            graphic_start,
+            center_offset,
+        }))
+    }
+
+    fn get_size(&self, renderer: &CellRenderer, context: &CellRenderContext) -> Result<CellDimensions, ToolkitError> {
+        if self.is_collapsed_empty(renderer) {
+            return Ok(CellDimensions::default());
+        }
+        let req = self.image(renderer, context, false)?.snapshot().measure().map_err(source)?;
+        let s = self.state.borrow().clone();
         let (mut w, mut h) = (req.horizontal.natural(), req.vertical.natural());
         for p in [&s.expander_open, &s.expander_closed].into_iter().flatten() {
-            w = w.max(p.dimensions().width());
-            h = h.max(p.dimensions().height());
+            let (ew, eh) = if s.pixel_size > 0 {
+                aspect_fit_dimensions(p.dimensions().width(), p.dimensions().height(), s.pixel_size as u32)
+            } else {
+                (p.dimensions().width(), p.dimensions().height())
+            };
+            w = w.max(ew);
+            h = h.max(eh);
         }
         let (xpad, ypad) = renderer.get_padding();
         Ok(CellDimensions {
@@ -3061,16 +3379,25 @@ impl CellRendererClass for PixbufCellClass {
     }
 
     fn render(&self, renderer: &CellRenderer, context: &CellRenderContext, activation: &CellActivation) -> Result<CellPaint, ToolkitError> {
+        if self.is_collapsed_empty(renderer) {
+            return Ok(CellPaint::default());
+        }
         let size = self.get_size(renderer, context)?;
         let image = self.image(renderer, context, true)?;
         let req = image.snapshot().measure().map_err(source)?;
         let (w, h) = (req.horizontal.natural(), req.vertical.natural());
         if w == 0 || h == 0 { return Ok(CellPaint::default()); }
         let (xpad, ypad) = renderer.get_padding();
-        let (x, y) = offsets(&renderer.snapshot(), context.direction, activation.cell_area, size);
+        let snap = renderer.snapshot();
+        let (x, y) = offsets(&snap, context.direction, activation.cell_area, size);
+        let inner_w = size.width.saturating_sub(u32::from(xpad) * 2);
+        let inner_h = size.height.saturating_sub(u32::from(ypad) * 2);
+        let xalign = if context.direction == WidgetLayoutDirection::RightToLeft { 1.0 - snap.xalign } else { snap.xalign };
+        let extra_x = (f64::from(inner_w.saturating_sub(w)) * f64::from(xalign)).round() as i64;
+        let extra_y = (f64::from(inner_h.saturating_sub(h)) * f64::from(snap.yalign)).round() as i64;
         let bounds = PixelRect::new(
-            cell_offset_origin(activation.cell_area.x(), i64::from(x), xpad)?,
-            cell_offset_origin(activation.cell_area.y(), i64::from(y), ypad)?,
+            cell_offset_origin(activation.cell_area.x(), i64::from(x) + extra_x, xpad)?,
+            cell_offset_origin(activation.cell_area.y(), i64::from(y) + extra_y, ypad)?,
             w,
             h,
         ).map_err(source)?;
@@ -3093,6 +3420,8 @@ impl CellRendererClass for PixbufCellClass {
             "surface" => Some(CellValue::Resource(CellResource::Surface(match &s.source { CellPixbufSource::Surface(sf) => Some(sf.clone()), _ => None }))),
             "stock-size" => Some(CellValue::U32(s.stock_size)),
             "follow-state" => Some(CellValue::Bool(s.follow_state)),
+            "pixel-size" => Some(CellValue::I32(s.pixel_size)),
+            "collapse-when-empty" => Some(CellValue::Bool(s.collapse_when_empty)),
             _ => None,
         })
     }
@@ -3109,6 +3438,11 @@ impl CellRendererClass for PixbufCellClass {
             ("surface", CellValue::Resource(CellResource::Surface(sf))) => { s.source = sf.map_or(CellPixbufSource::Empty, CellPixbufSource::Surface); "surface" }
             ("stock-size", CellValue::U32(sz)) => { s.stock_size = sz; "stock-size" }
             ("follow-state", CellValue::Bool(v)) => { s.follow_state = v; "follow-state" }
+            ("pixel-size", CellValue::I32(v)) if (CELL_PIXBUF_UNSET_PIXEL_SIZE..=CELL_PIXBUF_MAX_PIXEL_SIZE).contains(&v) => {
+                s.pixel_size = v;
+                "pixel-size"
+            }
+            ("collapse-when-empty", CellValue::Bool(v)) => { s.collapse_when_empty = v; "collapse-when-empty" }
             (n, _) if CELL_PIXBUF_PROPERTIES.contains(&n) => return Err(invalid_value()),
             _ => return Ok(None),
         };
@@ -3159,5 +3493,61 @@ impl CellTextServices {
         validated.set_property("font-desc", TextTagValue::Font(description.clone())).map_err(source)?;
         self.base_description = description;
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod pixbuf_unit_tests {
+    use super::*;
+    use crate::geometry::PixelDimensions;
+    use crate::image::ImagePixels;
+    use crate::surface::{CpuSurface, RgbaPixel};
+
+    #[test]
+    fn standard_sizes_aspect_fit_transparency_and_cache_reuse() {
+        assert_eq!(CellRendererPixbuf::STANDARD_ICON_SIZES, [16, 24, 32, 48]);
+        assert_eq!(aspect_fit_dimensions(48, 24, 24), (24, 12));
+        assert_eq!(aspect_fit_dimensions(24, 48, 32), (16, 32));
+        assert_eq!(aspect_fit_dimensions(48, 48, 16), (16, 16));
+
+        let mut surface = CpuSurface::new(
+            PixelDimensions::new(48, 24).unwrap(),
+            RgbaPixel::TRANSPARENT,
+        )
+        .unwrap();
+        for y in 4..20 {
+            for x in 8..40 {
+                surface.set_pixel(x, y, RgbaPixel::new(40, 120, 220, 255)).unwrap();
+            }
+        }
+        let img = Arc::new(ImagePixels::new(surface, RgbProfile::Srgb));
+
+        let renderer = CellRendererPixbuf::new();
+        renderer.set_pixbuf(Some(img.clone())).unwrap();
+        renderer.set_standard_size(CellRendererPixbuf::ICON_SIZE_STANDARD).unwrap();
+        assert_eq!(renderer.get_pixel_size(), 24);
+
+        let scaled_a = scale_image_pixels(&img, 24).unwrap();
+        assert_eq!(scaled_a.dimensions(), PixelDimensions::new(24, 12).unwrap());
+        assert_eq!(scaled_a.surface().pixel(0, 0).unwrap().alpha, 0);
+        assert!(scaled_a.surface().pixel(12, 6).unwrap().alpha > 240);
+
+        let scaled_first = renderer.class.scaled_pixels(&img, 24).unwrap();
+        let scaled_second = renderer.class.scaled_pixels(&img, 24).unwrap();
+        assert!(Arc::ptr_eq(&scaled_first, &scaled_second));
+        assert_eq!(renderer.scaled_cache_len(), 1);
+    }
+
+    #[test]
+    fn hidden_or_collapsed_empty_pixbuf_reserves_zero_size() {
+        let renderer = CellRendererPixbuf::new();
+        renderer.set_standard_size(CellRendererPixbuf::ICON_SIZE_STANDARD).unwrap();
+        renderer.renderer().set_padding(7, 4).unwrap();
+        renderer.renderer().set_visible(false).unwrap();
+        assert!(!renderer.renderer().is_effectively_visible());
+
+        renderer.renderer().set_visible(true).unwrap();
+        renderer.set_collapse_when_empty(true).unwrap();
+        assert!(!renderer.renderer().is_effectively_visible());
     }
 }

@@ -137,6 +137,8 @@ pub mod context;
 pub mod desktop_bus;
 pub mod event_controller;
 pub mod file_chooser;
+pub mod file_preview;
+pub use file_preview::FilePreview;
 pub mod font_chooser;
 
 pub mod gdk_desktop;
@@ -238,9 +240,52 @@ pub mod widget_box;
 pub(crate) mod widget_box_measure;
 pub(crate) mod widget_paint;
 pub mod window;
+pub mod toggle_style;
+pub use toggle_style::{
+    TOGGLE_BRIGHTNESS_TRANSITION_MS, TOGGLE_CLIP_EXPANSION_PX, TOGGLE_CORNER_RADIUS_PX,
+    TOGGLE_HORIZONTAL_PADDING_PX, TOGGLE_ON_CONTENT_OFFSET_Y_PX, TOGGLE_STATE_TRANSITION_MS,
+    TOGGLE_TOUCH_TARGET_PX, ToggleStyle, ToggleVisualState, paint_classic_toggle_button,
+    toggle_button_css,
+};
+pub mod label_decoration;
+pub use label_decoration::{
+    DecorationFrameRect, DecorationRuleSpan, LABEL_DECORATION_ACCENT_LENGTH_PX,
+    LABEL_DECORATION_ACCENT_THICKNESS_PX, LABEL_DECORATION_COMPACT_GAP_PX,
+    LABEL_DECORATION_DEFAULT_GAP_PX, LABEL_DECORATION_DEFAULT_STROKE_PX,
+    LABEL_DECORATION_DOT_DIAMETER_PX, LABEL_DECORATION_DOT_SPACING_PX,
+    LABEL_DECORATION_DOUBLE_GAP_PX, LABEL_DECORATION_HORIZONTAL_PAD_PX,
+    LABEL_DECORATION_INSET_BODY_PX, LABEL_DECORATION_MIN_HEIGHT_PX,
+    LABEL_DECORATION_VERTICAL_PAD_PX, LabelAlignment, LabelDecoration, LabelDecorationInsets,
+    LabelDecorationLayout, LabelDecorationStyle, LabelRole, LabelRuleStyle,
+    ResolvedLabelDecorationStyle, SECTION_HEADING_STYLE_CLASS, SectionHeading,
+    paint_label_decoration, rule_band_height, section_heading_css,
+};
+pub mod window_chrome;
+pub use window_chrome::{
+    CLASSIC_BUTTON_DIAMETER_PX, CLASSIC_BUTTON_GAP_PX, CLASSIC_BUTTON_TRAILING_INSET_PX,
+    CLASSIC_COMPACT_BREAKPOINT_PX, CLASSIC_COMPACT_LEADING_INSET_PX, CLASSIC_CONTROL_ICON_PX,
+    CLASSIC_CORNER_RADIUS_PX, CLASSIC_FOCUS_RING_OFFSET_PX, CLASSIC_FOCUS_RING_WIDTH_PX,
+    CLASSIC_HOVER_TRANSITION_MS, CLASSIC_INNER_HIGHLIGHT_WIDTH_PX, CLASSIC_OUTER_RIM_WIDTH_PX,
+    CLASSIC_PRESSED_BRIGHTNESS, CLASSIC_SHADOW_BLUR_PX, CLASSIC_SHADOW_COLOR,
+    CLASSIC_SHADOW_OFFSET_X_PX, CLASSIC_SHADOW_OFFSET_Y_PX, CLASSIC_SHADOW_SPREAD_PX,
+    CLASSIC_TITLE_COMPACT_FONT_PX, CLASSIC_TITLE_FONT_PX, CLASSIC_TITLE_LINE_HEIGHT,
+    CLASSIC_TITLE_RESERVE_PX, CLASSIC_TITLE_TRACKING_EM, CLASSIC_TITLEBAR_HEIGHT_PX,
+    WindowChromeAnimator, WindowChromeButtonSlot, WindowChromeLayout, WindowChromeMetrics,
+    WindowChromeStyle, WindowControlIconProvider, WindowControlKind, WindowControlState,
+    classic_light_decoration_css, corner_insets, paint_control_focus_ring,
+    paint_window_chrome_background, paint_window_chrome_overlay, render_control_icon_pixels,
+    window_control_svg,
+};
 pub use icon_set::IconSize;
 pub mod combo_box;
-pub use combo_box::ComboBox;
+pub use combo_box::{
+    COMBO_ARROW_WIDTH_PX, COMBO_FIELD_MIN_HEIGHT_PX, COMBO_FIELD_PAD_H_PX, COMBO_ICON_HEIGHT_PX,
+    COMBO_ICON_TEXT_GAP_PX, COMBO_ICON_WIDTH_PX, COMBO_POPUP_CORNER_EXTRA_PX,
+    COMBO_POPUP_MAX_HEIGHT_PX, COMBO_POPUP_PADDING_PX, COMBO_POPUP_ROW_MIN_HEIGHT_PX,
+    COMBO_POPUP_SEPARATOR_HEIGHT_PX, COMBO_TOUCH_TARGET_PX, ComboBox, ComboBoxStyle, ComboIcon,
+    ComboPopupDirection, ComboPopupPlacement, ComboValidator, WeakComboBox,
+    compute_combo_popup_placement,
+};
 pub mod check_button;
 pub mod dialog;
 pub(crate) mod dialog_actions;
@@ -264,6 +309,7 @@ pub mod overlay;
 pub mod paned;
 pub(crate) mod paned_layout;
 pub(crate) mod paned_measure;
+pub mod radio_box;
 pub mod radio_button;
 pub(crate) mod range;
 pub(crate) mod range_input;
@@ -449,8 +495,10 @@ pub use x11::outputs::{
 };
 
 pub use check_button::{
-    CheckButton, CheckButtonPresentation, DEFAULT_CHECK_INDICATOR_GAP,
-    DEFAULT_CHECK_INDICATOR_SIZE, WeakCheckButton,
+    CHECK_CORNER_RADIUS_PX, CHECK_ICON_TEXT_GAP_PX, CHECK_INDICATOR_GAP_PX,
+    CHECK_INDICATOR_SIZE_PX, CHECK_ROW_MIN_HEIGHT_PX, CHECK_TOUCH_TARGET_PX, CheckButton,
+    CheckButtonPresentation, DEFAULT_CHECK_INDICATOR_GAP, DEFAULT_CHECK_INDICATOR_SIZE,
+    WeakCheckButton,
 };
 pub use css::CssStylesheet;
 pub use dialog::{Dialog, DialogResponseRevision, ResponseId};
@@ -463,7 +511,12 @@ pub use keysym::{
 pub use list_model::{ListModel, ListRowHandle};
 pub use list_selection::{ListSelection, ListSelectionMode};
 pub use overlay::{Overlay, OverlayEdges, OverlayHit, OverlayPositionQuery};
-pub use radio_button::{RadioButton, RadioButtonGroup, WeakRadioButton};
+pub use radio_box::{RadioBox, WeakRadioBox};
+pub use radio_button::{
+    RADIO_HOVER_TRANSITION_MS, RADIO_INDICATOR_DIAMETER_PX, RADIO_INDICATOR_GAP_PX,
+    RADIO_INNER_DOT_DIAMETER_PX, RADIO_ROW_MIN_HEIGHT_PX, RADIO_SELECT_TRANSITION_MS,
+    RADIO_TOUCH_TARGET_PX, RadioButton, RadioButtonGroup, RadioStyle, WeakRadioButton,
+};
 pub use range::{
     RangeAction, RangeAutoscroll, RangeBorder, RangeModel, RangeSensitivity, RangeTextDirection,
 };
@@ -673,7 +726,7 @@ pub use gdk_drag::drag_finish;
 
 pub(crate) mod expander;
 pub mod fixed;
-pub(crate) mod frame;
+pub mod frame;
 pub(crate) mod frame_layout;
 pub mod grid;
 pub(crate) mod grid_layout;
@@ -683,9 +736,12 @@ pub(crate) mod revealer_layout;
 pub use expander::{Expander, ExpanderActivation, ExpanderSlot};
 pub use fixed::{Fixed, FixedChildId, WeakFixed, LayoutCanvas};
 pub use frame::{
-    AspectFrame, AspectFramePolicy, DEFAULT_FRAME_ASPECT_RATIO, Frame, FrameChildId,
-    FrameLabelAlignment, FrameSlot, MAX_FRAME_ASPECT_RATIO, MIN_FRAME_ASPECT_RATIO,
+    AspectFrame, AspectFramePolicy, DEFAULT_FRAME_ASPECT_RATIO, FRAME_CAPTION_CLEARANCE_PX,
+    FRAME_CAPTION_STYLE_CLASS, FRAME_DEFAULT_CORNER_RADIUS_PX, FRAME_DEFAULT_PADDING_H_PX,
+    FRAME_DEFAULT_PADDING_V_PX, Frame, FrameChildId, FrameLabelAlignment, FrameRelief, FrameSlot,
+    FrameStyle, MAX_FRAME_ASPECT_RATIO, MIN_FRAME_ASPECT_RATIO, paint_classic_frame,
 };
+pub use frame_layout::FrameInsets;
 pub use grid::{
     Grid, GridAttachment, GridAxis, GridBaselinePosition, GridChildId, GridSide, MAX_GRID_SPACING,
 };

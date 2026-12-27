@@ -2688,15 +2688,20 @@ impl GdkWindow {
             (0, 0)
         };
         let phys_radii = logical_radii.map(|r| r * factor);
+        // A binary X Shape mask must leave partially covered pixels to the compositor.
+        // On an opaque X11 visual only the pixel-centre silhouette is available.
+        let alpha = self.0.display.0.worker.is_wayland()
+            || self.0.native_visual.get().is_some_and(|v| v.is_rgba_8888());
         let rectangles = if has_radius && phys_w > 0 && phys_h > 0 {
-            Some(rounded_rect_scanlines(phys_w, phys_h, phys_radii))
+            Some(if alpha {
+                rounded_spans(phys_w, phys_h, phys_radii, true)
+            } else {
+                rounded_rect_scanlines(phys_w, phys_h, phys_radii)
+            })
         } else {
             None
         };
-        let has_alpha_visual = self.0.native_visual.get().is_some_and(|v| v.is_rgba_8888());
-        if self.0.window_type.get() == GdkNativeWindowType::Toplevel
-            && (self.0.display.0.worker.is_wayland() || has_alpha_visual)
-        {
+        if self.0.window_type.get() == GdkNativeWindowType::Toplevel && alpha {
             let cuts = if has_radius && phys_w > 0 && phys_h > 0 {
                 rounded_corner_cuts(phys_w, phys_h, phys_radii)
             } else {
@@ -4271,7 +4276,7 @@ fn normalized_corner_radii(w: f64, h: f64, radii: [f64; 4]) -> [f64; 4] {
     r
 }
 
-fn clip_rounded_pixels(pixels: &mut [RgbaPixel], stride: usize, x: i64, y: i64, w: i32, h: i32, radii: [f64; 4]) {
+pub(crate) fn clip_rounded_pixels(pixels: &mut [RgbaPixel], stride: usize, x: i64, y: i64, w: i32, h: i32, radii: [f64; 4]) {
     let radii = normalized_corner_radii(f64::from(w), f64::from(h), radii);
     for (corner, r) in radii.into_iter().enumerate() {
         if r <= 0.0 { continue; }
@@ -6166,15 +6171,28 @@ impl GdkWindow {
 }
 
 pub(crate) fn rounded_rect_scanlines(width: u32, height: u32, radii: [f64; 4]) -> Vec<PixelRect> {
+    rounded_spans(width, height, radii, false)
+}
+
+// For alpha surfaces only remove pixels whose distance to the arc is at least
+// half a pixel outside. This is the zero-coverage boundary in clip_rounded_pixels.
+fn corner_inset(dy_edge: f64, radius: f64, alpha: bool) -> u32 {
+    if radius <= 0.5 || dy_edge >= radius { return 0; }
+    let dy = radius - dy_edge;
+    if alpha {
+        let outer = radius + 0.5;
+        (radius - (outer * outer - dy * dy).sqrt() - 0.5).ceil().max(0.0) as u32
+    } else {
+        (radius - (radius * radius - dy * dy).max(0.0).sqrt()).round().max(0.0) as u32
+    }
+}
+
+fn rounded_spans(width: u32, height: u32, radii: [f64; 4], alpha: bool) -> Vec<PixelRect> {
     if width == 0 || height == 0 { return Vec::new(); }
     let [tl, tr, br, bl] = normalized_corner_radii(f64::from(width), f64::from(height), radii);
     let h = f64::from(height);
     let mut rects: Vec<PixelRect> = Vec::new();
-    let inset = |dy_edge: f64, radius: f64| -> u32 {
-        if radius <= 0.5 || dy_edge >= radius { return 0; }
-        let dy = radius - dy_edge;
-        (radius - (radius * radius - dy * dy).max(0.0).sqrt()).round().max(0.0) as u32
-    };
+    let inset = |dy, radius| corner_inset(dy, radius, alpha);
     for y in 0..height {
         let cy = f64::from(y) + 0.5;
         let x0 = inset(cy, tl).max(inset(h - cy, bl)).min(width);
@@ -6198,11 +6216,8 @@ pub fn rounded_corner_cuts(width: u32, height: u32, radii: [f64; 4]) -> Vec<Pixe
     if width == 0 || height == 0 { return Vec::new(); }
     let [tl, tr, br, bl] = normalized_corner_radii(f64::from(width), f64::from(height), radii);
     let h = f64::from(height);
-    let inset = |dy_edge: f64, radius: f64| -> u32 {
-        if radius <= 0.5 || dy_edge >= radius { return 0; }
-        let dy = radius - dy_edge;
-        (radius - (radius * radius - dy * dy).max(0.0).sqrt()).round().max(0.0) as u32
-    };
+    // GPU clear rectangles must preserve the same fringe as the native shape.
+    let inset = |dy, radius| corner_inset(dy, radius, true);
     let mut cuts = Vec::new();
     let push_merged = |cuts: &mut Vec<PixelRect>, x: u32, y: u32, w: u32| {
         if w == 0 { return; }

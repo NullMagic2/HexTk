@@ -979,22 +979,6 @@ fn css_icon_transform(bounds: LogicalRect, icon_transform: &crate::css::CssIconT
     Ok(Some(tx))
 }
 
-pub(crate) fn builtin_option_dot(style: &CssComputedStyle, content: GdkRectangle) -> Option<(PixelRect, f64, RgbaPixel)> {
-    let Some(CssIconSource::Builtin { foreground, .. }) = style.icon_source else { return None; };
-    if !style.icon_shadows.is_empty() || style.icon_transform.matrix() != Some(VectorTransform::IDENTITY)
-        || content.width <= 0 || content.height <= 0
-    {
-        return None;
-    }
-    let (w, h) = (f64::from(content.width), f64::from(content.height));
-    let (exterior, pad, interior) = css_indicator_metrics(w, h, 2);
-    let ox = (-(1.0 + exterior as f64 - w) / 2.0) as i64 + pad;
-    let oy = (-(1.0 + exterior as f64 - h) / 2.0) as i64 + pad;
-    let side = u32::try_from(interior).ok()?;
-    let rect = PixelRect::new(i64::from(content.x) + ox, i64::from(content.y) + oy, side, side).ok()?;
-    Some((rect, interior as f64 * 0.5, foreground.convert(RgbProfile::Srgb).color.to_pixel()))
-}
-
 fn css_indicator_metrics(width: f64, height: f64, pad_scale: i64) -> (i64, i64, i64) {
     let mut exterior = width.min(height) as i64;
     if exterior % 2 == 0 {

@@ -411,11 +411,7 @@ impl DialogWindow {
         window.set_child(Some(&OwnedWidget::new(body.clone()))).map_err(win_err)?;
         window.set_dialog_action_area(&actions.widget());
         let (header, header_size_group) = if use_header_bar {
-            let h = HeaderBar::new().map_err(win_err)?;
-            h.set_title(title).map_err(win_err)?;
-            h.set_show_close_button(true);
-            h.widget().set_visible(true)?;
-            window.set_titlebar(Some(&OwnedWidget::new(h.clone()))).map_err(win_err)?;
+            let h = window.install_base_header_bar(title, true).map_err(win_err)?;
             let g = SizeGroupRegistry::new().create_group(SizeGroupMode::Horizontal).map_err(win_err)?;
             (Some(h), Some(g))
         } else {

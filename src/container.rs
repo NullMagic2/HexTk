@@ -866,7 +866,19 @@ fn propagate_child_draw(parent: &WidgetState, child: &OwnedWidget, ctx: &WidgetD
     if !w.container_parent().is_some_and(|p| p.shares_state_with(parent)) {
         return Err(ContainerDrawFailure::Widget(werr(ErrorKind::InvalidArgument, "widget: parent mismatch")));
     }
-    if draw_win.is_none() && parent.get_window().is_none() { return draw_raster_child(&w, ctx); }
+    if draw_win.is_none() && parent.get_window().is_none() {
+        let child_ctx = if parent.get_has_window() {
+            let pa = parent.allocation();
+            if pa.x != 0 || pa.y != 0 {
+                ctx.translated(i64::from(pa.x), i64::from(pa.y)).map_err(ContainerDrawFailure::Geometry)?
+            } else {
+                ctx.clone()
+            }
+        } else {
+            ctx.clone()
+        };
+        return draw_raster_child(&w, &child_ctx);
+    }
     let (pwin, cwin) = (parent.get_window().ok_or(ContainerDrawFailure::MissingWindow)?, w.get_window().ok_or(ContainerDrawFailure::MissingWindow)?);
     let scale = pwin.get_scale_factor();
     if cwin.get_scale_factor() != scale { return Err(ContainerDrawFailure::ScaleMismatch); }
@@ -905,7 +917,17 @@ pub(crate) fn draw_container_children(draw: &WidgetDraw) -> Result<bool, Toolkit
         let draw_win = draw.context.target_window().map_err(ContainerDrawFailure::Widget)?;
         let Some(win) = draw.widget.get_window() else {
             if draw_win.is_some() { return Err(ContainerDrawFailure::MissingWindow); }
-            for c in &children { let w = c.widget_state(); if w.is_drawable() { draw_raster_child(&w, &draw.context)?; } }
+            let child_ctx = if draw.widget.get_has_window() {
+                let pa = draw.widget.allocation();
+                if pa.x != 0 || pa.y != 0 {
+                    draw.context.translated(i64::from(pa.x), i64::from(pa.y)).map_err(ContainerDrawFailure::Geometry)?
+                } else {
+                    draw.context.clone()
+                }
+            } else {
+                draw.context.clone()
+            };
+            for c in &children { let w = c.widget_state(); if w.is_drawable() { draw_raster_child(&w, &child_ctx)?; } }
             return Ok(());
         };
         let (mut order, mut stacked) = (Vec::with_capacity(children.len()), false);

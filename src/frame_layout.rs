@@ -11,7 +11,11 @@ use crate::widget_layout::{WidgetLayoutAxis, WidgetLayoutDirection, WidgetReques
 use crate::widget_object::WeakOwnedWidget;
 
 const ASPECT_EXTENT_ROUNDING_OFFSET: f64 = 0.5;
-fn overflow() -> ToolkitError { ToolkitError::new(ErrorDomain::Layout, ErrorKind::Overflow, "frame layout: arithmetic overflow") }
+const DEFAULT_CAPTION_EDGE_INSET: i32 = 20;
+
+fn overflow() -> ToolkitError {
+    ToolkitError::new(ErrorDomain::Layout, ErrorKind::Overflow, "frame layout: arithmetic overflow")
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FrameInsets { pub left: i32, pub right: i32, pub top: i32, pub bottom: i32 }
@@ -77,12 +81,23 @@ pub struct FrameLayout {
     aspect: Option<AspectFramePolicy>,
     metrics: FrameBoxMetrics,
     direction: WidgetLayoutDirection,
+    caption_inset: i32,
 }
 
 impl FrameLayout {
     pub fn new(alignment: FrameLabelAlignment, aspect: Option<AspectFramePolicy>, metrics: FrameBoxMetrics, direction: WidgetLayoutDirection) -> Result<Self, ToolkitError> {
+        Self::with_caption_inset(alignment, aspect, metrics, direction, DEFAULT_CAPTION_EDGE_INSET)
+    }
+
+    pub(crate) fn with_caption_inset(
+        alignment: FrameLabelAlignment,
+        aspect: Option<AspectFramePolicy>,
+        metrics: FrameBoxMetrics,
+        direction: WidgetLayoutDirection,
+        caption_inset: i32,
+    ) -> Result<Self, ToolkitError> {
         metrics.validate()?;
-        Ok(Self { alignment, aspect, metrics, direction })
+        Ok(Self { alignment, aspect, metrics, direction, caption_inset: caption_inset.max(0) })
     }
 
     pub fn measure(&self, axis: WidgetLayoutAxis, content: Option<RequestedSize>, label: Option<RequestedSize>) -> Result<RequestedSize, ToolkitError> {
@@ -93,8 +108,15 @@ impl FrameLayout {
         let mut nat = (i64::from(content.natural().max(floor)) + extra).max(0);
         if let Some(label) = label {
             match axis {
-                WidgetLayoutAxis::Horizontal => { min = min.max(i64::from(label.minimum())); nat = nat.max(i64::from(label.natural())); }
-                WidgetLayoutAxis::Vertical => { min += i64::from(label.minimum()); nat += i64::from(label.natural()); }
+                WidgetLayoutAxis::Horizontal => {
+                    let side_pad = i64::from(self.caption_inset) * 2;
+                    min = min.max(i64::from(label.minimum()) + side_pad);
+                    nat = nat.max(i64::from(label.natural()) + side_pad);
+                }
+                WidgetLayoutAxis::Vertical => {
+                    min += i64::from(label.minimum());
+                    nat += i64::from(label.natural());
+                }
             }
         }
         let c = |v: i64| u32::try_from(v).map_err(|_| overflow());
@@ -132,7 +154,9 @@ impl FrameLayout {
         let (mut label, mut alloc_h) = (None, 0);
         if let Some((tw, th)) = title {
             let xa = match self.direction { WidgetLayoutDirection::LeftToRight => self.alignment.x(), WidgetLayoutDirection::RightToLeft => 1.0 - self.alignment.x() };
-            let tx = truncate(cb.x as f32 + (w - i64::from(tw)) as f32 * xa)?;
+            let max_inset = ((w - i64::from(tw)).max(0) / 2).min(i64::from(self.caption_inset));
+            let usable = (w - max_inset * 2 - i64::from(tw)).max(0);
+            let tx = truncate(cb.x as f32 + max_inset as f32 + usable as f32 * xa)?;
             label = Some(FrameRectangle::checked(tx.into(), y - i64::from(th), tw.into(), th.into())?);
             alloc_h = th;
         }
@@ -198,7 +222,10 @@ impl Operation<'_> {
         }
     }
     fn label_height(&mut self, width_limit: u32) -> Result<(u32, u32), ToolkitError> {
-        let w = width_limit.min(self.query(FrameSlot::Label, WidgetLayoutAxis::Horizontal, None)?.natural());
+        let inset = u32::try_from(self.context.layout.caption_inset).unwrap_or(0).saturating_mul(2);
+        let avail = if width_limit > inset { width_limit - inset } else { width_limit };
+        let nat = self.query(FrameSlot::Label, WidgetLayoutAxis::Horizontal, None)?.natural();
+        let w = avail.min(nat).max(1.min(width_limit));
         Ok((w, self.query(FrameSlot::Label, WidgetLayoutAxis::Vertical, Some(w))?.minimum()))
     }
     fn compute_child(&mut self, bounds: PixelRect) -> Result<FrameComputedChild, ToolkitError> {
@@ -224,7 +251,8 @@ pub struct FrameMeasureContext {
 impl FrameMeasureContext {
     pub fn new(frame: &Frame, specs: &[FrameChildMeasureSpec], metrics: FrameBoxMetrics, dir: WidgetLayoutDirection) -> Result<Self, ToolkitError> {
         let snapshot = frame.snapshot();
-        let layout = FrameLayout::new(snapshot.label_alignment, snapshot.aspect, metrics, dir)?;
+        let caption_inset = frame.caption_edge_inset();
+        let layout = FrameLayout::with_caption_inset(snapshot.label_alignment, snapshot.aspect, metrics, dir, caption_inset)?;
         Ok(Self { frame: frame.clone(), snapshot, specs: specs.to_vec(), layout, metrics })
     }
     fn mode(&self, id: FrameChildId) -> Result<WidgetRequestMode, ToolkitError> {

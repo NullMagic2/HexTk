@@ -31,17 +31,23 @@ pub struct AccessibleRole(pub i32);
 
 impl AccessibleRole {
     pub const INVALID: Self = Self(0);
+    pub const CHECK_BOX: Self = Self(7);
     pub const UNKNOWN: Self = Self(66);
+    pub const COMBO_BOX: Self = Self(11);
     pub(crate) const DRAWING_AREA: Self = Self(18);
     pub const ICON: Self = Self(25);
+    pub const LABEL: Self = Self(28);
     pub const LAYERED_PANE: Self = Self(29);
+    pub const LIST_ITEM: Self = Self(32);
     pub const TABLE: Self = Self(54);
     pub(crate) const TABLE_CELL: Self = Self(55);
     pub const PAGE_TAB: Self = Self(36);
     pub const PANEL: Self = Self(38);
     pub const PUSH_BUTTON: Self = Self(42);
+    pub const RADIO_BUTTON: Self = Self(43);
     pub const STATUSBAR: Self = Self(53);
     pub const TOGGLE_BUTTON: Self = Self(61);
+    pub const HEADING: Self = Self(81);
     pub(crate) const LEVEL_BAR: Self = Self(101);
     pub(crate) const INFO_BAR: Self = Self(100);
 }
@@ -168,6 +174,8 @@ pub struct AccessibleInner {
     parent: RefCell<WeakAccessible>,
     parent_changed: Signal<AccessibleParentChange>,
     description: RefCell<Option<String>>,
+    value: RefCell<Option<String>>,
+    expanded: Cell<bool>,
     relations: RefCell<Vec<(AccessibleRelationType, WeakAccessible)>>,
 }
 
@@ -234,6 +242,8 @@ impl Accessible {
             parent: RefCell::new(WeakAccessible::new()),
             parent_changed: Signal::new(),
             description: RefCell::new(None),
+            value: RefCell::new(None),
+            expanded: Cell::new(false),
             relations: RefCell::new(Vec::new()),
         }))
     }
@@ -289,6 +299,16 @@ impl Accessible {
     pub fn get_description(&self) -> Option<String> { self.0.description.borrow().clone() }
     pub fn set_description(&self, description: Option<&str>) {
         self.0.description.replace(description.map(str::to_owned));
+    }
+
+    pub fn get_value(&self) -> Option<String> { self.0.value.borrow().clone() }
+    pub fn set_value(&self, value: Option<&str>) {
+        self.0.value.replace(value.map(str::to_owned));
+    }
+
+    pub fn is_expanded(&self) -> bool { self.0.expanded.get() }
+    pub fn set_expanded(&self, expanded: bool) {
+        self.0.expanded.set(expanded);
     }
 
     pub fn add_relationship(&self, kind: AccessibleRelationType, target: &Accessible) -> bool {

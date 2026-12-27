@@ -650,7 +650,7 @@ impl Image {
     }
 
     fn with_content(storage: ImageStorage, origin: Option<ImageOrigin>) -> Self {
-        let class = Rc::new(ImageWidgetClass(RefCell::new(Weak::new())));
+        let class = Rc::new(ImageWidgetClass(RefCell::new(Weak::new()), RefCell::new(None)));
         let image = Self {
             inner: Rc::new(ImageInner {
                 widget: WidgetState::with_builtin_class(class.clone(), "GtkImage", "image"),
@@ -1529,11 +1529,64 @@ fn read_image_bytes(reader: impl Read, options: PngDecodeOptions) -> Result<Vec<
     Ok(bytes)
 }
 
-struct ImageWidgetClass(RefCell<Weak<ImageInner>>);
+// Keep only the current thumbnail. Window exposures should not resample the source.
+struct Thumbnail {
+    source: SyncWeak<ImagePixels>,
+    pixels: Arc<ImagePixels>,
+    radius: f64,
+}
+
+impl Thumbnail {
+    fn render(source: &Arc<ImagePixels>, w: u32, h: u32, radius: f64) -> Result<Self, ImageError> {
+        let scaled = scale_icon_pixels(source.clone(), w, h)?;
+        let pixels = if radius > 0.0 {
+            let profile = scaled.profile();
+            let mut surface = scaled.into_surface();
+            for y in 0..radius.ceil() as u32 {
+                for x in 0..radius.ceil() as u32 {
+                    let distance = (radius - f64::from(x) - 0.5).hypot(radius - f64::from(y) - 0.5);
+                    let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
+                    if coverage == 1.0 { continue; }
+                    for (cx, cy) in [(x, y), (w-1-x, y), (x, h-1-y), (w-1-x, h-1-y)] {
+                        let mut pixel = surface.pixel(cx, cy).ok_or_else(bounds_err)?;
+                        pixel.alpha = (f64::from(pixel.alpha) * coverage).round() as u8;
+                        surface.set_pixel(cx, cy, pixel)?;
+                    }
+                }
+            }
+            Arc::new(ImagePixels::new(surface, profile))
+        } else { scaled };
+        Ok(Self { source: Arc::downgrade(source), pixels, radius })
+    }
+}
+
+struct ImageWidgetClass(RefCell<Weak<ImageInner>>, RefCell<Option<Box<Thumbnail>>>);
 
 impl ImageWidgetClass {
     fn image(&self) -> Option<Image> {
         self.0.borrow().upgrade().map(|inner| Image { inner })
+    }
+
+    fn draw_thumbnail(&self, draw: &WidgetDraw, bounds: PixelRect, source: &Arc<ImagePixels>) -> Result<(), ImageError> {
+        let scale = draw.context.device_scale();
+        let physical = scale.snap_rect(bounds)?;
+        let (w, h) = (physical.width(), physical.height());
+        if w == 0 || h == 0 { return Ok(()); }
+        let style = draw.widget.get_style_context()?.capture()?.computed();
+        let logical = style.border_radii.top_left.x.resolve(f64::from(bounds.width()));
+        let radius = crate::effects::current_effect_settings().effective_corners().resolve_logical_radius(logical as f32);
+        let radius = (f64::from(radius) * f64::from(scale.numerator()) / f64::from(scale.denominator())).min(f64::from(w.min(h) / 2));
+        let mut cache = self.1.borrow_mut();
+        if cache.as_ref().is_none_or(|t| t.source.as_ptr() != Arc::as_ptr(source)
+            || t.radius != radius || t.pixels.dimensions().width() != w || t.pixels.dimensions().height() != h) {
+            *cache = Some(Box::new(Thumbnail::render(source, w, h, radius)?));
+        }
+        if let Some(t) = cache.as_ref() {
+            let mut frame = ImageSnapshot::from_pixels(t.pixels.clone());
+            frame.logical_dimensions = Some(PixelDimensions::new(bounds.width(), bounds.height())?);
+            draw.context.paint_image(&frame, bounds)?;
+        }
+        Ok(())
     }
 
     fn request(&self, horizontal: bool) -> crate::widget_layout::WidgetAxisSize {
@@ -1572,7 +1625,13 @@ impl WidgetClass for ImageWidgetClass {
                 let _ = draw.context.paint_dmabuf(&frame.with_crop(Some(vis)), dst, true);
             }
         } else if let Ok(snapshot) = image.prepare_snapshot() {
-            let _ = draw.context.paint_image(&snapshot, bounds);
+            if let Some(pixels) = snapshot.storage.pixels()
+                && draw.widget.get_style_context().is_ok_and(|s| s.has_class("thumbnail")) {
+                let _ = self.draw_thumbnail(draw, bounds, pixels);
+            } else {
+                self.1.take();
+                let _ = draw.context.paint_image(&snapshot, bounds);
+            }
         }
         false
     }

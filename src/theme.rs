@@ -568,7 +568,9 @@ dialog.message, messagedialog {{ background-color: @surface_elevated; background
 button, combobox button {{ background-color: @surface_elevated; background-image: none; color: @text_primary; border: {bw}px solid @border_default; border-radius: {r}px; padding: {pad_v}px {pad_h}px; min-height: {min_h}px; min-width: {min_w}px; outline-color: @focus_ring; outline-width: {fw}px; outline-offset: {fo}px; }}
 button label {{ color: @text_primary; }}
 button:hover, combobox button:hover {{ background-color: @accent_soft_hover; border-color: @accent_hover; }}
-button:active, button:checked {{ background-color: @accent_soft; border-color: @accent_active; color: @on_accent_soft; }}
+button:active {{ background-color: @accent_soft; border-color: @accent_active; color: @on_accent_soft; }}
+button:checked {{ background-color: @accent_soft; border-color: @accent; color: @on_accent_soft; }}
+button:checked label {{ color: @on_accent_soft; }}
 button:disabled, button:disabled label {{ background-color: @surface_window; background-image: none; border-color: @border_subtle; color: @text_disabled; }}
 button.flat {{ background-color: transparent; background-image: none; border-color: transparent; }}
 button.flat:hover {{ background-color: @accent_soft_hover; border-color: transparent; }}
@@ -628,6 +630,216 @@ headerbar:backdrop, .titlebar:backdrop {{ background-color: @surface_window; col
 button.titlebutton {{ min-width: 24px; min-height: 24px; padding: 4px; border-radius: {pill_r}px; background-color: transparent; border-color: transparent; }}
 button.titlebutton:hover {{ background-color: @accent_soft_hover; border-color: @border_default; }}
 "#
+        );
+        let chrome_style = crate::window_chrome::WindowChromeStyle::for_theme(
+            self,
+            &crate::effects::current_effect_settings(),
+        );
+        css.push_str(&chrome_style.to_scoped_css(chrome_style.metrics.effective_transition_ms()));
+        let is_dark = self.variant == ThemeVariant::Dark;
+        css.push_str(crate::label_decoration::section_heading_css(is_dark));
+        let defaults = Theme::for_variant(self.variant);
+        let toggle_accent = if self.accent != defaults.accent {
+            self.resolved_accent.base.to_css()
+        } else if is_dark {
+            "#4e76b8".to_owned()
+        } else {
+            "#41659f".to_owned()
+        };
+        css.push_str(&crate::toggle_style::toggle_button_css(is_dark, &toggle_accent));
+        let default_palette = if is_dark { ThemePalette::dark() } else { ThemePalette::light() };
+        if self.palette.text.primary != default_palette.text.primary {
+            let _ = writeln!(
+                css,
+                "label.section-heading {{ color: {}; }}",
+                self.palette.text.primary.to_css(),
+            );
+        }
+        let custom_text = self.palette.text.primary != default_palette.text.primary;
+        let caption_fg = if custom_text {
+            self.palette.text.primary.to_css()
+        } else if is_dark {
+            "#d8dee9".to_owned()
+        } else {
+            "#303b4d".to_owned()
+        };
+        let radio_fg = if custom_text {
+            self.palette.text.primary.to_css()
+        } else if is_dark {
+            "#eaecf2".to_owned()
+        } else {
+            "#282b31".to_owned()
+        };
+        let radio_dis = if self.palette.text.disabled != default_palette.text.disabled {
+            self.palette.text.disabled.to_css()
+        } else if is_dark {
+            "#6c7488".to_owned()
+        } else {
+            "#818997".to_owned()
+        };
+        let check_dis = if self.palette.text.disabled != default_palette.text.disabled {
+            self.palette.text.disabled.to_css()
+        } else if is_dark {
+            "#6c7488".to_owned()
+        } else {
+            "#747e8c".to_owned()
+        };
+        let entry_fg = if custom_text {
+            self.palette.text.primary.to_css()
+        } else if is_dark {
+            "#eceff5".to_owned()
+        } else {
+            "#262e39".to_owned()
+        };
+        let custom_accent = self.accent != defaults.accent;
+        let custom_border = self.palette.borders.default != default_palette.borders.default;
+        let custom_surface = self.palette.surfaces.card != default_palette.surfaces.card;
+        let gradients_on = crate::effects::current_effect_settings().effective_gradients().enabled;
+        let tree_bg = if custom_surface {
+            self.palette.surfaces.card.to_css()
+        } else if is_dark {
+            self.palette.surfaces.card.to_css()
+        } else {
+            "#ffffff".to_owned()
+        };
+        let tree_fg = if custom_text {
+            self.palette.text.primary.to_css()
+        } else if is_dark {
+            self.palette.text.primary.to_css()
+        } else {
+            "#233049".to_owned()
+        };
+        let tree_frame_border = if custom_border {
+            self.palette.borders.default.to_css()
+        } else if is_dark {
+            self.palette.borders.default.to_css()
+        } else {
+            "#bdc6d4".to_owned()
+        };
+        let (tree_sel_bg, tree_sel_fg) = if custom_accent || is_dark {
+            (self.resolved_accent.soft.to_css(), self.resolved_accent.on_soft.to_css())
+        } else {
+            ("#d1e4ff".to_owned(), "#173f74".to_owned())
+        };
+        let preview_surface = if custom_surface || is_dark { self.palette.surfaces.card } else { ThemeColor::WHITE };
+        let list_tint = preview_surface.mix(self.resolved_accent.soft, if is_dark { 0.34 } else { 0.53 }).to_css();
+        let list_selection = self.resolved_accent.soft.mix(self.resolved_accent.base, if is_dark { 0.28 } else { 0.12 }).to_css();
+        let (tree_hdr_bg, tree_hdr_grad, tree_hdr_sep, tree_hdr_bot, tree_hdr_hover, tree_hdr_active) = if is_dark {
+            let top = self.palette.surfaces.elevated.to_css();
+            let bot = self.palette.surfaces.panel.to_css();
+            let grad = if gradients_on {
+                format!("linear-gradient(to bottom, {top}, {bot})")
+            } else {
+                "none".to_owned()
+            };
+            (
+                bot,
+                grad,
+                self.palette.borders.divider.to_css(),
+                self.palette.borders.default.to_css(),
+                self.resolved_accent.soft_hover.to_css(),
+                self.resolved_accent.soft.to_css(),
+            )
+        } else {
+            let grad = if gradients_on {
+                "linear-gradient(to bottom, #fafbfd, #e7ebf0)".to_owned()
+            } else {
+                "none".to_owned()
+            };
+            let hover = if custom_accent { self.resolved_accent.soft_hover.to_css() } else { "#e2edff".to_owned() };
+            let active = if custom_accent { self.resolved_accent.soft.to_css() } else { "#d1e4ff".to_owned() };
+            (
+                "#eaedf2".to_owned(),
+                grad,
+                "#d0d6df".to_owned(),
+                "#c3cbd6".to_owned(),
+                hover,
+                active,
+            )
+        };
+        let search_placeholder = if is_dark {
+            self.palette.text.muted.to_css()
+        } else if self.palette.text.muted != default_palette.text.muted {
+            self.palette.text.muted.to_css()
+        } else {
+            "#7c8696".to_owned()
+        };
+        let search_bg = if self.palette.surfaces.inset != default_palette.surfaces.inset || is_dark {
+            self.palette.surfaces.inset.to_css()
+        } else {
+            "#ffffff".to_owned()
+        };
+        let search_fg = if custom_text || is_dark {
+            self.palette.text.primary.to_css()
+        } else {
+            "#19263c".to_owned()
+        };
+        let search_border = if custom_border || is_dark {
+            self.palette.borders.default.to_css()
+        } else {
+            "#abb6c8".to_owned()
+        };
+        let search_focus = if custom_accent || is_dark {
+            self.palette.borders.focus_ring.to_css()
+        } else {
+            "#386ace".to_owned()
+        };
+        let search_dis_bg = if self.palette.surfaces.window != default_palette.surfaces.window || is_dark {
+            self.palette.surfaces.window.to_css()
+        } else {
+            "#e5e8ec".to_owned()
+        };
+        let search_dis_border = if self.palette.borders.subtle != default_palette.borders.subtle || is_dark {
+            self.palette.borders.subtle.to_css()
+        } else {
+            "#cbd1d9".to_owned()
+        };
+        let search_dis_fg = if self.palette.text.disabled != default_palette.text.disabled || is_dark {
+            self.palette.text.disabled.to_css()
+        } else {
+            "#828b98".to_owned()
+        };
+        let search_radius = if m.corner_radius <= 0.0 { 0 } else { 11 };
+        let search_font_px = (16.0 * (ty.base_size_pt / 10.5)).round().max(12.0) as i32;
+        let _ = write!(
+            css,
+            "@define-color placeholder_text_color {search_placeholder};\n\
+             frame, frame border {{ background-color: transparent; border-width: 0px; padding: 0px; }}\n\
+             label.frame-caption {{ font-family: Ubuntu, Cantarell, \"Noto Sans\", sans-serif; font-size: 14px; font-weight: 500; color: {caption_fg}; background-color: transparent; }}\n\
+             radiobutton, checkbutton {{ background-color: transparent; background-image: none; border-width: 0px; padding: 0px; min-height: 0px; min-width: 0px; }}\n\
+             radiobutton:hover, radiobutton:active, radiobutton:checked, radiobutton:focus, radiobutton:disabled, checkbutton:hover, checkbutton:active, checkbutton:checked, checkbutton:focus, checkbutton:disabled {{ background-color: transparent; background-image: none; border-width: 0px; outline-width: 0px; }}\n\
+             radiobutton label, checkbutton label {{ font-family: Ubuntu, Cantarell, \"Noto Sans\", sans-serif; font-size: 14px; font-weight: 400; color: {radio_fg}; background-color: transparent; }}\n\
+             radiobutton:disabled label {{ color: {radio_dis}; }}\n\
+             checkbutton:disabled label {{ color: {check_dis}; }}\n\
+             entry.combo-entry {{ background-color: transparent; background-image: none; border-width: 0px; border-radius: 0px; padding: 0px 12px; min-height: 0px; font-family: Ubuntu, Cantarell, \"Noto Sans\", sans-serif; font-size: 14px; font-weight: 400; color: {entry_fg}; }}\n\
+             entry.combo-entry:focus {{ border-width: 0px; outline-width: 0px; }}\n\
+             entry.combo-entry:disabled {{ background-color: transparent; border-width: 0px; color: {radio_dis}; }}\n\
+             entry.search {{ background-color: {search_bg}; background-image: none; color: {search_fg}; caret-color: {search_focus}; font-size: {search_font_px}px; border: 1px solid {search_border}; border-radius: {search_radius}px; padding: 8px 14px; min-height: 28px; outline-width: 0px; outline-style: none; }}\n\
+             entry.search:focus {{ border: 2px solid {search_focus}; padding: 7px 13px; outline-width: 0px; outline-style: none; }}\n\
+             entry.search:disabled {{ background-color: {search_dis_bg}; color: {search_dis_fg}; border: 1px solid {search_dis_border}; outline-width: 0px; outline-style: none; }}\n\
+             entry.search image.left {{ margin-right: 8px; padding: 2px; background-color: transparent; border-width: 0px; }}\n\
+             entry.search image.right {{ margin-left: 8px; padding: 2px; background-color: transparent; border-width: 0px; }}\n\
+             scrolledwindow.frame, paned.frame {{ background-color: {tree_bg}; border: 1px solid {tree_frame_border}; border-radius: 0px; }}\n\
+             paned > separator {{ background-color: {tree_frame_border}; min-width: 1px; min-height: 1px; }}\n\
+             paned > separator:hover, paned > separator:selected {{ background-color: @accent; }}\n\
+             paned.file-browser {{ background-color: {tree_bg}; border-bottom: 1px solid {tree_frame_border}; }}\n\
+             image.thumbnail {{ border-radius: {r}px; }}\n\
+             treeview.preview-list {{ background-color: {list_tint}; color: {tree_fg}; font-size: 16px; }}\n\
+             treeview.preview-list:selected {{ background-color: {list_selection}; color: {tree_fg}; border-radius: {item_r}px; margin: 2px 8px; }}\n\
+             treeview.preview-list header button.treeview-header {{ background-image: none; background-color: {list_tint}; border: 0px solid transparent; padding: 0px 15px; min-height: 46px; }}\n\
+             treeview.preview-list header button.treeview-header:hover {{ background-color: {tree_hdr_hover}; }}\n\
+             treeview.preview-list header button.treeview-header label {{ font-size: 17px; color: {tree_fg}; }}\n\
+             treeview {{ background-color: {tree_bg}; color: {tree_fg}; font-size: 15px; }}\n\
+             treeview:selected {{ background-color: {tree_sel_bg}; color: {tree_sel_fg}; }}\n\
+             treeview header button, button.treeview-header {{ background-color: {tree_hdr_bg}; background-image: {tree_hdr_grad}; color: {tree_fg}; border: 0px solid transparent; border-right: 1px solid {tree_hdr_sep}; border-bottom: 1px solid {tree_hdr_bot}; border-radius: 0px; min-height: 38px; min-width: 0px; padding: 0px 14px; }}\n\
+             treeview header button.treeview-header-last, button.treeview-header.treeview-header-last {{ border-right-width: 0px; }}\n\
+             treeview header button:hover, button.treeview-header:hover {{ background-color: {tree_hdr_hover}; background-image: none; border-right: 1px solid {tree_hdr_sep}; border-bottom: 1px solid {tree_hdr_bot}; }}\n\
+             treeview header button.treeview-header-last:hover, button.treeview-header.treeview-header-last:hover {{ border-right-width: 0px; }}\n\
+             treeview header button:active, button.treeview-header:active {{ background-color: {tree_hdr_active}; background-image: none; border-right: 1px solid {tree_hdr_sep}; border-bottom: 1px solid {tree_hdr_bot}; }}\n\
+             treeview header button.treeview-header-last:active, button.treeview-header.treeview-header-last:active {{ border-right-width: 0px; }}\n\
+             treeview header button:disabled, button.treeview-header:disabled {{ background-color: @surface_window; background-image: none; color: @text_disabled; }}\n\
+             treeview header button label, button.treeview-header label {{ font-weight: bold; font-size: 15px; color: {tree_fg}; }}\n\
+             treeview header button:disabled label, button.treeview-header:disabled label {{ color: @text_disabled; }}\n"
         );
         css
     }

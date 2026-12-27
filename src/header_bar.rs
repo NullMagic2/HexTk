@@ -644,11 +644,22 @@ impl HeaderBar {
         if current { return Ok(()); }
         self.clear_window_controls()?;
         self.inner.control_source.replace(Some(source));
-        let spacing = i16::try_from(self.spacing()).map_err(overflow_err)?;
+        let is_default_deco = self
+            .widget()
+            .get_style_context()
+            .is_ok_and(|st| st.has_class("default-decoration"));
+        let spacing = if is_default_deco {
+            i16::try_from(crate::window_chrome::CLASSIC_BUTTON_GAP_PX).map_err(overflow_err)?
+        } else {
+            i16::try_from(self.spacing()).map_err(overflow_err)?
+        };
         for (group, pack) in [HeaderBarPack::Start, HeaderBarPack::End].into_iter().enumerate() {
             let mut side_items: Vec<_> = items.iter().copied().filter(|i| i.pack == pack).collect();
             side_items.sort_by_key(|i| i.token_index);
             let body = WidgetBox::new(BoxOrientation::Horizontal, spacing);
+            if is_default_deco {
+                let _ = body.set_direction(WidgetLayoutDirection::LeftToRight);
+            }
             add_style_class(&body.widget(), if group == 0 { "left" } else { "right" })?;
             let sep = crate::separator::Separator::new(BoxOrientation::Vertical);
             sep.widget().set_no_show_all(true)?;
@@ -739,14 +750,27 @@ impl HeaderBar {
                     WindowControlRequest::Restore => ("maximize", "window-restore-symbolic", "Restore"),
                     WindowControlRequest::Close => ("close", "window-close-symbolic", "Close"),
                 };
+                let is_default_deco = self
+                    .widget()
+                    .get_style_context()
+                    .is_ok_and(|st| st.has_class("default-decoration"));
                 let btn = Button::new_empty();
-                let img = Image::new_from_icon_name(Some(icon_name), crate::icon_set::IconSize::MENU, Rc::new(crate::icon_theme::IconTheme::new())).map_err(provider_error)?;
+                let img = Image::new_from_icon_name(
+                    Some(icon_name),
+                    crate::icon_set::IconSize::MENU,
+                    Rc::new(crate::window_chrome::WindowControlIconProvider),
+                ).map_err(provider_error)?;
+                img.set_pixel_size(crate::window_chrome::CLASSIC_CONTROL_ICON_PX as i32).map_err(provider_error)?;
                 img.set_use_fallback(true).map_err(provider_error)?;
                 img.widget().set_visible(true)?;
                 btn.set_image(Some(&img))?;
                 let w = btn.widget();
                 style_ctrl(&w, cls)?;
-                w.set_can_focus(false)?;
+                if is_default_deco {
+                    let d = crate::window_chrome::CLASSIC_BUTTON_DIAMETER_PX as i32;
+                    w.set_size_request(d, d);
+                }
+                w.set_can_focus(is_default_deco)?;
                 self.set_accessible_name(&w, name)?;
                 let (weak, src) = (self.downgrade(), w.downgrade());
                 btn.connect_clicked(move |_| {
@@ -811,11 +835,90 @@ impl HeaderBar {
             u32::try_from(raw.width).map_err(overflow_err)?, u32::try_from(raw.height).map_err(overflow_err)?,
         )?;
         check_bounds(bounds)?;
+        let visible: Vec<_> = s.children.iter().filter(|c| c.body.visible()).collect();
+        let is_default_deco = self
+            .widget()
+            .get_style_context()
+            .is_ok_and(|st| st.has_class("default-decoration"));
+        let pure_default_deco = is_default_deco
+            && s.custom_title.is_none()
+            && visible.len() <= 1
+            && visible.iter().all(|c| self.internal_control(&c.body.widget));
+        if pure_default_deco {
+            let rtl = s.direction == WidgetLayoutDirection::RightToLeft
+                || self.widget().direction() == WidgetLayoutDirection::RightToLeft;
+            let win = self.widget().containing_window().ok().flatten();
+            let maximized = win.as_ref().is_some_and(Window::is_maximized);
+            let fullscreen = win.as_ref().is_some_and(Window::is_fullscreen);
+            let scale = win
+                .as_ref()
+                .and_then(|w| w.widget().get_window())
+                .map(|n| n.get_scale_factor())
+                .unwrap_or_default();
+            let kinds: Vec<crate::window_chrome::WindowControlKind> = self
+                .inner
+                .controls
+                .borrow()
+                .iter()
+                .filter_map(|c| c.item.action.map(crate::window_chrome::WindowControlKind::from_request))
+                .collect();
+            let metrics = crate::window_chrome::WindowChromeMetrics::classic();
+            let layout = crate::window_chrome::WindowChromeLayout::compute(
+                metrics,
+                bounds.width(),
+                bounds.height().saturating_add(metrics.divider_height),
+                scale,
+                &kinds,
+                rtl,
+                maximized,
+                fullscreen,
+            );
+            if let Ok(st) = self.widget().get_style_context() {
+                let has_compact = st.has_class("compact");
+                if layout.compact && !has_compact {
+                    let _ = st.add_class("compact");
+                } else if !layout.compact && has_compact {
+                    st.remove_class("compact");
+                }
+            }
+            if let Some(b) = &s.builtin_title {
+                let target_xalign = if layout.title_centered { 0.5 } else { 0.0 };
+                b.labels[0].set_xalign(target_xalign);
+                b.labels[1].set_xalign(target_xalign);
+                b.display.widget.set_alignment(WidgetLayoutAxis::Horizontal, WidgetAlignment::Fill);
+            }
+            if let (Some(ctrl_box), Some(first_slot), Some(last_slot)) =
+                (visible.first(), layout.buttons.first(), layout.buttons.last())
+            {
+                let min_x = first_slot.logical_rect.x.min(last_slot.logical_rect.x);
+                let max_right = (first_slot.logical_rect.x + first_slot.logical_rect.width)
+                    .max(last_slot.logical_rect.x + last_slot.logical_rect.width);
+                let btn_d = metrics.button_diameter as i32;
+                let bx = narrow(bounds.x() + i64::from(min_x))?;
+                let by = narrow(bounds.y() + i64::from(((bounds.height() as i32) - btn_d).max(0) / 2))?;
+                ctrl_box.body.widget.size_allocate(GdkRectangle {
+                    x: bx,
+                    y: by,
+                    width: (max_right - min_x).max(0),
+                    height: btn_d.min(bounds.height() as i32),
+                }).map_err(provider_error)?;
+            }
+            if let Some(center) = s.center().filter(|c| c.visible()) {
+                let tx = narrow(bounds.x() + i64::from(layout.title_rect.x))?;
+                let ty = narrow(bounds.y())?;
+                center.widget.size_allocate(GdkRectangle {
+                    x: tx,
+                    y: ty,
+                    width: layout.title_rect.width.max(0),
+                    height: i32::try_from(bounds.height()).map_err(overflow_err)?,
+                }).map_err(provider_error)?;
+            }
+            return Ok(());
+        }
         let expand_map: Vec<_> = s.bodies()
             .map(|b| Ok((b.id, b.widget.compute_expand(WidgetLayoutAxis::Horizontal).map_err(provider_error)?)))
             .collect::<Result<_, ToolkitError>>()?;
         let expands = |id| expand_map.iter().find(|(k, _)| *k == id).is_some_and(|(_, v)| *v);
-        let visible: Vec<_> = s.children.iter().filter(|c| c.body.visible()).collect();
         let (mut sizes, mut counts) = (Vec::with_capacity(visible.len()), [0i64; 2]);
         for c in &visible {
             sizes.push(widget_request(&c.body.object, WidgetLayoutAxis::Horizontal, Some(bounds.height()))?);
@@ -952,7 +1055,30 @@ impl HeaderBarWidgetClass {
 impl WidgetClass for HeaderBarWidgetClass {
     fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         crate::container::draw_css_box(&draw.widget, &draw.context, draw.widget.allocation())?;
-        crate::container::draw_container_children(draw)
+        let drawn = crate::container::draw_container_children(draw)?;
+        if let Some(owner) = self.owner()
+            && draw
+                .widget
+                .get_style_context()
+                .is_ok_and(|s| s.has_class("default-decoration"))
+        {
+            let bar_alloc = draw.widget.allocation();
+            let chrome_style = crate::window_chrome::WindowChromeStyle::current();
+            for (_, btn) in owner.window_controls() {
+                let bw = btn.widget();
+                let focused = bw.has_focus()
+                    || bw.get_state_flags().contains(crate::widget::WidgetStateFlags::FOCUSED);
+                if focused && bw.is_visible() {
+                    crate::window_chrome::paint_control_focus_ring(
+                        &draw.context,
+                        bw.allocation(),
+                        bar_alloc,
+                        &chrome_style,
+                    )?;
+                }
+            }
+        }
+        Ok(drawn)
     }
     fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(w.map_container_default()) }
     fn unmap<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(w.unmap_container_default()) }

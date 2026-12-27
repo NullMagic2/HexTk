@@ -1322,17 +1322,18 @@ const CONTROL_DEFAULTS: &str = "
     button, entry { background-color: #ffffff; color: #202329; border: 1px solid #abb2be; padding: 5px 9px; }
     button:hover { background-color: #d8e5f8; border-color: #3869bb; }
     button:active { background-color: #bfd6f6; border-color: #2b5499; }
+    button:checked { background-color: #ced9eb; border-color: #41659f; color: #243a60; }
+    button:checked label { color: #243a60; }
     button:focus, entry:focus { border-color: #3869bb; }
     button:disabled, entry:disabled { color: #8c93a0; background-color: #f3f4f6; }
+    button:disabled:checked, button:disabled:checked label { color: #64738b; }
     treeview#fileList { background-color: #ffffff; color: #202329; }
     treeview#fileList:selected { background-color: #bfd6fb; color: #10274a; }
     separator#fileRule { min-height: 1px; background-color: rgba(128,128,128,0.35); }
-    paned#filePanes > separator { min-width: 1px; background-color: rgba(128,128,128,0.35); }
-    paned#filePanes > separator:hover { background-color: #3869bb; }
+    paned > separator { min-width: 1px; min-height: 1px; background-color: #abb2be; }
+    paned > separator:hover, paned > separator:selected { background-color: #3869bb; }
     button#fileFilter { padding: 3px 8px; }
     checkbutton#fileToggle { padding: 6px 9px; }
-    checkbutton#fileToggle check { background-color: #ffffff; border: 1px solid #8495ae; margin-right: 9px; }
-    checkbutton#fileToggle check:checked { color: #ffffff; background-color: #346bcf; border-color: #346bcf; }
     label#placesHeading { font-weight: bold; padding: 0 9px; }
     button#placeRow, button#fileMenuItem { background-color: transparent; border: 0; padding: 7px 10px; border-radius: 6px; }
     button#placeRow { padding: 6px 10px; }
@@ -1340,10 +1341,6 @@ const CONTROL_DEFAULTS: &str = "
     button#placeRow:focus { background-color: rgba(56,105,187,0.10); }
     button#placeRow:selected, button#placeRow:active { background-color: #bfd6fb; color: #10274a; }
     button#fileColumn { background-color: #f3f4f6; border: 0; border-radius: 0; border-bottom: 1px solid #d5d7dc; border-right: 1px solid #e4e6ea; padding: 6px 10px; font-weight: bold; }
-    button#fileAccept { background-color: #346bcf; color: #ffffff; border-color: #2b5499; }
-    button#fileAccept:hover { background-color: #3869bb; }
-    button#fileAccept:active { background-color: #2b5499; }
-    button#fileAccept:disabled { background-color: #e4e6eb; color: #8c93a0; border-color: #d5d7dc; }
     textview, text { background-color: #ffffff; color: #202329; }
     textview selection, text selection, entry selection { background-color: #bfd6fb; color: #10274a; }
     scrollbar { background-color: #f3f4f5; }
@@ -1359,15 +1356,30 @@ const CONTROL_DEFAULTS: &str = "
     scrollbar:hover slider { background-color: #687789; }
     check { border-radius: 4px; }
     progressbar trough, progressbar progress { border-radius: 50px; }
+    window.csd.default-decoration, window.solid-csd.default-decoration { border-radius: 20px; background-color: #edf0f3; background-image: linear-gradient(180deg, #fbfcfd, #edf0f3 50%, #d6dbe2); color: #282b31; }
+    window.csd.default-decoration.maximized, window.csd.default-decoration.fullscreen, window.solid-csd.default-decoration.maximized, window.solid-csd.default-decoration.fullscreen { border-radius: 0px; }
     headerbar, .titlebar { padding: 0 6px; min-height: 46px; border: 0; border-bottom: 1px solid #bfb8b1; color: #2e3436; background-color: #dfdcd8; background-image: linear-gradient(to top, #dad6d2, #e1dedb); box-shadow: inset 0 1px rgba(255, 255, 255, 0.8); }
     headerbar:backdrop, .titlebar:backdrop { border-bottom-color: #d5d0cc; color: #929595; background-color: #f6f5f4; background-image: none; }
     headerbar .title { padding: 0 12px; font-weight: bold; }
-    headerbar.default-decoration { min-height: 28px; padding: 4px; }
+    headerbar.default-decoration { min-height: 47px; padding: 0; border: 0px solid transparent; border-bottom: 1px solid rgba(56, 59, 68, 0.20); border-radius: 20px 20px 0px 0px; color: #282b31; background-color: #e8e8e9; background-image: linear-gradient(180deg, #e8e8e9, #d9dadd); box-shadow: 0px 1px 0px rgba(255, 255, 255, 0.64); }
+    headerbar.default-decoration:backdrop { background-color: #eeeff1; background-image: none; color: #6e737e; }
+    headerbar.default-decoration .title { font-family: Ubuntu, Cantarell, 'Noto Sans', sans-serif; font-size: 16px; font-weight: 700; letter-spacing: -0.24px; color: #282b31; padding: 0; }
+    headerbar.default-decoration.compact .title { font-size: 15px; letter-spacing: -0.22px; }
+    headerbar.default-decoration:backdrop .title { color: #6e737e; }
     button.titlebutton { border: 1px solid transparent; border-radius: 9999px; padding: 6px; margin: 0 2px; min-width: 0; min-height: 0; color: #2e3436; background-color: transparent; background-image: none; box-shadow: none; }
     button.titlebutton:backdrop { color: #929595; }
     button.titlebutton:hover { border-color: #cdc7c2; background-color: #f6f5f4; }
     button.titlebutton:active { border-color: #cdc7c2; background-color: #d6d1cd; }
-    headerbar.default-decoration button.titlebutton { min-width: 26px; min-height: 26px; padding: 0; margin: 0; }
+    headerbar.default-decoration button.titlebutton { min-width: 27px; min-height: 27px; padding: 0; margin: 0; border: 0px solid transparent; border-radius: 9999px; color: #262932; background-color: rgba(255, 255, 255, 0.48); background-image: none; box-shadow: inset 0px 1px 0px rgba(255, 255, 255, 0.32), 0px 1px 2px rgba(36, 38, 51, 0.035); transition-property: background-color, color; transition-duration: 140ms; transition-timing-function: ease; }
+    headerbar.default-decoration button.titlebutton:hover { background-color: rgba(255, 255, 255, 0.94); border: 0px solid transparent; }
+    headerbar.default-decoration button.titlebutton:active { background-color: rgba(232, 232, 232, 0.94); border: 0px solid transparent; }
+    headerbar.default-decoration button.titlebutton.close:hover { background-color: #c43d4a; color: #ffffff; border: 0px solid transparent; }
+    headerbar.default-decoration button.titlebutton.close:hover image { color: #ffffff; }
+    headerbar.default-decoration button.titlebutton.close:active { background-color: #b23743; color: #ffffff; border: 0px solid transparent; }
+    headerbar.default-decoration button.titlebutton.close:active image { color: #ffffff; }
+    headerbar.default-decoration button.titlebutton:focus { outline-color: #4667a0; outline-style: solid; outline-width: 2px; outline-offset: 1px; border: 0px solid transparent; }
+    headerbar.default-decoration button.titlebutton:backdrop { color: #6e737e; }
+    label.section-heading { font-family: Ubuntu, Cantarell, 'Noto Sans', sans-serif; font-size: 15px; font-weight: 700; letter-spacing: -0.15px; color: #2b3039; background-color: transparent; }
 ";
 
 struct StyleEnvironmentInner {

@@ -277,7 +277,16 @@ pub(crate) struct FontNameRecord {
 }
 
 impl Font {
+    #[allow(dead_code)]
     pub(crate) fn from_bytes_at_index(bytes: Arc<[u8]>, index: u32) -> Result<Self, ToolkitError> {
+        Self::from_bytes_at_index_variation(bytes, index, &[])
+    }
+
+    pub(crate) fn from_bytes_at_index_variation(
+        bytes: Arc<[u8]>,
+        index: u32,
+        user_axes: &[([u8; 4], f64)],
+    ) -> Result<Self, ToolkitError> {
         let faces = match u32_at(&bytes, 0)? {
             COLLECTION_SIGNATURE => font_collection_header(&bytes)?.faces,
             SFNT_VERSION | APPLE_TRUE_VERSION | POSTSCRIPT_SFNT_VERSION => {
@@ -289,7 +298,7 @@ impl Font {
         if index >= faces {
             return Err(ToolkitError::message(ErrorDomain::Text, ErrorKind::InvalidArgument, format!("font: invalid face index (index={index:?}, faces={faces:?})")));
         }
-        if u32_at(&bytes, 0)? != COLLECTION_SIGNATURE { return Self::from_bytes(bytes); }
+        if u32_at(&bytes, 0)? != COLLECTION_SIGNATURE { return Self::from_bytes_at_variation(bytes, user_axes); }
         let collection = font_collection_header(&bytes)?;
         let dir_offset = usize32_at(&bytes, 12 + usize::try_from(index).map_err(|_| trunc())? * 4)?;
         let mut dir = font_directory(&bytes, dir_offset, collection.bytes)?;
@@ -330,7 +339,7 @@ impl Font {
         let head = head.ok_or_else(|| missing(*b"head"))?;
         let adj = 0xb1b0_afba_u32.wrapping_sub(font_checksum(&out));
         out[head..head + 4].copy_from_slice(&adj.to_be_bytes());
-        Self::from_bytes(out.into())
+        Self::from_bytes_at_variation(out.into(), user_axes)
     }
 
     pub(crate) fn name_records(&self) -> Result<Vec<FontNameRecord>, ToolkitError> {
@@ -383,6 +392,7 @@ pub(crate) struct FontFaceProbe {
     pub index: u32,
     pub names: Vec<FontNameRecord>,
     pub weight_class: Option<u16>,
+    pub weight_range: Option<(u16, u16, u16)>,
     pub width_class: Option<u16>,
     pub selection: Option<u16>,
     pub variable: bool,
@@ -404,8 +414,9 @@ impl FontFaceProbe {
     fn read_face<R: std::io::Read + std::io::Seek>(reader: &mut R, index: u32, start: u64) -> Result<Self, ToolkitError> {
         let tables = probed_tables(reader, start)?;
         let has = |w: &[u8; 4]| tables.iter().any(|(t, _, _)| t == w);
+        let tt_variable = has(b"fvar") && has(b"glyf") && !has(b"CFF2") && !has(b"VARC");
         let mut probe = Self {
-            index, names: Vec::new(), weight_class: None, width_class: None, selection: None,
+            index, names: Vec::new(), weight_class: None, weight_range: None, width_class: None, selection: None,
             variable: false, color: has(b"CBDT") && has(b"CBLC") || has(b"sbix") || has(b"COLR") && has(b"CPAL"),
         };
         for (tag, offset, length) in tables {
@@ -418,6 +429,23 @@ impl FontFaceProbe {
                 probe.weight_class = u16_at(&data, 4).ok();
                 probe.width_class = u16_at(&data, 6).ok();
                 probe.selection = u16_at(&data, 62).ok();
+            } else if &tag == b"fvar" && tt_variable && length <= 65_536 {
+                if let Ok(data) = read_exact_at(reader, offset, length)
+                    && let Ok(fvar) = read_fonts::tables::fvar::Fvar::read(read_fonts::FontData::new(&data))
+                    && let Ok(axes) = fvar.axes()
+                {
+                    for axis in axes {
+                        if axis.axis_tag() == read_fonts::types::Tag::new(b"wght") {
+                            let to_u16 = |f: read_fonts::types::Fixed| f.to_f64().round().clamp(1.0, 1000.0) as u16;
+                            probe.weight_range = Some((
+                                to_u16(axis.min_value()),
+                                to_u16(axis.default_value()),
+                                to_u16(axis.max_value()),
+                            ));
+                            break;
+                        }
+                    }
+                }
             }
         }
         Ok(probe)
@@ -547,6 +575,20 @@ pub struct Font {
     pub(crate) shaping_face: OnceLock<Option<harfrust::Font>>,
     color: FontColorTables,
     color_bitmaps: ColorBitmapCache,
+    variation: FontVariation,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FontVariation {
+    gvar: Option<Table>,
+    hvar: Option<Table>,
+    coords: Vec<read_fonts::types::F2Dot14>,
+}
+
+impl FontVariation {
+    fn is_active(&self) -> bool {
+        self.coords.iter().any(|&c| c != read_fonts::types::F2Dot14::ZERO)
+    }
 }
 
 type ColorBitmapCache = std::sync::Mutex<std::collections::HashMap<(u16, u16), Option<Arc<ColorGlyphBitmap>>>>;
@@ -565,14 +607,41 @@ impl fmt::Debug for Font {
 
 impl Font {
     pub fn from_bytes(bytes: Arc<[u8]>) -> Result<Self, ToolkitError> {
+        Self::from_bytes_at_variation(bytes, &[])
+    }
+
+    pub fn from_bytes_at_variation(bytes: Arc<[u8]>, user_axes: &[([u8; 4], f64)]) -> Result<Self, ToolkitError> {
         if bytes.len() > MAX_FONT_BYTES { return Err(over("font bytes")); }
         let directory = font_directory(&bytes, 0, 0)?;
         let postscript = directory.version == POSTSCRIPT_SFNT_VERSION;
         let records = directory.records;
         let find = |tag| records.iter().find(|r| r.tag == tag).map(|r| r.table);
-        if [*b"CFF2", *b"fvar", *b"gvar", *b"HVAR", *b"MVAR", *b"VARC"].iter().any(|&t| find(t).is_some()) {
-            return Err(unsup("CFF2 or variable-font data"));
+        if [*b"CFF2", *b"VARC"].iter().any(|&t| find(t).is_some()) {
+            return Err(unsup("CFF2 or VARC variable-font data"));
         }
+        if postscript && [*b"fvar", *b"gvar"].iter().any(|&t| find(t).is_some()) {
+            return Err(unsup("CFF variable-font data"));
+        }
+        let variation = if let Some(fvar_tbl) = find(*b"fvar") {
+            let fvar = read_fonts::tables::fvar::Fvar::read(read_fonts::FontData::new(fvar_tbl.data(&bytes)?))
+                .map_err(|_| bad("fvar table"))?;
+            let avar = match find(*b"avar") {
+                Some(avar_tbl) => read_fonts::tables::avar::Avar::read(read_fonts::FontData::new(avar_tbl.data(&bytes)?)).ok(),
+                None => None,
+            };
+            let axis_count = fvar.axes().map(|a| a.len()).unwrap_or(0);
+            let mut coords = vec![read_fonts::types::F2Dot14::ZERO; axis_count];
+            if !user_axes.is_empty() && axis_count > 0 {
+                fvar.user_to_normalized(
+                    avar.as_ref(),
+                    user_axes.iter().map(|&(tag, val)| (read_fonts::types::Tag::new(&tag), read_fonts::types::Fixed::from_f64(val))),
+                    &mut coords,
+                );
+            }
+            FontVariation { gvar: find(*b"gvar"), hvar: find(*b"HVAR"), coords }
+        } else {
+            FontVariation::default()
+        };
         if !postscript && find(*b"CFF ").is_some() { return Err(bad("CFF outlines require OTTO sfnt")); }
         let required = |tag| find(tag).ok_or_else(|| missing(tag));
         let head = required(*b"head")?.data(&bytes)?;
@@ -641,6 +710,7 @@ impl Font {
             os2: find(*b"OS/2"), name: find(*b"name"), cmap, variation_cmap, glyph_count, metric_count,
             units_per_em, metrics, capabilities, shaping_face: OnceLock::new(), color,
             color_bitmaps: ColorBitmapCache::default(),
+            variation,
         })
     }
 
@@ -706,9 +776,27 @@ impl Font {
         self.check_glyph(glyph)?;
         let bytes = self.hmtx.data(&self.bytes)?;
         let (id, long_count) = (usize::from(glyph.value()), usize::from(self.metric_count));
-        let advance_width = u16_at(bytes, id.min(long_count - 1) * 4)?;
+        let mut advance_width = i32::from(u16_at(bytes, id.min(long_count - 1) * 4)?);
         let bearing = if id < long_count { id * 4 + 2 } else { long_count * 4 + (id - long_count) * 2 };
-        Ok(GlyphMetrics { advance_width, left_side_bearing: i16_at(bytes, bearing)? })
+        let mut left_side_bearing = i32::from(i16_at(bytes, bearing)?);
+        if self.variation.is_active() {
+            let gid = read_fonts::types::GlyphId::new(u32::from(glyph.value()));
+            if let Some(hvar_tbl) = self.variation.hvar
+                && let Ok(hvar_data) = hvar_tbl.data(&self.bytes)
+                && let Ok(hvar) = read_fonts::tables::hvar::Hvar::read(read_fonts::FontData::new(hvar_data))
+            {
+                if let Some(d) = hvar.advance_delta(gid, &self.variation.coords) {
+                    advance_width += d.to_f64().round() as i32;
+                }
+                if let Some(d) = hvar.lsb_delta(gid, &self.variation.coords) {
+                    left_side_bearing += d.to_f64().round() as i32;
+                }
+            }
+        }
+        Ok(GlyphMetrics {
+            advance_width: advance_width.clamp(0, i32::from(u16::MAX)) as u16,
+            left_side_bearing: left_side_bearing.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+        })
     }
 
     pub fn glyph_outline(&self, glyph: GlyphId) -> Result<GlyphOutline, ToolkitError> {
@@ -799,15 +887,15 @@ impl Font {
             slice(bytes, 0, 10)?;
             glyph_bounds(bytes)?;
             let contours = i16_at(bytes, 0)?;
-            if contours >= 0 { self.decode_simple(bytes, contours as usize, transform, work) }
-            else if contours == -1 { self.decode_composite(bytes, transform, work) }
+            if contours >= 0 { self.decode_simple(glyph, bytes, contours as usize, transform, work) }
+            else if contours == -1 { self.decode_composite(glyph, bytes, transform, work) }
             else { Err(unsup("negative composite contour marker")) }
         })();
         work.stack.pop();
         result
     }
 
-    fn decode_simple(&self, bytes: &[u8], contours: usize, transform: Affine, work: &mut OutlineWork) -> Result<(), ToolkitError> {
+    fn decode_simple(&self, glyph: GlyphId, bytes: &[u8], contours: usize, transform: Affine, work: &mut OutlineWork) -> Result<(), ToolkitError> {
         if contours == 0 {
             if bytes.len() != 10 {
                 let mut r = Reader::new(bytes, 10);
@@ -849,6 +937,11 @@ impl Font {
             if i16::try_from(coord).is_err() { return Err(bad("simple y coordinate range")); }
             pt.y = f64::from(coord);
         }
+        if self.variation.is_active()
+            && let Some(gvar_tbl) = self.variation.gvar
+        {
+            apply_gvar_simple_deltas(&self.bytes, gvar_tbl, &self.variation.coords, glyph, &mut points, &ends)?;
+        }
         let base = work.points.len();
         for pt in points {
             let t = transform.point(pt)?;
@@ -858,9 +951,16 @@ impl Font {
         Ok(())
     }
 
-    fn decode_composite(&self, bytes: &[u8], parent: Affine, work: &mut OutlineWork) -> Result<(), ToolkitError> {
+    fn decode_composite(&self, glyph: GlyphId, bytes: &[u8], parent: Affine, work: &mut OutlineWork) -> Result<(), ToolkitError> {
+        let comp_deltas = if self.variation.is_active()
+            && let Some(gvar_tbl) = self.variation.gvar
+        {
+            compute_gvar_composite_deltas(&self.bytes, gvar_tbl, &self.variation.coords, glyph)?
+        } else {
+            Vec::new()
+        };
         let mut r = Reader::new(bytes, 10);
-        let (mut has_instr, parent_base, mut first) = (false, work.points.len(), true);
+        let (mut has_instr, parent_base, mut first, mut comp_idx) = (false, work.points.len(), true, 0usize);
         loop {
             if work.components >= MAX_FONT_COMPONENTS { return Err(over("components")); }
             work.components += 1;
@@ -879,9 +979,12 @@ impl Font {
             if let ComponentArgs::Offset { x, y } = args {
                 let (scaled, unscaled) = (flags & 0x0800 != 0, flags & 0x1000 != 0);
                 if scaled && unscaled { return Err(bad("conflicting component offsets")); }
-                if scaled { child.x = child.a * x + child.c * y; child.y = child.b * x + child.d * y; }
-                else { child.x = x; child.y = y; }
+                let (dx, dy) = comp_deltas.get(comp_idx).copied().unwrap_or((0.0, 0.0));
+                let (ox, oy) = (x + dx, y + dy);
+                if scaled { child.x = child.a * ox + child.c * oy; child.y = child.b * ox + child.d * oy; }
+                else { child.x = ox; child.y = oy; }
             }
+            comp_idx += 1;
             has_instr |= flags & 0x0100 != 0;
             let child_base = work.points.len();
             self.decode(glyph, parent.compose(child)?, work)?;
@@ -900,6 +1003,163 @@ impl Font {
         if has_instr { let instr = usize::from(r.u16()?); r.skip(instr)?; }
         Ok(())
     }
+}
+
+fn apply_gvar_simple_deltas(
+    font_bytes: &[u8],
+    gvar_tbl: Table,
+    coords: &[read_fonts::types::F2Dot14],
+    glyph: GlyphId,
+    points: &mut [GlyphPoint],
+    ends: &[usize],
+) -> Result<(), ToolkitError> {
+    let gvar_data = gvar_tbl.data(font_bytes)?;
+    let Ok(gvar) = read_fonts::tables::gvar::Gvar::read(read_fonts::FontData::new(gvar_data)) else {
+        return Ok(());
+    };
+    let gid = read_fonts::types::GlyphId::new(u32::from(glyph.value()));
+    let Ok(Some(var_data)) = gvar.glyph_variation_data(gid) else {
+        return Ok(());
+    };
+    let n = points.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let orig: Vec<(f64, f64)> = points.iter().map(|p| (p.x, p.y)).collect();
+    let mut acc = vec![(0.0f64, 0.0f64); n];
+    for (tuple, scalar) in var_data.active_tuples_at(coords) {
+        let s = f64::from(scalar.to_f32());
+        if s == 0.0 {
+            continue;
+        }
+        if tuple.has_deltas_for_all_points() {
+            for delta in tuple.deltas() {
+                let idx = usize::from(delta.position);
+                if idx < n {
+                    acc[idx].0 += f64::from(delta.x_delta) * s;
+                    acc[idx].1 += f64::from(delta.y_delta) * s;
+                }
+            }
+        } else {
+            let mut sparse = vec![(0.0f64, 0.0f64); n];
+            let mut touched = vec![false; n];
+            for delta in tuple.deltas() {
+                let idx = usize::from(delta.position);
+                if idx < n {
+                    sparse[idx] = (f64::from(delta.x_delta), f64::from(delta.y_delta));
+                    touched[idx] = true;
+                }
+            }
+            let mut start = 0usize;
+            for &end in ends {
+                if end < n && start <= end {
+                    iup_contour(&orig, &touched, &mut sparse, start, end);
+                }
+                start = end + 1;
+            }
+            for i in 0..n {
+                acc[i].0 += sparse[i].0 * s;
+                acc[i].1 += sparse[i].1 * s;
+            }
+        }
+    }
+    for (pt, (dx, dy)) in points.iter_mut().zip(acc) {
+        pt.x += dx.round();
+        pt.y += dy.round();
+    }
+    Ok(())
+}
+
+fn iup_contour(
+    orig: &[(f64, f64)],
+    touched: &[bool],
+    deltas: &mut [(f64, f64)],
+    start: usize,
+    end: usize,
+) {
+    let mut touched_indices = Vec::new();
+    for i in start..=end {
+        if touched[i] {
+            touched_indices.push(i);
+        }
+    }
+    if touched_indices.is_empty() {
+        return;
+    }
+    if touched_indices.len() == 1 {
+        let d = deltas[touched_indices[0]];
+        for i in start..=end {
+            deltas[i] = d;
+        }
+        return;
+    }
+    let count = end - start + 1;
+    let m = touched_indices.len();
+    for ti in 0..m {
+        let p1 = touched_indices[ti];
+        let p2 = touched_indices[(ti + 1) % m];
+        let mut cur = if p1 == end { start } else { p1 + 1 };
+        let mut steps = 0usize;
+        while cur != p2 && steps < count {
+            deltas[cur].0 = iup_axis(orig[p1].0, orig[p2].0, orig[cur].0, deltas[p1].0, deltas[p2].0);
+            deltas[cur].1 = iup_axis(orig[p1].1, orig[p2].1, orig[cur].1, deltas[p1].1, deltas[p2].1);
+            cur = if cur == end { start } else { cur + 1 };
+            steps += 1;
+        }
+    }
+}
+
+fn iup_axis(c1: f64, c2: f64, ck: f64, d1: f64, d2: f64) -> f64 {
+    if c1 == c2 {
+        if d1 == d2 { d1 } else { 0.0 }
+    } else if c1 < c2 {
+        if ck <= c1 { d1 } else if ck >= c2 { d2 } else { d1 + (d2 - d1) * ((ck - c1) / (c2 - c1)) }
+    } else if ck <= c2 {
+        d2
+    } else if ck >= c1 {
+        d1
+    } else {
+        d2 + (d1 - d2) * ((ck - c2) / (c1 - c2))
+    }
+}
+
+fn compute_gvar_composite_deltas(
+    font_bytes: &[u8],
+    gvar_tbl: Table,
+    coords: &[read_fonts::types::F2Dot14],
+    glyph: GlyphId,
+) -> Result<Vec<(f64, f64)>, ToolkitError> {
+    let gvar_data = gvar_tbl.data(font_bytes)?;
+    let Ok(gvar) = read_fonts::tables::gvar::Gvar::read(read_fonts::FontData::new(gvar_data)) else {
+        return Ok(Vec::new());
+    };
+    let gid = read_fonts::types::GlyphId::new(u32::from(glyph.value()));
+    let Ok(Some(var_data)) = gvar.glyph_variation_data(gid) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (tuple, scalar) in var_data.active_tuples_at(coords) {
+        let s = f64::from(scalar.to_f32());
+        if s == 0.0 {
+            continue;
+        }
+        for delta in tuple.deltas() {
+            let idx = usize::from(delta.position);
+            if idx >= MAX_FONT_COMPONENTS {
+                continue;
+            }
+            if out.len() <= idx {
+                out.resize(idx + 1, (0.0, 0.0));
+            }
+            out[idx].0 += f64::from(delta.x_delta) * s;
+            out[idx].1 += f64::from(delta.y_delta) * s;
+        }
+    }
+    for (dx, dy) in &mut out {
+        *dx = dx.round();
+        *dy = dy.round();
+    }
+    Ok(out)
 }
 
 #[derive(Debug)]

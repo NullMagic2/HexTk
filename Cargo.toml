@@ -67,6 +67,34 @@ path = "tests/vm01_transfer_core.rs"
 name = "windows_parity"
 path = "tests/windows_parity.rs"
 
+[[test]]
+name = "base_window"
+path = "tests/base_window.rs"
+
+[[test]]
+name = "labels_and_headings"
+path = "tests/labels_and_headings.rs"
+
+[[test]]
+name = "classic_widgets"
+path = "tests/classic_widgets.rs"
+
+[[test]]
+name = "toggle_button"
+path = "tests/toggle_button.rs"
+
+[[test]]
+name = "tree_view_classic"
+path = "tests/tree_view_classic.rs"
+
+[[test]]
+name = "search_entry_classic"
+path = "tests/search_entry_classic.rs"
+
+[[test]]
+name = "preferences_spacing"
+path = "tests/preferences_spacing.rs"
+
 [[example]]
 name = "audio_gpu_visualizer"
 path = "examples/audio_gpu_visualizer.rs"
@@ -82,6 +110,38 @@ path = "examples/streaming_100k_table.rs"
 [[example]]
 name = "multi_island_windows"
 path = "examples/multi_island_windows.rs"
+
+[[example]]
+name = "labels_and_headings_gallery"
+path = "examples/labels_and_headings_gallery.rs"
+
+[[example]]
+name = "classic_widgets_gallery"
+path = "examples/classic_widgets_gallery.rs"
+
+[[example]]
+name = "toggle_button_gallery"
+path = "examples/toggle_button_gallery.rs"
+
+[[example]]
+name = "tree_view_gallery"
+path = "examples/tree_view_gallery.rs"
+
+[[example]]
+name = "search_entry_gallery"
+path = "examples/search_entry_gallery.rs"
+
+[[example]]
+name = "preferences_spacing_gallery"
+path = "examples/preferences_spacing_gallery.rs"
+
+[[example]]
+name = "paned_gallery"
+path = "examples/paned_gallery.rs"
+
+[[test]]
+name = "file_preview"
+path = "tests/file_preview.rs"
 
 [features]
 # Conservative spacing fallback for unpositioned Latin pairs in proportional text.

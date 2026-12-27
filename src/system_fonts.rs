@@ -68,6 +68,7 @@ struct InstalledFace {
     families: Vec<String>,
     description: TextFontDescription,
     name: String,
+    variation_axes: Vec<([u8; 4], f64)>,
     loaded: OnceLock<Option<FontFace>>,
     coverage: OnceLock<Option<FontCoverage>>,
 }
@@ -82,7 +83,11 @@ impl InstalledFace {
     }
     fn face(&self) -> Option<&FontFace> {
         self.loaded.get_or_init(|| {
-            let font = Font::from_bytes_at_index(std::fs::read(&self.path).ok()?.into(), self.index).ok()?;
+            let font = Font::from_bytes_at_index_variation(
+                std::fs::read(&self.path).ok()?.into(),
+                self.index,
+                &self.variation_axes,
+            ).ok()?;
             FontFace::new(Arc::new(font), self.description.clone(), &self.name).ok()
         }).as_ref()
     }
@@ -129,7 +134,7 @@ impl SystemFontIndex {
         for path in files {
             let Ok(mut file) = std::fs::File::open(&path) else { continue };
             let Ok(probes) = FontFaceProbe::read_all(&mut file) else { continue };
-            faces.extend(probes.into_iter().filter_map(|p| installed_face(&path, p))
+            faces.extend(probes.into_iter().flat_map(|p| installed_face(&path, p))
                 .filter(|f| config.is_none_or(|cfg| !cfg.rejects(&path, &f.families))));
         }
         let mut by_family: HashMap<String, Vec<usize>> = HashMap::new();
@@ -400,9 +405,10 @@ fn collect_font_files(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
     }
 }
 
-fn installed_face(path: &Path, probe: FontFaceProbe) -> Option<InstalledFace> {
-    if probe.variable { return None; }
-    let family = english_name(&probe.names, FONT_NAME_ID_TYPOGRAPHIC_FAMILY).or_else(|| english_name(&probe.names, FONT_NAME_ID_FAMILY))?;
+fn installed_face(path: &Path, probe: FontFaceProbe) -> Vec<InstalledFace> {
+    let Some(family) = english_name(&probe.names, FONT_NAME_ID_TYPOGRAPHIC_FAMILY).or_else(|| english_name(&probe.names, FONT_NAME_ID_FAMILY)) else {
+        return Vec::new();
+    };
     let name = english_name(&probe.names, FONT_NAME_ID_TYPOGRAPHIC_SUBFAMILY)
         .or_else(|| english_name(&probe.names, FONT_NAME_ID_SUBFAMILY)).unwrap_or_else(|| "Regular".to_owned());
     let mut families = vec![family.clone()];
@@ -415,15 +421,48 @@ fn installed_face(path: &Path, probe: FontFaceProbe) -> Option<InstalledFace> {
     }
     let sel = probe.selection.unwrap_or(0);
     let style = if sel & 1 != 0 { TextFontStyle::Italic } else if sel & (1 << 9) != 0 { TextFontStyle::Oblique } else { TextFontStyle::Normal };
+    let stretch = width_stretch(probe.width_class);
+    if probe.variable {
+        let Some((min_w, _def_w, max_w)) = probe.weight_range else {
+            return Vec::new();
+        };
+        const WEIGHT_INSTANCES: [(u16, &str); 6] = [
+            (300, "Light"),
+            (400, "Regular"),
+            (500, "Medium"),
+            (600, "SemiBold"),
+            (700, "Bold"),
+            (800, "ExtraBold"),
+        ];
+        let mut out = Vec::new();
+        for (w, label) in WEIGHT_INSTANCES {
+            if w < min_w || w > max_w {
+                continue;
+            }
+            let sub = if style == TextFontStyle::Italic { format!("{label} Italic") } else { label.to_owned() };
+            out.push(InstalledFace {
+                path: path.to_owned(), index: probe.index, color: probe.color,
+                families: families.clone(), name: sub,
+                description: TextFontDescription {
+                    family: Some(family.clone()), style, weight: i32::from(w),
+                    stretch, ..TextFontDescription::default()
+                },
+                variation_axes: vec![(*b"wght", f64::from(w))],
+                loaded: OnceLock::new(), coverage: OnceLock::new(),
+            });
+        }
+        return out;
+    }
     let weight = probe.weight_class.filter(|w| (1..=1000).contains(w)).unwrap_or(400);
-    Some(InstalledFace {
+    vec![InstalledFace {
         path: path.to_owned(), index: probe.index, color: probe.color, families, name,
         description: TextFontDescription {
             family: Some(family), style, weight: i32::from(weight),
-            stretch: width_stretch(probe.width_class), ..TextFontDescription::default()
+            stretch, ..TextFontDescription::default()
         },
+        variation_axes: Vec::new(),
         loaded: OnceLock::new(), coverage: OnceLock::new(),
-    })
+    }]
 }
 
 fn generic_class(family: &str) -> usize {

@@ -18,6 +18,7 @@ use crate::dialog::{
 use crate::entry::{Entry, EntryClipboardServices};
 use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::event_controller::{ClassHandlerSlot, ControllerError, EventController, EventControllerClass};
+use crate::file_preview::FilePreview;
 use crate::file_filter::{
     FileFilter, FileFilterFlags, FileFilterInfo, FileFilterVariant, FileFilterVariantRule,
     FilterMimeDatabase,
@@ -79,7 +80,7 @@ const NAVIGATION_STYLE: &str = "
     entry#fileLocation:focus { border: 2px solid #3869bb; padding: 5px 9px; }
 ";
 const ACCEPT_RESPONSES: [ResponseId; 4] = [ResponseId::ACCEPT, ResponseId::OK, ResponseId::YES, ResponseId::APPLY];
-const NATIVE_BUTTONS: [(&str, ResponseId); 2] = [("_Cancel", ResponseId::CANCEL), ("_Open", ResponseId::ACCEPT)];
+const NATIVE_BUTTONS: [(&str, ResponseId); 2] = [("_Open", ResponseId::ACCEPT), ("_Cancel", ResponseId::CANCEL)];
 const SIZE_UNITS: [&str; 6] = ["kB", "MB", "GB", "TB", "PB", "EB"];
 const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -389,6 +390,7 @@ impl FileContextMenu {
 #[doc(hidden)]
 pub struct ChooserInner {
     id: OwnerId, state: RefCell<ChooserState>, root: WidgetBox, paned: Paned, sidebar: PlacesSidebar,
+    image_preview: FilePreview, preview_task: Cell<Option<TaskId>>,
     view: FileListView, menu: FileContextMenu, back: Button, forward: Button, up: Button, path: Button,
     cancel_location: Button, search: Button, show_hidden: CheckButton, filter_box: WidgetBox,
     filter_combo: ComboBoxText, syncing_filter: Cell<bool>, location_entry: Entry, name_entry: Entry,
@@ -409,7 +411,7 @@ pub struct ChooserInner {
 }
 impl Drop for ChooserInner {
     fn drop(&mut self) {
-        for t in [self.places_task.take(), self.new_folder.check_task.take(), self.paste_task.take()].into_iter().flatten() {
+        for t in [self.preview_task.take(), self.places_task.take(), self.new_folder.check_task.take(), self.paste_task.take()].into_iter().flatten() {
             self.context.cancel(t);
         }
         for slot in [self.folder_creation.get_mut().take(), self.search_task.get_mut().take()].into_iter().flatten() {
@@ -509,7 +511,11 @@ impl FileChooser {
         pack_visible(&save_box, &[(OwnedWidget::new(Label::new("Name:")), false), (OwnedWidget::new(name_entry.clone()), true)])?;
         pack_visible(&rows, &[(OwnedWidget::new(view.scrolled.clone()), true), (OwnedWidget::new(view.placeholder.clone()), false)])?;
         pack_visible(&filter_box, &[(OwnedWidget::new(filter_combo.clone()), false)])?;
-        pack_visible(&browse, &[(OwnedWidget::new(subtitle_label.clone()), false), (OwnedWidget::new(rows), true), (OwnedWidget::new(filter_box.clone()), false)])?;
+        let image_preview = FilePreview::new()?;
+        image_preview.widget().set_no_show_all(true)?;
+        rows.widget().show()?;
+        let split = image_preview.split(&view.tree, OwnedWidget::new(rows), 390)?;
+        pack_visible(&browse, &[(OwnedWidget::new(subtitle_label.clone()), false), (OwnedWidget::new(split), true), (OwnedWidget::new(filter_box.clone()), false)])?;
         let show_hidden = picker_toggle("Show hidden")?;
         show_hidden.widget().set_tooltip_text(Some("Show hidden files and folders (Ctrl+H)"))?;
         let footer_rule = Separator::new(BoxOrientation::Horizontal); footer_rule.widget().set_name(Some("fileRule"))?;
@@ -523,6 +529,12 @@ impl FileChooser {
         let divider = Separator::new(BoxOrientation::Horizontal); divider.widget().set_name(Some("fileRule"))?;
         pack_visible(&root, &[(OwnedWidget::new(save_box.clone()), false), (OwnedWidget::new(header), false), (OwnedWidget::new(divider), false), (OwnedWidget::new(paned.clone()), true)])?;
         new_folder.body.widget().set_visible(false)?; filter_box.widget().set_no_show_all(true)?; filter_box.widget().set_visible(false)?;
+        // Parent show_all must respect the active chooser mode and the preview layout.
+        for control in [save_box.widget().clone(), search_entry.widget().clone(), subtitle_label.widget().clone(),
+            location_entry.widget().clone(), cancel_location.widget().clone(), path.widget().clone(), back.widget().clone(),
+            forward.widget().clone(), up.widget().clone(), view.scrolled.widget().clone()] {
+            control.set_no_show_all(true)?;
+        }
         save_box.widget().set_visible(is_saving(action))?; search_entry.widget().set_visible(false)?;
         subtitle_label.widget().set_visible(false)?; location_entry.widget().set_visible(false)?;
         let chooser = Self(Rc::new(ChooserInner {
@@ -535,7 +547,7 @@ impl FileChooser {
                 location_visible: false, path_tip: None, desktop, view: FileChooserViewSettings::default(),
                 search_results: Vec::new(), search_running: false,
             }),
-            root, paned, sidebar, view, menu, back, forward, up, path, cancel_location, search,
+            root, paned, sidebar, image_preview, preview_task: Cell::new(None), view, menu, back, forward, up, path, cancel_location, search,
             show_hidden, filter_box, filter_combo, syncing_filter: Cell::new(false), location_entry,
             name_entry, save_box, syncing_name: Cell::new(false), new_folder, search_entry, subtitle_label,
             context, mime: RefCell::new(mime), provider, folder_creation: RefCell::new(None),
@@ -557,6 +569,7 @@ impl FileChooser {
         let w = self.downgrade();
         self.0.destroy_handler.set(Some(self.widget().connect_changed(move |c| {
             if let (WidgetChange::Destroyed, Some(ch)) = (c, w.upgrade()) {
+                if let Some(t) = ch.0.preview_task.take() { ch.0.context.cancel(t); }
                 if let Some(t) = ch.0.paste_task.take() { ch.0.context.cancel(t); }
                 if let Some((f, _)) = ch.0.folder_creation.borrow().as_ref() { f.store(true, Ordering::Release); }
                 ch.cancel_search();
@@ -1009,7 +1022,47 @@ impl FileChooser {
     fn publish_selection(&self) -> Result<(), ToolkitError> { self.sync_view_selection()?; self.emit_selection() }
     fn emit_selection(&self) -> Result<(), ToolkitError> {
         let ev = FileChooserSelection { files: self.get_files()?, preview: self.0.state.borrow().cursor.clone() };
+        self.update_image_preview(ev.preview.as_ref().filter(|_| ev.files.len() == 1))?;
         self.0.selection.emit(&ev); self.0.preview.emit(&ev.preview); Ok(())
+    }
+
+    /// Decode only local, bounded raster files, off the UI thread. A new selection
+    /// invalidates the previous result, including navigation into another folder.
+    fn update_image_preview(&self, selected: Option<&FileLocation>) -> Result<(), ToolkitError> {
+        if let Some(task) = self.0.preview_task.take() { self.0.context.cancel(task); }
+        let preview = &self.0.image_preview;
+        if preview.pixels().is_some() { preview.set_pixels(None)?; }
+        let Some(file) = selected.filter(|file| self.get_action() == FileChooserAction::Open
+            && file.path().extension().and_then(|e| e.to_str()).is_some_and(|ext|
+                ["png", "jpg", "jpeg"].iter().any(|e| ext.eq_ignore_ascii_case(e)))) else {
+            return self.show_image_preview(false);
+        };
+        let path = file.path.clone();
+        let Ok(worker) = spawn_worker(move || {
+            let options = crate::png::PngDecodeOptions {
+                max_bytes: 16 * 1024 * 1024, max_decoded_bytes: 64 * 1024 * 1024,
+                ..crate::png::PngDecodeOptions::pixbuf()
+            };
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if !meta.is_file() || meta.len() > options.max_bytes as u64 { return None; }
+            let mut bytes = Vec::new();
+            use std::io::Read;
+            std::fs::File::open(path).ok()?.take(options.max_bytes as u64 + 1).read_to_end(&mut bytes).ok()?;
+            if bytes.len() > options.max_bytes || !(bytes.starts_with(b"\x89PNG\r\n\x1a\n") || crate::jpeg::is_jpeg(&bytes)) { return None; }
+            crate::image::decode_image_bytes(&bytes, options).ok().map(|image| image.first_frame())
+        }) else { return self.show_image_preview(false); };
+        let weak = self.downgrade();
+        let expected = file.clone();
+        self.0.preview_task.set(Some(self.0.context.spawn_local(async move {
+            let pixels = worker.await;
+            let Some(chooser) = weak.upgrade() else { return };
+            chooser.0.preview_task.set(None);
+            if chooser.0.state.borrow().cursor.as_ref() != Some(&expected) || chooser.widget().is_destroyed() { return; }
+            let preview = &chooser.0.image_preview;
+            let visible = pixels.is_some() && preview.set_pixels(pixels).is_ok();
+            let _ = chooser.show_image_preview(visible);
+        })));
+        Ok(())
     }
     fn activate_file(&self, file: &FileLocation) -> Result<Option<TaskId>, ToolkitError> {
         self.widget().ensure_interactive()?;
@@ -1392,6 +1445,31 @@ impl FileChooser {
         })();
         self.0.view.syncing.set(false); res
     }
+    // Preserve the configured columns while the image temporarily shares the list area.
+    fn sync_columns(&self) {
+        let compact = self.0.image_preview.widget().is_visible();
+        let vs = self.0.state.borrow().view;
+        let mode = self.op_mode();
+        for &(kind, ref col) in &self.0.view.columns {
+            col.set_visible((!compact || kind == FileChooserSortColumn::Name) && match kind {
+                FileChooserSortColumn::Location => matches!(mode, OpMode::Search | OpMode::Recent),
+                FileChooserSortColumn::Size => vs.show_size_column && self.get_action() != FileChooserAction::SelectFolder,
+                FileChooserSortColumn::Type => vs.show_type_column,
+                _ => true,
+            });
+            col.set_sort_indicator(kind == vs.sort_column);
+            col.set_sort_order(if vs.sort_ascending { TreeSortOrder::Ascending } else { TreeSortOrder::Descending });
+        }
+    }
+
+    fn show_image_preview(&self, visible: bool) -> Result<(), ToolkitError> {
+        if self.0.image_preview.widget().is_visible() != visible {
+            self.0.image_preview.widget().set_visible(visible)?;
+            self.sync_columns();
+        }
+        Ok(())
+    }
+
     fn rebuild_rows(&self) -> Result<(), ToolkitError> {
         let mut files = self.visible_files()?;
         let (vs, mode, home, running) = { let s = self.0.state.borrow(); (s.view, s.operation_mode, s.desktop.home(), s.search_running) };
@@ -1407,16 +1485,7 @@ impl FileChooser {
                 (4, t(type_text(f, &mime))), (5, t(m)), (6, ColumnValue::Bool(self.selectable(f))),
             ]).map_err(comp_err)?;
         }
-        for &(kind, ref col) in &self.0.view.columns {
-            col.set_visible(match kind {
-                FileChooserSortColumn::Location => matches!(mode, OpMode::Search | OpMode::Recent),
-                FileChooserSortColumn::Size => vs.show_size_column && self.get_action() != FileChooserAction::SelectFolder,
-                FileChooserSortColumn::Type => vs.show_type_column,
-                _ => true,
-            });
-            col.set_sort_indicator(kind == vs.sort_column);
-            col.set_sort_order(if vs.sort_ascending { TreeSortOrder::Ascending } else { TreeSortOrder::Descending });
-        }
+        self.sync_columns();
         self.0.view.syncing.set(true);
         let r = self.0.view.tree.set_model(Some(store.model()));
         self.0.view.syncing.set(false);
@@ -2635,7 +2704,7 @@ mod navigation_tests {
                 action,
                 MainContext::new(),
                 FilterMimeDatabase::new(),
-                &[("_Cancel", ResponseId::CANCEL), ("_Open", ResponseId::ACCEPT)],
+                &NATIVE_BUTTONS,
                 FileChooserDesktopSettings::with_places(desktop),
             ).unwrap();
             let chooser = dialog.chooser();

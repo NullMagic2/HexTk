@@ -929,8 +929,11 @@ window.popup { background-color: transparent; }
 button { background-color: #ffffff; color: #202329; border: 1px solid #abb2be; border-radius: 6px; padding: 5px 9px; }
 button:hover { background-color: #d8e5f8; border-color: #3869bb; }
 button:active { background-color: #bfd6f6; border-color: #2b5499; }
+button:checked { background-color: #ced9eb; border-color: #41659f; color: #243a60; }
+button:checked label { color: #243a60; }
 button:focus, entry:focus { border-color: #3869bb; }
 button:disabled, entry:disabled { color: #8c93a0; background-color: #f3f4f6; }
+button:disabled:checked, button:disabled:checked label { color: #64738b; }
 entry { background-color: #ffffff; color: #202329; border: 1px solid #abb2be; border-radius: 6px; padding: 5px 9px; }
 textview, text { background-color: #ffffff; color: #202329; }
 textview selection, text selection, entry selection { background-color: #bfd6fb; color: #10274a; }
@@ -956,12 +959,23 @@ menubar > menuitem:hover, menubar > menuitem:selected { background-color: #d8e5f
 headerbar, .titlebar { padding: 0 6px; min-height: 46px; border: 0; border-bottom: 1px solid #bfb8b1; color: #2e3436; background-color: #dfdcd8; background-image: linear-gradient(to top, #dad6d2, #e1dedb); box-shadow: inset 0 1px rgba(255, 255, 255, 0.8); }
 headerbar:backdrop, .titlebar:backdrop { border-bottom-color: #d5d0cc; color: #929595; background-color: #f6f5f4; background-image: none; }
 headerbar .title { padding: 0 12px; font-weight: bold; }
-headerbar.default-decoration { min-height: 28px; padding: 4px; }
+headerbar.default-decoration { min-height: 47px; padding: 0; border: 0px solid transparent; border-bottom: 1px solid rgba(56, 59, 68, 0.20); border-radius: 20px 20px 0px 0px; color: #282b31; background-color: #e8e8e9; background-image: linear-gradient(180deg, #e8e8e9, #d9dadd); box-shadow: 0px 1px 0px rgba(255, 255, 255, 0.64); }
+window.maximized headerbar.default-decoration, window.fullscreen headerbar.default-decoration { border-radius: 0px; }
+headerbar.default-decoration:backdrop { background-color: #eeeff1; background-image: none; color: #6e737e; }
+headerbar.default-decoration .title { font-family: Ubuntu, Cantarell, "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; letter-spacing: -0.24px; color: #282b31; padding: 0; }
+headerbar.default-decoration.compact .title { font-size: 15px; letter-spacing: -0.22px; }
 button.titlebutton { border: 1px solid transparent; border-radius: 9999px; padding: 6px; margin: 0 2px; min-width: 0; min-height: 0; color: #2e3436; background-color: transparent; background-image: none; box-shadow: none; }
 button.titlebutton:backdrop { color: #929595; }
 button.titlebutton:hover { border-color: #cdc7c2; background-color: #f6f5f4; }
 button.titlebutton:active { border-color: #cdc7c2; background-color: #d6d1cd; }
-headerbar.default-decoration button.titlebutton { min-width: 26px; min-height: 26px; padding: 0; margin: 0; }
+headerbar.default-decoration button.titlebutton { min-width: 27px; min-height: 27px; padding: 0; margin: 0; border: 0px solid transparent; border-radius: 9999px; color: #262932; background-color: rgba(255, 255, 255, 0.48); background-image: none; box-shadow: inset 0px 1px 0px rgba(255, 255, 255, 0.32), 0px 1px 2px rgba(36, 38, 51, 0.035); transition-property: background-color, color; transition-duration: 140ms; transition-timing-function: ease; }
+headerbar.default-decoration button.titlebutton:hover { background-color: rgba(255, 255, 255, 0.94); border: 0px solid transparent; }
+headerbar.default-decoration button.titlebutton:active { background-color: rgba(232, 232, 232, 0.94); border: 0px solid transparent; }
+headerbar.default-decoration button.titlebutton.close:hover { background-color: #c43d4a; color: #ffffff; border: 0px solid transparent; }
+headerbar.default-decoration button.titlebutton.close:hover image { color: #ffffff; }
+headerbar.default-decoration button.titlebutton.close:active { background-color: #b23743; color: #ffffff; border: 0px solid transparent; }
+headerbar.default-decoration button.titlebutton.close:active image { color: #ffffff; }
+headerbar.default-decoration button.titlebutton:focus { outline-color: #4667a0; outline-style: solid; outline-width: 2px; outline-offset: 1px; border: 0px solid transparent; }
 calendar { background-color: #f4f6f9; color: #1b1e25; border: 1px solid #b5bcc7; border-radius: 10px; padding: 8px; }
 calendar.header { background-color: transparent; border: 0; color: #1b1e25; font-weight: bold; }
 calendar.button { background-color: transparent; border: 0; border-radius: 6px; color: #1b1e25; }
@@ -972,6 +986,7 @@ calendar:hover { background-color: #e4ebf5; color: #1b1e25; border-radius: 6px; 
 calendar:indeterminate { color: #6e7582; }
 calendar:focus { outline-color: #2b67d1; outline-style: solid; outline-width: 2px; }
 calendar:disabled { background-color: #f3f4f6; border-color: #d0d5dd; color: #9aa1ad; }
+label.section-heading { font-family: Ubuntu, Cantarell, "Noto Sans", sans-serif; font-size: 15px; font-weight: 700; letter-spacing: -0.15px; color: #2b3039; background-color: transparent; }
 "#;
 
 const BUILTIN_GTK4_DARK_CSS: &str = r#"
@@ -984,8 +999,11 @@ notebook tab:checked { background-color: #444d5c; border-bottom-color: #73baff; 
 button { background-color: #343942; color: #eceff4; border: 1px solid #4c5361; border-radius: 6px; padding: 5px 9px; }
 button:hover { background-color: #294360; border-color: #4cc2ff; color: #ffffff; }
 button:active { background-color: #1f3650; border-color: #38a8e8; color: #ffffff; }
+button:checked { background-color: #354764; border-color: #4e76b8; color: #f2f6ff; }
+button:checked label { color: #f2f6ff; }
 button:focus, entry:focus { border-color: #4cc2ff; }
 button:disabled, entry:disabled { color: #7c8391; background-color: #2c3038; }
+button:disabled:checked, button:disabled:checked label { color: #9eadc4; }
 entry { background-color: #22252b; color: #eceff4; border: 1px solid #4c5361; border-radius: 6px; padding: 5px 9px; }
 textview, text { background-color: #22252b; color: #eceff4; }
 textview selection, text selection, entry selection { background-color: #394961; color: #ffffff; }
@@ -1011,12 +1029,23 @@ menubar > menuitem:hover, menubar > menuitem:selected { background-color: #29436
 headerbar, .titlebar { padding: 0 6px; min-height: 46px; border: 0; border-bottom: 1px solid #070707; color: #eeeeec; background-color: #2b2b2b; background-image: linear-gradient(to top, #262626, #2b2b2b); box-shadow: inset 0 1px rgba(255, 255, 255, 0.07); }
 headerbar:backdrop, .titlebar:backdrop { border-bottom-color: #202020; color: #919190; background-color: #353535; background-image: none; }
 headerbar .title { padding: 0 12px; font-weight: bold; }
-headerbar.default-decoration { min-height: 28px; padding: 4px; }
+headerbar.default-decoration { min-height: 47px; padding: 0; border: 0px solid transparent; border-bottom: 1px solid rgba(11, 12, 16, 0.47); border-radius: 20px 20px 0px 0px; color: #eaecf2; background-color: #30333b; background-image: linear-gradient(180deg, #30333b, #272a31); box-shadow: 0px 1px 0px rgba(255, 255, 255, 0.094); }
+window.maximized headerbar.default-decoration, window.fullscreen headerbar.default-decoration { border-radius: 0px; }
+headerbar.default-decoration:backdrop { background-color: #24262c; background-image: none; color: #9aa0ae; }
+headerbar.default-decoration .title { font-family: Ubuntu, Cantarell, "Noto Sans", sans-serif; font-size: 16px; font-weight: 700; letter-spacing: -0.24px; color: #eaecf2; padding: 0; }
+headerbar.default-decoration.compact .title { font-size: 15px; letter-spacing: -0.22px; }
 button.titlebutton { border: 1px solid transparent; border-radius: 9999px; padding: 6px; margin: 0 2px; min-width: 0; min-height: 0; color: #eeeeec; background-color: transparent; background-image: none; box-shadow: none; }
 button.titlebutton:backdrop { color: #919190; }
 button.titlebutton:hover { border-color: #1b1b1b; background-color: #353535; }
 button.titlebutton:active { border-color: #1b1b1b; background-color: #1e1e1e; }
-headerbar.default-decoration button.titlebutton { min-width: 26px; min-height: 26px; padding: 0; margin: 0; }
+headerbar.default-decoration button.titlebutton { min-width: 27px; min-height: 27px; padding: 0; margin: 0; border: 0px solid transparent; border-radius: 9999px; color: #ebeef5; background-color: rgba(255, 255, 255, 0.11); background-image: none; box-shadow: inset 0px 1px 0px rgba(255, 255, 255, 0.125), 0px 1px 2px rgba(0, 0, 0, 0.14); transition-property: background-color, color; transition-duration: 140ms; transition-timing-function: ease; }
+headerbar.default-decoration button.titlebutton:hover { background-color: rgba(255, 255, 255, 0.25); border: 0px solid transparent; }
+headerbar.default-decoration button.titlebutton:active { background-color: rgba(232, 232, 232, 0.25); border: 0px solid transparent; }
+headerbar.default-decoration button.titlebutton.close:hover { background-color: #c43d4a; color: #ffffff; border: 0px solid transparent; }
+headerbar.default-decoration button.titlebutton.close:hover image { color: #ffffff; }
+headerbar.default-decoration button.titlebutton.close:active { background-color: #b23743; color: #ffffff; border: 0px solid transparent; }
+headerbar.default-decoration button.titlebutton.close:active image { color: #ffffff; }
+headerbar.default-decoration button.titlebutton:focus { outline-color: #6d98df; outline-style: solid; outline-width: 2px; outline-offset: 1px; border: 0px solid transparent; }
 calendar { background-color: #242830; color: #eceff4; border: 1px solid #454b56; border-radius: 10px; padding: 8px; }
 calendar.header { background-color: transparent; border: 0; color: #eceff4; font-weight: bold; }
 calendar.button { background-color: transparent; border: 0; border-radius: 6px; color: #eceff4; }
@@ -1027,6 +1056,7 @@ calendar:hover { background-color: #323b4a; color: #eceff4; border-radius: 6px; 
 calendar:indeterminate { color: #7c8494; }
 calendar:focus { outline-color: #73baff; outline-style: solid; outline-width: 2px; }
 calendar:disabled { background-color: #2a2e36; border-color: #3a404a; color: #6a7180; }
+label.section-heading { font-family: Ubuntu, Cantarell, "Noto Sans", sans-serif; font-size: 15px; font-weight: 700; letter-spacing: -0.15px; color: #eaecf2; background-color: transparent; }
 "#;
 
 impl StyleBindingInner {

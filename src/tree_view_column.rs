@@ -9,24 +9,99 @@ use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::gdk_event::{GDK_BUTTON_PRIMARY, GdkEventMask, GdkEventType};
 use crate::geometry::{GdkRectangle, PixelRect};
 use crate::icon_set::IconSize;
-use crate::image::Image;
+use crate::image::{Image, ImageError, ImageIcon, ImageIconProvider, ImageIconRequest, ImagePixels};
 use crate::layout::{MAX_PIXEL_COUNT, RequestedSize};
+use crate::scaling::ScaleFactor;
 use crate::settings::{SettingValue, Settings};
 use crate::signal::{HandlerId, Signal};
+use crate::svg::SvgDocument;
 use crate::tree_model_sort::TreeSortOrder;
 use crate::tree_view::{TreeView, WeakTreeView};
-use crate::widget::{Button, Label, WidgetEvent};
+use crate::widget::{Button, Label, WeakWidgetState, WidgetEvent};
 use crate::widget_box::{WidgetBox, WidgetBoxChildId};
 use crate::widget_layout::WidgetLayoutDirection;
 use crate::widget_object::OwnedWidget;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 
 const UNSET_COLUMN_SIZE: i32 = -1;
 const SORT_ARROW_SETTING: &str = "gtk-alternative-sort-arrows";
 const HEADER_CENTER: f32 = 0.5;
-const HEADER_CONTENT_SPACING: i16 = 2;
+const HEADER_CONTENT_SPACING: i16 = 6;
+const SORT_ICON_CACHE_MAX: usize = 32;
+
+struct TreeSortIconProvider {
+    owner: WeakWidgetState,
+    cache: RefCell<HashMap<(bool, u32, [u8; 4]), Arc<ImagePixels>>>,
+}
+
+impl TreeSortIconProvider {
+    fn new(owner: WeakWidgetState) -> Self {
+        Self { owner, cache: RefCell::new(HashMap::new()) }
+    }
+
+    fn resolve_fallback(&self, request: &ImageIconRequest, scale: ScaleFactor) -> Result<Option<Arc<ImagePixels>>, ImageError> {
+        let ImageIcon::Name(name) = &request.icon else { return Ok(None); };
+        let up = match name.as_ref() {
+            "pan-up-symbolic" => true,
+            "pan-down-symbolic" => false,
+            _ => return Ok(None),
+        };
+        let logical = i64::from(request.width.min(request.height).max(12));
+        let px = (scale.snap_edge(logical).unwrap_or(logical).max(12) as u32).clamp(12, 64);
+        let rgba = request
+            .symbolic
+            .as_ref()
+            .map(|s| {
+                let p = s.foreground.convert(crate::color::RgbProfile::Srgb).color.to_pixel();
+                [p.red, p.green, p.blue, p.alpha]
+            })
+            .unwrap_or([0x4a, 0x55, 0x68, 0xff]);
+        let key = (up, px, rgba);
+        if let Some(hit) = self.cache.borrow().get(&key) {
+            return Ok(Some(hit.clone()));
+        }
+        let hex = format!("#{:02x}{:02x}{:02x}", rgba[0], rgba[1], rgba[2]);
+        let alpha = format!("{:.3}", f64::from(rgba[3]) / 255.0);
+        let d = if up { "M3.5 11.5L8 6.5L12.5 11.5Z" } else { "M3.5 5.5L8 10.5L12.5 5.5Z" };
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><path d=\"{d}\" fill=\"{hex}\" fill-opacity=\"{alpha}\"/></svg>"
+        );
+        let doc = SvgDocument::parse(svg.as_bytes()).map_err(|e| {
+            ToolkitError::message(ErrorDomain::Render, ErrorKind::Render, format!("sort icon svg: {e}"))
+        })?;
+        let rendered = Arc::new(doc.render(px, px, None).map_err(|e| {
+            ToolkitError::message(ErrorDomain::Render, ErrorKind::Render, format!("sort icon render: {e}"))
+        })?);
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() >= SORT_ICON_CACHE_MAX { cache.clear(); }
+        cache.insert(key, rendered.clone());
+        Ok(Some(rendered))
+    }
+}
+
+impl ImageIconProvider for TreeSortIconProvider {
+    fn load(&self, request: &ImageIconRequest) -> Result<Option<Arc<ImagePixels>>, ImageError> {
+        self.load_for_scale(request, ScaleFactor::default())
+    }
+
+    fn load_for_scale(
+        &self,
+        request: &ImageIconRequest,
+        scale: ScaleFactor,
+    ) -> Result<Option<Arc<ImagePixels>>, ImageError> {
+        if let Some(window) = self.owner.upgrade().and_then(|w| w.containing_window().ok().flatten()) {
+            let theme = window.environment().icon_theme();
+            if let Ok(Some(pixels)) = theme.load_for_scale(request, scale) {
+                return Ok(Some(pixels));
+            }
+        }
+        self.resolve_fallback(request, scale)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TreeColumnSizing { GrowOnly, Autosize, Fixed }
@@ -163,9 +238,13 @@ impl TreeViewColumn {
         content.widget().set_visible(true)?;
         content.pack_start(OwnedWidget::new(alignment.clone()), true, true, 0)?;
         let arrow = Image::new();
+        let _ = arrow.set_icon_provider(Some(Rc::new(TreeSortIconProvider::new(arrow.widget().downgrade()))));
         let arrow_admission = content.pack_start(OwnedWidget::new(arrow.clone()), false, false, 0)?;
         button.set_child(Some(&OwnedWidget::new(content.clone())))?;
         let bw = button.widget();
+        if let Ok(sc) = bw.get_style_context() {
+            let _ = sc.add_class("treeview-header");
+        }
         bw.set_events(bw.get_events().union(GdkEventMask::POINTER_MOTION))?;
         bw.set_visible(true)?;
         bw.set_focus_on_click(false)?;
@@ -444,7 +523,16 @@ impl TreeViewColumn {
     }
 
     pub fn allocate_header_child(&self, allocation: GdkRectangle, baseline: i32) -> Result<(), ToolkitError> {
-        self.0.button.allocate_child(allocation, baseline).map_err(header_error)
+        let inner = self
+            .0
+            .button
+            .widget()
+            .get_style_context()
+            .ok()
+            .and_then(|sc| sc.capture().ok())
+            .and_then(|cap| crate::css_paint::css_gadget_content(cap.computed(), allocation).ok())
+            .unwrap_or(allocation);
+        self.0.button.allocate_child(inner, baseline).map_err(header_error)
     }
 
     pub fn queue_resize(&self) -> Result<(), ToolkitError> {
@@ -695,6 +783,14 @@ impl TreeViewColumn {
         let min = u32::try_from(sizes.get_preferred_width().0).map_err(|_| invalid_val())?;
         let h = area.get_preferred_height_for_width(sizes, context, min).map_err(header_error)?;
         Ok((min, h.minimum))
+    }
+
+    pub(crate) fn leading_cell_summary(
+        &self,
+        context: &CellRenderContext,
+    ) -> Result<crate::cell_area::CellAreaLeadingSummary, ToolkitError> {
+        let (area, sizes) = (self.sized_area(), &self.0.area_context);
+        area.leading_cell_summary(sizes, context).map_err(header_error)
     }
 
     pub fn render(&self, context: &CellRenderContext, flags: CellRendererFlags) -> Result<CellPaint, ToolkitError> {

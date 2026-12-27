@@ -30,7 +30,7 @@ use crate::gesture::{EventSequenceState, GESTURE_ANY_BUTTON, Gesture, GestureDra
 use crate::icon_set::{IconSize, IconSizes};
 use crate::identity::OwnerId;
 use crate::im_context::{ImContext, ImEntryBinding, ImError, ImMulticontext, ImPreedit};
-use crate::image::{Image, ImageError, ImageGicon, ImageIcon, ImageIconProvider, ImageOrigin, ImagePixels, ImageSnapshot, ImageStorageType};
+use crate::image::{Image, ImageError, ImageGicon, ImageIcon, ImageIconProvider, ImageOrigin, ImageSnapshot, ImageStorageType};
 use crate::layout::{MAX_PIXEL_COUNT, RequestedSize};
 use crate::popover::{Popover, PopoverPosition};
 use crate::selection_data::{SelectionData, SelectionTarget, SharedTargetList, TEXT_ENCODING_TARGETS};
@@ -1521,6 +1521,18 @@ impl Entry {
         Ok(frame)
     }
 
+    pub fn get_icon_area(&self, pos: EntryIconPosition) -> Result<GdkRectangle, ToolkitError> {
+        self.allocated_icon_area(pos)
+    }
+
+    pub fn get_allocated_text_area(&self) -> Result<GdkRectangle, ToolkitError> {
+        let mut r = self.inner.allocation.text.get().ok_or_else(|| err(ErrorKind::Unavailable, "entry: allocation geometry unavailable"))?;
+        let w = self.widget().allocation();
+        r.x = pixel(i64::from(r.x) - i64::from(w.x))?;
+        r.y = pixel(i64::from(r.y) - i64::from(w.y))?;
+        Ok(r)
+    }
+
     fn get_text_area(&self) -> Result<GdkRectangle, ToolkitError> {
         if !self.widget().get_realized() { return Ok(ENTRY_EMPTY_ALLOCATION); }
         let mut r = self.inner.allocation.text.get().ok_or_else(|| err(ErrorKind::Unavailable, "entry: allocation geometry unavailable"))?;
@@ -1589,8 +1601,11 @@ impl Entry {
     }
 
     fn allocated_icon_area(&self, pos: EntryIconPosition) -> Result<GdkRectangle, ToolkitError> {
-        let (created, sensitive) = { let s = &self.inner.icons.borrow().slots[pos.index()]; (s.created, s.sensitive) };
-        if !created { return Ok(ENTRY_EMPTY_ALLOCATION); }
+        let (present, sensitive) = {
+            let s = &self.inner.icons.borrow().slots[pos.index()];
+            (s.created && s.image.storage_type() != ImageStorageType::Empty, s.sensitive)
+        };
+        if !present { return Ok(ENTRY_EMPTY_ALLOCATION); }
         let outer = self.inner.allocation.icons.get().and_then(|b| b[pos.index()])
             .ok_or_else(|| err(ErrorKind::Unavailable, "entry: allocation geometry unavailable"))?;
         let m = self.icon_allocation_style(pos, sensitive)?.computed().margin;
@@ -1630,7 +1645,7 @@ impl Entry {
         let mut boxes = [None; ENTRY_ICON_COUNT];
         for pos in EntryIconPosition::ALL {
             let slot = &slots[pos.index()];
-            if !slot.created { continue; }
+            if !slot.created || slot.image.storage_type() == ImageStorageType::Empty { continue; }
             let style = self.icon_allocation_style(pos, slot.sensitive)?;
             let [width, height] = entry_icon_natural_size(&slot.image.snapshot(), style.computed())?;
             let x = if icon_on_right(pos, dir) { pixel(i64::from(text.x) + i64::from(text.width) - i64::from(width))? }
@@ -1945,7 +1960,7 @@ impl EntryRenderer {
         let slots = self.entry.inner.icons.borrow().slots.clone();
         for pos in EntryIconPosition::ALL {
             let slot = &slots[pos.index()];
-            if !slot.created { continue; }
+            if !slot.created || slot.image.storage_type() == ImageStorageType::Empty { continue; }
             let style = self.entry.icon_allocation_style(pos, slot.sensitive).map_err(|e| render_err("entry", e))?;
             let [w, h] = entry_icon_natural_size(&slot.image.snapshot(), style.computed()).map_err(|e| render_err("entry", e))?;
             icon_w += i64::from(w);
@@ -2230,9 +2245,13 @@ impl EntryRenderer {
         let src = self.layout()?;
         let css = self.style.computed();
         let placeholder = if src.display.kind == EntryDisplayKind::Placeholder {
-            let fallback = ProfiledColor::new([ENTRY_PLACEHOLDER_CHANNEL; 3], 1.0, RgbProfile::Srgb)
-                .map_err(|e| err_msg(ErrorKind::Style, format!("entry render: color: {e:?}")))?;
-            self.context.lookup_color("placeholder_text_color").map_err(|e| render_err("placeholder color", e))?.unwrap_or(fallback)
+            if !self.entry.widget().is_effectively_sensitive() {
+                css.color
+            } else {
+                let fallback = ProfiledColor::new([ENTRY_PLACEHOLDER_CHANNEL; 3], 1.0, RgbProfile::Srgb)
+                    .map_err(|e| err_msg(ErrorKind::Style, format!("entry render: color: {e:?}")))?;
+                self.context.lookup_color("placeholder_text_color").map_err(|e| render_err("placeholder color", e))?.unwrap_or(fallback)
+            }
         } else { css.color };
         let collapsed = src.display.selection_anchor == src.display.cursor;
         let caret = src.display.focused && self.entry.editable().get_editable() && collapsed;
@@ -2291,7 +2310,7 @@ impl EntryRenderer {
                 carets.push((rect, VectorClippedPaintFill { fill: fill.into(), clip: Some(clip) }));
             }
         }
-        let mut icons = self.icon_gadgets()?;
+        let mut icons = self.icon_gadgets(draw.context.device_scale())?;
         for icon in &mut icons { mixed.paints.append(&mut icon.chrome); }
         let mut ctx = draw.context.clone();
         ctx.clip = ctx.clip.intersection(bounds).ok_or_else(|| err(ErrorKind::Unsupported, "empty paint clip"))?;
@@ -2310,13 +2329,13 @@ impl EntryRenderer {
         Ok(())
     }
 
-    fn icon_gadgets(&self) -> Result<Vec<EntryIconGadget>, ToolkitError> {
+    fn icon_gadgets(&self, scale: crate::scaling::ScaleFactor) -> Result<Vec<EntryIconGadget>, ToolkitError> {
         let (boxes, slots) = (self.entry.inner.allocation.icons.get(), self.entry.inner.icons.borrow().slots.clone());
         let mut gadgets = Vec::new();
         for pos in EntryIconPosition::ALL {
             let slot = &slots[pos.index()];
             let Some(outer) = boxes.and_then(|b| b[pos.index()]) else { continue };
-            if !slot.created || outer.width <= 0 || outer.height <= 0 { continue; }
+            if !slot.created || slot.image.storage_type() == ImageStorageType::Empty || outer.width <= 0 || outer.height <= 0 { continue; }
             let css = self.entry.icon_allocation_style(pos, slot.sensitive).map_err(|e| render_err("entry", e))?.computed();
             if !css.box_shadows.is_empty() || !css.border_radii.is_right_angled() || css.background_image.is_some()
                 || !css.icon_shadows.is_empty() || css.icon_transform.matrix() != Some(crate::vector_transform::VectorTransform::IDENTITY)
@@ -2337,11 +2356,11 @@ impl EntryRenderer {
                     chrome.push(self.icon_fill(PixelRect::new(rx, ry, rw, rh).map_err(|e| render_err("icon border", e))?, css.border)?);
                 }
             }
-            let pixels = match self.icon_pixels(&slot.image, css.icon_effect) {
+            let image = match self.icon_snapshot(&slot.image, css.icon_effect, scale) {
                 Ok(p) => p,
                 Err(e) => { self.entry.inner.render_error.replace(Some(e)); None }
             };
-            gadgets.push(EntryIconGadget { chrome, image: pixels.map(ImageSnapshot::from_pixels), content });
+            gadgets.push(EntryIconGadget { chrome, image, content });
         }
         Ok(gadgets)
     }
@@ -2351,13 +2370,23 @@ impl EntryRenderer {
         Ok(VectorClippedPaintFill { fill: fill.into(), clip: None })
     }
 
-    fn icon_pixels(&self, image: &Image, effect: CssIconEffect) -> Result<Option<Arc<ImagePixels>>, ToolkitError> {
-        let snap = image.prepare_snapshot().map_err(|e| render_err("icon source", e))?;
+    fn icon_snapshot(&self, image: &Image, effect: CssIconEffect, scale: crate::scaling::ScaleFactor) -> Result<Option<ImageSnapshot>, ToolkitError> {
+        let snap = image.prepare_snapshot_at_scale(scale).map_err(|e| render_err("icon source", e))?;
         let Some(pixels) = snap.storage.pixels().cloned() else { return Ok(None); };
         let [w, h] = entry_icon_pixel_size(&snap).map_err(|e| render_err("entry", e))?;
         if w <= 0 || h <= 0 { return Ok(None); }
-        let pixels = crate::image::scale_icon_pixels(pixels, w as u32, h as u32).map_err(|e| render_err("icon scale", e))?;
-        crate::icon_set::apply_icon_effect(pixels, effect).map(Some).map_err(|e| render_err("icon effect", e))
+        let target_w = scale.snap_edge(w).unwrap_or(w).max(1) as u32;
+        let target_h = scale.snap_edge(h).unwrap_or(h).max(1) as u32;
+        let dims = pixels.dimensions();
+        let pixels = if dims.width() == target_w && dims.height() == target_h {
+            pixels
+        } else {
+            crate::image::scale_icon_pixels(pixels, target_w, target_h).map_err(|e| render_err("icon scale", e))?
+        };
+        let pixels = crate::icon_set::apply_icon_effect(pixels, effect).map_err(|e| render_err("icon effect", e))?;
+        let mut out = ImageSnapshot::from_pixels(pixels);
+        out.logical_dimensions = Some(PixelDimensions::new(w as u32, h as u32).map_err(|e| render_err("icon size", e))?);
+        Ok(Some(out))
     }
 }
 
@@ -3230,13 +3259,19 @@ impl Entry {
     }
 
     fn icon_for_event(&self, ev: &GdkEvent) -> Option<EntryIconPosition> {
-        let src = ev.get_native_window_owner()?;
-        EntryIconPosition::ALL.into_iter().find(|&p| self.icon_window(p).is_some_and(|w| w.shares_object_with(&src)))
+        if let Some(src) = ev.get_native_window_owner() {
+            if let Some(pos) = EntryIconPosition::ALL.into_iter().find(|&p| self.icon_window(p).is_some_and(|w| w.shares_object_with(&src))) {
+                return Some(pos);
+            }
+        }
+        let pt = ev.get_coords()?;
+        if !pt.x.is_finite() || !pt.y.is_finite() { return None; }
+        self.get_icon_at_pos(pt.x.floor() as i32, pt.y.floor() as i32).ok().flatten()
     }
     fn icon_should_prelight(&self, pos: EntryIconPosition) -> bool {
         let icons = self.inner.icons.borrow();
         let s = &icons.slots[pos.index()];
-        s.created && s.activatable && !icons.window_press[pos.index()]
+        self.widget().is_effectively_sensitive() && s.created && s.activatable && !icons.window_press[pos.index()]
     }
     fn set_icon_prelight(&self, pos: EntryIconPosition, prelight: bool) {
         if std::mem::replace(&mut self.inner.icons.borrow_mut().prelight[pos.index()], prelight) != prelight {
@@ -3255,7 +3290,7 @@ impl Entry {
     fn icon_window_event(&self, ev: &GdkEvent) -> bool {
         let Some(pos) = self.icon_for_event(ev) else { return false; };
         let (sens, act) = { let s = &self.inner.icons.borrow().slots[pos.index()]; (s.sensitive, s.activatable) };
-        if !sens { return true; }
+        if !self.widget().is_effectively_sensitive() || !sens { return true; }
         let pt = ev.get_coords().map_or([0.0; 2], |p| [p.x, p.y]);
         match ev.get_event_type() {
             GdkEventType::ButtonPress | GdkEventType::DoubleButtonPress | GdkEventType::TripleButtonPress | GdkEventType::TouchBegin => {
@@ -3267,8 +3302,20 @@ impl Entry {
             GdkEventType::MotionNotify | GdkEventType::TouchUpdate => {}
             GdkEventType::ButtonRelease | GdkEventType::TouchEnd => {
                 self.inner.icons.borrow_mut().window_press[pos.index()] = false;
-                let ext = self.icon_window_geometry(pos);
-                if pt[0] >= 0.0 && pt[1] >= 0.0 && pt[0] < f64::from(ext.width) && pt[1] < f64::from(ext.height) && self.icon_should_prelight(pos) {
+                let from_native = ev.get_native_window_owner().is_some_and(|src| {
+                    self.icon_window(pos).is_some_and(|w| w.shares_object_with(&src))
+                });
+                let inside = if from_native {
+                    let ext = self.icon_window_geometry(pos);
+                    pt[0] >= 0.0 && pt[1] >= 0.0 && pt[0] < f64::from(ext.width) && pt[1] < f64::from(ext.height)
+                } else {
+                    self.allocated_icon_area(pos).ok().is_some_and(|a| {
+                        pt[0] >= f64::from(a.x) && pt[1] >= f64::from(a.y)
+                            && pt[0] < f64::from(a.x) + f64::from(a.width)
+                            && pt[1] < f64::from(a.y) + f64::from(a.height)
+                    })
+                };
+                if inside && self.icon_should_prelight(pos) {
                     self.set_icon_prelight(pos, true);
                 }
                 if act { self.emit_icon_event(pos, false, ev); }
