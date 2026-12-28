@@ -1229,9 +1229,12 @@ impl Win32Connection {
         let _ = timeout;
     }
 
-    pub(crate) fn has_pending_input(&mut self) -> bool {
+    pub(crate) fn drain_observed_events(&mut self) -> Vec<crate::x11::X11ObservedMessage> {
         self.pump_events();
-        !self.pending_events.is_empty()
+        self.pending_events
+            .drain(..)
+            .map(crate::x11::X11ObservedMessage::unqualified_event)
+            .collect()
     }
 
     fn ensure_native_hwnd(&mut self, win_id: u32) -> Result<usize, X11Error> {

@@ -2806,8 +2806,14 @@ impl WaylandConnection {
         (fd >= 0).then_some(fd)
     }
 
-    pub(crate) fn has_active_pipe_pumps(&self) -> bool {
-        self.state.pipe_scheduler.active_count() > 0
+    pub(crate) fn next_wait_timeout(&self) -> Option<std::time::Duration> {
+        if self.state.pipe_scheduler.active_count() > 0 {
+            return Some(std::time::Duration::from_millis(1));
+        }
+        self.state
+            .key_repeat
+            .held
+            .map(|(_, _, next)| next.saturating_duration_since(std::time::Instant::now()))
     }
 
     fn drain_display_once(wl: &WaylandClientLib, disp: *mut WlDisplay, closed: &mut bool) -> usize {
@@ -2890,9 +2896,13 @@ impl WaylandConnection {
         }
     }
 
-    pub(crate) fn has_pending_input(&mut self) -> bool {
+    pub(crate) fn drain_observed_events(&mut self) -> Vec<X11ObservedMessage> {
         self.pump_wayland_nonblocking();
-        !self.state.pending_events.is_empty() || self.state.pipe_scheduler.active_count() > 0
+        self.state
+            .pending_events
+            .drain(..)
+            .map(X11ObservedMessage::unqualified_event)
+            .collect()
     }
 
     pub fn execute(&mut self, operation: X11Operation) -> (Result<X11OperationResult, X11WorkerError>, bool) {

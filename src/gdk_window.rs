@@ -647,6 +647,11 @@ pub struct GdkWindowInner {
 
 impl Drop for GdkWindowInner {
     fn drop(&mut self) {
+        if self.events_paused.replace(false) {
+            if let Some(queues) = self.display.native_desktop().and_then(|d| d.bound_event_queues()) {
+                queues.unpause_display(&self.display.display());
+            }
+        }
         let mut windows = self.display.0.windows.borrow_mut();
         let own = std::ptr::from_ref::<GdkWindowInner>(self);
         if windows.get(&self.native.id()).is_some_and(|e| e.as_ptr() == own) {
@@ -1092,6 +1097,7 @@ impl GdkWindow {
             w.0.filters.disconnect_all();
             w.0.scale_changed.disconnect_all();
             w.0.frame_clock.dispose();
+            w.resume_frame_events();
             if let Some(ctx) = w.0.raster.current.borrow_mut().take().as_ref().and_then(WeakGdkDrawingContext::upgrade) {
                 ctx.abort();
             }

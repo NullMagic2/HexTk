@@ -758,12 +758,12 @@ impl GdkEventQueues {
             let mut s = self.0.borrow_mut();
             let Some(q) = s.queue(display) else { return; };
             q.paused = q.paused.saturating_sub(1);
-            if q.paused == 0 && !q.events.is_empty() { q.wakeup.take() } else { None }
+            if q.paused == 0 { q.wakeup.take() } else { None }
         };
         wake(wakeup);
     }
 
-    fn display_paused(&self, display: &GdkDisplay) -> bool {
+    pub(crate) fn display_paused(&self, display: &GdkDisplay) -> bool {
         self.0.borrow().displays.iter().any(|q| &q.display == display && q.paused != 0)
     }
 

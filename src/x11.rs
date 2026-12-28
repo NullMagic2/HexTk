@@ -1151,22 +1151,6 @@ impl X11Connection {
         self.stream.as_ref().map(|s| s.as_raw_fd())
     }
 
-    pub(crate) fn has_pending_input(&mut self) -> bool {
-        if !self.queued.is_empty() { return true; }
-        let Ok(desired) = packet_length(&self.incoming, None) else { return true };
-        if self.incoming.len() == desired { return true; }
-        let Some(stream) = self.stream.as_mut() else { return false };
-        if stream.set_nonblocking(true).is_err() { return false; }
-        let mut scratch = [0u8; SERVER_PACKET_BYTES];
-        let wanted = (desired - self.incoming.len()).min(scratch.len());
-        let readable = match stream.read(&mut scratch[..wanted]) {
-            Ok(n) => { self.incoming.extend_from_slice(&scratch[..n]); true }
-            Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
-        };
-        if stream.set_nonblocking(false).is_err() { self.stream = None; return true; }
-        readable
-    }
-
     pub fn poll_observed_message(&mut self, timeout: Duration) -> Result<Option<X11ObservedMessage>, X11Error> {
         self.check_open()?;
         if timeout > MAX_X11_IO_TIMEOUT { return Err(err_limit("poll timeout")); }

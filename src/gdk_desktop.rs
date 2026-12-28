@@ -1785,8 +1785,44 @@ impl GdkNativeDisplay {
         observed_event(&obs)
     }
 
+    fn ingest_observed_messages(
+        &self,
+        messages: Vec<crate::x11::X11ObservedMessage>,
+        failure: Option<&std::sync::Arc<crate::x11::X11Error>>,
+    ) -> Vec<crate::x11::X11ServerMessage> {
+        let (mut other, mut published) = (Vec::new(), Vec::new());
+        for message in messages {
+            if matches!(message.message(), crate::x11::X11ServerMessage::Event(_)) {
+                let message = Rc::new(message);
+                self.0.events.borrow_mut().push_back(message.clone());
+                published.push(message);
+            } else { other.push(message.into_message()); }
+        }
+        for message in &published {
+            if let crate::x11::X11ServerMessage::Event(event) = message.message() {
+                self.observe_native_mapping(event);
+                self.program().show_native_event(event);
+                self.0.native_filters.emit(event);
+            }
+        }
+        if failure.is_some() { self.close_observed(true); }
+        other
+    }
+
     pub async fn has_pending(&self) -> Result<bool, GdkNativeDesktopError> {
         self.refresh_native_keymap().await;
+        if self.0.worker.is_event_push_active() {
+            if self.0.events.borrow().is_empty() {
+                let (messages, failure, _) = self.0.worker.drain_pushed_events(None);
+                if !messages.is_empty() || failure.is_some() {
+                    let other = self.ingest_observed_messages(messages, failure.as_ref());
+                    self.0.protocol_messages.borrow_mut().extend(other);
+                    if failure.is_some() { return Err(closed_error()); }
+                    self.refresh_native_keymap().await;
+                }
+            }
+            return Ok(!self.0.events.borrow().is_empty());
+        }
         while self.0.events.borrow().is_empty() {
             let poll = self.poll_events(crate::x11_worker::MAX_X11_WORKER_POLL_MESSAGES).await?;
             self.0.protocol_messages.borrow_mut().extend(poll.other_messages);
@@ -1800,6 +1836,20 @@ impl GdkNativeDisplay {
     pub async fn poll_events(&self, maximum: usize) -> Result<GdkNativeEventPoll, GdkNativeDesktopError> {
         if maximum == 0 || maximum > crate::x11_worker::MAX_X11_WORKER_POLL_MESSAGES {
             return Err(err_new(ErrorKind::Overflow, "gdk native desktop: capacity"));
+        }
+        if self.0.worker.is_event_push_active() {
+            self.ensure_open()?;
+            let (messages, failure, has_more) = self.0.worker.drain_pushed_events(Some(maximum));
+            let stop = if failure.is_some() {
+                crate::x11_worker::X11MessagePollStop::Failed
+            } else if has_more || messages.len() == maximum {
+                crate::x11_worker::X11MessagePollStop::MessageLimit
+            } else {
+                crate::x11_worker::X11MessagePollStop::NoCompleteMessage
+            };
+            let other = self.ingest_observed_messages(messages, failure.as_ref());
+            if failure.is_none() && other.is_empty() { self.refresh_native_keymap().await; }
+            return Ok(GdkNativeEventPoll { other_messages: other, failure, stop });
         }
         if self.0.event_poll_active.replace(true) {
             return Err(err_new(ErrorKind::Busy, "gdk native desktop: event poll busy"));
@@ -1820,23 +1870,8 @@ impl GdkNativeDisplay {
         let crate::x11_worker::X11OperationResult::ObservedMessagesPolled(report) = result.map_err(nd_worker)? else {
             return Err(nd_wrong());
         };
-        let (mut other, mut published) = (Vec::new(), Vec::new());
-        for message in report.messages {
-            if matches!(message.message(), crate::x11::X11ServerMessage::Event(_)) {
-                let message = Rc::new(message);
-                self.0.events.borrow_mut().push_back(message.clone());
-                published.push(message);
-            } else { other.push(message.into_message()); }
-        }
-        for message in &published {
-            if let crate::x11::X11ServerMessage::Event(event) = message.message() {
-                self.observe_native_mapping(event);
-                self.program().show_native_event(event);
-                self.0.native_filters.emit(event);
-            }
-        }
-        if report.failure.is_some() { self.close_observed(true); }
-        else if other.is_empty() { self.refresh_native_keymap().await; }
+        let other = self.ingest_observed_messages(report.messages, report.failure.as_ref());
+        if report.failure.is_none() && other.is_empty() { self.refresh_native_keymap().await; }
         Ok(GdkNativeEventPoll { other_messages: other, failure: report.failure, stop: report.stop })
     }
 
@@ -2267,6 +2302,7 @@ impl GdkNativeDisplayManager {
     }
 
     fn spawn_event_source(&self, context: &crate::context::MainContext, display: &GdkNativeDisplay) {
+        display.worker().enable_event_push();
         let state = Rc::new(EventSourceState {
             display: display.identity(), queues: self.0.events.downgrade(), context: context.downgrade(),
             dispatch_scheduled: Cell::new(false), source: RefCell::new(None),
@@ -4281,12 +4317,20 @@ impl std::future::Future for GdkEventSource {
         if native.is_closed() || !queues.watch_display(&state.display, task.waker()) { return Poll::Ready(()); }
         state.source.replace(Some(task.waker().clone()));
         if !queues.has_handler() || state.dispatch_scheduled.get() { return Poll::Pending; }
-        match queues.prepare_display(&state.display) {
-            Ok(true) => { state.schedule_dispatch(); return Poll::Pending; }
-            Err(_) if native.is_closed() => return Poll::Ready(()),
-            Ok(false) | Err(_) => {}
+        loop {
+            match queues.prepare_display(&state.display) {
+                Ok(true) => { state.schedule_dispatch(); return Poll::Pending; }
+                Ok(false) => {}
+                Err(_) if native.is_closed() => return Poll::Ready(()),
+                Err(_) => return Poll::Pending,
+            }
+            if queues.display_paused(&state.display) { return Poll::Pending; }
+            match native.worker().register_event_waker(task.waker()) {
+                crate::x11_worker::EventInboxWatch::Waiting => return Poll::Pending,
+                crate::x11_worker::EventInboxWatch::Ready => continue,
+                crate::x11_worker::EventInboxWatch::Closed => return Poll::Ready(()),
+            }
         }
-        if native.worker().watch_events(task.waker()) { Poll::Pending } else { Poll::Ready(()) }
     }
 }
 

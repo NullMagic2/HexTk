@@ -293,14 +293,29 @@ fn interrupt_pair() -> Option<(UnixStream, UnixStream)> {
     Some(p)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EventInboxWatch { Waiting, Ready, Closed }
+
+#[derive(Default)]
+struct EventInbox {
+    messages: VecDeque<crate::x11::X11ObservedMessage>,
+    failure: Option<Arc<X11Error>>,
+}
+
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn wait_readable(connection: Option<RawFd>, wake: &UnixStream) -> bool {
+fn wait_readable(connection: Option<RawFd>, wake: &UnixStream, timeout: Option<Duration>) -> bool {
     const POLLIN: i16 = 1;
     let mut fds = [connection.unwrap_or(-1), wake.as_raw_fd()].map(|fd| PollFd { fd, events: POLLIN, revents: 0 });
+    let timeout_ms = match timeout {
+        None => -1,
+        Some(d) if d.is_zero() => 0,
+        Some(d) => d.as_millis().clamp(1, i32::MAX as u128) as std::ffi::c_int,
+    };
     // SAFETY: both descriptors are borrowed for the call and the count matches the array.
-    if unsafe { poll(fds.as_mut_ptr(), fds.len(), -1) } <= 0 { return false; }
-    if fds[1].revents != 0 {
+    let rc = unsafe { poll(fds.as_mut_ptr(), fds.len(), timeout_ms) };
+    if rc < 0 { return false; }
+    if rc > 0 && fds[1].revents != 0 {
         let mut drained = [0; 64];
         while matches!((&*wake).read(&mut drained), Ok(n) if n == drained.len()) {}
     }
@@ -314,7 +329,9 @@ struct Shared {
     #[cfg(target_os = "linux")]
     interrupt: Option<(UnixStream, UnixStream)>,
     win32_wake: Mutex<Option<crate::win32::Win32WakeHandle>>,
-    event_watch: Arc<Mutex<Option<Waker>>>,
+    push_active: AtomicBool,
+    event_inbox: Mutex<EventInbox>,
+    event_waker: Arc<Mutex<Option<Waker>>>,
 }
 
 impl Shared {
@@ -327,7 +344,9 @@ impl Shared {
             #[cfg(target_os = "linux")]
             interrupt: interrupt_pair(),
             win32_wake: Mutex::new(None),
-            event_watch: Arc::new(Mutex::new(None)),
+            push_active: AtomicBool::new(false),
+            event_inbox: Mutex::new(EventInbox::default()),
+            event_waker: Arc::new(Mutex::new(None)),
         });
         (shared, receiver)
     }
@@ -357,7 +376,7 @@ impl Shared {
         self.notify();
     }
 
-    fn wait_for_work(&self, receiver: &Receiver<()>, connection: &NativeConnection, last_input: Option<Instant>) -> bool {
+    fn wait_for_work(&self, receiver: &Receiver<()>, connection: &NativeConnection) -> bool {
         if let NativeConnection::Win32(c) = connection {
             match receiver.try_recv() {
                 Ok(()) => return true,
@@ -365,7 +384,7 @@ impl Shared {
                 Err(TryRecvError::Empty) => {}
             }
             if self.closing.load(Ordering::Acquire) { return false; }
-            let timeout = if lock(&self.event_watch).is_some() {
+            let timeout = if self.push_active.load(Ordering::Acquire) {
                 X11_EVENT_WATCH_INTERVAL
             } else {
                 Duration::from_millis(50)
@@ -373,45 +392,48 @@ impl Shared {
             c.wait_for_work(timeout);
             return !matches!(receiver.try_recv(), Err(TryRecvError::Disconnected));
         }
-        if lock(&self.event_watch).is_none() { return receiver.recv().is_ok(); }
-        #[allow(unused_mut)]
-        let mut pause = X11_EVENT_WATCH_INTERVAL;
+        if !self.push_active.load(Ordering::Acquire) { return receiver.recv().is_ok(); }
         #[cfg(not(target_os = "linux"))]
-        let _ = (connection, last_input);
+        let _ = connection;
         #[cfg(target_os = "linux")]
         if let Some((wake, _)) = &self.interrupt {
-            let (fd, ready_now) = match connection {
-                NativeConnection::X11(c) => {
-                    pause = last_input.map_or(Duration::ZERO, |l| pause.saturating_sub(l.elapsed()));
-                    (c.input_descriptor(), pause.is_zero())
-                }
-                NativeConnection::Wayland(c) => {
-                    if c.has_active_pipe_pumps() { pause = Duration::from_millis(1); (None, false) }
-                    else { (c.display_fd(), true) }
-                }
-                NativeConnection::Win32(_) => (None, false),
+            let (fd, timeout) = match connection {
+                NativeConnection::X11(c) => (c.input_descriptor(), None),
+                NativeConnection::Wayland(c) => (c.display_fd(), c.next_wait_timeout()),
+                NativeConnection::Win32(_) => (None, None),
             };
-            if ready_now {
-                match receiver.try_recv() {
-                    Ok(()) => return true,
-                    Err(TryRecvError::Disconnected) => return false,
-                    Err(TryRecvError::Empty) => {}
-                }
-                if wait_readable(fd, wake) { return true; }
-                pause = X11_EVENT_WATCH_INTERVAL;
+            match receiver.try_recv() {
+                Ok(()) => return true,
+                Err(TryRecvError::Disconnected) => return false,
+                Err(TryRecvError::Empty) => {}
             }
+            if wait_readable(fd, wake, timeout) { return true; }
         }
-        !matches!(receiver.recv_timeout(pause), Err(RecvTimeoutError::Disconnected))
+        !matches!(receiver.recv_timeout(X11_EVENT_WATCH_INTERVAL), Err(RecvTimeoutError::Disconnected))
     }
 
-    fn check_event_watch(&self, connection: &mut NativeConnection) -> bool {
-        if lock(&self.event_watch).is_none() || !connection.has_pending_input() { return false; }
-        self.wake_event_watch();
-        true
+    fn push_pending_events(&self, connection: &mut NativeConnection) -> (bool, Option<X11WorkerError>) {
+        if !self.push_active.load(Ordering::Acquire) { return (false, None); }
+        let (messages, failure, more_pending, terminal) = connection.drain_observed_events();
+        if messages.is_empty() && failure.is_none() { return (more_pending, None); }
+        let terminal_error = terminal.then(|| failure.as_ref().map(|e| conn_err(Arc::clone(e)))).flatten();
+        let waker = {
+            let mut inbox = lock(&self.event_inbox);
+            inbox.messages.extend(messages);
+            if inbox.failure.is_none() { inbox.failure = failure; }
+            if terminal { self.closing.store(true, Ordering::Release); }
+            lock(&self.event_waker).take()
+        };
+        if let Some(w) = waker { w.wake(); }
+        (more_pending, terminal_error)
     }
 
-    fn wake_event_watch(&self) {
-        if let Some(w) = lock(&self.event_watch).take() { w.wake(); }
+    fn wake_event_waker(&self) {
+        let waker = {
+            let _inbox = lock(&self.event_inbox);
+            lock(&self.event_waker).take()
+        };
+        if let Some(w) = waker { w.wake(); }
     }
 
     fn notify(&self) {
@@ -506,8 +528,11 @@ fn complete(completion: &SharedCompletion, result: Result<X11OperationResult, X1
 }
 
 fn terminate(shared: &Shared, error: X11WorkerError) {
-    shared.closing.store(true, Ordering::Release);
-    shared.wake_event_watch();
+    {
+        let _inbox = lock(&shared.event_inbox);
+        shared.closing.store(true, Ordering::Release);
+    }
+    shared.wake_event_waker();
     let (unfinished, queued) = {
         let mut st = lock(&shared.state);
         (std::mem::take(&mut st.unfinished), std::mem::take(&mut st.queued))
@@ -642,12 +667,32 @@ impl NativeConnection {
             c.pump_events();
         }
     }
-    fn has_pending_input(&mut self) -> bool {
+    fn drain_observed_events(&mut self) -> (Vec<crate::x11::X11ObservedMessage>, Option<Arc<X11Error>>, bool, bool) {
         match self {
-            Self::X11(c) => c.has_pending_input(),
+            Self::X11(c) => {
+                const MAX_PUSH_BATCH: usize = 256;
+                let mut messages = Vec::new();
+                for _ in 0..MAX_PUSH_BATCH {
+                    match c.poll_observed_message(Duration::ZERO) {
+                        Ok(Some(m)) => messages.push(m),
+                        Ok(None) => return (messages, None, false, false),
+                        Err(e) => return (messages, Some(Arc::new(e)), false, c.is_closed()),
+                    }
+                }
+                (messages, None, true, false)
+            }
             #[cfg(target_os = "linux")]
-            Self::Wayland(c) => c.has_pending_input(),
-            Self::Win32(c) => c.has_pending_input(),
+            Self::Wayland(c) => {
+                let messages = c.drain_observed_events();
+                let closed = c.is_closed();
+                let failure = closed.then(|| Arc::new(ToolkitError::new(
+                    ErrorDomain::Native,
+                    ErrorKind::Unavailable,
+                    "wayland: display closed",
+                )));
+                (messages, failure, false, closed)
+            }
+            Self::Win32(c) => (c.drain_observed_events(), None, false, false),
         }
     }
     fn execute(&mut self, op: X11Operation) -> (Result<X11OperationResult, X11WorkerError>, bool) {
@@ -661,8 +706,8 @@ impl NativeConnection {
 }
 
 fn run_worker(shared: &Shared, receiver: Receiver<()>, mut conn: NativeConnection) {
-    let mut last_input = None;
-    while shared.wait_for_work(&receiver, &conn, last_input) {
+    let mut more_pending = false;
+    while more_pending || shared.wait_for_work(&receiver, &conn) {
         loop {
             if shared.closing.load(Ordering::Acquire) { terminate(shared, closed_err()); return; }
             let Some(job) = lock(&shared.state).queued.pop_front() else { break; };
@@ -685,8 +730,12 @@ fn run_worker(shared: &Shared, receiver: Receiver<()>, mut conn: NativeConnectio
             complete(&job.completion, result);
             if let Some(err) = terminal_error { terminate(shared, err); return; }
         }
-        conn.pump_native();
-        if shared.check_event_watch(&mut conn) { last_input = Some(Instant::now()); }
+        if !shared.push_active.load(Ordering::Acquire) {
+            conn.pump_native();
+        }
+        let (more, terminal_error) = shared.push_pending_events(&mut conn);
+        more_pending = more;
+        if let Some(err) = terminal_error { terminate(shared, err); return; }
     }
     terminate(shared, closed_err());
 }
@@ -721,16 +770,43 @@ impl X11Worker {
         }
     }
 
-    pub(crate) fn watch_events(&self, waker: &Waker) -> bool {
+    pub(crate) fn enable_event_push(&self) {
         let shared = &self.handle.shared;
-        if shared.closing.load(Ordering::Acquire) { return false; }
-        drop(lock(&shared.event_watch).replace(waker.clone()));
-        if shared.closing.load(Ordering::Acquire) {
-            drop(lock(&shared.event_watch).take());
-            return false;
+        if !shared.push_active.swap(true, Ordering::AcqRel) {
+            shared.notify();
         }
-        shared.notify();
-        true
+    }
+
+    pub(crate) fn is_event_push_active(&self) -> bool {
+        self.handle.shared.push_active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn drain_pushed_events(
+        &self,
+        maximum: Option<usize>,
+    ) -> (Vec<crate::x11::X11ObservedMessage>, Option<Arc<X11Error>>, bool) {
+        let mut inbox = lock(&self.handle.shared.event_inbox);
+        let count = maximum.map_or(inbox.messages.len(), |max| max.min(inbox.messages.len()));
+        let messages: Vec<_> = inbox.messages.drain(..count).collect();
+        let has_more = !inbox.messages.is_empty();
+        let failure = if has_more { None } else { inbox.failure.take() };
+        (messages, failure, has_more)
+    }
+
+    pub(crate) fn register_event_waker(&self, waker: &Waker) -> EventInboxWatch {
+        let shared = &self.handle.shared;
+        let inbox = lock(&shared.event_inbox);
+        if !inbox.messages.is_empty() || inbox.failure.is_some() {
+            return EventInboxWatch::Ready;
+        }
+        if shared.closing.load(Ordering::Acquire) {
+            return EventInboxWatch::Closed;
+        }
+        let mut slot = lock(&shared.event_waker);
+        if !slot.as_ref().is_some_and(|existing| existing.will_wake(waker)) {
+            *slot = Some(waker.clone());
+        }
+        EventInboxWatch::Waiting
     }
 
     pub(crate) fn shares_connection_with(&self, other: &Self) -> bool { Arc::ptr_eq(&self.handle, &other.handle) }
@@ -789,7 +865,7 @@ impl X11Worker {
                     wime,
                     wdnd,
                     wtheme,
-                    Arc::clone(&ws.event_watch),
+                    Arc::clone(&ws.event_waker),
                 ) {
                     Ok((c, wake)) => {
                         *lock(&ws.win32_wake) = Some(wake);
