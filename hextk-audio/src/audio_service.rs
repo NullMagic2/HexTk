@@ -24,7 +24,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 pub const AUDIO_SERVICE_PROTOCOL_VERSION: u16 = 1;
@@ -491,13 +491,14 @@ pub struct AudioServiceStatus {
 struct ServiceShared {
     stop: AtomicBool,
     status: Mutex<AudioServiceStatus>,
+    outcome: Mutex<Option<Result<(), AudioServiceError>>>,
 }
 
 /// Startup and shutdown are explicit; an idle client turn expires after AUDIO_SERVICE_IDLE_TIMEOUT.
 /// Drop joins the worker and removes only its own socket; a blocking backend delays shutdown.
 pub struct AudioService {
     shared: Arc<ServiceShared>,
-    worker: Option<JoinHandle<Result<(), AudioServiceError>>>,
+    worker: Option<hex_toolkit::concurrency::TaskHandle>,
     #[cfg(unix)]
     paths: Option<ServicePaths>,
 }
@@ -526,12 +527,12 @@ impl AudioService {
                     running: true,
                     ..AudioServiceStatus::default()
                 }),
+                outcome: Mutex::new(None),
             });
             let work_shared = shared.clone();
             let owner = OwnerId::new();
-            let worker = thread::Builder::new()
-                .name("hex-audio-service".to_owned())
-                .spawn(move || {
+            let worker = hex_toolkit::concurrency::thread("hex-audio-service")
+                .try_run(move |_ctx| {
                     let result = run_service(listener, config, backend, owner, uid, &work_shared);
                     let mut status = lock(&work_shared.status);
                     *status = AudioServiceStatus {
@@ -541,9 +542,10 @@ impl AudioService {
                         reserved_samples: 0,
                         ..*status
                     };
-                    result
+                    drop(status);
+                    *lock(&work_shared.outcome) = Some(result);
                 })
-                .map_err(|error| service_io("spawn", error))?;
+                .map_err(|error| service_io("spawn", io::Error::other(error.to_string())))?;
             Ok(Self {
                 shared,
                 worker: Some(worker),
@@ -559,14 +561,15 @@ impl AudioService {
     pub fn close(&mut self) -> Result<AudioServiceStatus, AudioServiceError> {
         self.shared.stop.store(true, Ordering::Release);
         let worker_result = if let Some(worker) = self.worker.take() {
-            worker.thread().unpark();
-            if worker.thread().id() == thread::current().id() {
-                drop(worker);
+            worker.unpark();
+            if worker.thread_id() == Some(thread::current().id()) {
+                worker.detach();
                 Err(AudioServiceError::ShutdownDeferred)
             } else {
                 worker
-                    .join()
-                    .map_err(|_| AudioServiceError::WorkerPanicked)?
+                    .join_checked()
+                    .map_err(|_| AudioServiceError::WorkerPanicked)?;
+                lock(&self.shared.outcome).take().unwrap_or(Ok(()))
             }
         } else {
             Ok(())
@@ -1297,7 +1300,7 @@ pub struct AudioServiceClient {
     session: u64,
     format: AudioServiceFormat,
     shared: Arc<ClientShared>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<hex_toolkit::concurrency::TaskHandle>,
     #[cfg(unix)]
     shutdown: Option<UnixStream>,
 }
@@ -1371,10 +1374,9 @@ impl AudioServiceClient {
             });
             let owner = OwnerId::new();
             let work_shared = shared.clone();
-            let worker = thread::Builder::new()
-                .name("hex-audio-client".to_owned())
-                .spawn(move || run_client(stream, work_shared, owner, session, format, timeout))
-                .map_err(|error| service_io("spawn client", error))?;
+            let worker = hex_toolkit::concurrency::thread("hex-audio-client")
+                .try_run(move |_ctx| run_client(stream, work_shared, owner, session, format, timeout))
+                .map_err(|error| service_io("spawn client", io::Error::other(error.to_string())))?;
             Ok(Self {
                 owner,
                 session,
@@ -1448,12 +1450,12 @@ impl AudioServiceClient {
         #[cfg(not(unix))]
         let shutdown_result = Ok(());
         if let Some(worker) = self.worker.take() {
-            if worker.thread().id() == thread::current().id() {
-                drop(worker);
+            if worker.thread_id() == Some(thread::current().id()) {
+                worker.detach();
                 return Err(AudioServiceError::ShutdownDeferred);
             } else {
                 worker
-                    .join()
+                    .join_checked()
                     .map_err(|_| AudioServiceError::WorkerPanicked)?;
             }
         }

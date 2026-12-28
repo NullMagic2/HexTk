@@ -284,6 +284,7 @@ impl ThreadContext {
 pub struct TaskHandle {
     cancel: CancelToken,
     running: Arc<AtomicBool>,
+    panicked: Arc<AtomicBool>,
     join: Mutex<Option<JoinHandle<()>>>,
     detached: AtomicBool,
 }
@@ -294,9 +295,19 @@ impl TaskHandle {
         running: Arc<AtomicBool>,
         join: Option<JoinHandle<()>>,
     ) -> Self {
+        Self::with_panic_flag(cancel, running, Arc::new(AtomicBool::new(false)), join)
+    }
+
+    fn with_panic_flag(
+        cancel: CancelToken,
+        running: Arc<AtomicBool>,
+        panicked: Arc<AtomicBool>,
+        join: Option<JoinHandle<()>>,
+    ) -> Self {
         Self {
             cancel,
             running,
+            panicked,
             join: Mutex::new(join),
             detached: AtomicBool::new(false),
         }
@@ -316,6 +327,27 @@ impl TaskHandle {
         self.running.load(Ordering::Acquire)
     }
 
+    pub fn is_finished(&self) -> bool {
+        if !self.is_running() {
+            return true;
+        }
+        lock_unpoison(&self.join)
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
+    }
+
+    pub fn thread_id(&self) -> Option<thread::ThreadId> {
+        lock_unpoison(&self.join)
+            .as_ref()
+            .map(|handle| handle.thread().id())
+    }
+
+    pub fn unpark(&self) {
+        if let Some(handle) = lock_unpoison(&self.join).as_ref() {
+            handle.thread().unpark();
+        }
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
@@ -331,21 +363,28 @@ impl TaskHandle {
 
     /// Waits for a dedicated thread to exit without cancelling it.
     pub fn join(self) {
+        let _ = self.join_checked();
+    }
+
+    /// Waits for a dedicated thread to exit without cancelling it, reporting panics.
+    pub fn join_checked(self) -> Result<(), TaskError> {
         self.detached.store(true, Ordering::Release);
         let handle = lock_unpoison(&self.join).take();
-        if let Some(handle) = handle {
-            let _ = handle.join();
+        if let Some(handle) = handle
+            && handle.join().is_err()
+        {
+            return Err(TaskError::Panicked);
         }
+        if self.panicked.load(Ordering::Acquire) {
+            return Err(TaskError::Panicked);
+        }
+        Ok(())
     }
 
     /// Cancels the task or thread and waits for a dedicated thread handle to finish exiting.
     pub fn cancel_and_join(self) {
         self.cancel.cancel();
-        self.detached.store(true, Ordering::Release);
-        let handle = lock_unpoison(&self.join).take();
-        if let Some(handle) = handle {
-            let _ = handle.join();
-        }
+        self.join();
     }
 }
 
@@ -1780,11 +1819,16 @@ impl<C: Send + 'static> ThreadBuilder<C> {
         }
     }
 
-    fn spawn_inner(self, invoke: impl FnOnce(ThreadContext, C) + Send + 'static) -> TaskHandle {
+    fn try_spawn_inner(
+        self,
+        invoke: impl FnOnce(ThreadContext, C) + Send + 'static,
+    ) -> Result<TaskHandle, TaskError> {
         let cancel = CancelToken::new();
         let running = Arc::new(AtomicBool::new(true));
+        let panicked = Arc::new(AtomicBool::new(false));
         let token = cancel.clone();
         let flag = running.clone();
+        let panic_flag = panicked.clone();
         let captures = self.captures;
         let panic_error = self.on_error.clone();
         let spawn_error = self.on_error;
@@ -1795,6 +1839,9 @@ impl<C: Send + 'static> ThreadBuilder<C> {
             .spawn(move || {
                 let ctx = ThreadContext::new(token, None);
                 let result = catch_unwind(AssertUnwindSafe(move || invoke(ctx, captures)));
+                if result.is_err() {
+                    panic_flag.store(true, Ordering::Release);
+                }
                 flag.store(false, Ordering::Release);
                 if result.is_err()
                     && let Some(callback) = panic_error
@@ -1804,17 +1851,23 @@ impl<C: Send + 'static> ThreadBuilder<C> {
             });
         match spawned {
             Ok(join) => {
-                let handle = TaskHandle::new(cancel, running, Some(join));
-                finish_handle(handle, self.scope)
+                let handle = TaskHandle::with_panic_flag(cancel, running, panicked, Some(join));
+                Ok(finish_handle(handle, self.scope))
             }
             Err(error) => {
                 running.store(false, Ordering::Release);
+                let err = TaskError::SpawnFailed(error.to_string());
                 if let Some(callback) = spawn_error {
-                    callback(TaskError::SpawnFailed(error.to_string()));
+                    callback(err.clone());
                 }
-                TaskHandle::cancelled()
+                Err(err)
             }
         }
+    }
+
+    fn spawn_inner(self, invoke: impl FnOnce(ThreadContext, C) + Send + 'static) -> TaskHandle {
+        self.try_spawn_inner(invoke)
+            .unwrap_or_else(|_| TaskHandle::cancelled())
     }
 }
 
@@ -1822,6 +1875,14 @@ impl ThreadBuilder<()> {
     /// Spawns the dedicated OS thread with panic isolation and automatic scope attachment.
     pub fn run(self, body: impl FnOnce(ThreadContext) + Send + 'static) -> TaskHandle {
         self.spawn_inner(move |ctx, ()| body(ctx))
+    }
+
+    /// Fallibly spawns the dedicated OS thread, returning SpawnFailed if the OS rejects creation.
+    pub fn try_run(
+        self,
+        body: impl FnOnce(ThreadContext) + Send + 'static,
+    ) -> Result<TaskHandle, TaskError> {
+        self.try_spawn_inner(move |ctx, ()| body(ctx))
     }
 }
 

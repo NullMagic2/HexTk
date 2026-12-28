@@ -45,7 +45,7 @@ struct X11BrokerShared {
 /// Parks its XFIXES watch thread with zero wakeups whenever all sessions disable HostToGuest.
 pub struct X11SelectionBrokerBackend {
     shared: Arc<X11BrokerShared>,
-    watch_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    watch_thread: Mutex<Option<hex_toolkit::concurrency::TaskHandle>>,
 }
 
 impl X11SelectionBrokerBackend {
@@ -136,9 +136,8 @@ impl X11SelectionBrokerBackend {
             sink: Mutex::new(None),
         });
         let worker_shared = shared.clone();
-        let watch_thread = std::thread::Builder::new()
-            .name("hextk-x11-xfixes".into())
-            .spawn(move || run_xfixes_watch_loop(watch_conn, watch_win, watch_clip, worker_shared))
+        let watch_thread = hex_toolkit::concurrency::thread("hextk-x11-xfixes")
+            .try_run(move |_ctx| run_xfixes_watch_loop(watch_conn, watch_win, watch_clip, worker_shared))
             .map_err(|e| {
                 ToolkitError::message(
                     ErrorDomain::Native,
@@ -168,7 +167,7 @@ impl Drop for X11SelectionBrokerBackend {
         if let Ok(mut guard) = self.watch_thread.lock()
             && let Some(handle) = guard.take()
         {
-            let _ = handle.join();
+            handle.cancel_and_join();
         }
     }
 }

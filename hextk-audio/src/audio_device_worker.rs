@@ -19,7 +19,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Waker};
-use std::thread;
 
 /// Queued plus running requests admitted by one control worker; completed replies hold no slot.
 pub const MAX_AUDIO_DEVICE_REQUESTS: usize = 16;
@@ -289,9 +288,10 @@ impl AudioDeviceWorker {
         let owner = Arc::new(Owner {
             shared: shared.clone(),
         });
-        thread::Builder::new()
-            .name("hex-toolkit-audio-control".to_owned())
-            .spawn(move || run_worker(shared, factory))?;
+        hex_toolkit::concurrency::thread("hex-toolkit-audio-control")
+            .try_run(move |_ctx| run_worker(shared, factory))
+            .map_err(|err| io::Error::other(err.to_string()))?
+            .detach();
         Ok(Self { owner })
     }
 

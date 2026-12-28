@@ -35,7 +35,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Waker};
-use std::thread::{self, JoinHandle};
 mod admission;
 mod bridge;
 mod mixer;
@@ -817,15 +816,14 @@ struct ThreadState {
 }
 
 struct ThreadObservation {
-    handle: Mutex<Option<JoinHandle<()>>>,
+    handle: Mutex<Option<hex_toolkit::concurrency::TaskHandle>>,
     state: Mutex<ThreadState>,
 }
 
 impl ThreadObservation {
-    fn join(&self, handle: JoinHandle<()>) -> Result<(), AudioPcmWorkerJoinError> {
+    fn join(&self, handle: hex_toolkit::concurrency::TaskHandle) -> Result<(), AudioPcmWorkerJoinError> {
         let result = handle
-            .join()
-            .map(drop)
+            .join_checked()
             .map_err(|_| AudioPcmWorkerJoinError::WorkerPanicked);
         let wakers = {
             let mut state = lock(&self.state);
@@ -1195,13 +1193,12 @@ impl AudioPcmWorker {
             shared: shared.clone(),
             observation: observation.clone(),
         });
-        let handle = thread::Builder::new()
-            .name("hex-toolkit-pcm-device".to_owned())
-            .spawn(move || {
+        let handle = hex_toolkit::concurrency::thread("hex-toolkit-pcm-device")
+            .try_run(move |_ctx| {
                 let _return = WorkerReturn(observation);
                 run_worker(shared, configuration, clock, factory);
             })
-            .map_err(AudioPcmWorkerCreateError::Spawn)?;
+            .map_err(|err| AudioPcmWorkerCreateError::Spawn(io::Error::other(err.to_string())))?;
         *lock(&owner.observation.handle) = Some(handle);
         Ok(Self { owner })
     }

@@ -308,7 +308,7 @@ struct SharedControl {
 pub struct WaylandDataControlBackend {
     protocol: DataControlProtocol,
     shared: Arc<SharedControl>,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    worker: Mutex<Option<hex_toolkit::concurrency::TaskHandle>>,
 }
 
 impl WaylandDataControlBackend {
@@ -430,9 +430,8 @@ impl WaylandDataControlBackend {
             sink: Mutex::new(None),
         });
         let worker_shared = shared.clone();
-        let handle = std::thread::Builder::new()
-            .name("hextk-wl-data-ctrl".into())
-            .spawn(move || run_data_control_loop(stream, mgr_id, device_id, worker_shared))
+        let handle = hex_toolkit::concurrency::thread("hextk-wl-data-ctrl")
+            .try_run(move |_ctx| run_data_control_loop(stream, mgr_id, device_id, worker_shared))
             .map_err(|e| {
                 ToolkitError::message(
                     ErrorDomain::Native,
@@ -471,7 +470,7 @@ impl Drop for WaylandDataControlBackend {
         if let Ok(mut guard) = self.worker.lock()
             && let Some(handle) = guard.take()
         {
-            let _ = handle.join();
+            handle.cancel_and_join();
         }
     }
 }

@@ -29,7 +29,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
-use std::thread;
 use std::time::{Duration, Instant};
 
 /// Largest value accepted from an untrusted owner, including all INCR chunks.
@@ -2167,13 +2166,13 @@ impl X11SelectionWorker {
             served: Mutex::new(Vec::new()),
         });
         let running = Terminator(Arc::clone(&shared));
-        thread::Builder::new()
-            .name("hex-toolkit-x11-selection".into())
-            .spawn(move || match factory() {
+        crate::concurrency::thread("hex-toolkit-x11-selection")
+            .try_run(move |_ctx| match factory() {
                 Ok(session) => run(&running.0, session),
                 Err(error) => terminate(&running.0, error),
             })
-            .map_err(|error| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 selection: spawn: {:?}", Arc::new(error))))?;
+            .map_err(|error| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 selection: spawn: {error}")))?
+            .detach();
         Ok(Self {
             handle: Arc::new(Terminator(shared)),
         })

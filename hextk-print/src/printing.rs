@@ -2648,7 +2648,7 @@ fn launch_preview_command(
             .args(&argv[1..])
             .spawn()
             .map_err(|error| PrintError::Io(error.to_string()))?;
-        std::thread::spawn(move || {
+        let _ = hex_toolkit::concurrency::submit_io(move || {
             let mut child = child;
             let _ = child.wait();
         });

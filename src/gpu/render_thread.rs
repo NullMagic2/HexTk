@@ -19,7 +19,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 const RENDER_THREAD_NAME: &str = "hex-gpu-render";
@@ -589,11 +588,11 @@ impl<Spec: Send + 'static> RenderWorker<Spec> {
     {
         let shared = WorkerShared::<Spec>::new();
         let worker_shared = shared.clone();
-        thread::Builder::new()
-            .name(name.into())
+        crate::concurrency::thread(name)
             .stack_size(RENDER_THREAD_STACK_BYTES)
-            .spawn(move || render_thread_loop(worker_shared, executor))
-            .map_err(|err| GpuError(format!("render thread spawn failed: {err}")))?;
+            .try_run(move |_ctx| render_thread_loop(worker_shared, executor))
+            .map_err(|err| GpuError(format!("render thread spawn failed: {err}")))?
+            .detach();
         Ok(Self { shared })
     }
 

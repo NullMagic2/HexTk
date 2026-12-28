@@ -1313,23 +1313,23 @@ impl AudioCardActivityProbe {
         let probe = self.clone();
         let slot: ActivitySlot = Arc::default();
         let worker_slot = slot.clone();
-        std::thread::Builder::new()
-            .name("hex-toolkit-card-activity".to_owned())
-            .spawn(move || {
-                // Catch at the thread boundary so the waiting future always completes.
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe.observe()))
-                        .unwrap_or(Err(AudioInventoryError::ActivityWorkerPanicked));
-                let waker = {
-                    let mut slot = worker_slot.lock().unwrap_or_else(PoisonError::into_inner);
-                    slot.0 = Some(result);
-                    slot.1.take()
-                };
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
-            })
-            .map_err(AudioInventoryError::ActivityThreadSpawn)?;
+        hex_toolkit::concurrency::submit_io(move || {
+            // Catch at the worker boundary so the waiting future always completes.
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe.observe()))
+                    .unwrap_or(Err(AudioInventoryError::ActivityWorkerPanicked));
+            let waker = {
+                let mut slot = worker_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                slot.0 = Some(result);
+                slot.1.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        })
+        .map_err(|err| {
+            AudioInventoryError::ActivityThreadSpawn(io::Error::other(err.to_string()))
+        })?;
         Ok(AudioCardActivityFuture { slot })
     }
 

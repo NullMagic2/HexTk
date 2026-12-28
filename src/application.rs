@@ -1402,7 +1402,7 @@ impl Drop for SessionEventsExit {
 }
 
 struct ApplicationSessionClient {
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    _task: crate::concurrency::TaskHandle,
     events: Arc<SessionEvents>,
     sender: mpsc::Sender<SessionCommand>,
 }
@@ -1412,10 +1412,8 @@ impl ApplicationSessionClient {
         application_id: String,
         policy: ApplicationSessionPolicy,
     ) -> Result<Self, ToolkitError> {
-        use std::sync::atomic::Ordering;
         let (sender, receiver) = mpsc::channel();
         let events = Arc::new(SessionEvents::default());
-        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut worker = SessionWorker {
             application_id,
             policy,
@@ -1425,18 +1423,16 @@ impl ApplicationSessionClient {
             queries: BTreeMap::new(),
             next_query: 1,
         };
-        let stopped = shutdown.clone();
-        std::thread::Builder::new()
-            .name("hex-application-session".to_owned())
-            .spawn(move || {
+        let task = crate::concurrency::thread("hex-application-session")
+            .try_run(move |ctx| {
                 let _exit = SessionEventsExit(worker.events.clone());
-                while !stopped.load(Ordering::Acquire) {
+                while ctx.is_alive() {
                     if let Err(error) = worker.poll_monitor() {
                         worker.events.push(SessionEvent::Failure(error));
                         break;
                     }
                     match receiver.recv_timeout(APPLICATION_SESSION_OBSERVATION_INTERVAL) {
-                        Ok(_) if stopped.load(Ordering::Acquire) => break,
+                        Ok(_) if ctx.is_cancelled() => break,
                         Ok(command) => worker.execute(&command),
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1444,19 +1440,13 @@ impl ApplicationSessionClient {
                 }
             })
             .map_err(|err| app_fmt(ErrorKind::Io, "application session: thread spawn", err))?;
-        Ok(Self { sender, shutdown, events })
+        Ok(Self { _task: task, sender, events })
     }
 
     fn submit(&self, command: SessionCommand) -> Result<(), ToolkitError> {
         self.sender
             .send(command)
             .map_err(|_| app_err(ErrorKind::Unavailable, "application session: closed"))
-    }
-}
-
-impl Drop for ApplicationSessionClient {
-    fn drop(&mut self) {
-        self.shutdown.store(true, std::sync::atomic::Ordering::Release);
     }
 }
 

@@ -26,13 +26,12 @@ use std::io::{Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, RawFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 pub(crate) const MAX_X11_WORKER_REQUESTS: usize = 8;
@@ -476,7 +475,7 @@ impl Future for X11AdmissionFuture {
 struct WorkerHandle {
     shared: Arc<Shared>,
     thread_id: thread::ThreadId,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    thread: Mutex<Option<crate::concurrency::TaskHandle>>,
     #[cfg(target_os = "linux")]
     wayland_surfaces: Option<crate::wayland::WaylandSurfaceRegistry>,
     #[cfg(target_os = "linux")]
@@ -817,14 +816,17 @@ impl X11Worker {
     {
         let (shared, receiver) = Shared::new();
         let ws = Arc::clone(&shared);
-        let thread = thread::Builder::new().name("hex-toolkit-x11-core".into()).spawn(move || {
-            let res = catch_unwind(AssertUnwindSafe(|| match factory() {
+        let panic_ws = Arc::clone(&shared);
+        let thread = crate::concurrency::thread("hex-toolkit-x11-core")
+            .on_error(move |err| {
+                if err == crate::concurrency::TaskError::Panicked { terminate(&panic_ws, panicked_err()); }
+            })
+            .try_run(move |_ctx| match factory() {
                 Ok(c) => run_worker(&ws, receiver, NativeConnection::X11(c)),
                 Err(e) => terminate(&ws, conn_err(Arc::new(e))),
-            }));
-            if res.is_err() { terminate(&ws, panicked_err()); }
-        }).map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 worker: worker spawn: {:?}", Arc::new(e))))?;
-        let thread_id = thread.thread().id();
+            })
+            .map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 worker: worker spawn: {e}")))?;
+        let thread_id = thread.thread_id().unwrap_or_else(|| thread::current().id());
         Ok(Self {
             handle: Arc::new(WorkerHandle {
                 shared, thread_id, thread: Mutex::new(Some(thread)),
@@ -847,7 +849,8 @@ impl X11Worker {
         let ime = crate::win32::Win32ImeBridge::default();
         let dnd = crate::win32::Win32DndBridge::default();
         let theme_sync = crate::win32::Win32ThemeSyncBridge::default();
-        let (ws, wsurf, wclip, wime, wdnd, wtheme) = (
+        let (ws, panic_ws, wsurf, wclip, wime, wdnd, wtheme) = (
+            Arc::clone(&shared),
             Arc::clone(&shared),
             surfaces.clone(),
             clipboard.clone(),
@@ -856,8 +859,11 @@ impl X11Worker {
             theme_sync.clone(),
         );
         let (init_tx, init_rx) = sync_channel::<Result<crate::x11::X11Setup, Arc<X11Error>>>(1);
-        let thread = thread::Builder::new().name("hex-toolkit-win32".into()).spawn(move || {
-            let res = catch_unwind(AssertUnwindSafe(|| {
+        let thread = crate::concurrency::thread("hex-toolkit-win32")
+            .on_error(move |err| {
+                if err == crate::concurrency::TaskError::Panicked { terminate(&panic_ws, panicked_err()); }
+            })
+            .try_run(move |_ctx| {
                 match crate::win32::Win32Connection::connect(
                     display_name.as_deref(),
                     wsurf,
@@ -874,15 +880,14 @@ impl X11Worker {
                     }
                     Err(e) => { let e = Arc::new(e); let _ = init_tx.send(Err(Arc::clone(&e))); terminate(&ws, conn_err(e)); }
                 }
-            }));
-            if res.is_err() { terminate(&ws, panicked_err()); }
-        }).map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 worker: worker spawn: {:?}", Arc::new(e))))?;
+            })
+            .map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 worker: worker spawn: {e}")))?;
         let setup = match init_rx.recv() {
             Ok(Ok(s)) => s,
-            Ok(Err(e)) => { let _ = thread.join(); return Err(conn_err(e)); }
-            Err(_) => { let _ = thread.join(); return Err(panicked_err()); }
+            Ok(Err(e)) => { thread.join(); return Err(conn_err(e)); }
+            Err(_) => { thread.join(); return Err(panicked_err()); }
         };
-        let thread_id = thread.thread().id();
+        let thread_id = thread.thread_id().unwrap_or_else(|| thread::current().id());
         Ok((Self {
             handle: Arc::new(WorkerHandle {
                 shared, thread_id, thread: Mutex::new(Some(thread)),
@@ -904,23 +909,25 @@ impl X11Worker {
         let surfaces = crate::wayland::WaylandSurfaceRegistry::default();
         let clipboard = crate::wayland::WaylandClipboardBridge::default();
         let dnd = crate::wayland::WaylandDndBridge::default();
-        let (ws, wsurf, wclip, wdnd) = (Arc::clone(&shared), surfaces.clone(), clipboard.clone(), dnd.clone());
+        let (ws, panic_ws, wsurf, wclip, wdnd) = (Arc::clone(&shared), Arc::clone(&shared), surfaces.clone(), clipboard.clone(), dnd.clone());
         let (init_tx, init_rx) = sync_channel::<Result<crate::x11::X11Setup, Arc<X11Error>>>(1);
-        let thread = thread::Builder::new().name("hex-toolkit-wayland".into()).spawn(move || {
-            let res = catch_unwind(AssertUnwindSafe(|| {
+        let thread = crate::concurrency::thread("hex-toolkit-wayland")
+            .on_error(move |err| {
+                if err == crate::concurrency::TaskError::Panicked { terminate(&panic_ws, panicked_err()); }
+            })
+            .try_run(move |_ctx| {
                 match crate::wayland::WaylandConnection::connect(display_name.as_deref(), wsurf, wclip, wdnd) {
                     Ok(c) => { let _ = init_tx.send(Ok(c.setup())); run_worker(&ws, receiver, NativeConnection::Wayland(c)); }
                     Err(e) => { let e = Arc::new(e); let _ = init_tx.send(Err(Arc::clone(&e))); terminate(&ws, conn_err(e)); }
                 }
-            }));
-            if res.is_err() { terminate(&ws, panicked_err()); }
-        }).map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 worker: worker spawn: {:?}", Arc::new(e))))?;
+            })
+            .map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 worker: worker spawn: {e}")))?;
         let setup = match init_rx.recv() {
             Ok(Ok(s)) => s,
-            Ok(Err(e)) => { let _ = thread.join(); return Err(conn_err(e)); }
-            Err(_) => { let _ = thread.join(); return Err(panicked_err()); }
+            Ok(Err(e)) => { thread.join(); return Err(conn_err(e)); }
+            Err(_) => { thread.join(); return Err(panicked_err()); }
         };
-        let thread_id = thread.thread().id();
+        let thread_id = thread.thread_id().unwrap_or_else(|| thread::current().id());
         Ok((Self {
             handle: Arc::new(WorkerHandle {
                 shared, thread_id, thread: Mutex::new(Some(thread)),
@@ -1014,7 +1021,7 @@ impl X11Worker {
         let mut t = lock(&self.handle.thread);
         if t.as_ref().is_some_and(|h| !h.is_finished()) { return Ok(false); }
         match t.take() {
-            Some(h) => h.join().map(|_| true).map_err(|_| panicked_err()),
+            Some(h) => h.join_checked().map(|()| true).map_err(|_| panicked_err()),
             None => Ok(true),
         }
     }

@@ -437,7 +437,7 @@ struct ServerShared {
 pub struct DisplayIpcServer {
     socket_path: PathBuf,
     shared: Arc<ServerShared>,
-    accept_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    accept_thread: Mutex<Option<hex_toolkit::concurrency::TaskHandle>>,
 }
 
 impl DisplayIpcServer {
@@ -464,9 +464,8 @@ impl DisplayIpcServer {
             connections_accepted: AtomicU64::new(0),
         });
         let accept_shared = shared.clone();
-        let handle = std::thread::Builder::new()
-            .name("hextk-ipc-accept".into())
-            .spawn(move || run_accept_loop(listener, accept_shared))
+        let handle = hex_toolkit::concurrency::thread("hextk-ipc-accept")
+            .try_run(move |ctx| run_accept_loop(ctx, listener, accept_shared))
             .map_err(|e| ipc_err(ErrorKind::Io, format!("hextk-display-ipc: spawn accept: {e}")))?;
 
         Ok(Self {
@@ -563,14 +562,18 @@ impl Drop for DisplayIpcServer {
         if let Ok(mut guard) = self.accept_thread.lock()
             && let Some(handle) = guard.take()
         {
-            let _ = handle.join();
+            handle.cancel_and_join();
         }
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
-fn run_accept_loop(listener: UnixListener, shared: Arc<ServerShared>) {
-    while !shared.closed.load(Ordering::Acquire) {
+fn run_accept_loop(
+    ctx: hex_toolkit::concurrency::ThreadContext,
+    listener: UnixListener,
+    shared: Arc<ServerShared>,
+) {
+    while ctx.is_alive() && !shared.closed.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
@@ -611,12 +614,16 @@ fn run_accept_loop(listener: UnixListener, shared: Arc<ServerShared>) {
                     .push(client_write.clone());
 
                 let reader_shared = shared.clone();
-                let _ = std::thread::Builder::new()
-                    .name("hextk-ipc-peer".into())
-                    .spawn(move || run_client_reader(read_clone, client_write, reader_shared));
+                if let Ok(handle) = hex_toolkit::concurrency::thread("hextk-ipc-peer")
+                    .try_run(move |_ctx| run_client_reader(read_clone, client_write, reader_shared))
+                {
+                    handle.detach();
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(1));
+                if !ctx.sleep(Duration::from_millis(1)) {
+                    break;
+                }
             }
             Err(_) => break,
         }
@@ -683,7 +690,7 @@ pub struct DisplayIpcClient {
     name: String,
     write_stream: Mutex<UnixStream>,
     shared: Arc<ClientShared>,
-    reader_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    reader_thread: Mutex<Option<hex_toolkit::concurrency::TaskHandle>>,
 }
 
 impl DisplayIpcClient {
@@ -708,10 +715,9 @@ impl DisplayIpcClient {
             closed: AtomicBool::new(false),
         });
         let reader_shared = shared.clone();
-        let reader = std::thread::Builder::new()
-            .name("hextk-ipc-viewer".into())
-            .spawn(move || {
-                while !reader_shared.closed.load(Ordering::Acquire) {
+        let reader = hex_toolkit::concurrency::thread("hextk-ipc-viewer")
+            .try_run(move |ctx| {
+                while ctx.is_alive() && !reader_shared.closed.load(Ordering::Acquire) {
                     match recv_ipc_frame(&read_stream) {
                         Ok(Some(msg)) => match msg.msg_type {
                             MSG_SCANOUT_FRAME => {
@@ -765,7 +771,7 @@ impl Drop for DisplayIpcClient {
         if let Ok(mut guard) = self.reader_thread.lock()
             && let Some(handle) = guard.take()
         {
-            let _ = handle.join();
+            handle.cancel_and_join();
         }
     }
 }
