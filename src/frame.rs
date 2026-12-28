@@ -1323,6 +1323,11 @@ pub fn paint_classic_frame(
     match relief {
         FrameRelief::None => {}
         FrameRelief::Outline => {
+            if top_gap.is_none()
+                && ctx.fill_rounded_box_radii(bounds, [r; 4], RgbaPixel::TRANSPARENT, s, style.outline_border)?
+            {
+                return Ok(());
+            }
             let inset = s * 0.5;
             let stroke = stroke_rounded_rect(
                 x + inset,

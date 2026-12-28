@@ -1257,8 +1257,10 @@ impl WidgetDrawContext {
             let [left, top, right, bottom] = job.clip;
             if let Some(gpu_list) = &self.gpu_list {
                 let (cx0, cy0, cx1, cy1) = (left.floor() as i64, top.floor() as i64, right.ceil() as i64, bottom.ceil() as i64);
-                if cx1 > cx0 && cy1 > cy0 && let Some(glyph_clip) = PixelRect::new(cx0, cy0, (cx1 - cx0) as u32, (cy1 - cy0) as u32)
-                        .ok().and_then(|c| visible.intersection(c))
+                if cx1 > cx0 && cy1 > cy0
+                    && let Some(glyph_clip) = PixelRect::new(cx0, cy0, (cx1 - cx0) as u32, (cy1 - cy0) as u32)
+                        .ok().and_then(|c| clip.intersection(c))
+                    && area.intersection(glyph_clip).is_some()
                 {
                     gpu_list.borrow_mut().push(GpuDrawOp::GlyphQuad {
                         key: job.mask.id,
@@ -1350,6 +1352,32 @@ impl WidgetDrawContext {
             }
             return Ok(());
         }
+        let mut fill_bounds: Option<[f64; 4]> = None;
+        for f in fills {
+            let Some(pb) = f.fill.path.bounds() else { continue; };
+            let (mut x0, mut y0) = (pb.minimum().x(), pb.minimum().y());
+            let (mut x1, mut y1) = (pb.maximum().x(), pb.maximum().y());
+            if let Some(c) = f.clip {
+                let [cx0, cy0, cx1, cy1] = c.bounds();
+                x0 = x0.max(cx0);
+                y0 = y0.max(cy0);
+                x1 = x1.min(cx1);
+                y1 = y1.min(cy1);
+            }
+            if x1 <= x0 || y1 <= y0 { continue; }
+            fill_bounds = Some(match fill_bounds {
+                Some([u0, v0, u1, v1]) => [u0.min(x0), v0.min(y0), u1.max(x1), v1.max(y1)],
+                None => [x0, y0, x1, y1],
+            });
+        }
+        let Some([fx0, fy0, fx1, fy1]) = fill_bounds else { return Ok(()); };
+        let (cx0, cy0, cx1, cy1) = (clip.x() as f64, clip.y() as f64, clip.right() as f64, clip.bottom() as f64);
+        let lx0 = fx0.floor().clamp(cx0, cx1) as i64;
+        let ly0 = fy0.floor().clamp(cy0, cy1) as i64;
+        let lx1 = fx1.ceil().clamp(cx0, cx1) as i64;
+        let ly1 = fy1.ceil().clamp(cy0, cy1) as i64;
+        if lx1 <= lx0 || ly1 <= ly0 { return Ok(()); }
+        let clip = PixelRect::new(lx0, ly0, (lx1 - lx0) as u32, (ly1 - ly0) as u32)?;
         let Some(physical_clip) = self.device_clip_rectangle(clip)?.intersection(dimensions.bounds()).filter(|c| !c.is_empty())
         else { return Ok(()); };
         let local_dims = PixelDimensions::new(physical_clip.width(), physical_clip.height())?;

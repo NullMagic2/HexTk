@@ -1248,7 +1248,22 @@ impl Notebook {
         drop(self.inner.timer.take());
         let pressed = self.inner.pointer.get().click_arrow.is_some();
         self.set_pointer(|p| { p.click_arrow = None; p.button = None; });
-        if pressed && !self.widget().is_destroyed() { self.sync_nodes(); self.retain(self.widget().queue_draw()); }
+        if pressed && !self.widget().is_destroyed() { self.sync_nodes(); self.queue_header_draw(); }
+    }
+
+    fn queue_header_draw(&self) {
+        let w = self.widget();
+        if let Some(geom) = self.inner.geometry.borrow().as_ref()
+            && let Some(hr) = geom.header
+        {
+            let x = (hr.x() - geom.bounds.x()).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let y = (hr.y() - geom.bounds.y()).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let width = hr.width().min(i32::MAX as u32) as i32;
+            let height = hr.height().min(i32::MAX as u32) as i32;
+            self.retain(w.queue_draw_area(x, y, width, height));
+            return;
+        }
+        self.retain(w.queue_draw());
     }
 
     fn button_press(&self, event: &GdkEvent) -> Result<bool, ToolkitError> {
@@ -1287,7 +1302,7 @@ impl Notebook {
         let (arrow, prelight, ptr) = (geom.arrow_at(pt.0, pt.1), geom.tab_at(pt.0, pt.1), self.inner.pointer.get());
         if ptr.in_arrow != arrow || ptr.prelight != prelight {
             self.set_pointer(|p| { p.in_arrow = arrow; p.prelight = prelight; });
-            self.sync_nodes(); self.retain(self.widget().queue_draw());
+            self.sync_nodes(); self.queue_header_draw();
         }
         let Some(mut press) = ptr.press else { return Ok(false); };
         if self.snapshot().current != Some(press.id) || !self.inner.page_policy.borrow().get(&press.id).is_some_and(|p| p.reorderable) { return Ok(true); }
@@ -1379,7 +1394,7 @@ impl Notebook {
         let ptr = self.inner.pointer.get();
         if ptr.in_arrow.is_some() || ptr.prelight.is_some() {
             self.set_pointer(|p| { p.in_arrow = None; p.prelight = None; });
-            self.sync_nodes(); self.retain(self.widget().queue_draw());
+            self.sync_nodes(); self.queue_header_draw();
         }
     }
 
