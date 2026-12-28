@@ -910,10 +910,7 @@ impl WidgetClass for ExpanderWidgetClass {
         else if wfh > hfw { WidgetRequestMode::WidthForHeight }
         else { WidgetRequestMode::HeightForWidth }
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1).0 }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1).0 }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h).0 }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w).0 }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size).0 }
     fn has_baseline_support(&self, _: &WidgetState) -> bool { true }
     fn get_preferred_height_and_baseline_for_width(&self, _: &WidgetState, w: i32) -> (WidgetAxisSize, WidgetBaselines) {
         self.measure(WidgetLayoutAxis::Vertical, w)
@@ -921,7 +918,7 @@ impl WidgetClass for ExpanderWidgetClass {
     fn size_allocate(&self, _: &WidgetState, alloc: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
         self.owner().ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget class: stale operation"))?.allocate_class(alloc)
     }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         self.owner().ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget class: stale operation"))?.draw_class(draw)
     }
     fn realize(&self, w: &WidgetState) -> Result<(), ToolkitError> {

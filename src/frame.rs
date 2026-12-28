@@ -2026,9 +2026,6 @@ impl FrameWidgetClass {
 }
 
 impl WidgetClass for FrameWidgetClass {
-    fn can_draw_directly(&self) -> bool {
-        true
-    }
 
     fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> {
         Box::pin(w.map_container_default())
@@ -2038,39 +2035,22 @@ impl WidgetClass for FrameWidgetClass {
         Box::pin(w.unmap_container_default())
     }
 
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
-        self.draw(draw);
-        crate::container::draw_container_children(draw)
-    }
-
-    fn draw(&self, draw: &WidgetDraw) -> bool {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         if let Some(inner) = self.0.upgrade() {
             let frame = Frame { inner };
             if let Err(e) = frame.draw_border(&draw.context, None) {
                 frame.inner.class_error.replace(Some(e.to_string()));
             }
         }
-        false
+        crate::container::draw_container_children(draw)
     }
 
     fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode {
         WidgetRequestMode::HeightForWidth
     }
 
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize {
-        self.measure(WidgetLayoutAxis::Horizontal, -1)
-    }
-
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize {
-        self.measure(WidgetLayoutAxis::Vertical, -1)
-    }
-
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize {
-        self.measure(WidgetLayoutAxis::Horizontal, h)
-    }
-
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize {
-        self.measure(WidgetLayoutAxis::Vertical, w)
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize {
+        self.measure(axis, for_size)
     }
 
     fn size_allocate(&self, w: &WidgetState, rect: GdkRectangle, baseline: i32) -> Result<(), ToolkitError> {

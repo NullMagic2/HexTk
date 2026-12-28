@@ -55,20 +55,16 @@ impl AlignmentClass {
     }
 }
 impl WidgetClass for AlignmentClass {
-    fn can_draw_directly(&self) -> bool { true }
     fn map<'a>(&'a self, w: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> { Box::pin(w.map_container_default()) }
     fn unmap<'a>(&'a self, w: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> { Box::pin(w.unmap_container_default()) }
     fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode { self.run(WidgetRequestMode::ConstantSize, Alignment::request_mode) }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1) }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size) }
     fn has_baseline_support(&self, _: &WidgetState) -> bool { true }
     fn get_preferred_height_and_baseline_for_width(&self, _: &WidgetState, w: i32) -> (WidgetAxisSize, WidgetBaselines) {
         self.run((WidgetAxisSize { minimum: -1, natural: -1 }, NO_BASELINE), |a| a.measure_with_baseline(WidgetLayoutAxis::Vertical, w))
     }
-    fn draw(&self, d: &crate::widget::WidgetDraw) -> bool {
-        self.run(false, |a| { if let Some(c) = a.child() { if c.widget_state().is_drawable() { c.widget_state().draw(&d.context)?; } } Ok(false) })
+    fn draw(&self, d: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
+        Ok(self.run(false, |a| { if let Some(c) = a.child() { if c.widget_state().is_drawable() { c.widget_state().draw(&d.context)?; } } Ok(false) }))
     }
     fn size_allocate(&self, w: &WidgetState, r: GdkRectangle, b: i32) -> Result<(), ToolkitError> {
         let a = Alignment(self.0.upgrade().ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget class: stale operation"))?);

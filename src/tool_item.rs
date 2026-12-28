@@ -279,12 +279,12 @@ impl ToolItemWidgetClass {
 }
 
 impl WidgetClass for ToolItemWidgetClass {
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         if let Some(item) = self.separator() {
             if item.0.state.borrow().draw { draw_css_box(&draw.widget, &draw.context, draw.widget.allocation())?; }
             return Ok(false);
         }
-        self.parent.draw_checked(draw)
+        self.parent.draw(draw)
     }
     fn realize(&self, w: &WidgetState) -> Result<(), ToolkitError> {
         self.parent.realize(w)?;
@@ -302,17 +302,8 @@ impl WidgetClass for ToolItemWidgetClass {
     fn get_request_mode(&self, w: &WidgetState) -> WidgetRequestMode {
         if self.separator().is_some() { WidgetRequestMode::ConstantSize } else { self.parent.get_request_mode(w) }
     }
-    fn get_preferred_width(&self, w: &WidgetState) -> WidgetAxisSize {
-        if self.separator().is_some() { self.sep_req(w, WidgetLayoutAxis::Horizontal) } else { self.parent.get_preferred_width(w) }
-    }
-    fn get_preferred_height(&self, w: &WidgetState) -> WidgetAxisSize {
-        if self.separator().is_some() { self.sep_req(w, WidgetLayoutAxis::Vertical) } else { self.parent.get_preferred_height(w) }
-    }
-    fn get_preferred_width_for_height(&self, w: &WidgetState, h: i32) -> WidgetAxisSize {
-        if self.separator().is_some() { self.sep_req(w, WidgetLayoutAxis::Horizontal) } else { self.parent.get_preferred_width_for_height(w, h) }
-    }
-    fn get_preferred_height_for_width(&self, w: &WidgetState, width: i32) -> WidgetAxisSize {
-        if self.separator().is_some() { self.sep_req(w, WidgetLayoutAxis::Vertical) } else { self.parent.get_preferred_height_for_width(w, width) }
+    fn preferred_size(&self, w: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize {
+        if self.separator().is_some() { self.sep_req(w, axis) } else { self.parent.preferred_size(w, axis, for_size) }
     }
     fn has_baseline_support(&self, w: &WidgetState) -> bool { self.parent.has_baseline_support(w) }
     fn get_preferred_height_and_baseline_for_width(&self, w: &WidgetState, width: i32) -> (WidgetAxisSize, WidgetBaselines) {
@@ -1151,9 +1142,9 @@ impl ToolbarWidgetClass {
 }
 
 impl WidgetClass for ToolbarWidgetClass {
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         draw_css_box(&draw.widget, &draw.context, draw.widget.allocation())?;
-        self.parent.draw_checked(draw)
+        self.parent.draw(draw)
     }
     fn realize(&self, w: &WidgetState) -> Result<(), ToolkitError> {
         self.parent.realize(w)?;
@@ -1165,10 +1156,7 @@ impl WidgetClass for ToolbarWidgetClass {
         Ok(())
     }
     fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode { WidgetRequestMode::ConstantSize }
-    fn get_preferred_width(&self, w: &WidgetState) -> WidgetAxisSize { self.measure(w, WidgetLayoutAxis::Horizontal) }
-    fn get_preferred_height(&self, w: &WidgetState) -> WidgetAxisSize { self.measure(w, WidgetLayoutAxis::Vertical) }
-    fn get_preferred_width_for_height(&self, w: &WidgetState, _: i32) -> WidgetAxisSize { self.measure(w, WidgetLayoutAxis::Horizontal) }
-    fn get_preferred_height_for_width(&self, w: &WidgetState, _: i32) -> WidgetAxisSize { self.measure(w, WidgetLayoutAxis::Vertical) }
+    fn preferred_size(&self, w: &WidgetState, axis: WidgetLayoutAxis, _: i32) -> WidgetAxisSize { self.measure(w, axis) }
     fwd_box_and_child_window!(
         |s: &Self| s.toolbar().and_then(|tb| tb.0.event_window.borrow().clone()),
         |s: &Self| s.toolbar().and_then(|tb| tb.0.event_window.borrow_mut().take())

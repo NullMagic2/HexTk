@@ -253,6 +253,8 @@ pub struct ButtonInner {
     pub(super) native_event_window: RefCell<Option<ButtonEventWindow>>,
     native_task: RefCell<Option<WidgetNativeTask>>,
     toggle_visual: RefCell<Option<ToggleVisualState>>,
+    toggle_tick: Cell<Option<WidgetTickId>>,
+    toggle_manual: Cell<bool>,
     touch_target: Cell<bool>,
 }
 
@@ -352,7 +354,8 @@ impl Button {
             actions: [ButtonAction::Activate, ButtonAction::Enter, ButtonAction::Leave, ButtonAction::Pressed, ButtonAction::Released]
                 .into_iter().map(|k| (k, ButtonActionSignal { ordinary: Signal::new(), after: Signal::new() })).collect(),
             native_event_window: RefCell::new(None), native_task: RefCell::new(None),
-            toggle_visual: RefCell::new(None), touch_target: Cell::new(false),
+            toggle_visual: RefCell::new(None), toggle_tick: Cell::new(None),
+            toggle_manual: Cell::new(false), touch_target: Cell::new(false),
         });
         let button = Self { inner };
         let w = button.widget();
@@ -1430,12 +1433,33 @@ impl Button {
         Ok(())
     }
 
-    fn layout(&self) -> Result<ButtonLayout, ToolkitError> {
-        let child = self.get_child();
-        let managed = self.inner.content_tree.borrow().is_some();
+    fn face_style(&self) -> Result<CssComputedStyle, ToolkitError> {
         let style = self.widget().get_style_context()
             .map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Style, format!("widget class: style: {:?}", Box::new(e))))?
             .capture().map_err(class_error)?.computed();
+        Ok(style)
+    }
+
+    // Composite controls supply their own content (e.g. a combo cell and
+    // chevron). Reuse a captured layout style when one is already available.
+    pub(crate) fn paint_face(
+        &self, ctx: &WidgetDrawContext, frame: PixelRect, captured: Option<&CssComputedStyle>,
+    ) -> Result<(), ToolkitError> {
+        let resolved;
+        let style = match captured {
+            Some(style) => style,
+            None => {
+                resolved = self.face_style()?;
+                &resolved
+            }
+        };
+        crate::css_paint::paint_css_box(style, ctx, frame).map_err(class_error)
+    }
+
+    fn layout(&self) -> Result<ButtonLayout, ToolkitError> {
+        let child = self.get_child();
+        let managed = self.inner.content_tree.borrow().is_some();
+        let style = self.face_style()?;
         let custom = self.inner.custom_child.borrow().is_some();
         let child_visible = child.as_ref().is_some_and(|c| {
             let w = c.widget_state();
@@ -1500,10 +1524,21 @@ impl Button {
         if changed {
             let _ = self.widget().queue_draw();
         }
-        if animating && self.widget().attached_frame_clock().is_some() {
+        self.inner.toggle_manual.set(false);
+        if !animating {
+            if let Some(id) = self.inner.toggle_tick.take() {
+                self.widget().remove_tick_callback(id);
+            }
+            return;
+        }
+        // The toplevel normally owns the frame clock. Reuse our callback when
+        // a hover, press or reversal arrives during the checked transition.
+        if self.inner.toggle_tick.get().is_none()
+            && matches!(self.widget().bound_frame_clock(), Ok(Some(_)))
+        {
             let weak = self.downgrade();
             let last_ms = Cell::new(None::<u64>);
-            let _ = self.widget().add_tick_callback(move |tick| {
+            let id = self.widget().add_tick_callback(move |tick| {
                 let Some(btn) = weak.upgrade() else { return false; };
                 let now_ms = (tick.clock.get_frame_time().unwrap_or(0).max(0) as u64) / 1000;
                 let dt = match last_ms.replace(Some(now_ms)) {
@@ -1514,9 +1549,11 @@ impl Button {
                     let mut slot = btn.inner.toggle_visual.borrow_mut();
                     slot.as_mut().is_some_and(|v| v.step(dt))
                 };
+                if !still { btn.inner.toggle_tick.set(None); }
                 let _ = btn.widget().queue_draw();
                 still
             });
+            self.inner.toggle_tick.set(id.ok());
         }
     }
 }
@@ -1755,20 +1792,32 @@ impl ButtonLayout {
         let ctx = WidgetDrawContext { clip, ..draw.context.clone() };
         let mut content_dy = 0_i64;
         if let Some(frame) = event_window_geometry(alloc, self.style.margin).ok().map(pixel_rect).transpose()? {
-            if self.classic_toggle {
+            let special_face = self.classic_toggle.then(|| {
                 let flags = button.widget().get_state_flags();
                 let visual = {
                     let mut slot = button.inner.toggle_visual.borrow_mut();
                     let v = slot.get_or_insert_with(|| ToggleVisualState::new(flags.contains(WidgetStateFlags::CHECKED)));
-                    if !v.is_animating() {
+                    // A static render has no next tick. Show the requested face
+                    // immediately unless the caller explicitly stepped the animation.
+                    if !v.is_animating() || (!button.inner.toggle_manual.get()
+                        && (button.inner.toggle_tick.get().is_none()
+                            || !matches!(button.widget().bound_frame_clock(), Ok(Some(_)))))
+                    {
                         v.sync_flags(flags, false);
                     }
                     *v
                 };
-                let style = ToggleStyle::current();
-                content_dy = paint_classic_toggle_button(&ctx, frame, flags, &visual, &style)?;
+                // MenuButton and ToggleButton use the ordinary Button at rest.
+                // Preserve the animated painter until the last transition frame.
+                (visual.is_animating() || visual.checked_progress() > 0.0
+                    || visual.hover_progress() > 0.0 || visual.press_progress() > 0.0
+                    || flags.contains(WidgetStateFlags::FOCUSED))
+                    .then_some((flags, visual))
+            }).flatten();
+            if let Some((flags, visual)) = special_face {
+                content_dy = paint_classic_toggle_button(&ctx, frame, flags, &visual, &ToggleStyle::current())?;
             } else {
-                crate::css_paint::paint_css_box(&self.style, &ctx, frame).map_err(class_error)?;
+                button.paint_face(&ctx, frame, Some(&self.style))?;
             }
         }
         let content_ctx = if content_dy != 0 {
@@ -1796,7 +1845,6 @@ impl ButtonWidgetClass {
 }
 
 impl WidgetClass for ButtonWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
 
     fn direction_changed(&self, widget: &WidgetState, _previous: WidgetLayoutDirection) {
         if let Some(item) = widget.inner.menu_item.borrow().as_ref() { item.direction_changed(widget.direction()); }
@@ -1835,9 +1883,7 @@ impl WidgetClass for ButtonWidgetClass {
         }
     }
 
-    fn draw(&self, draw: &WidgetDraw) -> bool { self.draw_checked(draw).unwrap_or(false) }
-
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         if let Some(b) = self.button() { b.layout()?.draw(&b, draw)?; }
         Ok(false)
     }
@@ -1856,10 +1902,7 @@ impl WidgetClass for ButtonWidgetClass {
             .unwrap_or(WidgetRequestMode::ConstantSize)
     }
 
-    fn get_preferred_width(&self, _w: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1) }
-    fn get_preferred_height(&self, _w: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1) }
-    fn get_preferred_width_for_height(&self, _w: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h) }
-    fn get_preferred_height_for_width(&self, _w: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w) }
+    fn preferred_size(&self, _w: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size) }
 
     fn size_allocate(&self, widget: &WidgetState, rect: GdkRectangle, baseline: i32) -> Result<(), ToolkitError> {
         let button = self.button().ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget class: stale operation"))?;
@@ -2082,6 +2125,7 @@ impl ToggleButton {
             let mut slot = self.inner.button.inner.toggle_visual.borrow_mut();
             slot.as_mut().is_some_and(|v| v.step(dt_ms))
         };
+        self.inner.button.inner.toggle_manual.set(still);
         let _ = self.widget().queue_draw();
         still
     }

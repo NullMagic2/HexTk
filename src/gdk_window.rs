@@ -929,17 +929,10 @@ impl GdkWindow {
             _ => None,
         };
         let pending = self.0.display.0.worker.submit(operation).map_err(|e| worker_err(e.error))?;
-        if let Some((width, height)) = size {
-            let known = self.0.raster.backing_dimensions.get()
-                .or_else(|| self.0.raster.surface.borrow().as_ref().map(|s| s.borrow().dimensions()));
-            if !known.is_some_and(|d| d.width() == u32::from(width) && d.height() == u32::from(height)) {
-                self.invalidate_raster_backing();
-                if !self.is_toplevel_kind() {
-                    if let Ok(dims) = PixelDimensions::new(u32::from(width), u32::from(height)) {
-                        self.0.raster.backing_dimensions.set(Some(dims));
-                    }
-                }
-            }
+        // Toplevel geometry is committed by the window manager's Configure.
+        // A child request takes effect directly in parent coordinates.
+        if let Some((width, height)) = size && !self.is_toplevel_kind() {
+            self.observe_raster_size(width, height);
         }
         if position.is_some() { self.0.native_position.set(position); }
         if child_change { Self::queue_parent_pass_through(self.logical_parent_window()); }
@@ -1477,7 +1470,10 @@ impl GdkWindow {
                 }
                 if let (Some(last), Some(parent)) = (vacated, self.logical_parent_window()) {
                     let area = PixelRect::new(i64::from(last.x), i64::from(last.y), u32::from(last.width), u32::from(last.height)).map_err(|_| coord_range())?;
-                    if !parent.is_destroyed() { parent.invalidate_local_region(&GdkWindowRegion::new([area]))?; }
+                    let covered = PixelRect::new(i64::from(geometry.x), i64::from(geometry.y), u32::from(geometry.width), u32::from(geometry.height)).map_err(|_| coord_range())?;
+                    if !parent.is_destroyed() {
+                        parent.invalidate_local_region(&GdkWindowRegion::new(subtract_rectangle(area, covered)))?;
+                    }
                 }
                 Ok(request)
             }
@@ -3020,6 +3016,16 @@ impl GdkWindowRegion {
         self.rectangles.extend(additions);
     }
 
+    // Retained pixels stay at the same origin. A configure burst can expose
+    // additional strips before we get to paint the previous ones.
+    fn resized_damage(&self, old: PixelRect, new: PixelRect) -> Self {
+        let mut pending = self.intersection(new);
+        for strip in subtract_rectangle(new, old) {
+            pending.union_rectangle(strip);
+        }
+        pending
+    }
+
     pub fn intersection(&self, bounds: PixelRect) -> Self {
         Self { rectangles: self.rectangles.iter().filter_map(|r| r.intersection(bounds)).collect() }
     }
@@ -3433,6 +3439,12 @@ impl GdkWindow {
     pub(crate) fn raster_profile(&self) -> crate::color::RgbProfile { crate::color::RgbProfile::Srgb }
 
     fn invalidate_raster_backing(&self) {
+        self.discard_raster_storage();
+        self.0.raster.dirty.take();
+        self.0.raster.full_damage.set(true);
+    }
+
+    fn discard_raster_storage(&self) {
         let raster = &self.0.raster;
         raster.backing_epoch.set(raster.backing_epoch.get().wrapping_add(1));
         raster.scroll_only.set(false);
@@ -3442,17 +3454,29 @@ impl GdkWindow {
         raster.active_clip.borrow_mut().take();
         raster.surface.borrow_mut().take();
         raster.whole.set(None);
-        *raster.dirty.borrow_mut() = GdkWindowRegion::default();
-        raster.full_damage.set(true);
     }
 
     fn observe_raster_size(&self, width: u16, height: u16) {
         let known = self.0.raster.backing_dimensions.get()
             .or_else(|| self.0.raster.surface.borrow().as_ref().map(|s| s.borrow().dimensions()));
-        if known.is_some_and(|d| d.width() != u32::from(width) || d.height() != u32::from(height)) {
-            self.invalidate_raster_backing();
-        }
         if let Ok(dims) = PixelDimensions::new(u32::from(width), u32::from(height)) {
+            if let Some(old) = known.filter(|d| *d != dims) {
+                let r = &self.0.raster;
+                // X11 bit gravity and the Wayland SHM presenter retain the overlap.
+                // Keep pending paints across configure bursts. An incomplete or GPU
+                // frame still needs the normal full backing rebuild.
+                if self.0.window_type.get() != GdkNativeWindowType::Foreign
+                    && (self.is_toplevel_kind() || !self.0.display.0.worker.is_wayland())
+                    && r.active.get().is_none() && !r.full_damage.get()
+                    && !matches!(*r.gpu.borrow(), Some(GpuWindowSlot::Active(_)))
+                {
+                    let pending = r.dirty.take().resized_damage(old.bounds(), dims.bounds());
+                    self.discard_raster_storage();
+                    r.dirty.replace(pending);
+                } else {
+                    self.invalidate_raster_backing();
+                }
+            }
             self.0.raster.backing_dimensions.set(Some(dims));
         }
     }
@@ -4732,10 +4756,6 @@ impl GdkWindowDisplay {
         self.create_and_adopt(X11Operation::Create { geometry, events }, scale, GdkNativeWindowType::Toplevel, raw_logical_mask(events))
             .await.map(|c| c.window)
     }
-
-    pub(crate) async fn get_drag_protocol(&self, target: X11PeerWindow) -> Result<crate::gdk_drag::GdkDragProtocolInfo, ToolkitError> {
-        crate::gdk_drag::resolve_drag_protocol(self, target).await
-    }
 }
 
 impl GdkWindow {
@@ -5498,7 +5518,6 @@ impl GdkWindow {
         }
     }
 
-    pub(crate) fn bind_device_policy_context(&self, _context: Option<&crate::context::MainContext>) {}
 
     fn invalidate_composite_parent(&self) -> Result<(), GdkWindowError> {
         if let Some(parent) = self.logical_parent_window() {
@@ -6289,4 +6308,28 @@ fn motion_compression_preserves_drag_boundaries() {
     assert!(!matches(X11InputEvent { kind: X11InputKind::ButtonRelease, ..sample }));
     assert!(!matches(X11InputEvent { window: 3, ..sample }));
     assert!(!matches(X11InputEvent { state: 257, ..sample }));
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    #[test]
+    fn burst_preserves_pending_damage_and_paints_exposed_pixels_once() {
+        let bounds = |w, h| PixelRect::new(0, 0, w, h).unwrap();
+        let pending = GdkWindowRegion::new([PixelRect::new(1, 1, 2, 2).unwrap()]);
+        let grown = pending.resized_damage(bounds(8, 6), bounds(11, 9));
+        let shrunk = grown.resized_damage(bounds(11, 9), bounds(10, 4));
+        let final_size = shrunk.resized_damage(bounds(10, 4), bounds(12, 8));
+        for y in 0..10 {
+            for x in 0..14 {
+                let pixel = PixelRect::new(x, y, 1, 1).unwrap();
+                let hits = final_size.rectangles().iter().filter(|r| r.intersection(pixel).is_some()).count();
+                let expected = x < 12 && y < 8
+                    && (x >= 8 || y >= 4 || ((1..3).contains(&x) && (1..3).contains(&y)));
+                assert_eq!(hits, usize::from(expected), "pixel ({x}, {y})");
+            }
+        }
+        assert!(GdkWindowRegion::default().resized_damage(bounds(8, 6), bounds(4, 4)).is_empty());
+    }
 }

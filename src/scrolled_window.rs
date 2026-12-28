@@ -843,7 +843,6 @@ impl ScrolledWindowWidgetClass {
 }
 
 impl WidgetClass for ScrolledWindowWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
     fn realize(&self, w: &WidgetState) -> Result<(), ToolkitError> {
         self.owner().ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Stale, "widget native: stale operation"))?.realize_class(w)
     }
@@ -860,8 +859,7 @@ impl WidgetClass for ScrolledWindowWidgetClass {
             _ => WidgetRequestMode::ConstantSize,
         }
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, _: i32) -> WidgetAxisSize { self.measure(axis) }
     fn adjust_size_request(&self, w: &WidgetState, a: WidgetLayoutAxis, r: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError> { adjust_container_size_request(w, a, r) }
     fn adjust_size_allocation(&self, w: &WidgetState, a: WidgetLayoutAxis, al: WidgetAxisAllocation) -> Result<WidgetAxisAllocation, ToolkitError> { adjust_container_size_allocation(w, a, al) }
     fn adjust_baseline_request(&self, w: &WidgetState, b: WidgetBaselines) -> Result<WidgetBaselines, ToolkitError> { adjust_container_baseline_request(w, b) }
@@ -871,7 +869,7 @@ impl WidgetClass for ScrolledWindowWidgetClass {
         w.size_allocate_default(alloc)?;
         o.allocate_class(alloc).map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Render, format!("widget class: drawing: {:?}", Box::new(e))))
     }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         match self.owner() { Some(o) => o.draw_class(draw), None => Ok(false) }
     }
     fn direction_changed(&self, w: &WidgetState, _: WidgetLayoutDirection) {

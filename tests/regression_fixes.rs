@@ -53,26 +53,13 @@ struct ResizablePillClass {
 }
 
 impl WidgetClass for ResizablePillClass {
-    fn can_draw_directly(&self) -> bool {
-        true
+
+    fn preferred_size(&self, _: &WidgetState, axis: hex_toolkit::widget_layout::WidgetLayoutAxis, _: i32) -> WidgetAxisSize {
+        let size = if axis == hex_toolkit::widget_layout::WidgetLayoutAxis::Horizontal { self.width.get() } else { 40 };
+        WidgetAxisSize { minimum: size, natural: size }
     }
 
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize {
-        let w = self.width.get();
-        WidgetAxisSize {
-            minimum: w,
-            natural: w,
-        }
-    }
-
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize {
-        WidgetAxisSize {
-            minimum: 40,
-            natural: 40,
-        }
-    }
-
-    fn draw(&self, draw: &WidgetDraw) -> bool {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, hex_toolkit::error::ToolkitError> {
         let alloc = draw.widget.allocation();
         if alloc.width > 0
             && alloc.height > 0
@@ -85,7 +72,7 @@ impl WidgetClass for ResizablePillClass {
         {
             let _ = draw.context.fill(rect, self.color);
         }
-        true
+        Ok(true)
     }
 }
 

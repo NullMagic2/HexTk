@@ -501,7 +501,6 @@ impl WidgetState {
         let before = Self::legacy_state(previous);
         let legacy = PropertyChange { previous: before, current: Self::legacy_state(current) };
         if retained || !self.is_destroyed() {
-            self.inner.class.state_changed(self, before);
             self.inner.frame.state_changed.emit(&legacy);
             if retained || !self.is_destroyed() {
                 self.inner.frame.state_changed_after.emit(&legacy);

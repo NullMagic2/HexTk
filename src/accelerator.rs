@@ -713,7 +713,7 @@ struct AcceleratorLabelWidthClass { owner: Rc<RefCell<Weak<AcceleratorLabelInner
 impl AcceleratorLabelWidthClass {
     fn owner(&self) -> Option<AcceleratorLabel> { self.owner.borrow().upgrade().map(AcceleratorLabel) }
     fn caption_width(&self, w: &WidgetState, h: Option<i32>) -> WidgetAxisSize {
-        let size = match h { Some(h) => self.parent.get_preferred_width_for_height(w, h), None => self.parent.get_preferred_width(w) };
+        let size = self.parent.preferred_size(w, WidgetLayoutAxis::Horizontal, h.unwrap_or(-1));
         let Some(owner) = self.owner() else { return size; };
         if let Ok(aw) = owner.0.accelerator.rendered_text_width() { owner.0.accel_string_width.set(aw as u16); }
         owner.0.label.widget().preferred_axis(WidgetLayoutAxis::Horizontal, h.unwrap_or(-1)).unwrap_or(size)
@@ -747,22 +747,25 @@ macro_rules! fwd_parent {
 impl WidgetClass for AcceleratorLabelWidthClass {
     fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { self.parent.map(w) }
     fn unmap<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { self.parent.unmap(w) }
-    fn get_preferred_width(&self, w: &WidgetState) -> WidgetAxisSize { self.caption_width(w, None) }
-    fn get_preferred_width_for_height(&self, w: &WidgetState, h: i32) -> WidgetAxisSize { self.caption_width(w, Some(h)) }
+    fn preferred_size(&self, w: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize {
+        if axis == WidgetLayoutAxis::Horizontal {
+            self.caption_width(w, (for_size >= 0).then_some(for_size))
+        } else {
+            self.parent.preferred_size(w, axis, for_size)
+        }
+    }
     fn size_allocate(&self, w: &WidgetState, a: GdkRectangle, bl: i32) -> Result<(), ToolkitError> {
         if self.allocate_parts(w, a, bl)? { Ok(()) } else { self.parent.size_allocate(w, a, bl) }
     }
     fwd_parent! {
         fn get_request_mode(&self, w: &WidgetState) -> WidgetRequestMode;
-        fn get_preferred_height(&self, w: &WidgetState) -> WidgetAxisSize;
-        fn get_preferred_height_for_width(&self, w: &WidgetState, width: i32) -> WidgetAxisSize;
         fn has_baseline_support(&self, w: &WidgetState) -> bool;
         fn get_preferred_height_and_baseline_for_width(&self, w: &WidgetState, width: i32) -> (WidgetAxisSize, WidgetBaselines);
         fn adjust_size_request(&self, w: &WidgetState, a: WidgetLayoutAxis, r: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError>;
         fn adjust_size_allocation(&self, w: &WidgetState, a: WidgetLayoutAxis, al: WidgetAxisAllocation) -> Result<WidgetAxisAllocation, ToolkitError>;
         fn adjust_baseline_request(&self, w: &WidgetState, b: WidgetBaselines) -> Result<WidgetBaselines, ToolkitError>;
         fn adjust_baseline_allocation(&self, w: &WidgetState, b: i32) -> Result<i32, ToolkitError>;
-        fn draw_checked(&self, d: &WidgetDraw) -> Result<bool, ToolkitError>;
+        fn draw(&self, d: &WidgetDraw) -> Result<bool, ToolkitError>;
         fn destroy(&self, w: &WidgetState) -> ();
     }
 }

@@ -128,10 +128,7 @@ impl WidgetClass for SearchBarWidgetClass {
         let Some(bar) = self.bar() else { return WidgetRequestMode::ConstantSize; };
         bar.inner.bodies.revealer.widget().request_mode().unwrap_or_else(|e| { bar.inner.class_error.replace(Some(e)); WidgetRequestMode::ConstantSize })
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1).0 }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1).0 }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h).0 }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w).0 }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size).0 }
     fn has_baseline_support(&self, _: &WidgetState) -> bool { true }
     fn get_preferred_height_and_baseline_for_width(&self, _: &WidgetState, w: i32) -> (WidgetAxisSize, WidgetBaselines) { self.measure(WidgetLayoutAxis::Vertical, w) }
     fn size_allocate(&self, w: &WidgetState, a: GdkRectangle, b: i32) -> Result<(), ToolkitError> {
@@ -141,7 +138,7 @@ impl WidgetClass for SearchBarWidgetClass {
         if c.is_visible() { c.size_allocate_with_baseline(a, b)?; }
         Ok(())
     }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         let Some(bar) = self.bar() else { return Ok(false); };
         let w = bar.widget();
         let css = w.get_style_context().and_then(|c| c.capture())
@@ -165,7 +162,7 @@ impl SearchToolBoxClass {
 }
 
 impl WidgetClass for SearchToolBoxClass {
-    fn draw_checked(&self, d: &WidgetDraw) -> Result<bool, ToolkitError> { self.parent.draw_checked(d) }
+    fn draw(&self, d: &WidgetDraw) -> Result<bool, ToolkitError> { self.parent.draw(d) }
     fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { self.parent.map(w) }
     fn unmap<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { self.parent.unmap(w) }
     fn adjust_size_request(&self, w: &WidgetState, a: WidgetLayoutAxis, r: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError> { self.parent.adjust_size_request(w, a, r) }
@@ -174,10 +171,9 @@ impl WidgetClass for SearchToolBoxClass {
     fn adjust_baseline_allocation(&self, w: &WidgetState, b: i32) -> Result<i32, ToolkitError> { self.parent.adjust_baseline_allocation(w, b) }
     fn direction_changed(&self, w: &WidgetState, p: WidgetLayoutDirection) { self.parent.direction_changed(w, p) }
     fn get_request_mode(&self, w: &WidgetState) -> WidgetRequestMode { self.parent.get_request_mode(w) }
-    fn get_preferred_width(&self, w: &WidgetState) -> WidgetAxisSize { Self::grown(self.parent.get_preferred_width(w)) }
-    fn get_preferred_height(&self, w: &WidgetState) -> WidgetAxisSize { Self::grown(self.parent.get_preferred_height(w)) }
-    fn get_preferred_width_for_height(&self, w: &WidgetState, h: i32) -> WidgetAxisSize { Self::grown(self.parent.get_preferred_width_for_height(w, Self::inner(h))) }
-    fn get_preferred_height_for_width(&self, w: &WidgetState, wd: i32) -> WidgetAxisSize { Self::grown(self.parent.get_preferred_height_for_width(w, Self::inner(wd))) }
+    fn preferred_size(&self, w: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize {
+        Self::grown(self.parent.preferred_size(w, axis, if for_size < 0 { -1 } else { Self::inner(for_size) }))
+    }
     fn has_baseline_support(&self, w: &WidgetState) -> bool { self.parent.has_baseline_support(w) }
     fn get_preferred_height_and_baseline_for_width(&self, w: &WidgetState, wd: i32) -> (WidgetAxisSize, WidgetBaselines) {
         let (s, b) = self.parent.get_preferred_height_and_baseline_for_width(w, Self::inner(wd));

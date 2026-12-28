@@ -228,15 +228,7 @@ pub struct WidgetWindowOrigin {
 }
 
 pub trait WidgetClass {
-    fn parent_set(&self, _event: &WidgetParentEvent) {}
-
     fn hierarchy_changed(&self, _event: &WidgetParentEvent) {}
-
-    fn screen_changed(&self, _event: &WidgetParentEvent) {}
-
-    fn composited_changed(&self, _widget: &WidgetState) -> Result<(), ToolkitError> {
-        Ok(())
-    }
 
     fn realize(&self, widget: &WidgetState) -> Result<(), ToolkitError> {
         widget.realize_default()
@@ -277,17 +269,9 @@ pub trait WidgetClass {
         false
     }
 
-    fn drag_failed(&self, _event: &WidgetDragFailure) -> bool {
-        false
-    }
-
     fn drag_leave(&self, _event: &WidgetDragLeave) {}
 
     fn drag_data_received(&self, _event: &WidgetDragDataReceived) {}
-
-    fn selection_get(&self, _request: &WidgetSelectionGet) {}
-
-    fn selection_received(&self, _event: &WidgetSelectionReceived) {}
 
     fn style_updated(&self, _widget: &WidgetState) {}
 
@@ -334,18 +318,15 @@ pub trait WidgetClass {
         request.widget.can_activate_accel_default()
     }
 
-    /// Opt in when the class can draw into a clipped parent without an
-    /// isolated group. Custom classes and linear-light images keep isolation.
+    /// Opt out (false) only when the class requires an isolated offscreen group
+    /// (custom draw surfaces, canvas-backed containers, or custom widget classes).
+    /// Non-unit opacity and retained layers are isolated automatically in draw_checked.
     fn can_draw_directly(&self) -> bool {
-        false
+        true
     }
 
-    fn draw(&self, _draw: &WidgetDraw) -> bool {
-        false
-    }
-
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
-        Ok(self.draw(draw))
+    fn draw(&self, _draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+        Ok(false)
     }
 
     /// Handle focus-only damage when the class can narrow the redraw.
@@ -355,8 +336,6 @@ pub trait WidgetClass {
     }
 
     fn state_flags_changed(&self, _change: &WidgetStateFlagsChange) {}
-
-    fn state_changed(&self, _widget: &WidgetState, _previous: WidgetLegacyState) {}
 
     fn mnemonic_activate(
         &self,
@@ -445,14 +424,6 @@ pub trait WidgetClass {
         event.widget.touch_event_default(event)
     }
 
-    fn delete_event(&self, _event: &WidgetEvent) -> bool {
-        false
-    }
-
-    fn destroy_event(&self, _event: &WidgetEvent) -> bool {
-        false
-    }
-
     fn key_press_event(&self, event: &WidgetEvent) -> bool {
         event.widget.key_event_default(event)
     }
@@ -478,23 +449,7 @@ pub trait WidgetClass {
         false
     }
 
-    fn configure_event(&self, _event: &WidgetEvent) -> bool {
-        false
-    }
-
-    fn map_event(&self, _event: &WidgetEvent) -> bool {
-        false
-    }
-
-    fn unmap_event(&self, _event: &WidgetEvent) -> bool {
-        false
-    }
-
     fn window_state_event(&self, _event: &WidgetEvent) -> bool {
-        false
-    }
-
-    fn property_notify_event(&self, _event: &WidgetEvent) -> bool {
         false
     }
 
@@ -510,24 +465,8 @@ pub trait WidgetClass {
         event.widget.selection_notify_event_default(event)
     }
 
-    fn proximity_in_event(&self, _event: &WidgetEvent) -> bool {
-        false
-    }
-
-    fn proximity_out_event(&self, _event: &WidgetEvent) -> bool {
-        false
-    }
-
-    fn visibility_notify_event(&self, _event: &WidgetEvent) -> bool {
-        false
-    }
-
     fn grab_broken_event(&self, event: &WidgetEvent) -> bool {
         event.widget.button_event_default(event)
-    }
-
-    fn damage_event(&self, _event: &WidgetEvent) -> bool {
-        false
     }
 
     fn size_allocate(
@@ -559,34 +498,16 @@ pub trait WidgetClass {
         crate::widget_layout::WidgetRequestMode::ConstantSize
     }
 
-    fn get_preferred_width(&self, _widget: &WidgetState) -> crate::widget_layout::WidgetAxisSize {
+    fn preferred_size(
+        &self,
+        _widget: &WidgetState,
+        _axis: crate::widget_layout::WidgetLayoutAxis,
+        _for_size: i32,
+    ) -> crate::widget_layout::WidgetAxisSize {
         crate::widget_layout::WidgetAxisSize {
             minimum: 0,
             natural: 0,
         }
-    }
-
-    fn get_preferred_height(&self, _widget: &WidgetState) -> crate::widget_layout::WidgetAxisSize {
-        crate::widget_layout::WidgetAxisSize {
-            minimum: 0,
-            natural: 0,
-        }
-    }
-
-    fn get_preferred_width_for_height(
-        &self,
-        widget: &WidgetState,
-        _height: i32,
-    ) -> crate::widget_layout::WidgetAxisSize {
-        self.get_preferred_width(widget)
-    }
-
-    fn get_preferred_height_for_width(
-        &self,
-        widget: &WidgetState,
-        _width: i32,
-    ) -> crate::widget_layout::WidgetAxisSize {
-        self.get_preferred_height(widget)
     }
 
     // Classes with a combined baseline measurement opt in here; delegating classes keep their
@@ -604,11 +525,7 @@ pub trait WidgetClass {
         crate::widget_layout::WidgetBaselines,
     ) {
         (
-            if width < 0 {
-                self.get_preferred_height(widget)
-            } else {
-                self.get_preferred_height_for_width(widget, width)
-            },
+            self.preferred_size(widget, crate::widget_layout::WidgetLayoutAxis::Vertical, width),
             crate::widget_layout::WidgetBaselines {
                 minimum: crate::widget_layout::NO_WIDGET_BASELINE,
                 natural: crate::widget_layout::NO_WIDGET_BASELINE,
@@ -653,7 +570,11 @@ pub trait WidgetClass {
 
 struct StandardWidgetClass;
 
-impl WidgetClass for StandardWidgetClass {}
+impl WidgetClass for StandardWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        false
+    }
+}
 
 struct ContainerParent {
     owner: OwnerId,

@@ -359,7 +359,6 @@ fn resolve_css_corner_radii(widget: &WidgetState, dst: PixelRect) -> [f32; 4] {
 }
 
 impl WidgetClass for DmabufSurfaceClass {
-    fn can_draw_directly(&self) -> bool { true }
     fn realize(&self, widget: &WidgetState) -> Result<(), ToolkitError> {
         widget.realize_default()?;
         if let Some(parent) = widget.get_parent_window()? {
@@ -401,13 +400,13 @@ impl WidgetClass for DmabufSurfaceClass {
         }
         Ok(())
     }
-    fn draw(&self, draw: &WidgetDraw) -> bool {
-        let Some(s) = self.surface() else { return false };
-        let Some(f) = s.frame() else { return false };
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+        let Some(s) = self.surface() else { return Ok(false) };
+        let Some(f) = s.frame() else { return Ok(false) };
         let a = draw.widget.allocation();
-        if a.width <= 0 || a.height <= 0 { return false; }
-        let Ok(bounds) = PixelRect::new(i64::from(a.x), i64::from(a.y), a.width as u32, a.height as u32) else { return false };
-        let Some((dst, vis)) = compute_content_fit(s.content_fit(), f.effective_crop(), bounds) else { return false };
+        if a.width <= 0 || a.height <= 0 { return Ok(false); }
+        let Ok(bounds) = PixelRect::new(i64::from(a.x), i64::from(a.y), a.width as u32, a.height as u32) else { return Ok(false) };
+        let Some((dst, vis)) = compute_content_fit(s.content_fit(), f.effective_crop(), bounds) else { return Ok(false) };
         let radii = s.corner_radii()
             .or_else(|| { let fr = f.corner_radii(); fr.iter().any(|&v| v > 0.0).then_some(fr) })
             .unwrap_or_else(|| resolve_css_corner_radii(&draw.widget, dst));
@@ -420,7 +419,7 @@ impl WidgetClass for DmabufSurfaceClass {
             *s.0.runtime_error.borrow_mut() = Some(e);
         }
         s.sync_shared_import_error();
-        false
+        Ok(false)
     }
     fn destroy(&self, _widget: &WidgetState) {
         if let Some(s) = self.surface() {

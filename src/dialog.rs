@@ -722,7 +722,6 @@ impl DialogWindow {
             match rt.event_coordinates().window_widget(&id) {
                 Some(w) if w.shares_state_with(&owner.widget()) => {
                     owner.set_decoration_runtime(&rt).map_err(win_err)?;
-                    src.bind_device_policy_context(Some(&rt.context()));
                     Ok(())
                 }
                 Some(_) => Err(dlg_err(ErrorKind::Stale, "dialog window: stale")),

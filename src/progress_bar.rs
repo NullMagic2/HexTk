@@ -480,13 +480,12 @@ impl ProgressBarWidgetClass {
 }
 
 impl WidgetClass for ProgressBarWidgetClass {
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, _: i32) -> WidgetAxisSize { self.measure(axis) }
     fn size_allocate(&self, w: &WidgetState, r: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
         self.run(|c| c.geometry(r)).ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget class: invalid request"))?;
         w.set_allocation(r)
     }
-    fn draw(&self, d: &WidgetDraw) -> bool { self.run(|c| c.draw(d)); false }
+    fn draw(&self, d: &WidgetDraw) -> Result<bool, ToolkitError> { self.run(|c| c.draw(d)); Ok(false) }
 }
 
 struct Capture {

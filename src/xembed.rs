@@ -894,18 +894,15 @@ impl WidgetClass for SocketWidgetClass {
         Ok(())
     }
 
-    fn get_preferred_width(&self, _widget: &WidgetState) -> WidgetAxisSize {
-        self.socket().map_or_else(minimum_request, |s| s.request(true))
-    }
-    fn get_preferred_height(&self, _widget: &WidgetState) -> WidgetAxisSize {
-        self.socket().map_or_else(minimum_request, |s| s.request(false))
+    fn preferred_size(&self, _widget: &WidgetState, axis: crate::widget_layout::WidgetLayoutAxis, _: i32) -> WidgetAxisSize {
+        self.socket().map_or_else(minimum_request, |s| s.request(axis == crate::widget_layout::WidgetLayoutAxis::Horizontal))
     }
 
-    fn draw(&self, draw: &crate::widget::WidgetDraw) -> bool {
+    fn draw(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
         if let Some(p) = self.socket().and_then(|s| s.plug_widget()).filter(|p| p.widget().is_drawable()) {
             let _ = p.widget().draw(&draw.context);
         }
-        false
+        Ok(false)
     }
 
     fn hierarchy_changed(&self, _event: &WidgetParentEvent) {

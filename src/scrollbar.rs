@@ -572,9 +572,9 @@ impl ScrollbarWidgetClass {
 }
 
 impl WidgetClass for ScrollbarWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(BoxOrientation::Horizontal) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(BoxOrientation::Vertical) }
+    fn preferred_size(&self, _: &WidgetState, axis: crate::widget_layout::WidgetLayoutAxis, _: i32) -> WidgetAxisSize {
+        self.measure(if axis == crate::widget_layout::WidgetLayoutAxis::Horizontal { BoxOrientation::Horizontal } else { BoxOrientation::Vertical })
+    }
     fn size_allocate(&self, w: &WidgetState, alloc: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
         w.size_allocate_default(alloc)?;
         if let Some(i) = self.input() {
@@ -600,7 +600,7 @@ impl WidgetClass for ScrollbarWidgetClass {
     fn event(&self, e: &WidgetEvent) -> bool { self.input().is_some_and(|i| i.event(e)) }
     fn scroll_event(&self, e: &WidgetEvent) -> bool { self.input().is_some_and(|i| i.scroll_event(e)) }
     fn state_flags_changed(&self, c: &WidgetStateFlagsChange) { if let Some(i) = self.input() { i.state_flags_changed(c); } }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         let Some(inner) = self.0.upgrade() else { return Ok(false); };
         Scrollbar { inner }.draw(draw).map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Render, format!("widget class: drawing: {:?}", Box::new(e))))?;
         Ok(false)

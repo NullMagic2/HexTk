@@ -574,8 +574,8 @@ fn toggle_button_animations_effects_fallback_css_and_gpu_parity() {
     // Verify exact Classic Light sRGB accent mixes in ToggleStyle.
     let style = ToggleStyle::resolve(&Theme::light(), &EffectSettings::full());
     assert_eq!(style.on_border, RgbaPixel::new(0x41, 0x65, 0x9F, 255));
-    assert_eq!(style.off_border, RgbaPixel::new(0xA2, 0xAC, 0xBA, 255));
-    assert_eq!(style.off_ink, RgbaPixel::new(0x24, 0x2B, 0x38, 255));
+    assert_eq!(style.off_border, Theme::light().palette.borders.default.pixel());
+    assert_eq!(style.off_ink, Theme::light().palette.text.primary.pixel());
 
     // GPU draw-list path emits ops for ToggleButton.
     reset_globals();
@@ -631,5 +631,111 @@ fn render_toggle_button_gallery_captures_all_scales() {
         .render_offscreen_surface(560, 340, ScaleFactor::new(2, 1).unwrap())
         .expect("render dark toggle gallery");
     save_capture_if_requested("hextk_toggle_buttons_dark_200", &sd);
+    reset_globals();
+}
+
+#[test]
+fn toggle_uses_window_clock_and_stops_when_settled() {
+    reset_globals();
+    let win = new_decorated_window("Notes");
+    let toolbar = WidgetBox::new(BoxOrientation::Horizontal, 10);
+    let pin = ToggleButton::new("Pinned");
+    toolbar.pack_start(OwnedWidget::new(pin.clone()), true, true, 0).unwrap();
+    win.set_child(Some(&OwnedWidget::new(toolbar))).unwrap();
+    allocate_window(&win, 240, 120);
+    let clock = hex_toolkit::GdkFrameClock::new();
+    win.widget().attach_frame_clock(&clock, None).unwrap();
+    assert!(pin.widget().attached_frame_clock().is_none());
+    assert!(pin.widget().bound_frame_clock().unwrap().is_some());
+
+    pin.set_active(true).unwrap();
+    clock.drive_at(1_000).unwrap();
+    let first = pin.visual_checked_progress();
+    assert!(first > 0.0 && first < 0.5, "first inherited tick got {first}");
+    // Hover and press changes must not schedule additional ticks on the same frame.
+    pin.button().enter().unwrap();
+    pin.button().pressed().unwrap();
+    clock.drive_at(21_000).unwrap();
+    let second = pin.visual_checked_progress();
+    assert!(second > first && second < 0.55, "expected one step, got {second}");
+    pin.button().leave().unwrap();
+    pin.button().released().unwrap();
+    for i in 2..=10 { clock.drive_at(1_000 + i * 20_000).unwrap(); }
+    assert_eq!(pin.visual_checked_progress(), 1.0);
+    pin.set_active(false).unwrap();
+    for i in 11..=21 { clock.drive_at(1_000 + i * 20_000).unwrap(); }
+    assert_eq!(pin.visual_checked_progress(), 0.0);
+    assert!(!pin.is_animating());
+    assert!(!clock.drive_at(600_000).unwrap(), "idle toggle kept ticking");
+}
+
+#[test]
+fn toggle_repaints_the_face_after_clockless_state_changes() {
+    reset_globals();
+    let win = new_decorated_window("Notes");
+    let pin = ToggleButton::new("Pinned");
+    win.set_child(Some(&OwnedWidget::new(pin.clone()))).unwrap();
+    let capture = || {
+        let surface = win.render_offscreen_surface(240, 120, ScaleFactor::default()).unwrap();
+        let a = pin.widget().allocation();
+        // Sample the face well away from the label, border and corners.
+        surface.pixel((a.x + 16) as u32, (a.y + 6) as u32).unwrap()
+    };
+    let off = capture();
+    pin.set_active(true).unwrap();
+    assert_ne!(capture(), off, "only the text changed when toggled on");
+    pin.set_active(false).unwrap();
+    assert_eq!(capture(), off, "raised face was not restored");
+    assert!(!pin.is_animating());
+}
+
+#[test]
+fn resting_controls_render_the_base_button_face() {
+    use hex_toolkit::combo_box::ComboBoxText;
+    use hex_toolkit::menu::{Menu, MenuEnvironment};
+    use hex_toolkit::{ColorButton, MenuButton, ThemeColor};
+
+    reset_globals();
+    let mut custom = Theme::light();
+    custom.palette.surfaces.elevated = ThemeColor::from_hex(0xe5daf7);
+    for (theme, expected) in [
+        (Theme::light(), 0xe4e4e9),
+        (Theme::dark(), 0x2a314c),
+        (custom, 0xe5daf7),
+    ] {
+        set_theme(theme.clone());
+        let win = new_decorated_window("Buttons");
+        let column = WidgetBox::new(BoxOrientation::Vertical, 4);
+        let options = MenuButton::new();
+        options.set_caption("Options").unwrap();
+        let menu = Menu::new(&MenuEnvironment::default()).unwrap();
+        options.set_popup(Some(&menu)).unwrap();
+        let combo = ComboBoxText::new().unwrap();
+        combo.append_text("English").unwrap();
+        combo.set_active(Some(0)).unwrap();
+        let controls = [
+            ("button", OwnedWidget::new(Button::new("Apply"))),
+            ("toggle", OwnedWidget::new(ToggleButton::new("Pinned"))),
+            ("menu", OwnedWidget::new(options)),
+            ("combo", OwnedWidget::new(combo)),
+            ("color", OwnedWidget::new(ColorButton::new().unwrap())),
+        ];
+        for (_, item) in &controls {
+            item.widget_state().set_size_request(180, 40);
+            column.pack_start(item.clone(), false, true, 0).unwrap();
+        }
+        win.set_child(Some(&OwnedWidget::new(column))).unwrap();
+        let _engine = attach_theme(&win, theme.clone());
+        win.widget().show_all().unwrap();
+        let image = win.render_offscreen_surface(240, 320, ScaleFactor::default()).unwrap();
+        for (name, item) in &controls {
+            let a = item.widget_state().allocation();
+            assert!(a.width >= 180 && a.height >= 40);
+            for y in [5, a.height - 6] {
+                let pixel = image.pixel((a.x + 16) as u32, (a.y + y) as u32).unwrap();
+                assert_eq!(pixel, ThemeColor::from_hex(expected).pixel(), "{name} at {y} in {:?}", theme.variant);
+            }
+        }
+    }
     reset_globals();
 }

@@ -4,6 +4,7 @@
 //!
 //! Capture headless PNGs:
 //!   cargo run --example toggle_button_gallery -- --capture-dir /tmp/hextk_toggle
+//!   cargo run --example toggle_button_gallery -- --statusbar-only --capture-dir /tmp/hextk_status
 
 #![deny(unsafe_code)]
 
@@ -23,7 +24,7 @@ use hex_toolkit::style_context::{STYLE_PROVIDER_PRIORITY_APPLICATION, StyleEnvir
 use hex_toolkit::surface::CpuSurface;
 use hex_toolkit::svg::SvgDocument;
 use hex_toolkit::theme::{StyleEngine, Theme, ThemeVariant};
-use hex_toolkit::widget::{Label, ToggleButton};
+use hex_toolkit::widget::{Label, ToggleButton, WidgetStateFlags};
 use hex_toolkit::widget_box::WidgetBox;
 use hex_toolkit::widget_layout::{WidgetAlignment, WidgetLayoutAxis};
 use hex_toolkit::widget_object::OwnedWidget;
@@ -70,6 +71,8 @@ label.toggle-sample {
 
 fn format_icon_svg(kind: &str, color_hex: &str) -> String {
     let body = match kind {
+        "notes" => r#"<path d="M7 4.5V2.7Q7 1.5 8.2 1.5H14L18.5 6v7q0 1-1 1H15M14 1.5V6h4.5M1.5 6.5q0-1 1-1H9l4 4v8q0 1-1 1H2.5q-1 0-1-1zM9 5.5v4h4" stroke-width="1.3"/>"#,
+        "saved" => r#"<circle cx="10" cy="10" r="8.4" stroke-width="1.5"/><path d="m6 10 2.6 2.6 5.4-5.4" stroke-width="1.6"/>"#,
         "bold" => r#"<path d="M5.5 3.5h5.2a3.3 3.3 0 0 1 0 6.6H5.5zM5.5 10.1h6.0a3.4 3.4 0 0 1 0 6.8H5.5z" stroke-width="2.1"/>"#,
         "italic" => r#"<path d="M8.5 4h5M6.5 16h5M11 4L9 16" stroke-width="1.9"/>"#,
         "underline" => r#"<path d="M6 4v5.8a4 4 0 0 0 8 0V4M5.5 16.5h9" stroke-width="1.9"/>"#,
@@ -150,11 +153,13 @@ fn attach_gallery_theme(win: &Window, theme: Theme) -> StyleEngine {
 }
 
 fn make_format_icon(kind: &str, active: bool, is_dark: bool) -> Image {
-    let color = match (is_dark, active) {
-        (false, false) => "#242b38",
-        (false, true) => "#243a60",
-        (true, false) => "#eceff4",
-        (true, true) => "#f2f6ff",
+    let color = match (kind, is_dark, active) {
+        ("saved", false, _) => "#007e79",
+        ("saved", true, _) => "#62d7c8",
+        (_, false, false) => "#242b38",
+        (_, false, true) => "#243a60",
+        (_, true, false) => "#eceff4",
+        (_, true, true) => "#f2f6ff",
     };
     let provider = Rc::new(FormatIconProvider {
         color_hex: color.to_owned(),
@@ -196,11 +201,10 @@ pub struct ToggleButtonsGallery {
     pub style_engine: StyleEngine,
 }
 
-pub fn build_toggle_buttons_gallery(theme: Theme, narrow: bool) -> ToggleButtonsGallery {
-    let is_dark = theme.variant == ThemeVariant::Dark;
+fn gallery_window(title: &str) -> Window {
     let win = Window::new();
-    win.set_title(Some("Toggle buttons")).unwrap();
-    let bar = win.install_base_header_bar(Some("Toggle buttons"), true).unwrap();
+    win.set_title(Some(title)).unwrap();
+    let bar = win.install_base_header_bar(Some(title), true).unwrap();
     bar.synchronize_window_controls(
         HeaderBarDecorationContext {
             is_toplevel: true,
@@ -215,6 +219,13 @@ pub fn build_toggle_buttons_gallery(theme: Theme, narrow: bool) -> ToggleButtons
         None,
     )
     .unwrap();
+
+    win
+}
+
+pub fn build_toggle_buttons_gallery(theme: Theme, narrow: bool) -> ToggleButtonsGallery {
+    let is_dark = theme.variant == ThemeVariant::Dark;
+    let win = gallery_window("Toggle buttons");
 
     let root = WidgetBox::new(BoxOrientation::Vertical, if narrow { 20 } else { 24 });
     let rw = root.widget();
@@ -386,6 +397,165 @@ fn save_png(dir: &Path, name: &str, surface: &CpuSurface) {
     std::fs::write(&path, png.bytes()).expect("write png");
 }
 
+/// The report's Notes scene uses stock controls without the formatting demo's CSS.
+fn capture_notes(dir: &Path, theme: Theme, variant: &str, status_only: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use hex_toolkit::menu::{Menu, MenuEnvironment, MenuItem};
+    const GAP: i32 = 5;
+    use hex_toolkit::{LinkButton, ListBox, MenuButton, SearchEntry, Statusbar, TextView, VSeparator};
+
+    hex_toolkit::theme::set_theme(theme.clone());
+    let win = gallery_window("Notes");
+    let root = WidgetBox::new(BoxOrientation::Vertical, 18);
+    root.widget().set_margin_start(20);
+    root.widget().set_margin_end(20);
+    root.widget().set_margin_top(18);
+    root.widget().set_margin_bottom(18);
+
+    let toolbar = WidgetBox::new(BoxOrientation::Horizontal, 10);
+    let start = std::time::Instant::now();
+    let search = SearchEntry::new(move || start.elapsed().as_nanos() as u64)?;
+    search.entry().set_placeholder_text(Some("Search notes"))?;
+    let pin = ToggleButton::new("Pinned");
+    pin.widget().set_size_request(98, 40);
+    let options = MenuButton::new();
+    options.set_caption("Options")?;
+    let menu = Menu::new(&MenuEnvironment::default())?;
+    use hex_toolkit::accelerator::{AcceleratorLabel, AcceleratorPolicy};
+    use hex_toolkit::menu::{MenuProperty, MenuPropertyValue, SeparatorMenuItem};
+    menu.set_reserve_toggle_size(false)?;
+    menu.widget().set_alignment(WidgetLayoutAxis::Horizontal, WidgetAlignment::End);
+    menu.widget().set_size_request(204, -1);
+    menu.set_property(MenuProperty::RectAnchorDy, MenuPropertyValue::Integer(GAP))?;
+    let policy = AcceleratorPolicy::default();
+    for (title, shortcut) in [("New note", "<Control>n"), ("Duplicate", "<Control>d")] {
+        let item = MenuItem::new_with_label(title)?;
+        let child = item.button().get_child().expect("menu caption");
+        let caption = child.downcast_ref::<AcceleratorLabel>().expect("accelerator label");
+        caption.set_accel(policy.parse(shortcut)?)?;
+        menu.shell().append(&item)?;
+    }
+    menu.shell().append(&MenuItem::new_with_label("Export…")?)?;
+    menu.shell().append(&SeparatorMenuItem::new()?.menu_item())?;
+    menu.shell().append(&MenuItem::new_with_label("Preferences…")?)?;
+    for item in menu.shell().items() { OwnedWidget::new(item).show_all()?; }
+    options.set_popup(Some(&menu))?;
+    options.widget().set_size_request(108, 40);
+    toolbar.pack_start(OwnedWidget::new(search), true, true, 0)?;
+    toolbar.pack_start(OwnedWidget::new(pin.clone()), false, true, 0)?;
+    toolbar.pack_start(OwnedWidget::new(options.clone()), false, true, 0)?;
+    root.pack_start(OwnedWidget::new(toolbar), false, true, 0)?;
+
+    let body = WidgetBox::new(BoxOrientation::Horizontal, 12);
+    let list = ListBox::new();
+    list.widget().set_size_request(150, -1);
+    for title in ["Project notes", "Ideas", "Reading list", "Archive"] {
+        let name = Label::new(title);
+        name.set_xalign(0.0);
+        list.insert(OwnedWidget::new(name), -1)?;
+    }
+    let project = list.row_at_index(0).expect("Project notes");
+    let ideas = list.row_at_index(1).expect("Ideas");
+    list.select_row(Some(&project))?;
+    let editor = TextView::new()?;
+    editor.set_left_margin(12);
+    editor.set_top_margin(10);
+    editor.set_cursor_visible(false)?;
+    editor.get_buffer().set_text("Project notes\n\nReview the calendar layout.\nCompare the two color palettes.")?;
+    body.pack_start(OwnedWidget::new(list), false, true, 0)?;
+    body.pack_start(OwnedWidget::new(VSeparator::new()), false, true, 0)?;
+    body.pack_start(OwnedWidget::new(editor), true, true, 0)?;
+    root.pack_start(OwnedWidget::new(body), true, true, 0)?;
+
+    let status = Statusbar::new()?;
+    status.push(status.get_context_id("Notes")?, "4 notes")?;
+    let area = status.get_message_area();
+    let dark = theme.variant == ThemeVariant::Dark;
+    let icon = area.pack_start(OwnedWidget::new(make_format_icon("notes", false, dark)), false, false, 0)?;
+    area.reorder_child(icon, 0)?;
+    if status_only {
+        area.pack_end(OwnedWidget::new(Label::new("Saved")), false, false, 0)?;
+        area.pack_end(OwnedWidget::new(make_format_icon("saved", false, dark)), false, false, 0)?;
+    } else {
+        area.pack_end(OwnedWidget::new(LinkButton::new("https://example.org")?), false, true, 0)?;
+    }
+    let column = WidgetBox::new(BoxOrientation::Vertical, 0);
+    column.pack_start(OwnedWidget::new(root), true, true, 0)?;
+    column.pack_end(OwnedWidget::new(status.clone()), false, true, 0)?;
+    win.set_child(Some(&OwnedWidget::new(column)))?;
+
+    let display = GdkDisplay::new(":99")?;
+    let screen = GdkScreen::new(&display, 0, ":99.0")?;
+    let env = win.environment().style_environment();
+    let engine = StyleEngine::new(theme);
+    let _binding = engine.bind_screen(&env, &screen);
+    bind_subtree(&OwnedWidget::new(win.clone()), &screen, &env);
+    bind_subtree(&OwnedWidget::new(menu.clone()), &screen, &env);
+    if status_only {
+        use hex_toolkit::StatusbarStyle;
+        pin.set_active(true)?;
+        for style in [StatusbarStyle::Sunken, StatusbarStyle::Bevel, StatusbarStyle::Embossed, StatusbarStyle::Dashed] {
+            status.set_style(style)?;
+            for scale in [1, 2] {
+                let surface = win.render_offscreen_surface(528, 381, ScaleFactor::new(scale, 1)?)?;
+                save_png(dir, &format!("status_{variant}_{style:?}_{scale}x").to_lowercase(), &surface);
+            }
+        }
+        return Ok(());
+    }
+    for state in ["on", "open", "off", "hover", "list_hover", "list_disabled", "disabled"] {
+        for (widget, hover) in [(options.widget(), "hover"), (ideas.widget(), "list_hover")] {
+            if state == hover {
+                widget.set_state_flags(WidgetStateFlags::PRELIGHT, false)?;
+            } else {
+                widget.unset_state_flags(WidgetStateFlags::PRELIGHT)?;
+            }
+        }
+        ideas.widget().set_sensitive(state != "list_disabled")?;
+        if state == "disabled" { options.set_popup(None)?; }
+        options.body().set_active(state == "open")?;
+        if let Some(error) = options.take_error() { return Err(error.into()); }
+        if state == "open" {
+            assert!(menu.widget().is_visible());
+            menu.shell().select_item(&menu.shell().items()[1])?;
+        }
+        pin.set_active(state != "off")?;
+        for scale in [1, 2] {
+            let surface = win.render_offscreen_surface(528, 381, ScaleFactor::new(scale, 1)?)?;
+            // The popup has its own native window. In headless captures draw it
+            // on the same surface as the owner using the Menu widget's own painter.
+            let surface = if state == "open" {
+                use hex_toolkit::geometry::{GdkRectangle, PixelDimensions};
+                use hex_toolkit::widget::WidgetDrawContext;
+                let anchor = options.widget().allocation();
+                let popup = menu.widget();
+                let width = popup.get_preferred_width()?.natural;
+                let height = popup.get_preferred_height_for_width(width)?.natural;
+                let rect = GdkRectangle {
+                    x: anchor.x + anchor.width - width, y: anchor.y + anchor.height + GAP,
+                    width, height,
+                };
+                fn map_popup(obj: &OwnedWidget) -> Result<(), hex_toolkit::ToolkitError> {
+                    let widget = obj.widget_state();
+                    widget.set_mapped(widget.is_visible() && widget.is_child_visible())?;
+                    for child in obj.all_children()? { map_popup(&child)?; }
+                    Ok(())
+                }
+                menu.toplevel().expect("menu window").widget().show()?;
+                popup.size_allocate(rect)?;
+                for item in menu.shell().items() { map_popup(&OwnedWidget::new(item))?; }
+                let target = Rc::new(std::cell::RefCell::new(surface));
+                let ctx = WidgetDrawContext::new(target.clone(), PixelDimensions::new(528,381)?.bounds())
+                    .with_scale(ScaleFactor::new(scale, 1)?)?.with_direct_surface(true);
+                popup.draw_checked(&ctx)?;
+                drop(ctx);
+                Rc::try_unwrap(target).ok().expect("popup surface").into_inner()
+            } else { surface };
+            save_png(dir, &format!("notes_{variant}_{state}_{scale}x"), &surface);
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = args
@@ -395,6 +565,12 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("target/toggle_gallery"));
     std::fs::create_dir_all(&dir).expect("create dir");
 
+    let status_only = args.iter().any(|s| s == "--statusbar-only");
+    if status_only || args.iter().any(|s| s == "--notes-only") {
+        capture_notes(&dir, Theme::light(), "light", status_only).expect("light Notes capture");
+        capture_notes(&dir, Theme::dark(), "dark", status_only).expect("dark Notes capture");
+        return;
+    }
     let g = build_toggle_buttons_gallery(Theme::light(), false);
     let s = g
         .window
@@ -408,5 +584,7 @@ fn main() {
         .render_offscreen_surface(320, 340, ScaleFactor::new(2, 1).unwrap())
         .expect("render narrow toggle gallery");
     save_png(&dir, "hextk_toggle_buttons_narrow_200", &sn);
+    capture_notes(&dir, Theme::light(), "light", status_only).expect("light Notes capture");
+    capture_notes(&dir, Theme::dark(), "dark", status_only).expect("dark Notes capture");
     println!("Saved toggle button gallery captures in {}", dir.display());
 }

@@ -4,6 +4,10 @@ use crate::application::ApplicationMenu;
 use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::geometry::PixelRect;
 use crate::identity::OwnerId;
+use crate::icon_set::IconSize;
+use crate::image::{Image, ImageError, ImageIcon, ImageIconProvider, ImageIconRequest, ImagePixels};
+use crate::scaling::ScaleFactor;
+use crate::widget::ButtonImagePosition;
 use crate::menu::{Menu, MenuEnvironment, MenuId};
 use crate::popover::{Popover, PopoverAllocation, PopoverPosition};
 use crate::signal::HandlerId;
@@ -11,6 +15,7 @@ use crate::widget::{ToggleButton, WeakWidgetState, WidgetError, WidgetState};
 use crate::widget_object::{OwnedWidget, WidgetObject};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum MenuButtonDirection { None, Up, #[default] Down, Left, Right }
@@ -25,15 +30,50 @@ impl MenuButtonDirection {
 
 fn mb_err(kind: ErrorKind, detail: &'static str) -> ToolkitError { ToolkitError::new(ErrorDomain::Menu, kind, detail) }
 
+/// Symbolic icons share the current foreground and the image widget's scale cache.
+struct MenuIndicator;
+
+impl ImageIconProvider for MenuIndicator {
+    fn load(&self, request: &ImageIconRequest) -> Result<Option<Arc<ImagePixels>>, ImageError> {
+        self.load_for_scale(request, ScaleFactor::default())
+    }
+
+    fn load_for_scale(&self, request: &ImageIconRequest, scale: ScaleFactor) -> Result<Option<Arc<ImagePixels>>, ImageError> {
+        let ImageIcon::Name(name) = &request.icon else { return Ok(None); };
+        let path = match name.as_ref() {
+            "pan-down-symbolic" => "M3 5.5 L8 10.5 L13 5.5",
+            "pan-up-symbolic" => "M3 10.5 L8 5.5 L13 10.5",
+            "pan-start-symbolic" => "M10.5 3 L5.5 8 L10.5 13",
+            "pan-end-symbolic" => "M5.5 3 L10.5 8 L5.5 13",
+            "open-menu-symbolic" => "M2 3 H14 M2 8 H14 M2 13 H14",
+            _ => return Ok(None),
+        };
+        let size = i64::from(request.width.min(request.height).max(1));
+        let px = scale.snap_edge(size).unwrap_or(size).clamp(1, 256) as u32;
+        let ink = request.symbolic.as_ref()
+            .map(|s| s.foreground.convert(crate::color::RgbProfile::Srgb).color.to_pixel())
+            .unwrap_or_else(|| crate::toggle_style::ToggleStyle::current().off_ink);
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="{path}" fill="none" stroke="#{:02x}{:02x}{:02x}" stroke-opacity="{}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##,
+            ink.red, ink.green, ink.blue, f64::from(ink.alpha) / 255.0
+        );
+        let doc = crate::svg::SvgDocument::parse(svg.as_bytes())
+            .map_err(|_| mb_err(ErrorKind::Render, "menu indicator path"))?;
+        let pixels = doc.render(px, px, None)
+            .map_err(|_| mb_err(ErrorKind::Render, "menu indicator render"))?;
+        Ok(Some(Arc::new(pixels)))
+    }
+}
+
 struct PopoverBinding { source: Popover, identity: OwnerId, closed: HandlerId }
 impl PopoverBinding {
     fn release(self) -> Result<(), ToolkitError> { self.source.disconnect_closed(self.closed); self.source.detach_relative_owned(self.identity) }
 }
 
-struct MenuBinding { source: Menu, identity: OwnerId, deactivate: HandlerId }
+struct MenuBinding { source: Menu, identity: OwnerId, visibility: HandlerId }
 impl MenuBinding {
     fn release(self) -> Result<(), ToolkitError> {
-        self.source.shell().disconnect(self.deactivate);
+        self.source.widget().disconnect_changed(self.visibility);
         if self.source.attachment_identity() == Some(self.identity) { self.source.detach()?; }
         Ok(())
     }
@@ -97,7 +137,12 @@ impl MenuButton {
         btn.widget().get_style_context().expect("fresh menu button style is live").add_class("popup").expect("fresh menu button style accepts its class");
         let weak = btn.downgrade();
         btn.0.body.connect_toggled(move |c| {
-            if let Some(b) = weak.upgrade() { if let Err(e) = b.toggle_popup(c.current) { b.0.last_error.replace(Some(e)); } }
+            if let Some(b) = weak.upgrade() {
+                if let Err(e) = b.toggle_popup(c.current).and_then(|_| b.update_arrow()) {
+                    if c.current { let _ = b.0.body.set_active(false); }
+                    b.0.last_error.replace(Some(e));
+                }
+            }
         }).expect("fresh toggle is live");
         let weak = btn.downgrade();
         let h = btn.widget().connect_changed(move |c| {
@@ -173,26 +218,61 @@ impl MenuButton {
         Ok(())
     }
 
-    fn add_arrow(&self) -> Result<(), ToolkitError> {
-        let img = crate::image::Image::new();
-        img.set_from_icon_name(Some(self.get_direction().icon_name()), crate::icon_set::IconSize::BUTTON)?;
+    fn indicator_name(&self) -> &'static str {
+        use MenuButtonDirection::*;
+        let dir = self.get_direction();
+        if !self.0.body.is_active() { return dir.icon_name(); }
+        match dir { Down => Up, Up => Down, Left => Right, Right => Left, None => None }.icon_name()
+    }
+
+    fn indicator(&self) -> Result<Image, ToolkitError> {
+        let img = Image::new_from_icon_name(Some(self.indicator_name()), IconSize::BUTTON, Rc::new(MenuIndicator))?;
+        img.set_pixel_size(16)?;
         img.widget().show()?;
-        self.0.body.button().set_child(Some(&OwnedWidget::new(img.clone())))?;
+        Ok(img)
+    }
+
+    fn update_arrow(&self) -> Result<(), ToolkitError> {
+        if let Some(img) = self.arrow_image() {
+            img.set_from_icon_name(Some(self.indicator_name()), IconSize::BUTTON)?;
+        }
+        Ok(())
+    }
+
+    fn add_arrow(&self) -> Result<(), ToolkitError> {
+        let img = self.indicator()?;
+        self.set_child(Some(&OwnedWidget::new(img.clone())))?;
         self.0.state.borrow_mut().arrow = Some(img);
         Ok(())
     }
-    pub fn arrow_image(&self) -> Option<crate::image::Image> {
+
+    pub fn arrow_image(&self) -> Option<Image> {
         let arrow = self.0.state.borrow().arrow.clone()?;
-        self.0.body.button().get_child()?.widget_state().shares_state_with(&arrow.widget()).then_some(arrow)
+        let button = self.0.body.button();
+        let matches = button.image().is_some_and(|img| img.widget().shares_state_with(&arrow.widget()))
+            || button.get_child().is_some_and(|child| child.widget_state().shares_state_with(&arrow.widget()));
+        matches.then_some(arrow)
     }
+
     pub fn set_child(&self, child: Option<&OwnedWidget>) -> Result<(), ToolkitError> {
+        let button = self.0.body.button();
+        if button.image().is_some() && self.arrow_image().is_some() { button.set_image(None)?; }
+        button.set_child(child)?;
         self.0.state.borrow_mut().arrow = None;
-        self.0.body.button().set_child(child)?;
         Ok(())
     }
+
+    /// A labeled menu button has one hit target. The image follows the caption
+    /// using Button's normal layout, including its text direction and baseline.
     pub fn set_caption(&self, caption: &str) -> Result<(), ToolkitError> {
-        self.0.state.borrow_mut().arrow = None;
+        let button = self.0.body.button();
         self.0.body.set_label(caption)?;
+        button.set_image_position(ButtonImagePosition::Right)?;
+        button.set_image_spacing(9);
+        button.set_always_show_image(true)?;
+        let img = self.indicator()?;
+        button.set_image(Some(&img))?;
+        self.0.state.borrow_mut().arrow = Some(img);
         Ok(())
     }
     pub fn reset_caption(&self) -> Result<(), ToolkitError> { self.add_arrow() }
@@ -201,7 +281,7 @@ impl MenuButton {
         self.widget().ensure_live()?;
         if self.get_direction() == dir { return Ok(()); }
         self.0.state.borrow_mut().direction = dir;
-        if let Some(a) = self.arrow_image() { a.set_from_icon_name(Some(dir.icon_name()), crate::icon_set::IconSize::BUTTON)?; }
+        self.update_arrow()?;
         if let Some(p) = self.get_popover() { p.set_position(dir.position())?; }
         Ok(())
     }
@@ -273,10 +353,16 @@ impl MenuButton {
             let det = Rc::new(move |_: &_| { if let Some(b) = weak.upgrade() { b.source_detached(id, identity); } });
             m.attach_owned(&self.widget(), Some(det), identity)?;
             let weak = self.downgrade();
-            let deact = m.shell().connect_deactivate(move |_| {
-                if let Some(b) = weak.upgrade() { if let Err(e) = b.0.body.set_active(false) { b.0.last_error.replace(Some(e.into())); } }
-            });
-            let binding = MenuBinding { source: m.clone(), identity, deactivate: deact };
+            // Both shell dismissal and direct Menu::popdown hide the popup.
+            let visibility = m.widget().connect_changed(move |change| {
+                if let crate::widget::WidgetChange::Visible(c) = change && !c.current
+                    && let Some(b) = weak.upgrade()
+                    && let Err(e) = b.0.body.set_active(false)
+                {
+                    b.0.last_error.replace(Some(e));
+                }
+            })?;
+            let binding = MenuBinding { source: m.clone(), identity, visibility };
             if let Err(e) = m.widget().hide() { let _ = binding.release(); return Err(e.into()); }
             self.0.state.borrow_mut().popup = Some(binding);
         }

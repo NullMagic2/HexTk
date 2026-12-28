@@ -209,21 +209,10 @@ impl WidgetState {
         let children = self.style_traversal();
         if constraint < -1 { return Err(err_invalid_req()); }
         self.ensure_request_cache();
-        let (raw, baseline) = if axis == WidgetLayoutAxis::Vertical {
-            let supports_baseline = self.has_baseline_support()?;
-            self.call_class(|c| {
-                if supports_baseline {
-                    c.get_preferred_height_and_baseline_for_width(self, constraint)
-                } else if constraint < 0 {
-                    (c.get_preferred_height(self), NO_BASELINES)
-                } else { (c.get_preferred_height_for_width(self, constraint), NO_BASELINES) }
-            })?
+        let (raw, baseline) = if axis == WidgetLayoutAxis::Vertical && self.has_baseline_support()? {
+            self.call_class(|c| c.get_preferred_height_and_baseline_for_width(self, constraint))?
         } else {
-            let raw = self.call_class(|c| match constraint {
-                -1 => c.get_preferred_width(self),
-                h => c.get_preferred_width_for_height(self, h),
-            })?;
-            (raw, NO_BASELINES)
+            (self.call_class(|c| c.preferred_size(self, axis, constraint))?, NO_BASELINES)
         };
         drop(children);
         if raw.minimum < 0 || raw.natural < raw.minimum { return Err(err_invalid_req()); }
@@ -407,14 +396,14 @@ impl WidgetState {
         if !allocation_needed && !self.inner.allocation_needed.get() && !alloc_changed { return self.ensure_child_allocations(); }
         self.bump_layout_revision();
         self.inner.allocated_baseline.set(adj_base);
+        // Consume this allocation before callbacks can request another one
+        // (for example when wrapping text changes the required row height).
+        { let mut req = frame.request.borrow_mut(); req.allocate = false; req.allocate_child = false; }
         let children = self.style_traversal();
         self.inner.class.size_allocate(self, adjusted, adj_base)?;
         drop(children);
         if self.allocation() == adjusted { frame.committed_layout.set(Some(self.inner.layout_revision.get())); }
         self.inner.allocated.emit(&adjusted);
-        self.ensure_request_cache();
-        self.inner.allocation_needed.set(false);
-        { let mut req = self.inner.frame.request.borrow_mut(); req.allocate = false; req.allocate_child = false; }
         let cur_clip = self.clip();
         let size_changed = prev_alloc.width != adjusted.width || prev_alloc.height != adjusted.height
             || prev_clip.width != cur_clip.width || prev_clip.height != cur_clip.height;
@@ -424,16 +413,17 @@ impl WidgetState {
             let rects = [prev_clip, cur_clip];
             let moved = !self.get_has_window() && pos_changed;
             let resized = size_changed || prev_base != adj_base;
-            if moved { self.invalidate_allocation_damage(&rects, WindowDamageRecursion::None, false)?; }
-            if resized { self.invalidate_allocation_damage(&rects, WindowDamageRecursion::OwnedWindows, true)?; }
-            if moved || resized { self.queue_draw()?; }
+            if resized {
+                self.invalidate_allocation_damage(&rects, WindowDamageRecursion::OwnedWindows, true)?;
+            } else if moved {
+                self.invalidate_allocation_damage(&rects, WindowDamageRecursion::None, false)?;
+            }
         }
         if alloc_changed || prev_clip != cur_clip {
             if let Some(parent) = self.checked_container_parent()?
                 && parent.tagged_container().is_some_and(|c| c.reallocate_redraws() && parent.get_realized())
             {
                 parent.invalidate_allocation_damage(&[parent.clip()], WindowDamageRecursion::OwnedWindows, true)?;
-                parent.queue_draw()?;
             }
         }
         self.ensure_child_allocations()
@@ -445,27 +435,17 @@ impl WidgetState {
         recursion: WindowDamageRecursion,
         translate_own_window: bool,
     ) -> Result<(), ToolkitError> {
-        if !self.get_realized() { return Ok(()); }
-        if self.get_window().is_none() && self.in_raster_toplevel() {
-            let mut added = false;
-            {
-                let mut req = self.inner.frame.request.borrow_mut();
-                for &rect in rectangles {
-                    if rect.width > 0 && rect.height > 0 && !req.allocation_damage.contains(&rect) {
-                        req.allocation_damage.push(rect);
-                        added = true;
-                    }
-                }
-            }
-            if added {
-                self.invalidate_retained_drawing();
-                self.request_widget_phase(GdkFramePhase::Paint)?;
-            }
-            return Ok(());
+        // Clocked widgets and raster toplevels consume both clips in one paint.
+        if self.bound_frame_clock()?.is_some() || self.in_raster_toplevel() {
+            self.inner.frame.request.borrow_mut().allocation_damage.extend_from_slice(rectangles);
+            self.invalidate_retained_drawing();
+            return self.request_widget_phase(GdkFramePhase::Paint);
         }
-        let window = self.get_window().ok_or_else(err_unavail)?;
-        window.native_display().worker().wait_native(self.invalidate_damage(rectangles, recursion, translate_own_window))
-            .map_err(err_worker).and_then(|r| r).map_err(err_native_wrap)
+        if let Some(window) = self.get_window() {
+            window.native_display().worker().wait_native(self.invalidate_damage(rectangles, recursion, translate_own_window))
+                .map_err(err_worker).and_then(|r| r).map_err(err_native_wrap)?;
+        }
+        self.queue_draw()
     }
 
     async fn invalidate_damage(
@@ -855,6 +835,7 @@ impl WidgetDrawContext {
                 }
                 GpuDrawOp::GlyphQuad { rect, .. }
                 | GpuDrawOp::RoundedBox { rect, .. }
+                | GpuDrawOp::RoundedVerticalGradient { rect, .. }
                 | GpuDrawOp::ImageQuad { rect, .. }
                 | GpuDrawOp::DmabufQuad { rect, .. } => rect,
             };
@@ -911,8 +892,12 @@ impl WidgetDrawContext {
     }
 
     fn is_aligned_unit_opacity(&self) -> Result<bool, WidgetError> {
-        Ok(self.basis.is_none() && self.scale.denominator() == 1
+        Ok(self.basis.is_none()
             && self.checked_opacity()? == 1.0 && self.effective_clip().bounds.iter().all(|e| e.fract() == 0.0))
+    }
+
+    fn scale_f64(&self) -> f64 {
+        f64::from(self.scale.numerator()) / f64::from(self.scale.denominator())
     }
 
     pub(super) fn check_current(&self) -> Result<(), WidgetError> {
@@ -1420,16 +1405,85 @@ impl WidgetDrawContext {
     /// Paints a uniform rounded box (with optional border) using the GPU SDF shader when
     /// available or the fast analytical CPU fallback otherwise.
     pub fn fill_rounded_box(&self, bounds: PixelRect, radius: f64, fill: RgbaPixel, border_width: u32, border: RgbaPixel) -> Result<bool, WidgetError> {
+        self.fill_rounded_box_radii(bounds, [radius; 4], fill, f64::from(border_width), border)
+    }
+
+    /// Paints a rounded box with per-corner radii `[tl, tr, br, bl]` and optional uniform border
+    /// using the GPU SDF shader or analytical CPU fallback at integer and fractional scales.
+    pub(crate) fn fill_rounded_box_radii(
+        &self,
+        bounds: PixelRect,
+        radii: [f64; 4],
+        fill: RgbaPixel,
+        border_width: f64,
+        border: RgbaPixel,
+    ) -> Result<bool, WidgetError> {
         if self.output_profile != RgbProfile::Srgb || !self.is_aligned_unit_opacity()? { return Ok(false); }
         let (Ok(rect), Ok(clip)) = (self.device_rectangle(bounds), self.device_clip_rectangle(self.clip)) else { return Ok(false); };
         let target_bounds = self.target.borrow().dimensions().bounds();
         let Some(visible) = rect.intersection(clip).and_then(|a| a.intersection(target_bounds)) else { return Ok(true); };
-        let scale = f64::from(self.scale.numerator());
+        let scale = self.scale_f64();
         let (w, h) = (f64::from(rect.width()), f64::from(rect.height()));
-        let r = (radius.max(0.0) * scale).min(w * 0.5).min(h * 0.5);
-        let bw = (f64::from(border_width) * scale).min(w * 0.5).min(h * 0.5);
-        if fill.alpha == 0 && (bw <= 0.0 || border.alpha == 0) { return Ok(true); }
-        self.emit_rounded_box(rect, visible, [r; 4], fill, bw, border);
+        let phys_radii = scale_clamp_radii(radii, scale, w, h);
+        let bw = (border_width.max(0.0) * scale).min(w * 0.5).min(h * 0.5);
+        let bw = if bw > 0.0 && border.alpha != 0 { bw } else { 0.0 };
+        if fill.alpha == 0 && bw <= 0.0 { return Ok(true); }
+        self.emit_rounded_box(rect, visible, phys_radii, fill, bw, border);
+        Ok(true)
+    }
+
+    /// Paints a rounded box filled with a 3-stop vertical linear gradient (`top -> mid -> bottom`)
+    /// directly on the GPU SDF shader or via a fast analytical CPU path at any display scale.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fill_rounded_vertical_gradient(
+        &self,
+        bounds: PixelRect,
+        radii: [f64; 4],
+        top: RgbaPixel,
+        mid: RgbaPixel,
+        bottom: RgbaPixel,
+        grad_y0: f64,
+        grad_y1: f64,
+        mid_stop: f64,
+    ) -> Result<bool, WidgetError> {
+        if self.output_profile != RgbProfile::Srgb || !self.is_aligned_unit_opacity()? { return Ok(false); }
+        if top == mid && mid == bottom {
+            return self.fill_rounded_box_radii(bounds, radii, mid, 0.0, RgbaPixel::TRANSPARENT);
+        }
+        let (Ok(rect), Ok(clip)) = (self.device_rectangle(bounds), self.device_clip_rectangle(self.clip)) else { return Ok(false); };
+        let target_bounds = self.target.borrow().dimensions().bounds();
+        let Some(visible) = rect.intersection(clip).and_then(|a| a.intersection(target_bounds)) else { return Ok(true); };
+        let scale = self.scale_f64();
+        let (w, h) = (f64::from(rect.width()), f64::from(rect.height()));
+        let phys_radii = scale_clamp_radii(radii, scale, w, h);
+        let py0 = (grad_y0 - self.origin[1] as f64) * scale - self.device_offset[1] as f64;
+        let py1 = ((grad_y1 - self.origin[1] as f64) * scale - self.device_offset[1] as f64).max(py0 + 1.0);
+        let mid_s = mid_stop.clamp(0.001, 0.999);
+        if let Some(gpu_list) = &self.gpu_list {
+            gpu_list.borrow_mut().push(GpuDrawOp::RoundedVerticalGradient {
+                rect,
+                clip: visible,
+                radii: phys_radii.map(|v| v as f32),
+                top,
+                mid,
+                bottom,
+                y_span: [py0 as f32, py1 as f32],
+                mid_stop: mid_s as f32,
+            });
+        } else {
+            rasterize_rounded_vertical_gradient_cpu(
+                &mut self.target.borrow_mut(),
+                rect,
+                visible,
+                phys_radii,
+                top,
+                mid,
+                bottom,
+                py0,
+                py1,
+                mid_s,
+            );
+        }
         Ok(true)
     }
 
@@ -1442,7 +1496,7 @@ impl WidgetDrawContext {
         let (Ok(rect), Ok(clip)) = (self.device_rectangle(bounds), self.device_clip_rectangle(self.clip)) else { return Ok(false); };
         let target_bounds = self.target.borrow().dimensions().bounds();
         let Some(visible) = rect.intersection(clip).and_then(|a| a.intersection(target_bounds)) else { return Ok(true); };
-        let scale = f64::from(self.scale.numerator());
+        let scale = self.scale_f64();
         let (w, h) = (f64::from(rect.width()), f64::from(rect.height()));
         let resolve = |c: CssCornerRadius| ((c.x.resolve(f64::from(bounds.width())) * scale).max(0.0), (c.y.resolve(f64::from(bounds.height())) * scale).max(0.0));
         let corners = [
@@ -1758,7 +1812,7 @@ impl WidgetState {
         self.inner.frame.need_compute_expand.get() || computed.0 || computed.1
     }
 
-    pub(super) fn queue_layout_request(&self, resize: bool) -> Result<(), WidgetError> {
+    pub(crate) fn queue_layout_request(&self, resize: bool) -> Result<(), WidgetError> {
         let mut pending = vec![self.clone()];
         let mut visited = Vec::<WidgetState>::new();
         while let Some(widget) = pending.pop() {
@@ -1813,7 +1867,7 @@ impl WidgetState {
         let event = WidgetDraw { widget: self.clone(), context };
         let _children = self.style_traversal();
         let mut handled = self.inner.frame.draw.emit_handled(&event).is_some();
-        if !handled && !self.is_destroyed() { handled = self.inner.class.draw_checked(&event)?; }
+        if !handled && !self.is_destroyed() { handled = self.inner.class.draw(&event)?; }
         self.ensure_live()?;
         Ok(handled)
     }
@@ -2812,4 +2866,102 @@ fn rasterize_rounded_box_cpu(
 
     paint_band(target, ry0, mid_y0, radii[0], radii[1], true);
     paint_band(target, mid_y1, ry1, radii[3], radii[2], false);
+}
+
+fn scale_clamp_radii(radii: [f64; 4], scale: f64, w: f64, h: f64) -> [f64; 4] {
+    let r = radii.map(|v| (v.max(0.0) * scale).min(w * 0.5).min(h * 0.5));
+    let mut factor = 1.0_f64;
+    for (sum, span) in [(r[0] + r[1], w), (r[3] + r[2], w), (r[0] + r[3], h), (r[1] + r[2], h)] {
+        if sum > span && sum > 0.0 { factor = factor.min(span / sum); }
+    }
+    r.map(|v| v * factor)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_rounded_vertical_gradient_cpu(
+    target: &mut CpuSurface,
+    rect: PixelRect,
+    visible: PixelRect,
+    radii: [f64; 4], // [tl, tr, br, bl]
+    top: RgbaPixel,
+    mid: RgbaPixel,
+    bottom: RgbaPixel,
+    grad_y0: f64,
+    grad_y1: f64,
+    mid_stop: f64,
+) {
+    let lerp_ch = |a: u8, b: u8, t: f64| -> u8 {
+        (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round().clamp(0.0, 255.0) as u8
+    };
+    let lerp_px = |a: RgbaPixel, b: RgbaPixel, t: f64| -> RgbaPixel {
+        RgbaPixel::new(
+            lerp_ch(a.red, b.red, t),
+            lerp_ch(a.green, b.green, t),
+            lerp_ch(a.blue, b.blue, t),
+            lerp_ch(a.alpha, b.alpha, t),
+        )
+    };
+    let span = (grad_y1 - grad_y0).max(1.0);
+    let sample_row = |py: f64| -> RgbaPixel {
+        let t = ((py - grad_y0) / span).clamp(0.0, 1.0);
+        if t <= mid_stop {
+            lerp_px(top, mid, t / mid_stop)
+        } else {
+            lerp_px(mid, bottom, (t - mid_stop) / (1.0 - mid_stop))
+        }
+    };
+
+    let (rx0, ry0, rx1, ry1) = (rect.x(), rect.y(), rect.right(), rect.bottom());
+    let top_band = radii[0].max(radii[1]).ceil() as i64;
+    let bot_band = radii[2].max(radii[3]).ceil() as i64;
+    let mid_y0 = (ry0 + top_band).min(ry1);
+    let mid_y1 = (ry1 - bot_band).max(mid_y0);
+
+    let fill_row_span = |surface: &mut CpuSurface, y: i64, x0: i64, x1: i64, color: RgbaPixel| {
+        if color.alpha == 0 { return; }
+        let (cx0, cx1) = (x0.max(visible.x()), x1.min(visible.right()));
+        if cx1 <= cx0 { return; }
+        if let Some(row) = surface.row_mut(cx0 as u32, y as u32, (cx1 - cx0) as usize) {
+            if color.alpha == u8::MAX {
+                row.fill(color);
+            } else {
+                for dst in row {
+                    *dst = blend_pixel_over(*dst, color, 1.0);
+                }
+            }
+        }
+    };
+
+    for y in visible.y()..visible.bottom() {
+        let color = sample_row(y as f64 + 0.5);
+        if color.alpha == 0 { continue; }
+        if y >= mid_y0 && y < mid_y1 {
+            fill_row_span(target, y, rx0, rx1, color);
+            continue;
+        }
+        let is_top = y < mid_y0;
+        let (left_r, right_r) = if is_top { (radii[0], radii[1]) } else { (radii[3], radii[2]) };
+        let flat_x0 = (rx0 + left_r.ceil() as i64).min(rx1);
+        let flat_x1 = (rx1 - right_r.ceil() as i64).max(flat_x0);
+        fill_row_span(target, y, flat_x0, flat_x1, color);
+        let py = y as f64 + 0.5;
+        for (x0, x1, radius, is_left) in [(rx0, flat_x0, left_r, true), (flat_x1, rx1, right_r, false)] {
+            let (cx0, cx1) = (x0.max(visible.x()), x1.min(visible.right()));
+            if cx1 <= cx0 { continue; }
+            let cx = if is_left { rx0 as f64 + radius } else { rx1 as f64 - radius };
+            let cy = if is_top { ry0 as f64 + radius } else { ry1 as f64 - radius };
+            let dy = if is_top { (cy - py).max(0.0) } else { (py - cy).max(0.0) };
+            for x in cx0..cx1 {
+                let px = x as f64 + 0.5;
+                let dx = if is_left { (cx - px).max(0.0) } else { (px - cx).max(0.0) };
+                let cov = if radius > 0.0 && dx > 0.0 && dy > 0.0 {
+                    (0.5 - ((dx * dx + dy * dy).sqrt() - radius)).clamp(0.0, 1.0)
+                } else { 1.0 };
+                if cov <= 0.0 { continue; }
+                if let Some(dst) = target.pixel(x as u32, y as u32) {
+                    let _ = target.set_pixel(x as u32, y as u32, blend_pixel_over(dst, color, cov));
+                }
+            }
+        }
+    }
 }

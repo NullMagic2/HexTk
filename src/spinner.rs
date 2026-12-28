@@ -81,10 +81,9 @@ impl SpinnerWidgetClass {
 }
 impl WidgetClass for SpinnerWidgetClass {
     fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode { WidgetRequestMode::ConstantSize }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, _: i32) -> WidgetAxisSize { self.measure(axis) }
     fn size_allocate(&self, w: &WidgetState, a: GdkRectangle, _: i32) -> Result<(), ToolkitError> { w.set_allocation(a)?; w.set_clip(a) }
-    fn draw(&self, d: &crate::widget::WidgetDraw) -> bool { if let Some(s) = self.spinner() { let _ = s.draw_styled(&d.context); } false }
+    fn draw(&self, d: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> { if let Some(s) = self.spinner() { let _ = s.draw_styled(&d.context); } Ok(false) }
 }
 
 impl Spinner {

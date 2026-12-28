@@ -1787,20 +1787,14 @@ impl GdkNativeDisplay {
 
     pub async fn has_pending(&self) -> Result<bool, GdkNativeDesktopError> {
         self.refresh_native_keymap().await;
-        loop {
-            if !self.0.events.borrow().is_empty() { return Ok(true); }
-            let max = self.0.pending_event_poll.borrow().as_ref().map_or_else(
-                || if self.is_wayland() { crate::x11_worker::MAX_X11_WORKER_POLL_MESSAGES } else { 1 },
-                |p| p.maximum,
-            );
-            let poll = self.poll_events(max).await?;
+        while self.0.events.borrow().is_empty() {
+            let poll = self.poll_events(crate::x11_worker::MAX_X11_WORKER_POLL_MESSAGES).await?;
             self.0.protocol_messages.borrow_mut().extend(poll.other_messages);
             if poll.failure.is_some() { return Err(closed_error()); }
             self.refresh_native_keymap().await;
-            if poll.stop == crate::x11_worker::X11MessagePollStop::NoCompleteMessage {
-                return Ok(!self.0.events.borrow().is_empty());
-            }
+            if poll.stop == crate::x11_worker::X11MessagePollStop::NoCompleteMessage { break; }
         }
+        Ok(!self.0.events.borrow().is_empty())
     }
 
     pub async fn poll_events(&self, maximum: usize) -> Result<GdkNativeEventPoll, GdkNativeDesktopError> {
@@ -4235,9 +4229,22 @@ impl crate::gdk_event::GdkEventPoller for GdkNativeEventPoller {
         let (Some(native), Some(queues)) = (self.display.upgrade(), self.queues.upgrade()) else { return Err(closed()); };
         if native.identity() != *display { return Err(err_new(ErrorKind::ForeignChild, "gdk event: foreign display")); }
         let fetch = async {
-            while !queues.has_display_events(display) {
-                if !native.has_pending().await? { break; }
+            use crate::x11::X11EventKind::{Configure, Expose, Opaque};
+            // Resizing uncovers or obscures children between Configure events.
+            // Translate the burst in order, yielding at input or after 128 events.
+            const RESIZE_BATCH: usize = 128;
+            let mut resizing = false;
+            let mut count = 0;
+            while native.has_pending().await? {
+                match native.peek_queued_event().map(|e| e.kind) {
+                    Some(Configure { .. }) => resizing = true,
+                    Some(Expose { .. } | Opaque { event_type: VISIBILITY_NOTIFY_EVENT, .. }) if resizing => {}
+                    _ if resizing && queues.has_display_events(display) => break,
+                    _ => resizing = false,
+                }
                 native.translate_next_native(&queues).await?;
+                count += 1;
+                if (!resizing || count >= RESIZE_BATCH) && queues.has_display_events(display) { break; }
             }
             Ok::<(), GdkNativeDesktopError>(())
         };

@@ -25,6 +25,20 @@ pub enum GpuDrawOp {
         border_width: f32,
         border_color: RgbaPixel,
     },
+    /// Analytical anti-aliased rounded rectangle filled with a 3-stop vertical linear gradient.
+    RoundedVerticalGradient {
+        rect: PixelRect,
+        clip: PixelRect,
+        /// Corner radii in physical pixels: `[top_left, top_right, bottom_right, bottom_left]`.
+        radii: [f32; 4],
+        top: RgbaPixel,
+        mid: RgbaPixel,
+        bottom: RgbaPixel,
+        /// Physical Y coordinates `(start_y, end_y)` where gradient `t = 0.0` and `t = 1.0`.
+        y_span: [f32; 2],
+        /// Mid-stop position in `(0.0, 1.0)`.
+        mid_stop: f32,
+    },
     /// Anti-aliased grayscale glyph mask quad composited from the persistent GPU glyph atlas.
     GlyphQuad {
         key: u64,
@@ -160,12 +174,17 @@ impl GpuDrawList {
             *rect = visible;
         }
         self.ops.retain_mut(|op| {
+            let mut y_span_ref: Option<&mut [f32; 2]> = None;
             let (rect, scissor) = match op {
                 GpuDrawOp::FillRect { rect, .. } => (rect, None),
                 GpuDrawOp::RoundedBox { rect, clip, .. }
                 | GpuDrawOp::GlyphQuad { rect, clip, .. }
                 | GpuDrawOp::ImageQuad { rect, clip, .. }
                 | GpuDrawOp::DmabufQuad { rect, clip, .. } => (rect, Some(clip)),
+                GpuDrawOp::RoundedVerticalGradient { rect, clip, y_span, .. } => {
+                    y_span_ref = Some(y_span);
+                    (rect, Some(clip))
+                }
             };
             let Ok(position) = rect.translated(x, y) else { return false };
             if let Some(clip) = scissor {
@@ -174,6 +193,10 @@ impl GpuDrawList {
                 if position.intersection(crop).is_none() { return false; }
                 *rect = position;
                 *clip = crop;
+                if let Some(span) = y_span_ref {
+                    span[0] += y as f32;
+                    span[1] += y as f32;
+                }
             } else if let Some(crop) = position.intersection(visible) {
                 *rect = crop;
             } else {

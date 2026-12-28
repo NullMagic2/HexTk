@@ -205,6 +205,8 @@ const CREATE_WINDOW_BYTES: usize = CREATE_WINDOW_HEADER_BYTES + 2 * WORD_BYTES;
 const INPUT_OUTPUT_CLASS: u16 = 1;
 const ATTRIBUTE_BACKGROUND_PIXEL: u32 = 1 << 1;
 const ATTRIBUTE_BORDER_PIXEL: u32 = 1 << 3;
+const ATTRIBUTE_BIT_GRAVITY: u32 = 1 << 4;
+const NORTH_WEST_GRAVITY: u32 = 1;
 const ATTRIBUTE_EVENT_MASK: u32 = 1 << 11;
 const ATTRIBUTE_COLORMAP: u32 = 1 << 13;
 const EVENT_KEY_PRESS: u8 = 2;
@@ -1075,6 +1077,7 @@ impl X11Connection {
         }
         let bypass = input_only || override_redirect;
         let mut attrs = ATTRIBUTE_EVENT_MASK;
+        if !input_only { attrs |= ATTRIBUTE_BIT_GRAVITY; }
         if visual.is_some() { attrs |= ATTRIBUTE_COLORMAP | ATTRIBUTE_BORDER_PIXEL; }
         if screen.is_some() { attrs |= ATTRIBUTE_BACKGROUND_PIXEL; }
         if bypass { attrs |= CORE_OVERRIDE_REDIRECT_MASK; }
@@ -1093,6 +1096,7 @@ impl X11Connection {
         put_u32s(&mut bytes, &[visual_id, attrs]);
         if let Some(s) = screen { put_u32(&mut bytes, if visual.is_some() { 0 } else { s.black_pixel }); }
         if visual.is_some() { put_u32(&mut bytes, 0); }
+        if !input_only { put_u32(&mut bytes, NORTH_WEST_GRAVITY); }
         if bypass { put_u32(&mut bytes, u32::from(override_redirect)); }
         put_u32(&mut bytes, events.bits());
         if let Some((_, colormap)) = visual { put_u32(&mut bytes, colormap); }

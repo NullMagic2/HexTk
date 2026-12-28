@@ -6,7 +6,7 @@
 #![allow(unsafe_code)]
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
-use super::scene::{GpuDrawList, GpuDrawOp};
+use super::scene::{GpuDrawList, GpuDrawOp, QuadPixels};
 use super::vulkan::{
     PfnVkGetInstanceProcAddr, VkBufferImageCopy, VkCommandBuffer, VkDevice, VkDeviceMemory,
     VkDeviceSize, VkExtent2D, VkExtent3D, VkFlags, VkImage, VkImageCreateInfo,
@@ -520,8 +520,9 @@ struct PushConstants2D {
     border: [f32; 4],
     uv: [f32; 4],
     params: [f32; 4], // (viewport_w, viewport_h, border_width, mode)
+    extra: [f32; 4],  // mid gradient color (mode == 3)
 }
-const _: () = assert!(size_of::<PushConstants2D>() == 96);
+const _: () = assert!(size_of::<PushConstants2D>() == 112);
 
 type PfnCreateImageView =
     unsafe extern "C" fn(VkDevice, *const VkImageViewCreateInfo, *const c_void, *mut VkImageView) -> VkResult;
@@ -724,6 +725,21 @@ fn pack_images(sizes: &[(u32, u32)], start: (u32, u32), limit: u32) -> (Vec<Opti
     (slots, (width, height))
 }
 
+const MAX_CACHED_SHARED_IMAGES: usize = 64;
+const SHARED_IMAGE_LIFETIME: u64 = 120;
+
+struct CachedVkImage {
+    image_weak: std::sync::Weak<crate::image::ImagePixels>,
+    ptr: usize,
+    width: u32,
+    height: u32,
+    image: VkImage,
+    memory: VkDeviceMemory,
+    view: VkImageView,
+    desc_set: VkDescriptorSet,
+    used: u64,
+}
+
 struct CachedVkDmabuf {
     buffer_id: u64,
     width: u32,
@@ -779,6 +795,8 @@ pub(super) struct Vulkan2dState {
     desc_set: VkDescriptorSet,
     dmabuf_desc_pool: VkDescriptorPool,
     dmabufs: Vec<CachedVkDmabuf>,
+    img_desc_pool: VkDescriptorPool,
+    cached_images: Vec<CachedVkImage>,
     frame: u64,
     glyph_image: VkImage,
     glyph_mem: VkDeviceMemory,
@@ -1256,6 +1274,21 @@ impl Vulkan2dState {
         let mut dmabuf_desc_pool = 0u64;
         let _ = unsafe { (fns.create_desc_pool)(device, &dmabuf_dp_ci, ptr::null(), &mut dmabuf_desc_pool) };
 
+        let img_pool_size = VkDescriptorPoolSize {
+            ty: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: (MAX_CACHED_SHARED_IMAGES * 2) as u32,
+        };
+        let img_dp_ci = VkDescriptorPoolCreateInfo {
+            s_type: VK_STYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            max_sets: MAX_CACHED_SHARED_IMAGES as u32,
+            pool_size_count: 1,
+            p_pool_sizes: &img_pool_size,
+        };
+        let mut img_desc_pool = 0u64;
+        let _ = unsafe { (fns.create_desc_pool)(device, &img_dp_ci, ptr::null(), &mut img_desc_pool) };
+
         Ok(Self {
             fns,
             sampler,
@@ -1268,6 +1301,8 @@ impl Vulkan2dState {
             desc_set,
             dmabuf_desc_pool,
             dmabufs: Vec::new(),
+            img_desc_pool,
+            cached_images: Vec::new(),
             frame: 0,
             glyph_image,
             glyph_mem,
@@ -1294,7 +1329,14 @@ impl Vulkan2dState {
         for cached in std::mem::take(&mut self.dmabufs) {
             self.destroy_cached_dmabuf(win, cached);
         }
+        for cached in std::mem::take(&mut self.cached_images) {
+            self.destroy_cached_image(win, cached);
+        }
         unsafe {
+            if self.img_desc_pool != 0 {
+                (self.fns.destroy_desc_pool)(device, self.img_desc_pool, ptr::null());
+                self.img_desc_pool = 0;
+            }
             if self.dmabuf_desc_pool != 0 {
                 (self.fns.destroy_desc_pool)(device, self.dmabuf_desc_pool, ptr::null());
                 self.dmabuf_desc_pool = 0;
@@ -1353,6 +1395,106 @@ impl Vulkan2dState {
             if c.image != 0 { (win.fns.destroy_image)(d, c.image, ptr::null()); }
             if c.memory != 0 { (win.fns.free_memory)(d, c.memory, ptr::null()); }
         }
+    }
+
+    fn destroy_cached_image(&self, win: &VulkanWindow, c: CachedVkImage) {
+        let d = win.device;
+        unsafe {
+            if self.img_desc_pool != 0 && c.desc_set != 0 {
+                let _ = (self.fns.free_desc_sets)(d, self.img_desc_pool, 1, &c.desc_set);
+            }
+            if c.view != 0 { (self.fns.destroy_image_view)(d, c.view, ptr::null()); }
+            if c.image != 0 { (win.fns.destroy_image)(d, c.image, ptr::null()); }
+            if c.memory != 0 { (win.fns.free_memory)(d, c.memory, ptr::null()); }
+        }
+    }
+
+    fn retire_cached_images(&mut self, win: &VulkanWindow) {
+        let frame = self.frame;
+        let mut i = 0;
+        while i < self.cached_images.len() {
+            let keep = self.cached_images[i].image_weak.strong_count() > 0
+                && frame.saturating_sub(self.cached_images[i].used) < SHARED_IMAGE_LIFETIME;
+            if keep {
+                i += 1;
+            } else {
+                let old = self.cached_images.swap_remove(i);
+                self.destroy_cached_image(win, old);
+            }
+        }
+    }
+
+    /// Returns `(desc_set, needs_upload, target_vk_image)` for a shared `Arc<ImagePixels>`.
+    fn cached_or_alloc_shared_image(
+        &mut self,
+        win: &VulkanWindow,
+        image: &std::sync::Arc<crate::image::ImagePixels>,
+    ) -> Option<(VkDescriptorSet, Option<VkImage>)> {
+        if self.img_desc_pool == 0 {
+            return None;
+        }
+        let d = image.dimensions();
+        let (w, h) = (d.width(), d.height());
+        let max_side = win.max_image_side();
+        if w == 0 || h == 0 || w > max_side || h > max_side {
+            return None;
+        }
+        let key = std::sync::Arc::as_ptr(image) as usize;
+        let frame = self.frame;
+        if let Some(entry) = self.cached_images.iter_mut().find(|c| {
+            c.ptr == key && c.width == w && c.height == h && c.image_weak.strong_count() > 0
+        }) {
+            entry.used = frame;
+            return Some((entry.desc_set, None));
+        }
+        if self.cached_images.len() >= MAX_CACHED_SHARED_IMAGES
+            && let Some((oldest, _)) = self.cached_images.iter().enumerate().min_by_key(|(_, c)| c.used)
+        {
+            let old = self.cached_images.swap_remove(oldest);
+            self.destroy_cached_image(win, old);
+        }
+        let (vk_image, memory, view) =
+            create_atlas_image(win, &self.fns, w, h, VK_FORMAT_R8G8B8A8_UNORM).ok()?;
+        let dsa = VkDescriptorSetAllocateInfo {
+            s_type: VK_STYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            descriptor_pool: self.img_desc_pool,
+            descriptor_set_count: 1,
+            p_set_layouts: &self.desc_set_layout,
+        };
+        let mut desc_set = 0u64;
+        if unsafe { (self.fns.allocate_desc_sets)(win.device, &dsa, &mut desc_set) } != VK_SUCCESS {
+            unsafe {
+                (self.fns.destroy_image_view)(win.device, view, ptr::null());
+                (win.fns.destroy_image)(win.device, vk_image, ptr::null());
+                (win.fns.free_memory)(win.device, memory, ptr::null());
+            }
+            return None;
+        }
+        let glyph_info = VkDescriptorImageInfo {
+            sampler: self.sampler,
+            image_view: self.glyph_view,
+            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        let img_info = VkDescriptorImageInfo {
+            sampler: self.sampler,
+            image_view: view,
+            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        let writes = [write_img_desc(desc_set, 0, &glyph_info), write_img_desc(desc_set, 1, &img_info)];
+        unsafe { (self.fns.update_desc_sets)(win.device, 2, writes.as_ptr(), 0, ptr::null()) };
+        self.cached_images.push(CachedVkImage {
+            image_weak: std::sync::Arc::downgrade(image),
+            ptr: key,
+            width: w,
+            height: h,
+            image: vk_image,
+            memory,
+            view,
+            desc_set,
+            used: frame,
+        });
+        Some((desc_set, Some(vk_image)))
     }
 
     pub(super) fn try_import_dmabuf(win: &mut VulkanWindow, dmabuf: &crate::dmabuf::DmabufFrame) -> Result<(), GpuError> {
@@ -1613,8 +1755,9 @@ impl Vulkan2dState {
             state.frame += 1;
             state.ensure_framebuffer(win.device, win.rgba_image, w, h)?;
 
-            // Wait for any previous frame BEFORE evicting cached DMA-BUFs or writing staging!
+            // Wait for any previous frame BEFORE evicting cached DMA-BUFs/images or writing staging!
             win.wait_previous_frame();
+            state.retire_cached_images(win);
 
             // Reset glyph atlas between frames (never mid-frame) if it is nearly full.
             if state.glyph_cursor_y > GLYPH_ATLAS_DIM * 3 / 4 {
@@ -1624,11 +1767,13 @@ impl Vulkan2dState {
                 state.glyph_row_h = 0;
             }
 
-            // Collect glyph uploads, per-frame ImageQuad uploads, and zero-copy DMA-BUF imports.
+            // Collect glyph uploads, cached shared image uploads, per-frame ImageQuad uploads, and zero-copy DMA-BUF imports.
             let mut staging_bytes: usize = 0;
             let mut glyph_copies: Vec<(usize, AtlasSlot, &[u8])> = Vec::new();
             let mut img_copies: Vec<(usize, AtlasSlot, usize)> = Vec::new();
+            let mut shared_img_copies: Vec<(usize, VkImage, u32, u32, usize)> = Vec::new();
             let mut op_slots: Vec<Option<AtlasSlot>> = vec![None; list.ops.len()];
+            let mut op_cached_img: Vec<Option<(VkDescriptorSet, [f32; 4])>> = vec![None; list.ops.len()];
             let mut op_dmabuf_sets: Vec<Option<VkDescriptorSet>> = vec![None; list.ops.len()];
             let mut dmabuf_fallbacks: HashMap<usize, Vec<crate::surface::RgbaPixel>> = HashMap::new();
             let mut images: Vec<(usize, (u32, u32))> = Vec::new();
@@ -1661,7 +1806,29 @@ impl Vulkan2dState {
                         }
                     }
                     GpuDrawOp::ImageQuad { src_w, src_h, pixels, .. } => {
-                        if pixels.covers(*src_w, *src_h) { images.push((idx, (*src_w, *src_h))); }
+                        if !pixels.covers(*src_w, *src_h) {
+                            continue;
+                        }
+                        if let QuadPixels::Shared { image, x, y } = pixels
+                            && let Some((ds, upload_img)) = state.cached_or_alloc_shared_image(win, image)
+                        {
+                            let d = image.dimensions();
+                            let (iw, ih) = (d.width() as f32, d.height() as f32);
+                            let uv = [
+                                *x as f32 / iw,
+                                *y as f32 / ih,
+                                (*x + *src_w) as f32 / iw,
+                                (*y + *src_h) as f32 / ih,
+                            ];
+                            if let Some(vk_img) = upload_img {
+                                staging_bytes = (staging_bytes + 3) & !3;
+                                shared_img_copies.push((staging_bytes, vk_img, d.width(), d.height(), idx));
+                                staging_bytes += d.width() as usize * d.height() as usize * 4;
+                            }
+                            op_cached_img[idx] = Some((ds, uv));
+                            continue;
+                        }
+                        images.push((idx, (*src_w, *src_h)));
                     }
                     GpuDrawOp::DmabufQuad { frame, linear_filter, .. } => {
                         let _ = frame.wait_acquire_fence(50);
@@ -1706,6 +1873,17 @@ impl Vulkan2dState {
                 unsafe {
                     for (off, _, bytes) in &glyph_copies {
                         ptr::copy_nonoverlapping(bytes.as_ptr(), win.staging_ptr.add(*off), bytes.len());
+                    }
+                    for (off, _, w, h, op_idx) in &shared_img_copies {
+                        if let GpuDrawOp::ImageQuad { pixels: QuadPixels::Shared { image, .. }, .. } = &list.ops[*op_idx] {
+                            let dst = std::slice::from_raw_parts_mut(
+                                win.staging_ptr.add(*off).cast::<u32>(),
+                                (*w as usize) * (*h as usize),
+                            );
+                            for (word, px) in dst.iter_mut().zip(image.surface().pixels().iter()) {
+                                *word = u32::from_ne_bytes([px.red, px.green, px.blue, px.alpha]);
+                            }
+                        }
                     }
                     for (off, slot, op_idx) in &img_copies {
                         let dst = std::slice::from_raw_parts_mut(win.staging_ptr.add(*off).cast::<u32>(), (slot.w as usize) * (slot.h as usize));
@@ -1761,6 +1939,13 @@ impl Vulkan2dState {
                 }
                 win.barrier(state.img_image, subres, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
                 state.img_initialized = true;
+            }
+
+            for &(off, vk_img, w, h, _) in &shared_img_copies {
+                win.barrier(vk_img, subres, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                let copy = mk_copy(off, AtlasSlot { x: 0, y: 0, w, h });
+                unsafe { (win.fns.cmd_copy_buffer_to_image)(cmd, win.staging_buf, vk_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy); }
+                win.barrier(vk_img, subres, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
             }
 
             for entry in &mut state.dmabufs {
@@ -1876,26 +2061,37 @@ impl Vulkan2dState {
                     let (target_set, sc, pc) = match op {
                         GpuDrawOp::FillRect { rect, color } => (
                             None, to_scissor(list.clip),
-                            PushConstants2D { rect: rect_f(*rect), radii: [0.0; 4], fill: rgba_f(*color), border: [0.0; 4], uv: [0.0; 4], params: [wf, hf, 0.0, 0.0] },
+                            PushConstants2D { rect: rect_f(*rect), radii: [0.0; 4], fill: rgba_f(*color), border: [0.0; 4], uv: [0.0; 4], params: [wf, hf, 0.0, 0.0], extra: [0.0; 4] },
                         ),
                         GpuDrawOp::RoundedBox { rect, clip, radii, fill, border_width, border_color } => {
                             let Some(sc) = clip.intersection(list.clip) else { continue };
-                            (None, to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: *radii, fill: rgba_f(*fill), border: rgba_f(*border_color), uv: [0.0; 4], params: [wf, hf, *border_width, 0.0] })
+                            (None, to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: *radii, fill: rgba_f(*fill), border: rgba_f(*border_color), uv: [0.0; 4], params: [wf, hf, *border_width, 0.0], extra: [0.0; 4] })
+                        }
+                        GpuDrawOp::RoundedVerticalGradient { rect, clip, radii, top, mid, bottom, y_span, mid_stop } => {
+                            let Some(sc) = clip.intersection(list.clip) else { continue };
+                            (None, to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: *radii, fill: rgba_f(*top), border: rgba_f(*bottom), uv: [y_span[0], y_span[1], *mid_stop, 0.0], params: [wf, hf, 0.0, 3.0], extra: rgba_f(*mid) })
                         }
                         GpuDrawOp::GlyphQuad { rect, clip, color, .. } => {
                             let (Some(slot), Some(sc)) = (op_slots[idx], clip.intersection(list.clip)) else { continue };
-                            (Some(state.desc_set), to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: [0.0; 4], fill: rgba_f(*color), border: [0.0; 4], uv: slot_uv(slot, [inv_glyph; 2]), params: [wf, hf, 0.0, 1.0] })
+                            (Some(state.desc_set), to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: [0.0; 4], fill: rgba_f(*color), border: [0.0; 4], uv: slot_uv(slot, [inv_glyph; 2]), params: [wf, hf, 0.0, 1.0], extra: [0.0; 4] })
                         }
                         GpuDrawOp::ImageQuad { rect, clip, .. } => {
-                            let (Some(slot), Some(sc)) = (op_slots[idx], clip.intersection(list.clip)) else { continue };
-                            (Some(state.desc_set), to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: [0.0; 4], fill: [1.0; 4], border: [0.0; 4], uv: slot_uv(slot, inv_img), params: [wf, hf, 0.0, 2.0] })
+                            let Some(sc) = clip.intersection(list.clip) else { continue };
+                            let (ds, uv) = if let Some((ds, uv)) = op_cached_img[idx] {
+                                (ds, uv)
+                            } else if let Some(slot) = op_slots[idx] {
+                                (state.desc_set, slot_uv(slot, inv_img))
+                            } else {
+                                continue;
+                            };
+                            (Some(ds), to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: [0.0; 4], fill: [1.0; 4], border: [0.0; 4], uv, params: [wf, hf, 0.0, 2.0], extra: [0.0; 4] })
                         }
                         GpuDrawOp::DmabufQuad { rect, clip, radii, frame, .. } => {
                             let Some(sc) = clip.intersection(list.clip) else { continue };
                             let (ds, uv) = if let Some(ds) = op_dmabuf_sets[idx] { (ds, frame.normalized_uv()) }
                                 else if let Some(slot) = op_slots[idx] { (state.desc_set, slot_uv(slot, inv_img)) }
                                 else { continue };
-                            (Some(ds), to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: *radii, fill: [1.0; 4], border: [0.0; 4], uv, params: [wf, hf, 0.0, 2.0] })
+                            (Some(ds), to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: *radii, fill: [1.0; 4], border: [0.0; 4], uv, params: [wf, hf, 0.0, 2.0], extra: [0.0; 4] })
                         }
                     };
                     if let Some(ds) = target_set && ds != current_desc_set {

@@ -321,12 +321,11 @@ impl ViewportWidgetClass {
 }
 
 impl WidgetClass for ViewportWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
-    fn draw(&self, draw: &WidgetDraw) -> bool {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         if let Some(owner) = self.owner() {
             if let Err(e) = owner.draw_class(draw) { owner.inner.class_error.replace(Some(e)); }
         }
-        false
+        Ok(false)
     }
     fn adjust_size_request(&self, w: &WidgetState, a: WidgetLayoutAxis, r: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError> {
         adjust_container_size_request(w, a, r)
@@ -352,10 +351,7 @@ impl WidgetClass for ViewportWidgetClass {
             WidgetRequestMode::ConstantSize
         })
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, UNSET_WIDGET_SIZE_REQUEST) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, UNSET_WIDGET_SIZE_REQUEST) }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size) }
     fn realize(&self, _: &WidgetState) -> Result<(), ToolkitError> { self.native_owner()?.realize_native() }
     fn map<'a>(&'a self, _: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(async move { self.native_owner()?.map_native().await }) }
     fn unmap<'a>(&'a self, _: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(async move { self.native_owner()?.unmap_native().await }) }

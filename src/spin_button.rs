@@ -15,10 +15,10 @@ use crate::range::RangeAction;
 use crate::signal::{HandledSignal, HandlerId, Signal};
 use crate::widget::{
     WidgetAccelRequest, WidgetChange, WidgetChildNotification, WidgetClass, WidgetDragDataReceived,
-    WidgetDragDataRequest, WidgetDragDestinationEvent, WidgetDragFailure, WidgetDragLeave,
+    WidgetDragDataRequest, WidgetDragDestinationEvent, WidgetDragLeave,
     WidgetDragSourceEvent, WidgetDraw, WidgetError, WidgetEvent, WidgetFocusRequest,
-    WidgetHelpRequest, WidgetLegacyState, WidgetNativeClassFuture, WidgetParentEvent,
-    WidgetSelectionGet, WidgetSelectionReceived, WidgetState, WidgetStateFlagsChange,
+    WidgetHelpRequest, WidgetNativeClassFuture, WidgetParentEvent,
+    WidgetState, WidgetStateFlagsChange,
     WidgetTooltipQuery,
 };
 use crate::widget_layout::{
@@ -1110,10 +1110,13 @@ impl WidgetClass for SpinWidgetClass {
             Ok(first.or(self.parent.unrealize(w).await?))
         })
     }
-    fn get_preferred_width(&self, w: &WidgetState) -> WidgetAxisSize { self.width(self.parent.get_preferred_width(w)) }
-    fn get_preferred_height(&self, w: &WidgetState) -> WidgetAxisSize { self.get_preferred_height_and_baseline_for_width(w, -1).0 }
-    fn get_preferred_width_for_height(&self, w: &WidgetState, h: i32) -> WidgetAxisSize { self.width(self.parent.get_preferred_width_for_height(w, h)) }
-    fn get_preferred_height_for_width(&self, w: &WidgetState, width: i32) -> WidgetAxisSize { self.get_preferred_height_and_baseline_for_width(w, width).0 }
+    fn preferred_size(&self, w: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize {
+        if axis == WidgetLayoutAxis::Horizontal {
+            self.width(self.parent.preferred_size(w, axis, for_size))
+        } else {
+            self.get_preferred_height_and_baseline_for_width(w, for_size).0
+        }
+    }
     fn get_preferred_height_and_baseline_for_width(&self, w: &WidgetState, width: i32) -> (WidgetAxisSize, WidgetBaselines) {
         self.measured(WidgetLayoutAxis::Vertical, self.parent.get_preferred_height_and_baseline_for_width(w, self.entry_width(width)))
     }
@@ -1127,8 +1130,8 @@ impl WidgetClass for SpinWidgetClass {
         if let Err(e) = s.allocate_panels() { s.keep_class_error(e); }
         Ok(())
     }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
-        let h = self.parent.draw_checked(draw)?;
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+        let h = self.parent.draw(draw)?;
         if let Some(s) = self.spin() { if let Err(e) = s.paint_panels(draw) { s.keep_class_error(e); } }
         Ok(h)
     }
@@ -1175,10 +1178,7 @@ impl WidgetClass for SpinWidgetClass {
     }
 
     fwd_parent! {
-        fn parent_set(&self, e: &WidgetParentEvent);
         fn hierarchy_changed(&self, e: &WidgetParentEvent);
-        fn screen_changed(&self, e: &WidgetParentEvent);
-        fn composited_changed(&self, w: &WidgetState) -> Result<(), ToolkitError>;
         fn get_accessible(&self, w: &WidgetState) -> Result<crate::accessibility::Accessible, ToolkitError>;
         fn drag_begin(&self, e: &WidgetDragSourceEvent);
         fn drag_end(&self, e: &WidgetDragSourceEvent);
@@ -1186,19 +1186,14 @@ impl WidgetClass for SpinWidgetClass {
         fn drag_data_get(&self, r: &WidgetDragDataRequest);
         fn drag_motion(&self, e: &WidgetDragDestinationEvent) -> bool;
         fn drag_drop(&self, e: &WidgetDragDestinationEvent) -> bool;
-        fn drag_failed(&self, e: &WidgetDragFailure) -> bool;
         fn drag_leave(&self, e: &WidgetDragLeave);
         fn drag_data_received(&self, e: &WidgetDragDataReceived);
-        fn selection_get(&self, r: &WidgetSelectionGet);
-        fn selection_received(&self, e: &WidgetSelectionReceived);
         fn compute_expand(&self, w: &WidgetState, h: &mut bool, v: &mut bool) -> Result<(), ToolkitError>;
         fn focus(&self, r: &WidgetFocusRequest) -> Result<bool, WidgetError>;
         fn move_focus(&self, r: &WidgetFocusRequest) -> Result<(), WidgetError>;
         fn keynav_failed(&self, r: &WidgetFocusRequest) -> Result<bool, WidgetError>;
         fn popup_menu(&self, w: &WidgetState) -> Result<bool, WidgetError>;
         fn can_activate_accel(&self, r: &WidgetAccelRequest) -> Result<bool, WidgetError>;
-        fn draw(&self, d: &WidgetDraw) -> bool;
-        fn state_changed(&self, w: &WidgetState, p: WidgetLegacyState);
         fn mnemonic_activate(&self, w: &WidgetState, g: bool) -> Result<bool, WidgetError>;
         fn show_help(&self, r: &WidgetHelpRequest) -> Result<bool, ToolkitError>;
         fn query_tooltip(&self, q: &WidgetTooltipQuery) -> Result<bool, ToolkitError>;
@@ -1212,22 +1207,12 @@ impl WidgetClass for SpinWidgetClass {
         fn direction_changed(&self, w: &WidgetState, p: WidgetLayoutDirection);
         fn event(&self, e: &WidgetEvent) -> bool;
         fn touch_event(&self, e: &WidgetEvent) -> bool;
-        fn delete_event(&self, e: &WidgetEvent) -> bool;
-        fn destroy_event(&self, e: &WidgetEvent) -> bool;
         fn focus_in_event(&self, e: &WidgetEvent) -> bool;
-        fn configure_event(&self, e: &WidgetEvent) -> bool;
-        fn map_event(&self, e: &WidgetEvent) -> bool;
-        fn unmap_event(&self, e: &WidgetEvent) -> bool;
         fn window_state_event(&self, e: &WidgetEvent) -> bool;
-        fn property_notify_event(&self, e: &WidgetEvent) -> bool;
         fn selection_clear_event(&self, e: &WidgetEvent) -> bool;
         fn selection_request_event(&self, e: &WidgetEvent) -> bool;
         fn selection_notify_event(&self, e: &WidgetEvent) -> bool;
-        fn proximity_in_event(&self, e: &WidgetEvent) -> bool;
-        fn proximity_out_event(&self, e: &WidgetEvent) -> bool;
-        fn visibility_notify_event(&self, e: &WidgetEvent) -> bool;
         fn grab_broken_event(&self, e: &WidgetEvent) -> bool;
-        fn damage_event(&self, e: &WidgetEvent) -> bool;
         fn get_request_mode(&self, w: &WidgetState) -> WidgetRequestMode;
         fn has_baseline_support(&self, w: &WidgetState) -> bool;
         fn adjust_size_request(&self, w: &WidgetState, a: WidgetLayoutAxis, r: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError>;

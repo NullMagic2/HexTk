@@ -41,14 +41,12 @@ const DRAG_ATOMS: [&str; 20] = [
     "TIMESTAMP", "DELETE", "NULL",
 ];
 
-fn derr(kind: ErrorKind, msg: &'static str) -> ToolkitError { ToolkitError::new(ErrorDomain::Native, kind, msg) }
-fn dmsg(kind: ErrorKind, msg: String) -> ToolkitError { ToolkitError::message(ErrorDomain::Native, kind, msg) }
-fn werr(e: impl std::fmt::Debug) -> ToolkitError { dmsg(ErrorKind::Native, format!("gdk drag: window: {e:?}")) }
-fn nerr(e: impl std::fmt::Debug) -> ToolkitError { dmsg(ErrorKind::Native, format!("gdk drag: native: {e:?}")) }
-fn serr(e: impl std::fmt::Debug) -> ToolkitError { dmsg(ErrorKind::Io, format!("gdk drag: selection: {e:?}")) }
-fn invalid_state() -> ToolkitError { derr(ErrorKind::InvalidArgument, "gdk drag: invalid state") }
-fn wrong_reply() -> ToolkitError { derr(ErrorKind::InvalidArgument, "gdk drag: wrong reply") }
-fn invalid_offer() -> ToolkitError { derr(ErrorKind::InvalidArgument, "gdk drag: invalid offer") }
+fn werr(e: impl std::fmt::Debug) -> ToolkitError { ToolkitError::message(ErrorDomain::Native, ErrorKind::Native, format!("gdk drag: window: {e:?}")) }
+fn nerr(e: impl std::fmt::Debug) -> ToolkitError { ToolkitError::message(ErrorDomain::Native, ErrorKind::Native, format!("gdk drag: native: {e:?}")) }
+fn serr(e: impl std::fmt::Debug) -> ToolkitError { ToolkitError::message(ErrorDomain::Native, ErrorKind::Io, format!("gdk drag: selection: {e:?}")) }
+fn invalid_state() -> ToolkitError { ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "gdk drag: invalid state") }
+fn wrong_reply() -> ToolkitError { ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "gdk drag: wrong reply") }
+fn invalid_offer() -> ToolkitError { ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "gdk drag: invalid offer") }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GdkDragProtocol { None, Xdnd, RootWindow, Wayland, Ole }
@@ -395,7 +393,6 @@ impl GdkDragContext {
     pub fn get_dest_window(&self) -> Option<X11PeerWindow> { self.0.state.borrow().destination }
     pub(crate) fn get_device(&self) -> GdkDevice { self.0.state.borrow().device.clone() }
     pub fn get_drag_window(&self) -> Option<GdkWindow> { self.0.icon.clone() }
-    pub(crate) fn get_protocol(&self) -> GdkDragProtocol { self.0.state.borrow().protocol }
     pub fn get_selected_action(&self) -> Option<GdkDragAction> { self.0.state.borrow().selected }
     pub fn get_source_window(&self) -> GdkWindow { self.0.source.clone() }
     pub fn get_suggested_action(&self) -> Option<GdkDragAction> { self.0.state.borrow().suggested }
@@ -527,7 +524,7 @@ impl GdkDragContext {
         icon: Option<&GdkWindow>, time: u32,
     ) -> Result<Self, ToolkitError> {
         if source.get_display() != device.get_display() || icon.is_some_and(|i| i.get_display() != source.get_display()) {
-            return Err(derr(ErrorKind::InvalidArgument, "gdk drag: display mismatch"));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "gdk drag: display mismatch"));
         }
         if offers.is_empty() || actions.bits() == 0 { return Err(invalid_offer()); }
         let worker = source.native_display().worker();
@@ -569,7 +566,7 @@ impl GdkDragContext {
                     let bytes = ready_map
                         .get(mime)
                         .cloned()
-                        .ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: wayland offer unavailable"))?;
+                        .ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk drag: wayland offer unavailable"))?;
                     Ok(Box::new(std::io::Cursor::new(bytes)) as Box<dyn std::io::Read + Send>)
                 }) as crate::wayland::WaylandStreamOpen
             });
@@ -595,11 +592,12 @@ impl GdkDragContext {
         }
         if !is_wayland_drag {
             change_atom_list(&worker, window, atoms["XdndTypeList"], atom_type, native_offers.iter().map(|o| o.target.id()).collect()).await?;
-            change_atom_list(&worker, window, atoms["XdndActionList"], atom_type, action_atom_ids(&atoms, actions)).await?;
+            let action_ids = GdkDragAction::ALL.into_iter().filter(|a| actions.contains(*a)).map(|a| atoms[a.atom_name()].id()).collect();
+            change_atom_list(&worker, window, atoms["XdndActionList"], atom_type, action_ids).await?;
             let selection = atoms[GDK_DRAG_SELECTION_NAME];
             native(&worker, X11NativeDesktopOperation::SelectionOwnerSet { selection, window: Some(window), time }).await?;
             if !owns_selection(&worker, selection, source_peer).await? {
-                return Err(derr(ErrorKind::Io, "gdk drag: selection not owned"));
+                return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Io, "gdk drag: selection not owned"));
             }
         }
         let (icon, owned_icon) = match icon {
@@ -629,7 +627,7 @@ impl GdkDragContext {
         provider: Option<Rc<GdkDragSelectionProvider>>, x_root: i32, y_root: i32,
     ) -> Result<Self, ToolkitError> {
         if source.get_display() != device.get_display() {
-            return Err(derr(ErrorKind::InvalidArgument, "gdk drag: display mismatch"));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "gdk drag: display mismatch"));
         }
         source.ensure_native().map_err(werr)?;
         let worker = source.native_display().worker();
@@ -693,24 +691,24 @@ impl GdkDragContext {
         self.require_dragging()?;
         self.retire_managed();
         if native.identity() != self.0.source.get_display() || native.is_closed() {
-            return Err(derr(ErrorKind::InvalidArgument, "gdk drag: display mismatch"));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "gdk drag: display mismatch"));
         }
         let windows = crate::gdk_window::GdkWindowDisplay::from_native(native).map_err(werr)?;
         if windows.lookup_native_window(self.0.source_peer.id()).is_none_or(|w| !w.downgrade().shares_state_with(&self.0.source.downgrade())) {
-            return Err(derr(ErrorKind::InvalidArgument, "gdk drag: display mismatch"));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "gdk drag: display mismatch"));
         }
         let observed = self.0.source.get_screen().await.map_err(werr)?;
         let screen = (0..native.get_n_screens()).filter_map(|i| native.get_screen(i))
             .find(|s| s.get_root_window().id() == observed.root)
-            .ok_or_else(|| derr(ErrorKind::InvalidArgument, "gdk drag: display mismatch"))?;
+            .ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "gdk drag: display mismatch"))?;
         let device = self.get_device();
         if device.is_retired() || !device.core_pair_authority() { return Err(invalid_state()); }
         let window = crate::gdk_device::GdkDeviceWindow::new(&native.identity(), u64::from(self.0.source_peer.id()))
             .map_err(|e| werr(ToolkitError::message(ErrorDomain::Window, ErrorKind::InvalidArgument, format!("gdk window: device: {e:?}"))))?;
         let widget = runtime.event_coordinates().window_widget(&window)
-            .ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
+            .ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
         let window = crate::gdk_event::GdkEventWindow::new(window, screen.identity(), Some(device), Some(native.native_core_keyboard()), 0)
-            .map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: event: {e:?}")))?;
+            .map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: event: {e:?}")))?;
         let retired = self.0.event_binding.replace(Some(DragEventBinding {
             runtime: runtime.downgrade(), native: native.downgrade(), widget: widget.downgrade(),
             root: screen.get_root_window(), screen: screen.identity(), window,
@@ -721,16 +719,16 @@ impl GdkDragContext {
 
     fn queue_source_status(&self, time: u32, synthetic: bool, x: i32, y: i32) -> Result<(), ToolkitError> {
         let Some(binding) = self.0.event_binding.borrow().clone() else { return Ok(()); };
-        let runtime = binding.runtime.upgrade().ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
+        let runtime = binding.runtime.upgrade().ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
         let device = self.get_device();
         if device.is_retired() || !device.core_pair_authority() { return Err(invalid_state()); }
         let mut event = crate::gdk_event::GdkEvent::new(crate::gdk_event::GdkEventType::DragStatus);
         event.set_window(Some(binding.window.clone())).and_then(|()| event.set_device(Some(device)))
-            .map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: event: {e:?}")))?;
+            .map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: event: {e:?}")))?;
         event.set_send_event(synthetic);
         event.set_payload(crate::gdk_event::GdkEventPayload::Drag {
             context: Some(Rc::new(self.clone())), time, root_x: x as i16, root_y: y as i16,
-        }).map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: event: {e:?}")))?;
+        }).map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: event: {e:?}")))?;
         let weak = self.downgrade();
         runtime.context().post(move || {
             let (Some(rt), Some(src)) = (binding.runtime.upgrade(), weak.upgrade()) else { return };
@@ -740,7 +738,7 @@ impl GdkDragContext {
     }
 
     pub async fn motion(&self, destination: Option<X11PeerWindow>, x: i16, y: i16, suggested: GdkDragAction, time: u32) -> Result<(), ToolkitError> {
-        if !self.get_actions().contains(suggested) { return Err(derr(ErrorKind::Io, "gdk drag: invalid action")); }
+        if !self.get_actions().contains(suggested) { return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Io, "gdk drag: invalid action")); }
         self.motion_with_actions(destination, None, i32::from(x), i32::from(y), Some(suggested), self.get_actions(), time).await.map(drop)
     }
 
@@ -754,18 +752,18 @@ impl GdkDragContext {
         let changed = destination != prev;
         let resolved = match destination.filter(|_| changed) {
             Some(dest) => {
-                let res = self.0.source.native_display().get_drag_protocol(dest).await?;
+                let res = resolve_drag_protocol(&self.0.source.native_display(), dest).await?;
                 if let Some(p) = protocol.filter(|p| *p != res.protocol) {
-                    return Err(dmsg(ErrorKind::Unsupported, format!("gdk drag: unsupported protocol: {p:?}")));
+                    return Err(ToolkitError::message(ErrorDomain::Native, ErrorKind::Unsupported, format!("gdk drag: unsupported protocol: {p:?}")));
                 }
                 if res.protocol == GdkDragProtocol::None {
-                    return Err(dmsg(ErrorKind::Unsupported, format!("gdk drag: unsupported protocol: {:?}", res.protocol)));
+                    return Err(ToolkitError::message(ErrorDomain::Native, ErrorKind::Unsupported, format!("gdk drag: unsupported protocol: {:?}", res.protocol)));
                 }
                 Some(res)
             }
             None => {
                 if let Some(p) = protocol.filter(|p| !changed && destination.is_some() && *p != prev_proto) {
-                    return Err(dmsg(ErrorKind::Unsupported, format!("gdk drag: unsupported protocol: {p:?}")));
+                    return Err(ToolkitError::message(ErrorDomain::Native, ErrorKind::Unsupported, format!("gdk drag: unsupported protocol: {p:?}")));
                 }
                 None
             }
@@ -776,7 +774,7 @@ impl GdkDragContext {
         if changed {
             if let Some(prev) = prev.filter(|_| prev_proto == GdkDragProtocol::Xdnd) {
                 let recip = self.0.state.borrow().proxy.unwrap_or(prev);
-                self.send(recip, prev, "XdndLeave", [self.0.source_peer.id(), 0, 0, 0, 0]).await?;
+                send_client_message(&self.0.worker, recip, prev, self.0.atoms["XdndLeave"], [self.0.source_peer.id(), 0, 0, 0, 0]).await?;
             }
             {
                 let mut s = self.0.state.borrow_mut();
@@ -798,15 +796,15 @@ impl GdkDragContext {
                     payload[0] = self.0.source_peer.id();
                     payload[1] = (version << XDND_VERSION_SHIFT) | if self.0.offers.len() > XDND_INLINE_TARGETS { XDND_MORE_TARGETS } else { 0 };
                     for (slot, offer) in payload[2..].iter_mut().zip(&self.0.offers) { *slot = offer.target.id(); }
-                    self.send(recip, dest, "XdndEnter", payload).await?;
+                    send_client_message(&self.0.worker, recip, dest, self.0.atoms["XdndEnter"], payload).await?;
                 }
             }
             self.queue_source_status(time, true, x, y)?;
         }
-        crate::widget::render_drag_icon_widget(self).map_err(|e| dmsg(ErrorKind::Io, format!("gdk drag: presentation: {:?}", Box::new(e))))?;
+        crate::widget::render_drag_icon_widget(self).map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::Io, format!("gdk drag: presentation: {:?}", Box::new(e))))?;
         if self.widget_icon().has_image() {
             crate::widget::WidgetDragContext::from_native(self.clone()).refresh_icon().await
-                .map_err(|e| dmsg(ErrorKind::Io, format!("gdk drag: presentation: {:?}", Box::new(e))))?;
+                .map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::Io, format!("gdk drag: presentation: {:?}", Box::new(e))))?;
         }
         self.position_icon(true).await?;
         let (dest, proxy, awaiting) = { let s = self.0.state.borrow(); (s.destination, s.proxy, s.awaiting_status) };
@@ -819,7 +817,7 @@ impl GdkDragContext {
         }
         let pos = (u32::from(x as u16) << XDND_COORDINATE_SHIFT) | u32::from(y as u16);
         let action = suggested.map_or(0, |a| self.0.atoms[a.atom_name()].id());
-        self.send(proxy.unwrap_or(dest), dest, "XdndPosition", [self.0.source_peer.id(), 0, pos, time, action]).await?;
+        send_client_message(&self.0.worker, proxy.unwrap_or(dest), dest, self.0.atoms["XdndPosition"], [self.0.source_peer.id(), 0, pos, time, action]).await?;
         let mut s = self.0.state.borrow_mut();
         s.awaiting_status = true;
         s.last_sent = Some((x, y, time, suggested));
@@ -835,7 +833,8 @@ impl GdkDragContext {
         }
         if self.0.advertised_actions.get() != Some(actions) {
             self.0.advertised_actions.set(None);
-            change_atom_list(&self.0.worker, window, self.0.atoms["XdndActionList"], self.0.atom_type, action_atom_ids(&self.0.atoms, actions)).await?;
+            let action_ids = GdkDragAction::ALL.into_iter().filter(|a| actions.contains(*a)).map(|a| self.0.atoms[a.atom_name()].id()).collect();
+            change_atom_list(&self.0.worker, window, self.0.atoms["XdndActionList"], self.0.atom_type, action_ids).await?;
             self.0.advertised_actions.set(Some(actions));
         }
         Ok(())
@@ -847,12 +846,12 @@ impl GdkDragContext {
         let (dest, proxy) = {
             let s = self.0.state.borrow();
             if s.protocol != GdkDragProtocol::Xdnd {
-                return Err(dmsg(ErrorKind::Unsupported, format!("gdk drag: unsupported protocol: {:?}", s.protocol)));
+                return Err(ToolkitError::message(ErrorDomain::Native, ErrorKind::Unsupported, format!("gdk drag: unsupported protocol: {:?}", s.protocol)));
             }
             if s.awaiting_status || s.selected.is_none() { return Err(invalid_state()); }
             (s.destination.ok_or_else(invalid_state)?, s.proxy)
         };
-        let req = self.send(proxy.unwrap_or(dest), dest, "XdndDrop", [self.0.source_peer.id(), 0, time, 0, 0]).await?;
+        let req = send_client_message(&self.0.worker, proxy.unwrap_or(dest), dest, self.0.atoms["XdndDrop"], [self.0.source_peer.id(), 0, time, 0, 0]).await?;
         self.0.state.borrow_mut().phase = GdkDragPhase::DropSent;
         Ok(req)
     }
@@ -860,7 +859,7 @@ impl GdkDragContext {
     async fn leave_destination(&self) -> Result<(), ToolkitError> {
         let (dest, proxy, proto) = { let mut s = self.0.state.borrow_mut(); (s.destination.take(), s.proxy, s.protocol) };
         if let Some(d) = dest.filter(|_| proto == GdkDragProtocol::Xdnd) {
-            self.send(proxy.unwrap_or(d), d, "XdndLeave", [self.0.source_peer.id(), 0, 0, 0, 0]).await?;
+            send_client_message(&self.0.worker, proxy.unwrap_or(d), d, self.0.atoms["XdndLeave"], [self.0.source_peer.id(), 0, 0, 0, 0]).await?;
         }
         #[cfg(target_os = "linux")]
         if proto == GdkDragProtocol::Wayland
@@ -946,7 +945,9 @@ impl GdkDragContext {
     }
 
     async fn handle_status(&self, dest: X11PeerWindow, words: [u32; XDND_MESSAGE_WORDS]) -> Result<(), ToolkitError> {
-        let action = (words[1] & XDND_ACCEPT != 0).then(|| self.action_from_atom(words[4])).flatten();
+        let action = (words[1] & XDND_ACCEPT != 0)
+            .then(|| GdkDragAction::ALL.into_iter().find(|a| self.0.actions.get().contains(*a) && self.0.atoms[a.atom_name()].id() == words[4]))
+            .flatten();
         self.0.state.borrow_mut().awaiting_status = false;
         self.emit_action(action);
         let (pos, suggested, sent) = { let s = self.0.state.borrow(); (s.last_position, s.suggested, s.last_sent) };
@@ -964,7 +965,7 @@ impl GdkDragContext {
     async fn answer_selection_request(&self, req: &crate::x11::X11SelectionRequestEvent) -> Result<(), ToolkitError> {
         let selection = self.get_selection();
         if !owns_selection(&self.0.worker, selection, self.0.source_peer).await? {
-            return Err(derr(ErrorKind::Io, "gdk drag: selection not owned"));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Io, "gdk drag: selection not owned"));
         }
         let requestor = drag_peer(&self.0.worker, req.requestor_window).await?;
         let offer = self.0.offers.iter().find(|o| o.target.id() == req.target);
@@ -972,7 +973,7 @@ impl GdkDragContext {
         let mut provider_failure = None;
         let payload = if req.target == self.0.atoms["DELETE"].id() && self.0.provider.is_some() {
             match self.invoke_provider(&GdkDragSelectionRequest::Delete { time }) {
-                Ok(_) => Some((self.0.atoms["NULL"], empty_property()?)),
+                Ok(_) => Some((self.0.atoms["NULL"], X11PropertyData::from_bytes(Vec::new()).map_err(nerr)?)),
                 Err(e) => { provider_failure = Some(e); None }
             }
         } else if let Some(offer) = offer {
@@ -990,7 +991,7 @@ impl GdkDragContext {
             Some((intern(&self.0.worker, "INTEGER").await?, X11PropertyData::from_words(vec![self.0.start_time.get()]).map_err(nerr)?))
         } else { None };
         if !owns_selection(&self.0.worker, selection, self.0.source_peer).await? {
-            return Err(derr(ErrorKind::Io, "gdk drag: selection not owned"));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Io, "gdk drag: selection not owned"));
         }
         let property = match payload {
             Some((property_type, data)) => {
@@ -1038,10 +1039,6 @@ impl GdkDragContext {
         Ok(())
     }
 
-    fn action_from_atom(&self, id: u32) -> Option<GdkDragAction> {
-        GdkDragAction::ALL.into_iter().find(|a| self.0.actions.get().contains(*a) && self.0.atoms[a.atom_name()].id() == id)
-    }
-
     fn emit_action(&self, action: Option<GdkDragAction>) {
         if self.0.state.borrow().selected == action { return; }
         self.0.state.borrow_mut().selected = action;
@@ -1052,12 +1049,8 @@ impl GdkDragContext {
         self.0.action_changed.emit(&action);
     }
 
-    async fn send(&self, dest: X11PeerWindow, win: X11PeerWindow, name: &'static str, payload: [u32; XDND_MESSAGE_WORDS]) -> Result<X11Request, ToolkitError> {
-        send_client_message(&self.0.worker, dest, win, self.0.atoms[name], payload).await
-    }
-
     async fn release_selection(&self, time: u32) -> Result<(), ToolkitError> {
-        if self.get_protocol() == GdkDragProtocol::Wayland {
+        if self.0.state.borrow().protocol == GdkDragProtocol::Wayland {
             return Ok(());
         }
         let selection = self.get_selection();
@@ -1091,9 +1084,9 @@ impl GdkDragContext {
         let icon = self.get_drag_window().ok_or_else(invalid_state)?;
         icon.ensure_native().map_err(werr)?;
         if success || self.0.drop_failure_handled.get() { icon.hide().await.map_err(werr)?; return Ok(()); }
-        let binding = self.0.event_binding.borrow().clone().ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
-        let runtime = binding.runtime.upgrade().ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
-        let timing = runtime.timing_service().filter(|t| t.upgrade().is_some()).ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
+        let binding = self.0.event_binding.borrow().clone().ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
+        let runtime = binding.runtime.upgrade().ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
+        let timing = runtime.timing_service().filter(|t| t.upgrade().is_some()).ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
         let clock = icon.get_frame_clock().await.map_err(werr)?.ok_or_else(invalid_state)?;
         let geom = icon.get_geometry().await.map_err(werr)?;
         let (width, height) = (geom.native.geometry.width, geom.native.geometry.height);
@@ -1106,7 +1099,7 @@ impl GdkDragContext {
             let s = self.0.state.borrow();
             (s.start_position.ok_or_else(invalid_state)?, s.last_position.ok_or_else(invalid_state)?)
         };
-        let started = clock.get_frame_time().map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: frame clock: {e:?}")))?;
+        let started = clock.get_frame_time().map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: frame clock: {e:?}")))?;
         icon.set_background_pattern(Some(&pattern)).map_err(werr)?;
         let anim = Rc::new(DragDropAnimation {
             context: self.clone(), runtime: binding.runtime, timing, scale: icon.get_root_scale_factor(),
@@ -1133,35 +1126,38 @@ struct DragDropAnimation {
     active: Cell<bool>,
 }
 impl DragDropAnimation {
-    fn current(&self) -> bool { self.active.get() && !self.icon.is_destroyed() && self.timing.upgrade().is_some() }
-    fn stop(&self) { self.active.set(false); drop(self.timer.borrow_mut().take()); }
     fn schedule(self: &Rc<Self>) -> Result<(), ToolkitError> {
-        let timing = self.timing.upgrade().ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
+        let timing = self.timing.upgrade().ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
         let anim = self.clone();
         let timer = timing.timeout(DRAG_RETURN_INTERVAL_MS, move || anim.clone().queue_step())
-            .map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: scheduling: {e:?}")))?;
+            .map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: scheduling: {e:?}")))?;
         *self.timer.borrow_mut() = Some(timer);
         Ok(())
     }
     fn queue_step(self: Rc<Self>) {
         drop(self.timer.borrow_mut().take());
-        let Some(rt) = self.runtime.upgrade().filter(|_| self.current()) else { self.stop(); return; };
+        let Some(rt) = self.runtime.upgrade().filter(|_| self.active.get() && !self.icon.is_destroyed() && self.timing.upgrade().is_some()) else {
+            self.active.set(false);
+            drop(self.timer.borrow_mut().take());
+            return;
+        };
         let anim = self.clone();
         let task = rt.context().spawn_local(async move {
             let next = anim.step().await;
             anim.task.set(None);
             if !matches!(next, Ok(true)) || anim.schedule().is_err() {
-                anim.stop();
+                anim.active.set(false);
+                drop(anim.timer.borrow_mut().take());
                 let _ = anim.icon.hide().await;
             }
         });
         self.task.set(Some(task));
     }
     async fn step(&self) -> Result<bool, ToolkitError> {
-        let now = self.clock.get_frame_time().map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: frame clock: {e:?}")))?;
+        let now = self.clock.get_frame_time().map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: frame clock: {e:?}")))?;
         let elapsed = now.checked_sub(self.started).filter(|e| *e >= 0)
-            .ok_or_else(|| dmsg(ErrorKind::InvalidArgument, "gdk drag: frame clock: invalid time".into()))?;
-        if elapsed >= DRAG_RETURN_DURATION_US || !self.current() { return Ok(false); }
+            .ok_or_else(|| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, "gdk drag: frame clock: invalid time"))?;
+        if elapsed >= DRAG_RETURN_DURATION_US || !(self.active.get() && !self.icon.is_destroyed() && self.timing.upgrade().is_some()) { return Ok(false); }
         let frac = elapsed as f64 / DRAG_RETURN_DURATION_US as f64;
         let eased = (frac - 1.0).powi(3) + 1.0;
         let coord = |last: i32, start: i32, hs: i16| {
@@ -1172,13 +1168,13 @@ impl DragDropAnimation {
         self.icon.raise().await.map_err(werr)?;
         self.icon.move_window(coord(self.last.0, self.start.0, hs.0), coord(self.last.1, self.start.1, hs.1)).await.map_err(werr)?;
         self.icon.set_opacity(1.0 - frac).await.map_err(werr)?;
-        Ok(self.current())
+        Ok(self.active.get() && !self.icon.is_destroyed() && self.timing.upgrade().is_some())
     }
 }
 
 async fn execute(worker: &X11Worker, op: X11Operation) -> Result<X11OperationResult, ToolkitError> {
-    worker.submit(op).map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: worker: {:?}", e.error)))?
-        .await.map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: worker: {e:?}")))
+    worker.submit(op).map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: worker: {:?}", e.error)))?
+        .await.map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: worker: {e:?}")))
 }
 
 async fn native(worker: &X11Worker, op: X11NativeDesktopOperation) -> Result<X11NativeDesktopResult, ToolkitError> {
@@ -1229,10 +1225,6 @@ async fn change_atom_list(worker: &X11Worker, window: crate::x11::X11Window, pro
     Ok(())
 }
 
-fn action_atom_ids(atoms: &BTreeMap<&'static str, X11Atom>, actions: GdkDragActions) -> Vec<u32> {
-    GdkDragAction::ALL.into_iter().filter(|a| actions.contains(*a)).map(|a| atoms[a.atom_name()].id()).collect()
-}
-
 async fn send_client_message(
     worker: &X11Worker, destination: X11PeerWindow, window: X11PeerWindow,
     message_type: X11Atom, payload: [u32; XDND_MESSAGE_WORDS],
@@ -1242,8 +1234,6 @@ async fn send_client_message(
         _ => Err(wrong_reply()),
     }
 }
-
-fn empty_property() -> Result<X11PropertyData, ToolkitError> { X11PropertyData::from_bytes(Vec::new()).map_err(nerr) }
 
 async fn create_drag_icon(source: &GdkWindow, root: X11PeerWindow) -> Result<GdkWindow, ToolkitError> {
     let display = source.native_display();
@@ -1276,7 +1266,7 @@ pub(crate) async fn resolve_drag_protocol(windows: &crate::gdk_window::GdkWindow
     let worker = windows.worker();
     windows.display().ensure_open().map_err(|e| werr(ToolkitError::message(ErrorDomain::Window, ErrorKind::InvalidArgument, format!("gdk window: display: {e:?}"))))?;
     if drag_peer(&worker, target.id()).await? != target {
-        return Err(derr(ErrorKind::InvalidArgument, "gdk drag: display mismatch"));
+        return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "gdk drag: display mismatch"));
     }
     if let Some(w) = windows.lookup_native_window(target.id()) {
         let (kind, reg) = w.drag_registration();
@@ -1538,7 +1528,7 @@ impl DragManagedSession {
         let ignore = owner.get_drag_window().map(|i| i.native_window().id());
         let window = picker.client_window_at(ignore, x, y).await?;
         self.require_current()?;
-        let protocol = owner.0.source.native_display().get_drag_protocol(window).await?;
+        let protocol = resolve_drag_protocol(&owner.0.source.native_display(), window).await?;
         self.require_current()?;
         Ok((protocol.protocol != GdkDragProtocol::None).then_some(window))
     }
@@ -1588,7 +1578,7 @@ impl DragManagedSession {
         let screen = (0..native.get_n_screens()).filter_map(|i| native.get_screen(i))
             .find(|s| s.get_root_window() == self.binding.root).ok_or_else(invalid_state)?;
         self.require_current()?;
-        self.pointer.warp_native(&screen, x, y).await.map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: device query: {e:?}")))?;
+        self.pointer.warp_native(&screen, x, y).await.map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: device query: {e:?}")))?;
         self.require_current()?;
         Ok(())
     }
@@ -1703,9 +1693,9 @@ pub async fn drag_find_window_for_screen(
 ) -> Result<(Option<X11PeerWindow>, GdkDragProtocol), ToolkitError> {
     let display = context.0.source.get_display();
     if screen.get_display() != display || drag_window.is_some_and(|w| w.get_display() != display) {
-        return Err(derr(ErrorKind::InvalidArgument, "gdk drag: display mismatch"));
+        return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "gdk drag: display mismatch"));
     }
-    let check = || display.ensure_open().map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: desktop: {e:?}")));
+    let check = || display.ensure_open().map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: desktop: {e:?}")));
     let picker = DragWindowPicker { worker: &context.0.worker, root: screen.get_root_window(), check: &check };
     let client = picker.client_window_at(drag_window.map(|w| w.native_window().id()), x_root, y_root).await?;
     let repeated = {
@@ -1715,7 +1705,7 @@ pub async fn drag_find_window_for_screen(
         rep.then_some((s.destination, s.protocol))
     };
     if let Some(cur) = repeated { return Ok(cur); }
-    let info = context.0.source.native_display().get_drag_protocol(client).await?;
+    let info = resolve_drag_protocol(&context.0.source.native_display(), client).await?;
     Ok(match info.protocol { GdkDragProtocol::None => (None, GdkDragProtocol::None), p => (Some(client), p) })
 }
 
@@ -1794,17 +1784,17 @@ impl GdkDragContext {
         #[cfg(target_os = "linux")]
         if self.0.wayland_managed.borrow().is_some() { return Ok(false); }
         if !ipc_window.shares_object_with(&self.0.source) {
-            return Err(derr(ErrorKind::InvalidArgument, "gdk drag: display mismatch"));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "gdk drag: display mismatch"));
         }
         #[cfg(target_os = "linux")]
         if self.0.worker.is_wayland() {
             return self.manage_wayland_source(actions).await;
         }
         let native = self.0.event_binding.borrow().as_ref()
-            .ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?
+            .ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?
             .native.upgrade().ok_or_else(invalid_state)?;
         let keymap = crate::gdk_keymap::GdkKeymap::get_for_display(&native).await
-            .map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: keymap: {e:?}")))?;
+            .map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: keymap: {e:?}")))?;
         self.load_theme_action_cursors();
         self.manage_native_core(&keymap, actions).await
     }
@@ -1818,12 +1808,12 @@ impl GdkDragContext {
             .borrow()
             .as_ref()
             .and_then(|b| b.runtime.upgrade())
-            .ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
+            .ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
         let dnd = self
             .0
             .worker
             .wayland_dnd()
-            .ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: wayland dnd unavailable"))?;
+            .ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk drag: wayland dnd unavailable"))?;
         self.0.actions.set(actions);
         self.0.state.borrow_mut().protocol = GdkDragProtocol::Wayland;
 
@@ -1948,11 +1938,11 @@ impl GdkDragContext {
     async fn manage_native_core(&self, keymap: &crate::gdk_keymap::GdkKeymap, actions: GdkDragActions) -> Result<bool, ToolkitError> {
         self.require_dragging()?;
         if self.0.managed.borrow().is_some() { return Err(invalid_state()); }
-        let binding = self.0.event_binding.borrow().clone().ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
+        let binding = self.0.event_binding.borrow().clone().ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
         let native = binding.native.upgrade().ok_or_else(invalid_state)?;
-        let widget = binding.widget.upgrade().ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
+        let widget = binding.widget.upgrade().ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk drag: event queue unavailable"))?;
         if !native.worker().shares_connection_with(&self.0.worker) {
-            return Err(derr(ErrorKind::Unavailable, "gdk drag: event queue unavailable"));
+            return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk drag: event queue unavailable"));
         }
         let (pointer, keyboard) = (self.get_device(), native.native_core_keyboard());
         let seat = native.get_default_seat().ok_or_else(invalid_state)?;
@@ -1976,10 +1966,10 @@ impl GdkDragContext {
             None => None,
         };
         let display = native.identity();
-        let pointer_change = display.begin_grab_change(&pointer).map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: desktop: {e:?}")))?;
+        let pointer_change = display.begin_grab_change(&pointer).map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: desktop: {e:?}")))?;
         let keyboard_change = match display.begin_grab_change(&keyboard) {
             Ok(c) => c,
-            Err(e) => { pointer_change.refused(); return Err(dmsg(ErrorKind::InvalidArgument, format!("gdk drag: desktop: {e:?}"))); }
+            Err(e) => { pointer_change.refused(); return Err(ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: desktop: {e:?}"))); }
         };
         let X11OperationResult::DragGrabAcquired(acquired) = execute(&self.0.worker, X11Operation::AcquireDragGrab {
             window: self.0.source.native_window(), root: binding.root, keys, pointer_input,
@@ -2010,10 +2000,10 @@ impl GdkDragContext {
         use crate::gdk_event::GdkEventMask as M;
         let mask = M::BUTTON_RELEASE.union(M::POINTER_MOTION).union(M::KEY_PRESS).union(M::KEY_RELEASE);
         let ctrl = crate::event_controller::EventController::with_class_mask(&widget, Rc::new(DragManagedController(Rc::downgrade(&session))), mask)
-            .map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: controller: {e:?}")))?;
+            .map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: controller: {e:?}")))?;
         *session.controller.borrow_mut() = Some(ctrl.clone());
         ctrl.set_propagation_phase(crate::event_controller::PropagationPhase::Target)
-            .map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: controller: {e:?}")))?;
+            .map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: controller: {e:?}")))?;
         if session.current().is_none() { return Err(invalid_state()); }
         *self.0.managed.borrow_mut() = Some(session.clone());
         session.observe_outputs();
@@ -2247,7 +2237,6 @@ impl GdkDropContext {
     pub fn get_suggested_action(&self) -> Option<GdkDragAction> { self.0.observation.get().suggested }
     pub fn get_selected_action(&self) -> Option<GdkDragAction> { self.0.selected.get() }
     pub fn observation(&self) -> GdkDropObservation { self.0.observation.get() }
-    fn phase(&self) -> GdkDropPhase { self.0.observation.get().phase }
 
     pub fn observe_event(&self, event: &X11Event) -> Result<Option<GdkDropObservation>, ToolkitError> {
         self.0.destination.ensure_native().map_err(werr)?;
@@ -2260,7 +2249,11 @@ impl GdkDropContext {
             obs.phase = GdkDropPhase::Positioned;
             obs.root_position = Some([(words[2] >> XDND_COORDINATE_SHIFT) as u16 as i16, words[2] as u16 as i16]);
             obs.time = words[3];
-            obs.suggested = self.action_from_atom(words[4]);
+            obs.suggested = if words[4] == self.0.atoms["XdndActionPrivate"].id() {
+                Some(GdkDragAction::Copy)
+            } else {
+                GdkDragAction::ALL.into_iter().find(|a| self.0.atoms[a.atom_name()].id() == words[4])
+            };
         } else if msg == self.0.atoms["XdndDrop"].id() && !dropped {
             obs.phase = GdkDropPhase::Dropped;
             obs.time = words[2];
@@ -2272,17 +2265,9 @@ impl GdkDropContext {
         Ok(Some(obs))
     }
 
-    fn action_from_atom(&self, id: u32) -> Option<GdkDragAction> {
-        if id == self.0.atoms["XdndActionPrivate"].id() { return Some(GdkDragAction::Copy); }
-        GdkDragAction::ALL.into_iter().find(|a| self.0.atoms[a.atom_name()].id() == id)
-    }
-    fn action_atom(&self, action: Option<GdkDragAction>) -> u32 {
-        match action { Some(GdkDragAction::Private) | None => 0, Some(a) => self.0.atoms[a.atom_name()].id() }
-    }
-
     pub async fn drag_status(&self, action: Option<GdkDragAction>, _time: u32) -> Result<(), ToolkitError> {
         self.0.destination.ensure_native().map_err(werr)?;
-        if !matches!(self.phase(), GdkDropPhase::Entered | GdkDropPhase::Positioned) { return Err(invalid_state()); }
+        if !matches!(self.0.observation.get().phase, GdkDropPhase::Entered | GdkDropPhase::Positioned) { return Err(invalid_state()); }
         self.0.selected.set(action);
         #[cfg(target_os = "linux")]
         if let (Some(serial), Some(dnd)) = (self.0.wayland_serial.get(), self.0.worker.wayland_dnd()) {
@@ -2305,12 +2290,13 @@ impl GdkDropContext {
             return Ok(());
         }
         let flags = if action.is_some() { XDND_ACCEPT | XDND_WANTS_POSITION } else { 0 };
-        self.send_reply("XdndStatus", [self.0.destination.native_window().id(), flags, 0, 0, self.action_atom(action)]).await
+        let atom = match action { Some(GdkDragAction::Private) | None => 0, Some(a) => self.0.atoms[a.atom_name()].id() };
+        self.send_reply("XdndStatus", [self.0.destination.native_window().id(), flags, 0, 0, atom]).await
     }
 
     pub async fn drop_finish(&self, success: bool, _time: u32) -> Result<(), ToolkitError> {
-        self.ensure_connection()?;
-        if self.phase() != GdkDropPhase::Dropped { return Err(invalid_state()); }
+        self.0.destination.get_display().ensure_open().map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: desktop: {e:?}")))?;
+        if self.0.observation.get().phase != GdkDropPhase::Dropped { return Err(invalid_state()); }
         #[cfg(target_os = "linux")]
         if self.0.wayland_serial.get().is_some()
             && let Some(dnd) = self.0.worker.wayland_dnd()
@@ -2322,7 +2308,7 @@ impl GdkDropContext {
             self.0.observation.set(obs);
             return Ok(());
         }
-        let action = if success { self.action_atom(self.0.selected.get()) } else { 0 };
+        let action = if success { match self.0.selected.get() { Some(GdkDragAction::Private) | None => 0, Some(a) => self.0.atoms[a.atom_name()].id() } } else { 0 };
         self.send_reply("XdndFinished", [self.0.destination.native_window().id(), u32::from(success), action, 0, 0]).await?;
         let mut obs = self.observation();
         obs.phase = GdkDropPhase::Finished;
@@ -2331,7 +2317,7 @@ impl GdkDropContext {
     }
 
     async fn send_reply(&self, name: &'static str, payload: [u32; XDND_MESSAGE_WORDS]) -> Result<(), ToolkitError> {
-        self.ensure_connection()?;
+        self.0.destination.get_display().ensure_open().map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: desktop: {e:?}")))?;
         let message_type = self.0.atoms[name];
         let Some(local) = &self.0.local_source else {
             send_client_message(&self.0.worker, self.0.source, self.0.source, message_type, payload).await?;
@@ -2349,13 +2335,9 @@ impl GdkDropContext {
         Ok(())
     }
 
-    fn ensure_connection(&self) -> Result<(), ToolkitError> {
-        self.0.destination.get_display().ensure_open().map_err(|e| dmsg(ErrorKind::InvalidArgument, format!("gdk drag: desktop: {e:?}")))
-    }
-
     pub async fn finish(&self, service: &GdkDropSelectionService, success: bool, delete: bool, time: u32) -> Result<(), ToolkitError> {
         if success && delete && !self.is_wayland() {
-            if self.phase() != GdkDropPhase::Dropped { return Err(invalid_state()); }
+            if self.0.observation.get().phase != GdkDropPhase::Dropped { return Err(invalid_state()); }
             let target = crate::selection_data::SelectionTarget::new("DELETE").expect("static selection target");
             service.request(self, target, time).await?;
         }
@@ -2431,7 +2413,7 @@ fn drop_local_source_current(source: &GdkDragContext, dest: &GdkWindow, peer: X1
     source.0.source.ensure_native().map_err(werr)?;
     if source.0.source_peer != peer || !source.0.worker.shares_connection_with(worker)
         || source.0.source.get_display() != dest.get_display()
-        || source.get_protocol() != GdkDragProtocol::Xdnd
+        || source.0.state.borrow().protocol != GdkDragProtocol::Xdnd
         || source.get_dest_window().map(|p| p.id()) != Some(dest.native_window().id())
     { return Err(invalid_state()); }
     Ok(())
@@ -2495,19 +2477,19 @@ impl GdkDropSelectionService {
             .0
             .worker
             .wayland_dnd()
-            .ok_or_else(|| derr(ErrorKind::Unavailable, "gdk drag: wayland dnd unavailable"))?;
+            .ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk drag: wayland dnd unavailable"))?;
         let rx = dnd.receive_offer_stream(target.name().to_owned());
         let _ = execute(&context.0.worker, X11Operation::Synchronize).await;
         crate::concurrency::offload_io(move || rx.recv_timeout(DROP_SELECTION_TIMEOUT))
             .await
-            .map_err(|_| derr(ErrorKind::Io, "gdk drag: stream channel failed"))?
-            .map_err(|_| derr(ErrorKind::Unavailable, "gdk drag: wayland offer timed out"))?
+            .map_err(|_| ToolkitError::new(ErrorDomain::Native, ErrorKind::Io, "gdk drag: stream channel failed"))?
+            .map_err(|_| ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk drag: wayland offer timed out"))?
     }
 
     pub async fn request(&self, context: &GdkDropContext, target: crate::selection_data::SelectionTarget, time: u32) -> Result<Option<crate::selection_data::SelectionData>, ToolkitError> {
         if self.0.owner.upgrade().is_none_or(|c| !Rc::ptr_eq(&c.0, &context.0)) { return Err(invalid_state()); }
-        context.ensure_connection()?;
-        if matches!(context.phase(), GdkDropPhase::Finished | GdkDropPhase::Left) { return Err(invalid_state()); }
+        context.0.destination.get_display().ensure_open().map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: desktop: {e:?}")))?;
+        if matches!(context.0.observation.get().phase, GdkDropPhase::Finished | GdkDropPhase::Left) { return Err(invalid_state()); }
         #[cfg(target_os = "linux")]
         if context.0.wayland_serial.get().is_some() {
             let mut stream = Self::open_wayland_read_stream(context, &target).await?;
@@ -2515,7 +2497,7 @@ impl GdkDropSelectionService {
                 stream.read_to_vec_bounded(DROP_STREAM_DRAIN_LIMIT_BYTES, DROP_SELECTION_TIMEOUT)
             })
             .await
-            .map_err(|_| derr(ErrorKind::Io, "gdk drag: stream failed"))??;
+            .map_err(|_| ToolkitError::new(ErrorDomain::Native, ErrorKind::Io, "gdk drag: stream failed"))??;
             return Ok(Some(drop_selection_data(&target, target.name(), 8, &bytes)?));
         }
         match (&context.0.local_source, &self.0.native) {
@@ -2539,8 +2521,8 @@ impl GdkDropSelectionService {
         if self.0.owner.upgrade().is_none_or(|c| !Rc::ptr_eq(&c.0, &context.0)) {
             return Err(invalid_state());
         }
-        context.ensure_connection()?;
-        if matches!(context.phase(), GdkDropPhase::Finished | GdkDropPhase::Left) {
+        context.0.destination.get_display().ensure_open().map_err(|e| ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("gdk drag: desktop: {e:?}")))?;
+        if matches!(context.0.observation.get().phase, GdkDropPhase::Finished | GdkDropPhase::Left) {
             return Err(invalid_state());
         }
         #[cfg(target_os = "linux")]
@@ -2559,14 +2541,14 @@ impl GdkDropSelectionService {
 
 async fn read_local(source: &GdkDragContext, target: &crate::selection_data::SelectionTarget, time: u32) -> Result<crate::selection_data::SelectionData, ToolkitError> {
     if !owns_selection(&source.0.worker, source.get_selection(), source.0.source_peer).await? {
-        return Err(derr(ErrorKind::Io, "gdk drag: selection not owned"));
+        return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Io, "gdk drag: selection not owned"));
     }
     let name = target.name();
     let offer = source.0.offers.iter().find(|o| o.value.target().as_str() == name);
     let (datatype, data) = match offer.map(|o| &o.value) {
         _ if name == "DELETE" && source.0.provider.is_some() => {
             source.invoke_provider(&GdkDragSelectionRequest::Delete { time })?;
-            ("NULL".to_owned(), empty_property()?)
+            ("NULL".to_owned(), X11PropertyData::from_bytes(Vec::new()).map_err(nerr)?)
         }
         Some(DragSourceOffer::Ready(o)) => (o.property_type.as_str().to_owned(), o.data.clone()),
         _ if name == "TARGETS" => ("ATOM".to_owned(), X11PropertyData::from_words(source.target_ids()).map_err(nerr)?),
@@ -2603,27 +2585,23 @@ async fn read_native(config: DropSelectionNative, target: &crate::selection_data
     }).map_err(serr)?;
     let sel_name = X11AtomName::new(GDK_DRAG_SELECTION_NAME.as_bytes().to_vec()).map_err(nerr)?;
     let tgt_name = X11AtomName::new(target.name().as_bytes().to_vec()).map_err(nerr)?;
-    let Reply::Atom(selection) = drop_selection_op(&worker, Op::InternAtom(sel_name)).await? else { return Err(wrong_reply()); };
-    let Reply::Atom(target_atom) = drop_selection_op(&worker, Op::InternAtom(tgt_name)).await? else { return Err(wrong_reply()); };
+    let Reply::Atom(selection) = worker.submit(Op::InternAtom(sel_name)).map_err(|e| serr(e.error))?.await.map_err(serr)? else { return Err(wrong_reply()); };
+    let Reply::Atom(target_atom) = worker.submit(Op::InternAtom(tgt_name)).map_err(|e| serr(e.error))?.await.map_err(serr)? else { return Err(wrong_reply()); };
     let pending = worker.submit(Op::Read {
         selection, target: target_atom, time_ms: effective_time.load(Ordering::Acquire), timeout: DROP_SELECTION_TIMEOUT,
     }).map_err(|e| serr(e.error))?;
     let converted = async {
         let Reply::Value(val) = pending.await.map_err(serr)? else { return Err(wrong_reply()); };
-        let Reply::AtomName(name) = drop_selection_op(&worker, Op::AtomName(val.property_type)).await? else { return Err(wrong_reply()); };
+        let Reply::AtomName(name) = worker.submit(Op::AtomName(val.property_type)).map_err(|e| serr(e.error))?.await.map_err(serr)? else { return Err(wrong_reply()); };
         let datatype = String::from_utf8(name.as_bytes().to_vec()).map_err(|_| invalid_offer())?;
         drop_selection_data(target, &datatype, val.format, &val.bytes)
     };
     Ok(converted.await.ok())
 }
 
-async fn drop_selection_op(worker: &crate::x11_selection::X11SelectionWorker, op: crate::x11_selection::X11SelectionOperation) -> Result<crate::x11_selection::X11SelectionReply, ToolkitError> {
-    worker.submit(op).map_err(|e| serr(e.error))?.await.map_err(serr)
-}
-
 fn drop_selection_data(target: &crate::selection_data::SelectionTarget, datatype: &str, format: u8, bytes: &[u8]) -> Result<crate::selection_data::SelectionData, ToolkitError> {
     use crate::selection_data::{SelectionData, SelectionFormat, SelectionTarget};
-    let sderr = |e| dmsg(ErrorKind::Io, format!("gdk drag: selection data: {e:?}"));
+    let sderr = |e| ToolkitError::message(ErrorDomain::Native, ErrorKind::Io, format!("gdk drag: selection data: {e:?}"));
     let selection = SelectionTarget::new(GDK_DRAG_SELECTION_NAME).map_err(sderr)?;
     let datatype = SelectionTarget::new(datatype).map_err(sderr)?;
     let format = match format { 8 => SelectionFormat::Bits8, 16 => SelectionFormat::Bits16, 32 => SelectionFormat::Bits32, _ => return Err(invalid_offer()) };
@@ -2633,14 +2611,14 @@ fn drop_selection_data(target: &crate::selection_data::SelectionTarget, datatype
 }
 
 fn drop_selection_server_time(conn: &mut crate::x11::X11Connection, window: crate::x11::X11Window, timeout: std::time::Duration) -> Result<u32, ToolkitError> {
-    let atom = conn.intern_atom(&X11AtomName::new(DROP_TIME_PROPERTY.to_vec())?, false)?.ok_or_else(|| derr(ErrorKind::InvalidArgument, "missing timestamp atom"))?;
-    let integer = conn.intern_atom(&X11AtomName::new(b"INTEGER".to_vec())?, false)?.ok_or_else(|| derr(ErrorKind::InvalidArgument, "missing integer atom"))?;
+    let atom = conn.intern_atom(&X11AtomName::new(DROP_TIME_PROPERTY.to_vec())?, false)?.ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "missing timestamp atom"))?;
+    let integer = conn.intern_atom(&X11AtomName::new(b"INTEGER".to_vec())?, false)?.ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "missing integer atom"))?;
     let data = X11PropertyData::from_words(vec![1])?;
     let started = std::time::Instant::now();
     loop {
         let req = conn.change_property(window, atom, integer, &data)?;
         if let Some(e) = conn.synchronize()?.errors.first() {
-            return Err(dmsg(ErrorKind::InvalidArgument, format!("x11 selection: server rejected: {:?}", *e)));
+            return Err(ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 selection: server rejected: {:?}", *e)));
         }
         let mut wrapped = false;
         while started.elapsed() < timeout {
@@ -2655,11 +2633,11 @@ fn drop_selection_server_time(conn: &mut crate::x11::X11Connection, window: crat
                     break;
                 }
                 Some(crate::x11::X11ServerMessage::Error(e)) => {
-                    return Err(dmsg(ErrorKind::InvalidArgument, format!("x11 selection: server rejected: {e:?}")));
+                    return Err(ToolkitError::message(ErrorDomain::Native, ErrorKind::InvalidArgument, format!("x11 selection: server rejected: {e:?}")));
                 }
                 _ => {}
             }
         }
-        if !wrapped { return Err(derr(ErrorKind::InvalidArgument, "x11 selection: timed out")); }
+        if !wrapped { return Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidArgument, "x11 selection: timed out")); }
     }
 }

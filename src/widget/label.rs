@@ -1733,7 +1733,6 @@ impl LabelWidgetClass {
 }
 
 impl WidgetClass for LabelWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
 
     fn retire_signal_handlers(&self, _widget: &WidgetState) {
         if let Some(label) = self.label() { label.inner.activate_link.disconnect_all(); }
@@ -1835,10 +1834,7 @@ impl WidgetClass for LabelWidgetClass {
         }
     }
 
-    fn get_preferred_width(&self, _w: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1).0 }
-    fn get_preferred_height(&self, _w: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1).0 }
-    fn get_preferred_width_for_height(&self, _w: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h).0 }
-    fn get_preferred_height_for_width(&self, _w: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w).0 }
+    fn preferred_size(&self, _w: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size).0 }
     fn has_baseline_support(&self, _w: &WidgetState) -> bool { true }
 
     fn get_preferred_height_and_baseline_for_width(&self, _w: &WidgetState, width: i32) -> (WidgetAxisSize, WidgetBaselines) {
@@ -1846,9 +1842,7 @@ impl WidgetClass for LabelWidgetClass {
         (size, WidgetBaselines { minimum: baseline, natural: baseline })
     }
 
-    fn draw(&self, draw: &WidgetDraw) -> bool { let _ = self.draw_checked(draw); false }
-
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         self.label()
             .ok_or_else(|| ToolkitError::new(ErrorDomain::Label, ErrorKind::Stale, "label render: stale"))
             .and_then(|l| l.render_with(|r| r.draw(draw)))

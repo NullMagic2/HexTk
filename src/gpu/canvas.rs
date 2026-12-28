@@ -262,9 +262,6 @@ impl Drop for GpuCanvasInner {
 struct GpuCanvasClass(Weak<GpuCanvasInner>);
 
 impl WidgetClass for GpuCanvasClass {
-    fn can_draw_directly(&self) -> bool {
-        true
-    }
 
     fn destroy(&self, _widget: &WidgetState) {
         if let Some(inner) = self.0.upgrade() {
@@ -272,17 +269,17 @@ impl WidgetClass for GpuCanvasClass {
         }
     }
 
-    fn draw(&self, draw: &WidgetDraw) -> bool {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, crate::error::ToolkitError> {
         let Some(inner) = self.0.upgrade() else {
-            return false;
+            return Ok(false);
         };
         let frame = lock_unpoison(&inner.shared.latest).clone();
         let Some(frame) = frame else {
-            return false;
+            return Ok(false);
         };
         let alloc = draw.widget.allocation();
         if alloc.width <= 0 || alloc.height <= 0 {
-            return false;
+            return Ok(false);
         }
         let Ok(dst) = PixelRect::new(
             i64::from(alloc.x),
@@ -290,7 +287,7 @@ impl WidgetClass for GpuCanvasClass {
             alloc.width as u32,
             alloc.height as u32,
         ) else {
-            return false;
+            return Ok(false);
         };
         match frame {
             CanvasFrame::Dmabuf(dmabuf) => {
@@ -314,7 +311,7 @@ impl WidgetClass for GpuCanvasClass {
             gate.presented_seq = gate.presented_seq.wrapping_add(1);
         }
         inner.shared.gate_cv.notify_all();
-        true
+        Ok(true)
     }
 }
 

@@ -311,7 +311,6 @@ struct AreaWidgetClass(RefCell<Weak<AreaInner>>);
 impl AreaWidgetClass { fn area(&self) -> Option<GlArea> { self.0.borrow().upgrade().map(GlArea) } }
 
 impl WidgetClass for AreaWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
     fn realize(&self, w: &WidgetState) -> Result<(), ToolkitError> {
         w.realize_default()?;
         let parent = w.get_parent_window()?.ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::NotFound, "widget native: missing window"))?;
@@ -356,34 +355,34 @@ impl WidgetClass for AreaWidgetClass {
         }
         Ok(())
     }
-    fn draw(&self, draw: &WidgetDraw) -> bool {
-        let Some(area) = self.area() else { return false; };
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+        let Some(area) = self.area() else { return Ok(false); };
         if let Some(err) = area.get_error() {
             if let Err(f) = area.draw_error_screen(draw, &err) { *area.0.runtime_error.borrow_mut() = Some(Rc::new(f)); }
-            return false;
+            return Ok(false);
         }
         let (bufs, rendered) = match area.run_gl_pass() {
             Ok(Some(p)) => p,
-            Ok(None) => return false,
-            Err(f) => { *area.0.runtime_error.borrow_mut() = Some(Rc::new(f)); return false; }
+            Ok(None) => return Ok(false),
+            Err(f) => { *area.0.runtime_error.borrow_mut() = Some(Rc::new(f)); return Ok(false); }
         };
         let a = draw.widget.allocation();
-        if a.width <= 0 || a.height <= 0 { return true; }
+        if a.width <= 0 || a.height <= 0 { return Ok(true); }
         if draw.context.records_gpu_commands()
             && let Ok(Some(dmabuf)) = bufs.export_dmabuf(&area.0.session)
             && let Ok(bounds) = PixelRect::new(i64::from(a.x), i64::from(a.y), a.width as u32, a.height as u32)
         {
             let _ = area.make_current();
             if let Err(e) = draw.context.paint_dmabuf(&dmabuf, bounds, true) { *area.0.runtime_error.borrow_mut() = Some(Rc::new(e)); }
-            return true;
+            return Ok(true);
         }
         let pixels = match area.ensure_cpu_output(&bufs, rendered) {
             Ok(Some(p)) => p,
-            Ok(None) => return false,
-            Err(f) => { *area.0.runtime_error.borrow_mut() = Some(Rc::new(f)); return false; }
+            Ok(None) => return Ok(false),
+            Err(f) => { *area.0.runtime_error.borrow_mut() = Some(Rc::new(f)); return Ok(false); }
         };
         if let Err(e) = paint_output(draw, &pixels, a) { *area.0.runtime_error.borrow_mut() = Some(Rc::new(e)); }
-        true
+        Ok(true)
     }
     fn destroy(&self, _: &WidgetState) { if let Some(area) = self.area() { area.retire_context(); } }
 }

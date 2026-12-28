@@ -3819,17 +3819,16 @@ impl MenuWidgetClass {
 }
 
 impl crate::widget::WidgetClass for MenuWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
     fn focus(&self, _: &crate::widget::WidgetFocusRequest) -> Result<bool, WidgetError> { Ok(false) }
     fn grab_focus(&self, _: &WidgetState) -> Result<bool, WidgetError> { Ok(false) }
-    fn draw(&self, draw: &crate::widget::WidgetDraw) -> bool {
+    fn draw(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
         if let Some(menu) = self.menu() { if let Err(e) = menu.draw_menu(draw) { menu_class_error(&menu, e); } }
-        false
+        Ok(false)
     }
     fn get_request_mode(&self, _: &WidgetState) -> crate::widget_layout::WidgetRequestMode { crate::widget_layout::WidgetRequestMode::HeightForWidth }
-    fn get_preferred_width(&self, _: &WidgetState) -> MenuAxisSize { self.measure(crate::widget_layout::WidgetLayoutAxis::Horizontal, -1) }
-    fn get_preferred_height(&self, _: &WidgetState) -> MenuAxisSize { self.measure(crate::widget_layout::WidgetLayoutAxis::Vertical, -1) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> MenuAxisSize { self.measure(crate::widget_layout::WidgetLayoutAxis::Vertical, w) }
+    fn preferred_size(&self, _: &WidgetState, axis: crate::widget_layout::WidgetLayoutAxis, for_size: i32) -> MenuAxisSize {
+        self.measure(axis, if axis == crate::widget_layout::WidgetLayoutAxis::Vertical { for_size } else { -1 })
+    }
 
     fn size_allocate(&self, _: &WidgetState, rect: MenuRect, baseline: i32) -> Result<(), ToolkitError> {
         let menu = self.menu().ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget class: stale operation"))?;
@@ -4950,17 +4949,13 @@ pub struct MenuBar(Rc<MenuBarInner>);
 struct MenuBarClass(Weak<MenuBarInner>);
 
 impl crate::widget::WidgetClass for MenuBarClass {
-    fn draw_checked(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
         crate::container::draw_css_box(&draw.widget, &draw.context, draw.widget.allocation())?;
         crate::container::draw_container_children(draw)
     }
-    fn can_draw_directly(&self) -> bool { true }
     fn map<'a>(&'a self, widget: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> { Box::pin(widget.map_container_default()) }
     fn unmap<'a>(&'a self, widget: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> { Box::pin(widget.unmap_container_default()) }
-    fn get_preferred_width(&self, _: &WidgetState) -> MenuAxisSize { self.measure(crate::widget_layout::WidgetLayoutAxis::Horizontal, -1) }
-    fn get_preferred_height(&self, _: &WidgetState) -> MenuAxisSize { self.measure(crate::widget_layout::WidgetLayoutAxis::Vertical, -1) }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> MenuAxisSize { self.measure(crate::widget_layout::WidgetLayoutAxis::Horizontal, h) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> MenuAxisSize { self.measure(crate::widget_layout::WidgetLayoutAxis::Vertical, w) }
+    fn preferred_size(&self, _: &WidgetState, axis: crate::widget_layout::WidgetLayoutAxis, for_size: i32) -> MenuAxisSize { self.measure(axis, for_size) }
 
     fn size_allocate(&self, widget: &WidgetState, rect: MenuRect, baseline: i32) -> Result<(), ToolkitError> {
         let owner = MenuBar(self.0.upgrade().ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget class: stale operation"))?);

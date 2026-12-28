@@ -782,6 +782,9 @@ uniform vec4 u_radii;
 uniform vec4 u_fill;
 uniform vec4 u_border;
 uniform float u_bw;
+uniform vec4 u_grad_mid;
+uniform vec4 u_grad_bot;
+uniform vec4 u_grad_span;
 varying vec2 v_px;
 void main() {
     vec2 center = u_rect.xy + u_rect.zw * 0.5;
@@ -793,6 +796,13 @@ void main() {
     float d_out = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
     float outer_cov = clamp(0.5 - d_out, 0.0, 1.0);
     if (outer_cov <= 0.0) discard;
+    if (u_grad_span.y > u_grad_span.x) {
+        float t = clamp((v_px.y - u_grad_span.x) / max(u_grad_span.y - u_grad_span.x, 1.0), 0.0, 1.0);
+        float mid = clamp(u_grad_span.z, 0.001, 0.999);
+        vec4 c = (t <= mid) ? mix(u_fill, u_grad_mid, t / mid) : mix(u_grad_mid, u_grad_bot, (t - mid) / (1.0 - mid));
+        gl_FragColor = vec4(c.rgb, c.a * outer_cov);
+        return;
+    }
     if (u_bw > 0.0 && u_border.a > 0.0) {
         float d_in = d_out + u_bw;
         float inner_cov = clamp(0.5 - d_in, 0.0, 1.0);
@@ -895,6 +905,9 @@ uniform vec4 u_radii;
 uniform vec4 u_fill;
 uniform vec4 u_border;
 uniform float u_bw;
+uniform vec4 u_grad_mid;
+uniform vec4 u_grad_bot;
+uniform vec4 u_grad_span;
 in vec2 v_px;
 out vec4 frag_color;
 void main() {
@@ -907,6 +920,13 @@ void main() {
     float d_out = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
     float outer_cov = clamp(0.5 - d_out, 0.0, 1.0);
     if (outer_cov <= 0.0) discard;
+    if (u_grad_span.y > u_grad_span.x) {
+        float t = clamp((v_px.y - u_grad_span.x) / max(u_grad_span.y - u_grad_span.x, 1.0), 0.0, 1.0);
+        float mid = clamp(u_grad_span.z, 0.001, 0.999);
+        vec4 c = (t <= mid) ? mix(u_fill, u_grad_mid, t / mid) : mix(u_grad_mid, u_grad_bot, (t - mid) / (1.0 - mid));
+        frag_color = vec4(c.rgb, c.a * outer_cov);
+        return;
+    }
     if (u_bw > 0.0 && u_border.a > 0.0) {
         float d_in = d_out + u_bw;
         float inner_cov = clamp(0.5 - d_in, 0.0, 1.0);
@@ -1175,6 +1195,9 @@ struct SdfProgram {
     u_fill: c_int,
     u_border: c_int,
     u_bw: c_int,
+    u_grad_mid: c_int,
+    u_grad_bot: c_int,
+    u_grad_span: c_int,
 }
 
 struct GlyphProgram {
@@ -1447,6 +1470,9 @@ impl OpenGlWindow {
                 u_fill: -1,
                 u_border: -1,
                 u_bw: -1,
+                u_grad_mid: -1,
+                u_grad_bot: -1,
+                u_grad_span: -1,
             },
             glyph: GlyphProgram {
                 program: 0,
@@ -2124,6 +2150,9 @@ impl OpenGlWindow {
                     u_fill: (self.gl.get_uniform_location)(sdf_prog, b"u_fill\0".as_ptr().cast()),
                     u_border: (self.gl.get_uniform_location)(sdf_prog, b"u_border\0".as_ptr().cast()),
                     u_bw: (self.gl.get_uniform_location)(sdf_prog, b"u_bw\0".as_ptr().cast()),
+                    u_grad_mid: (self.gl.get_uniform_location)(sdf_prog, b"u_grad_mid\0".as_ptr().cast()),
+                    u_grad_bot: (self.gl.get_uniform_location)(sdf_prog, b"u_grad_bot\0".as_ptr().cast()),
+                    u_grad_span: (self.gl.get_uniform_location)(sdf_prog, b"u_grad_span\0".as_ptr().cast()),
                 };
 
                 let glyph_prog = link_program(&self.gl, gv, gf)?;
@@ -2307,6 +2336,32 @@ impl OpenGlWindow {
                             }
                             i += 1;
                         }
+                        GpuDrawOp::RoundedVerticalGradient {
+                            rect,
+                            clip,
+                            radii,
+                            top,
+                            mid,
+                            bottom,
+                            y_span,
+                            mid_stop,
+                        } => {
+                            if let Some(sc) = clip.intersection(list.clip) {
+                                set_scissor_top_down(&self.gl, sc, h);
+                                self.draw_sdf_vertical_gradient(
+                                    wf,
+                                    hf,
+                                    *rect,
+                                    *radii,
+                                    *top,
+                                    *mid,
+                                    *bottom,
+                                    *y_span,
+                                    *mid_stop,
+                                );
+                            }
+                            i += 1;
+                        }
                         GpuDrawOp::GlyphQuad { clip: first_clip, .. } => {
                             // Batch consecutive GlyphQuads sharing the same clip into one draw call.
                             let batch_clip = *first_clip;
@@ -2397,7 +2452,7 @@ impl OpenGlWindow {
                 (self.gl.viewport)(0, 0, w as c_int, h as c_int);
                 (self.gl.active_texture)(GL_TEXTURE0);
                 (self.gl.bind_texture)(GL_TEXTURE_2D, self.fbo_tex);
-                self.draw_textured_strip(&FULLSCREEN_FBO_VERTS);
+                self.draw_textured_strip_with(&self.quad, &FULLSCREEN_FBO_VERTS, 0.0, 0.0, [0.0; 4], [0.0; 4]);
                 if !cuts.is_empty() {
                     (self.gl.enable)(GL_SCISSOR_TEST);
                     (self.gl.clear_color)(0.0, 0.0, 0.0, 0.0);
@@ -2455,6 +2510,78 @@ impl OpenGlWindow {
                 f32::from(border.alpha) / 255.0,
             );
             (self.gl.uniform_1f)(self.sdf.u_bw, bw);
+            if self.sdf.u_grad_span >= 0 {
+                (self.gl.uniform_4f)(self.sdf.u_grad_span, 0.0, 0.0, 0.5, 0.0);
+            }
+            let base = self.bind_vertex_data(
+                verts.as_ptr().cast(),
+                std::mem::size_of_val(&verts) as isize,
+            );
+            (self.gl.enable_vertex_attrib_array)(self.sdf.px_loc);
+            (self.gl.vertex_attrib_pointer)(self.sdf.px_loc, 2, GL_FLOAT, 0, 0, base);
+            (self.gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            (self.gl.disable_vertex_attrib_array)(self.sdf.px_loc);
+        }
+    }
+
+    unsafe fn draw_sdf_vertical_gradient(
+        &self,
+        wf: f32,
+        hf: f32,
+        rect: PixelRect,
+        radii: [f32; 4],
+        top: RgbaPixel,
+        mid: RgbaPixel,
+        bottom: RgbaPixel,
+        y_span: [f32; 2],
+        mid_stop: f32,
+    ) {
+        let x0 = rect.x() as f32;
+        let y0 = rect.y() as f32;
+        let x1 = rect.right() as f32;
+        let y1 = rect.bottom() as f32;
+        let verts: [f32; 8] = [x0, y0, x1, y0, x0, y1, x1, y1];
+        unsafe {
+            (self.gl.use_program)(self.sdf.program);
+            (self.gl.uniform_2f)(self.sdf.u_viewport, wf, hf);
+            (self.gl.uniform_4f)(self.sdf.u_rect, x0, y0, x1 - x0, y1 - y0);
+            (self.gl.uniform_4f)(self.sdf.u_radii, radii[0], radii[1], radii[2], radii[3]);
+            (self.gl.uniform_4f)(
+                self.sdf.u_fill,
+                f32::from(top.red) / 255.0,
+                f32::from(top.green) / 255.0,
+                f32::from(top.blue) / 255.0,
+                f32::from(top.alpha) / 255.0,
+            );
+            (self.gl.uniform_4f)(self.sdf.u_border, 0.0, 0.0, 0.0, 0.0);
+            (self.gl.uniform_1f)(self.sdf.u_bw, 0.0);
+            if self.sdf.u_grad_mid >= 0 {
+                (self.gl.uniform_4f)(
+                    self.sdf.u_grad_mid,
+                    f32::from(mid.red) / 255.0,
+                    f32::from(mid.green) / 255.0,
+                    f32::from(mid.blue) / 255.0,
+                    f32::from(mid.alpha) / 255.0,
+                );
+            }
+            if self.sdf.u_grad_bot >= 0 {
+                (self.gl.uniform_4f)(
+                    self.sdf.u_grad_bot,
+                    f32::from(bottom.red) / 255.0,
+                    f32::from(bottom.green) / 255.0,
+                    f32::from(bottom.blue) / 255.0,
+                    f32::from(bottom.alpha) / 255.0,
+                );
+            }
+            if self.sdf.u_grad_span >= 0 {
+                (self.gl.uniform_4f)(
+                    self.sdf.u_grad_span,
+                    y_span[0],
+                    y_span[1].max(y_span[0] + 1.0),
+                    mid_stop,
+                    0.0,
+                );
+            }
             let base = self.bind_vertex_data(
                 verts.as_ptr().cast(),
                 std::mem::size_of_val(&verts) as isize,
@@ -2555,7 +2682,7 @@ impl OpenGlWindow {
             if !upload.is_null() {
                 self.upload_image(size, upload);
             }
-            self.draw_textured_strip(&verts);
+            self.draw_textured_strip_with(&self.quad, &verts, 0.0, 0.0, [0.0; 4], [0.0; 4]);
         }
     }
 
@@ -2815,10 +2942,6 @@ impl OpenGlWindow {
         }
     }
 
-    unsafe fn draw_textured_strip(&self, verts: &[f32; 16]) {
-        unsafe { self.draw_textured_strip_with(&self.quad, verts, 0.0, 0.0, [0.0; 4], [0.0; 4]) };
-    }
-
     unsafe fn draw_textured_strip_with(
         &self,
         prog: &QuadProgram,
@@ -2953,7 +3076,7 @@ impl OpenGlWindow {
                 );
                 self.tex_initialized = true;
             }
-            self.draw_textured_strip(&FULLSCREEN_CPU_VERTS);
+            self.draw_textured_strip_with(&self.quad, &FULLSCREEN_CPU_VERTS, 0.0, 0.0, [0.0; 4], [0.0; 4]);
             self.fbo_valid = false;
             self.presented = false;
             let swap_res = self.platform.swap(damage_rect, height);

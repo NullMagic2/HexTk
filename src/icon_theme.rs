@@ -1092,7 +1092,7 @@ impl LoadJob {
         }
         let pixels = match &self.source {
             LoadSource::Pixels(pixels) => pixels.clone(),
-            _ => crate::image::decode_icon_bytes(&self.bytes()?).map_err(IconThemeError::from)?,
+            _ => crate::image::decode_image_bytes(&self.bytes()?, crate::png::PngDecodeOptions::pixbuf()).map_err(IconThemeError::from)?,
         };
         let pixels = scale_planned(pixels, self.plan)?;
         match &self.symbolic {

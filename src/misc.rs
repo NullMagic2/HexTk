@@ -71,7 +71,7 @@ impl MiscClass {
 }
 
 impl WidgetClass for MiscClass {
-    fn draw_checked(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
         let Some(inner) = self.0.upgrade().filter(|i| i.arrow.get().is_some()) else { return Ok(false); };
         let render_err = |e: ToolkitError| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Render, format!("widget class: drawing: {:?}", Box::new(e)));
         let style = draw.widget.get_style_context()
@@ -82,8 +82,7 @@ impl WidgetClass for MiscClass {
         }
         Ok(false)
     }
-    fn get_preferred_width(&self, _w: &WidgetState) -> WidgetAxisSize { self.measure(true) }
-    fn get_preferred_height(&self, _w: &WidgetState) -> WidgetAxisSize { self.measure(false) }
+    fn preferred_size(&self, _w: &WidgetState, axis: crate::widget_layout::WidgetLayoutAxis, _: i32) -> WidgetAxisSize { self.measure(axis == crate::widget_layout::WidgetLayoutAxis::Horizontal) }
     fn size_allocate(&self, w: &WidgetState, rect: GdkRectangle, _b: i32) -> Result<(), ToolkitError> { w.set_allocation(rect) }
 }
 

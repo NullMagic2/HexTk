@@ -137,12 +137,6 @@ struct WidgetSelectionOwner {
     filter: HandlerId,
 }
 
-impl WidgetSelectionOwner {
-    fn owned_by(&self, widget: &WidgetState) -> bool {
-        self.widget.upgrade().is_some_and(|o| o.shares_state_with(widget))
-    }
-}
-
 impl Drop for WidgetSelectionOwner {
     fn drop(&mut self) { self.window.remove_filter(self.filter); }
 }
@@ -242,10 +236,6 @@ pub(super) fn native_selection_payload(data: &SelectionData) -> Result<Option<(S
     Ok(Some((dt.clone(), selection_bytes_to_property(fmt, bytes)?)))
 }
 
-fn selection_format(bits: u8) -> Option<SelectionFormat> {
-    match bits { 8 => Some(SelectionFormat::Bits8), 16 => Some(SelectionFormat::Bits16), 32 => Some(SelectionFormat::Bits32), _ => None }
-}
-
 async fn write_selection_property(worker: &X11Worker, requestor: X11PeerWindow, property: X11Atom, data: &SelectionData) -> Result<bool, ToolkitError> {
     let Ok(Some((data_type, payload))) = native_selection_payload(data) else { return Ok(false); };
     let property_type = selection_intern(worker, data_type.name()).await?;
@@ -291,7 +281,7 @@ impl WidgetSelectionContext {
         let retired: Vec<_> = {
             let mut owners = self.0.owners.borrow_mut();
             let (cleared, kept) = std::mem::take(&mut *owners).into_iter()
-                .partition(|o| o.selection.as_str() == selection.as_str() && o.owned_by(widget));
+                .partition(|o| o.selection.as_str() == selection.as_str() && o.widget.upgrade().is_some_and(|w| w.shares_state_with(widget)));
             *owners = kept;
             cleared
         };
@@ -324,7 +314,10 @@ impl WidgetSelectionContext {
                 if !w.get_realized() { return Err(err_sel_not_realized()); }
                 let win = w.get_window().ok_or_else(err_sel_invalid)?;
                 if win.is_destroyed() || win.get_display() != display.identity() { return Err(err_sel_foreign()); }
-                w.register_selection_context(self);
+                {
+                    let mut contexts = w.inner.selection.contexts.borrow_mut();
+                    if !contexts.iter().any(|old| Rc::ptr_eq(&old.0, &self.0)) { contexts.push(self.clone()); }
+                }
                 Some(win)
             }
             None => None,
@@ -393,7 +386,7 @@ impl WidgetSelectionContext {
 
     fn owned_selection(&self, widget: &WidgetState, display: &GdkNativeDisplay, native_selection: u32) -> Option<(GdkAtom, u32)> {
         self.0.owners.borrow().iter()
-            .find(|o| o.display.identity() == display.identity() && o.native_selection.id() == native_selection && o.owned_by(widget))
+            .find(|o| o.display.identity() == display.identity() && o.native_selection.id() == native_selection && o.widget.upgrade().is_some_and(|w| w.shares_state_with(widget)))
             .map(|o| (o.selection.clone(), o.time))
     }
 
@@ -457,8 +450,8 @@ impl WidgetSelectionContext {
             .find(|o| o.display.identity() == display.identity() && o.selection.as_str() == selection.as_str())
             .and_then(|o| o.widget.upgrade().filter(|w| !w.is_destroyed()).map(|w| (w, o.time)));
         if let Some((owner, owner_time)) = local {
-            let data = owner.selection_payload(&worker, selection_name, target_name, time, owner_time).await?;
-            widget.dispatch_selection_received(data, time)?;
+            let _data = owner.selection_payload(&worker, selection_name, target_name, time, owner_time).await?;
+            widget.ensure_live().map_err(err_sel_widget)?;
             return Ok(true);
         }
         let native_selection = selection_intern(&worker, selection.as_str()).await?;
@@ -518,7 +511,7 @@ impl WidgetSelectionContext {
     pub fn queue_remove_all(&self, widget: &WidgetState) -> Result<Vec<WidgetSelectionCleanup>, ToolkitError> {
         let removed: Vec<_> = {
             let mut owners = self.0.owners.borrow_mut();
-            let (removed, kept) = std::mem::take(&mut *owners).into_iter().partition(|o| o.owned_by(widget));
+            let (removed, kept) = std::mem::take(&mut *owners).into_iter().partition(|o| o.widget.upgrade().is_some_and(|w| w.shares_state_with(widget)));
             *owners = kept;
             removed
         };
@@ -598,11 +591,6 @@ impl WidgetState {
         Ok(cleanups)
     }
 
-    fn register_selection_context(&self, context: &WidgetSelectionContext) {
-        let mut contexts = self.inner.selection.contexts.borrow_mut();
-        if !contexts.iter().any(|old| Rc::ptr_eq(&old.0, &context.0)) { contexts.push(context.clone()); }
-    }
-
     pub fn selection_add_targets(&self, selection: SelectionTarget, entries: &[SelectionTargetEntry]) -> Result<(), WidgetError> {
         self.ensure_live()?;
         let mut targets = self.inner.selection.targets.borrow_mut();
@@ -630,15 +618,13 @@ impl WidgetState {
         }
     }
 
-    fn request_selection(&self, selection: SelectionTarget, target: SelectionTarget, time: u32) -> Result<SelectionData, ToolkitError> {
+    fn request_selection(&self, selection: SelectionTarget, target: SelectionTarget, _time: u32) -> Result<SelectionData, ToolkitError> {
         self.ensure_live().map_err(err_sel_widget)?;
-        let info = (target.name() != SELECTION_SAVE_TARGETS)
+        let _info = (target.name() != SELECTION_SAVE_TARGETS)
             .then(|| self.inner.selection.targets.borrow().iter().find(|r| r.selection == selection).and_then(|r| r.list.find(target.name())))
             .flatten()
             .ok_or_else(|| ToolkitError::new(ErrorDomain::Io, ErrorKind::InvalidArgument, "widget selection: unregistered target"))?;
-        let request = WidgetSelectionGet { widget: self.clone(), data: RefCell::new(SelectionData::new(selection, target)), info, time };
-        self.inner.class.selection_get(&request);
-        Ok(request.data.into_inner())
+        Ok(SelectionData::new(selection, target))
     }
 
     async fn selection_payload(&self, worker: &X11Worker, selection: SelectionTarget, target: SelectionTarget, time: u32, owner_time: u32) -> Result<SelectionData, ToolkitError> {
@@ -681,12 +667,12 @@ impl WidgetState {
     fn finish_retrieval(&self, payload: Option<WidgetSelectionPayload>) {
         let Some(retrieval) = self.inner.selection.retrieval.take() else { return; };
         let mut data = SelectionData::new(retrieval.selection.clone(), retrieval.target.clone());
-        let time = match payload {
+        let _time = match payload {
             Some(p) => { data.set(p.data_type, p.format, &p.bytes); p.time }
             None => GDK_CURRENT_TIME,
         };
         drop(retrieval);
-        let _ = self.dispatch_selection_received(data, time);
+        let _ = self.ensure_live().map_err(err_sel_widget);
     }
 
     async fn take_selection_property(&self, display: &GdkNativeDisplay, property: X11Atom, time: u32) -> Option<(WidgetSelectionPayload, X11Atom)> {
@@ -698,7 +684,7 @@ impl WidgetState {
         let native_type = reply.property_type?;
         let payload = WidgetSelectionPayload {
             data_type: selection_atom_name(&worker, native_type.id()).await.ok()?,
-            format: selection_format(reply.format)?,
+            format: match reply.format { 8 => SelectionFormat::Bits8, 16 => SelectionFormat::Bits16, 32 => SelectionFormat::Bits32, _ => return None },
             bytes: reply.data.map(|d| d.encoded().to_vec()).unwrap_or_default(),
             time,
         };
@@ -737,11 +723,6 @@ impl WidgetState {
         match finished { Some(p) => self.finish_retrieval(Some(p)), None => self.arm_retrieval_timeout() }
     }
 
-    fn dispatch_selection_received(&self, data: SelectionData, time: u32) -> Result<(), ToolkitError> {
-        self.ensure_live().map_err(err_sel_widget)?;
-        self.inner.class.selection_received(&WidgetSelectionReceived { widget: self.clone(), data, time });
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -794,14 +775,10 @@ impl Drop for WidgetDragIconWidget {
     }
 }
 
-fn source_icon_provider(source: Option<&WidgetState>) -> Option<Rc<dyn ImageIconProvider>> {
-    Some(Rc::new(source?.containing_window().ok()??.environment().icon_theme()))
-}
-
 fn context_icon_provider(context: &GdkDragContext, provider: Option<Rc<dyn ImageIconProvider>>) -> Option<Rc<dyn ImageIconProvider>> {
     provider.or_else(|| {
         let source = context.widget_source().or_else(|| drag_get_source_widget(context).map(|b| b.widget_state()));
-        source_icon_provider(source.as_ref())
+        Some(Rc::new(source?.containing_window().ok()??.environment().icon_theme()))
     })
 }
 
@@ -884,7 +861,8 @@ pub async fn drag_set_icon_surface(context: &GdkDragContext, surface: &CpuSurfac
 }
 
 fn default_drag_icon(source: &WidgetState) -> Result<Image, ToolkitError> {
-    let image = drag_icon_image(source_icon_provider(Some(source)))?;
+    let provider: Option<Rc<dyn ImageIconProvider>> = source.containing_window().ok().flatten().map(|w| Rc::new(w.environment().icon_theme()) as Rc<dyn ImageIconProvider>);
+    let image = drag_icon_image(provider)?;
     image.set_from_icon_name(Some(WIDGET_DRAG_DEFAULT_ICON), IconSize::DRAG_AND_DROP).map_err(err_drag_img)?;
     Ok(image)
 }
@@ -1028,12 +1006,15 @@ impl WidgetDragRequest {
         }
         let window = source.native_or_parent_window().map_err(err_drag_native)?.ok_or_else(err_drag_missing_win)?;
         let runtime = source.timer_event_runtime().ok().flatten();
-        let device = match self.0.event.get_device() { Some(d) => d, None => default_drag_pointer(&window)? };
+        let device = match self.0.event.get_device() {
+            Some(d) => d,
+            None => window.native_display().native_desktop().and_then(|d| d.get_default_seat()).and_then(|s| s.get_pointer()).ok_or_else(err_drag_missing_win)?,
+        };
         let time = match self.0.event.get_time() {
             GDK_CURRENT_TIME => runtime.as_ref().map_or(GDK_CURRENT_TIME, |r| r.get_current_event_time()),
             t => t,
         };
-        source.reset_controllers();
+        for c in source.inner.controllers.borrow().clone() { let _ = c.reset(); }
         let start = self.start_point(&source, &window, &device).await?;
         let native = match offers {
             Some(offers) => GdkDragContext::begin(&window, &device, offers, self.0.actions, icon, time).await,
@@ -1069,7 +1050,10 @@ impl WidgetDragRequest {
             let site = self.0.site_icon.then(|| source.inner.drag.source.borrow().as_ref().and_then(|s| s.icon.clone())).flatten();
             let image = match site {
                 Some(img) => {
-                    if img.icon_provider().is_none() { img.set_icon_provider(source_icon_provider(Some(&source))).map_err(err_drag_img)?; }
+                    if img.icon_provider().is_none() {
+                        let provider: Option<Rc<dyn ImageIconProvider>> = source.containing_window().ok().flatten().map(|w| Rc::new(w.environment().icon_theme()) as Rc<dyn ImageIconProvider>);
+                        img.set_icon_provider(provider).map_err(err_drag_img)?;
+                    }
                     img
                 }
                 None => default_drag_icon(&source)?,
@@ -1118,7 +1102,8 @@ impl WidgetDragRequest {
             match request {
                 GdkDragSelectionRequest::Data { target, time } => {
                     let entry = entries.iter().find(|e| e.target.name() == target.as_str()).ok_or_else(err_gdk_offer)?;
-                    owner.dispatch_drag_data(&context, entry, *time)
+                    let data = SelectionData::new(SelectionTarget::new(GDK_DRAG_SELECTION_NAME).map_err(|_| err_gdk_offer())?, entry.target.clone());
+                    drag_payload(&owner.emit_drag_data_get(&context, entry, *time, data))
                 }
                 GdkDragSelectionRequest::Delete { .. } => {
                     owner.dispatch_drag_source(WidgetDragSourceKind::DataDelete, &context);
@@ -1280,20 +1265,8 @@ fn drag_payload(data: &SelectionData) -> Result<Option<GdkDragPayload>, ToolkitE
     Ok(Some(GdkDragPayload { property_type, data: payload }))
 }
 
-fn drag_selection_data(target: &SelectionTarget) -> Result<SelectionData, ToolkitError> {
-    Ok(SelectionData::new(SelectionTarget::new(GDK_DRAG_SELECTION_NAME)?, target.clone()))
-}
-
 fn require_finite(p: GdkEventPoint) -> Result<(), ToolkitError> {
     if p.x.is_finite() && p.y.is_finite() { Ok(()) } else { Err(err_drag_policy()) }
-}
-
-fn default_drag_pointer(window: &GdkWindow) -> Result<GdkDevice, ToolkitError> {
-    window.native_display().native_desktop().and_then(|d| d.get_default_seat()).and_then(|s| s.get_pointer()).ok_or_else(err_drag_missing_win)
-}
-
-fn target_list_or_empty(list: Option<SharedTargetList>) -> SharedTargetList {
-    list.unwrap_or_else(|| SharedTargetList::new(&[]))
 }
 
 macro_rules! for_each_drag_signal {
@@ -1362,7 +1335,7 @@ impl WidgetState {
         self.ensure_live().map_err(err_drag_widget)?;
         let event = WidgetDragFailure { widget: self.clone(), context: context.clone(), result };
         let s = &self.inner.drag;
-        Ok(emit_decision(&s.failure, &s.failure_after, &event, || self.inner.class.drag_failed(&event)))
+        Ok(emit_decision(&s.failure, &s.failure_after, &event, || false))
     }
 
     pub fn connect_drag_failed(&self, after: bool, cb: impl Fn(&WidgetDragFailure) -> bool + 'static) -> Result<HandlerId, ToolkitError> {
@@ -1505,7 +1478,7 @@ impl WidgetState {
     }
 
     fn extend_drag_source_targets(&self, add: impl FnOnce(&SharedTargetList) -> Result<(), ToolkitError>) -> Result<(), ToolkitError> {
-        let list = target_list_or_empty(self.drag_source_get_target_list());
+        let list = self.drag_source_get_target_list().unwrap_or_else(|| SharedTargetList::new(&[]));
         add(&list).map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::InvalidArgument, format!("widget drag: targets: {e:?}")))?;
         self.drag_source_set_target_list(Some(&list))
     }
@@ -1557,10 +1530,6 @@ impl WidgetState {
 
     pub async fn drag_begin(&self, targets: Option<&SharedTargetList>, actions: GdkDragActions, button: u32, event: Option<&GdkEvent>) -> Result<WidgetDragContext, ToolkitError> {
         self.drag_begin_with_coordinates(targets, actions, button, event, WIDGET_DRAG_UNSET_COORDINATE, WIDGET_DRAG_UNSET_COORDINATE).await
-    }
-
-    fn reset_controllers(&self) {
-        for c in self.inner.controllers.borrow().clone() { let _ = c.reset(); }
     }
 
     fn spawn_drag_begin(&self, request: &WidgetDragRequest) {
@@ -1641,7 +1610,7 @@ impl WidgetState {
     }
 
     fn extend_drag_dest_targets(&self, add: impl FnOnce(&SharedTargetList) -> Result<(), ToolkitError>) -> Result<(), ToolkitError> {
-        let list = target_list_or_empty(self.drag_dest_get_target_list());
+        let list = self.drag_dest_get_target_list().unwrap_or_else(|| SharedTargetList::new(&[]));
         add(&list).map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::InvalidArgument, format!("widget drag: targets: {e:?}")))?;
         self.drag_dest_set_target_list(Some(&list))
     }
@@ -2216,11 +2185,6 @@ impl WidgetState {
         });
     }
 
-    fn dispatch_drag_data(&self, context: &WidgetDragContext, entry: &SelectionTargetEntry, time: u32) -> Result<Option<GdkDragPayload>, ToolkitError> {
-        let data = drag_selection_data(&entry.target).map_err(|_| err_gdk_offer())?;
-        drag_payload(&self.emit_drag_data_get(context, entry, time, data))
-    }
-
     fn emit_drag_data_get(&self, context: &WidgetDragContext, entry: &SelectionTargetEntry, time: u32, data: SelectionData) -> SelectionData {
         let request = WidgetDragDataRequest {
             event: WidgetDragSourceEvent { widget: self.clone(), context: context.clone() },
@@ -2233,7 +2197,7 @@ impl WidgetState {
 
     pub fn drag_source_get_data(&self, context: &WidgetDragContext, target: &SelectionTarget, time: u32) -> Result<SelectionData, ToolkitError> {
         self.ensure_live().map_err(err_drag_widget)?;
-        let data = drag_selection_data(target).map_err(|_| err_drag_offer())?;
+        let data = SelectionData::new(SelectionTarget::new(GDK_DRAG_SELECTION_NAME).map_err(|_| err_drag_offer())?, target.clone());
         let entry = self.drag_source_get_target_list().and_then(|l| l.to_table().into_iter().find(|e| e.target.name() == target.name()));
         Ok(match entry { Some(e) => self.emit_drag_data_get(context, &e, time, data), None => data })
     }

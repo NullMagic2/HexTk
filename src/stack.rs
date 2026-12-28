@@ -1210,10 +1210,7 @@ impl WidgetClass for StackWidgetClass {
         }
         if hfw == 0 && wfh == 0 { WidgetRequestMode::ConstantSize } else if wfh > hfw { WidgetRequestMode::WidthForHeight } else { WidgetRequestMode::HeightForWidth }
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1) }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size) }
     fn adjust_size_request(&self, w: &WidgetState, axis: WidgetLayoutAxis, req: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError> { adjust_container_size_request(w, axis, req) }
     fn adjust_size_allocation(&self, w: &WidgetState, axis: WidgetLayoutAxis, alloc: WidgetAxisAllocation) -> Result<WidgetAxisAllocation, ToolkitError> { adjust_container_size_allocation(w, axis, alloc) }
     fn size_allocate(&self, w: &WidgetState, rect: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
@@ -1244,7 +1241,7 @@ impl WidgetClass for StackWidgetClass {
         if let Ok(o) = self.owner() { let _ = o.set_direction(w.direction()); }
         let _ = w.queue_resize();
     }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         let o = self.owner()?;
         let alloc = o.widget().allocation();
         draw_css_box(&o.widget(), &draw.context, alloc)?;

@@ -1361,10 +1361,7 @@ impl WidgetClass for FlowChildWidgetClass {
         c.focus_default(req.direction).map_err(|e| e.to_widget_error())
     }
     fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode { self.request_mode() }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w) }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size) }
     fn size_allocate(&self, w: &WidgetState, alloc: GdkRectangle, baseline: i32) -> Result<(), ToolkitError> {
         w.set_allocation(alloc)?;
         if let Some(b) = self.0.upgrade().and_then(|i| FlowBoxChild(i).child()).map(|b| b.widget_state()) {
@@ -1372,7 +1369,7 @@ impl WidgetClass for FlowChildWidgetClass {
         }
         Ok(())
     }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> { draw_container_children(draw) }
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> { draw_container_children(draw) }
 }
 
 struct FlowWidgetClass(Weak<FlowInner>);
@@ -1599,7 +1596,7 @@ impl WidgetClass for FlowWidgetClass {
         let f = self.0.upgrade().map(FlowBox).ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable"))?;
         f.0.class.clone().focus(&f, req.direction).map_err(|e| e.to_widget_error())
     }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         let Some(f) = self.0.upgrade().map(FlowBox) else { return Ok(false); };
         if let Some(h) = f.0.class.clone().draw(&f, draw) { return Ok(h); }
         draw_css_box(&draw.widget, &draw.context, draw.widget.allocation())?;
@@ -1608,10 +1605,7 @@ impl WidgetClass for FlowWidgetClass {
     fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode {
         if self.0.upgrade().is_some_and(|i| i.orientation.get() == BoxOrientation::Vertical) { WidgetRequestMode::WidthForHeight } else { WidgetRequestMode::HeightForWidth }
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w) }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size) }
 
     fn size_allocate(&self, widget: &WidgetState, alloc: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
         widget.set_allocation(alloc)?;

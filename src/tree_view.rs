@@ -3898,8 +3898,7 @@ impl TreeViewWidgetClass {
 const UNMEASURED: WidgetAxisSize = WidgetAxisSize { minimum: -1, natural: -1 };
 
 impl WidgetClass for TreeViewWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> { self.draw_frame(draw) }
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> { self.draw_frame(draw) }
 
     fn grab_focus(&self, widget: &WidgetState) -> Result<bool, WidgetError> {
         let grabbed = self.parent.grab_focus(widget)?;
@@ -3928,11 +3927,7 @@ impl WidgetClass for TreeViewWidgetClass {
     }
 
     fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode { WidgetRequestMode::ConstantSize }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical) }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, _: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, _: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical) }
-    fn has_baseline_support(&self, _: &WidgetState) -> bool { false }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, _: i32) -> WidgetAxisSize { self.measure(axis) }
     fn get_preferred_height_and_baseline_for_width(&self, _: &WidgetState, _: i32) -> (WidgetAxisSize, WidgetBaselines) {
         (self.measure(WidgetLayoutAxis::Vertical), WidgetBaselines { minimum: -1, natural: -1 })
     }

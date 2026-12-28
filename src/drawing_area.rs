@@ -48,6 +48,7 @@ struct DrawingAreaClass(Weak<Inner>);
 impl DrawingAreaClass { fn area(&self) -> Option<DrawingArea> { self.0.upgrade().map(|inner| DrawingArea { inner }) } }
 
 impl WidgetClass for DrawingAreaClass {
+    fn can_draw_directly(&self) -> bool { false }
     fn realize(&self, w: &WidgetState) -> Result<(), ToolkitError> {
         if w.get_has_window() { crate::container::realize_own_window(w, crate::gdk_event::GdkEventMask::EXPOSURE)?; }
         else { w.realize_default()?; }
@@ -64,7 +65,7 @@ impl WidgetClass for DrawingAreaClass {
         }
         Ok(())
     }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         if let Some(area) = self.area() {
             area.draw_class(draw).map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Render, format!("widget class: drawing: {:?}", Box::new(e))))?;
         }

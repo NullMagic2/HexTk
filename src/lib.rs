@@ -410,7 +410,7 @@ pub use text_tag::{
 };
 
 pub use image::{
-    IMAGE_DEFAULT_PIXEL_SIZE, Image, ImageAlign, ImageAlignment, ImageError, ImageGeometry,
+    IMAGE_DEFAULT_PIXEL_SIZE, Image, ImageAlign, ImageError, ImageGeometry,
     ImageOrigin, ImagePixelChannels, ImagePixels, ImageResourceProvider, ImageSnapshot,
     ImageStorage, ImageStorageType,
 };
@@ -868,7 +868,7 @@ pub mod stack_switcher;
 pub use stack_switcher::StackSwitcher;
 
 pub(crate) mod statusbar;
-pub use statusbar::{Statusbar, StatusbarMessage, StatusbarText};
+pub use statusbar::{Statusbar, StatusbarMessage, StatusbarStyle, StatusbarText};
 
 pub mod switch;
 pub use switch::Switch;

@@ -118,19 +118,21 @@ impl WidgetBoxMeasureContext {
         let mut op = Operation { context: self, provider, cache: BTreeMap::new() };
         let mut reqs = op.blank_requests()?;
         for i in self.visible_indices() { assign_axis(&mut reqs[i], main, op.query(i, main, Some(cross_int))?, false); }
-        let plan = self.capture.allocation_plan(&reqs, main_ext, outer_padding)?;
+        // The parent already assigned the cross extent. Only baseline
+        // alignment needs a second measurement at the child's final width.
         let snap = self.snapshot();
-        let center = snap.center.and_then(|c| snap.children.iter().position(|ch| ch.id == c)).filter(|i| snap.children[*i].visible);
-        let packing = self.packing_indices();
-        if main == WidgetLayoutAxis::Horizontal {
-            for &i in &packing {
-                if Some(i) != center && snap.children[i].layout.vertical_alignment_with_baseline() == WidgetAlignment::Baseline {
+        let baseline_child = |i: &usize| {
+            let child = &snap.children[*i];
+            child.visible && Some(child.id) != snap.center && child.layout.vertical_alignment_with_baseline() == WidgetAlignment::Baseline
+        };
+        if main == WidgetLayoutAxis::Horizontal && parent_baseline.is_none() {
+            let mut aligned = (0..snap.children.len()).filter(baseline_child).peekable();
+            if aligned.peek().is_some() {
+                let plan = self.capture.allocation_plan(&reqs, main_ext, outer_padding)?;
+                for i in aligned {
                     assign_axis(&mut reqs[i], cross, op.query(i, cross, Some(self.slot_extent(&plan, i)?))?, true);
                 }
             }
-        }
-        for i in packing.into_iter().filter(|i| Some(*i) != center).chain(center) {
-            assign_axis(&mut reqs[i], cross, op.query(i, cross, Some(self.slot_extent(&plan, i)?))?, true);
         }
         self.capture.allocate(&reqs, rect, outer_padding, parent_baseline)
     }

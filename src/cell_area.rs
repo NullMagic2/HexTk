@@ -1346,10 +1346,9 @@ impl WidgetClass for CellViewWidgetClass {
             _ => WidgetRequestMode::ConstantSize,
         }
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.request(BoxOrientation::Horizontal, -1) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.request(BoxOrientation::Vertical, -1) }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.request(BoxOrientation::Horizontal, h) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.request(BoxOrientation::Vertical, w) }
+    fn preferred_size(&self, _: &WidgetState, axis: crate::widget_layout::WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize {
+        self.request(if axis == crate::widget_layout::WidgetLayoutAxis::Horizontal { BoxOrientation::Horizontal } else { BoxOrientation::Vertical }, for_size)
+    }
 
     fn size_allocate(&self, widget: &WidgetState, alloc: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
         let view = self.0.upgrade().map(CellView)
@@ -1364,15 +1363,15 @@ impl WidgetClass for CellViewWidgetClass {
         Ok(())
     }
 
-    fn draw(&self, draw: &WidgetDraw) -> bool {
-        let Some(view) = self.0.upgrade().map(CellView) else { return false };
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+        let Some(view) = self.0.upgrade().map(CellView) else { return Ok(false) };
         match (|| -> Result<(), ToolkitError> {
             let host = view.render_context()?;
             let paint = view.render(&host, gdk_bounds(view.widget().allocation())?)?;
             draw.context.paint_vector_paints(&paint.clipped_fills).map_err(failure)
         })() {
-            Ok(()) => true,
-            Err(err) => { view.0.widget_error.replace(Some(err)); false }
+            Ok(()) => Ok(true),
+            Err(err) => { view.0.widget_error.replace(Some(err)); Ok(false) }
         }
     }
 }

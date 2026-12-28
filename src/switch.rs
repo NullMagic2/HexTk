@@ -479,8 +479,7 @@ impl SwitchWidgetClass {
 }
 
 impl WidgetClass for SwitchWidgetClass {
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, _: i32) -> WidgetAxisSize { self.measure(axis) }
     fn size_allocate(&self, w: &WidgetState, a: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
         w.set_allocation(a)?;
         if let Some(win) = self.owner().and_then(|s| s.inner.event_window.borrow().clone()) {
@@ -489,7 +488,7 @@ impl WidgetClass for SwitchWidgetClass {
         }
         Ok(())
     }
-    fn draw_checked(&self, d: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, d: &WidgetDraw) -> Result<bool, ToolkitError> {
         self.owner().ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget class: stale operation"))?.draw_class(d)?;
         Ok(false)
     }

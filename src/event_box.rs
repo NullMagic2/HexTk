@@ -88,10 +88,7 @@ impl WidgetClass for EventBoxWidgetClass {
         let Some(c) = owner.child() else { return WidgetRequestMode::ConstantSize; };
         c.widget_state().request_mode().unwrap_or_else(|e| { owner.inner.class_error.replace(Some(e)); WidgetRequestMode::ConstantSize })
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1).0 }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1).0 }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h).0 }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w).0 }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size).0 }
     fn has_baseline_support(&self, _: &WidgetState) -> bool { true }
     fn get_preferred_height_and_baseline_for_width(&self, _: &WidgetState, w: i32) -> (WidgetAxisSize, WidgetBaselines) { self.measure(WidgetLayoutAxis::Vertical, w) }
     fn size_allocate(&self, w: &WidgetState, rect: GdkRectangle, baseline: i32) -> Result<(), ToolkitError> {
@@ -107,14 +104,14 @@ impl WidgetClass for EventBoxWidgetClass {
         }
         Ok(())
     }
-    fn draw(&self, draw: &crate::widget::WidgetDraw) -> bool {
-        let Some(owner) = self.0.upgrade().map(|inner| EventBox { inner }) else { return false; };
+    fn draw(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
+        let Some(owner) = self.0.upgrade().map(|inner| EventBox { inner }) else { return Ok(false); };
         if !owner.visible_window() {
             if let Some(c) = owner.child().map(|c| c.widget_state()).filter(WidgetState::is_drawable) {
                 if let Err(e) = c.draw(&draw.context) { owner.inner.class_error.replace(Some(e.into())); }
             }
         }
-        false
+        Ok(false)
     }
 }
 

@@ -78,8 +78,7 @@ impl FixedWidgetClass {
 
 impl WidgetClass for FixedWidgetClass {
     fn can_draw_directly(&self) -> bool { self.canvas().is_none() }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, _: i32) -> WidgetAxisSize { self.measure(axis) }
 
     fn realize(&self, w: &WidgetState) -> Result<(), ToolkitError> {
         if let Some(c) = self.canvas() { return c.realize_native(); }
@@ -110,7 +109,7 @@ impl WidgetClass for FixedWidgetClass {
         let [x, y] = c.bin_position().ok()?;
         Some(WidgetWindowOrigin { x, y })
     }
-    fn draw_checked(&self, ev: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, ev: &WidgetDraw) -> Result<bool, ToolkitError> {
         if self.canvas().is_some() { return crate::container::draw_container_children(ev); }
         if let Some(owner) = self.owner() {
             for w in owner.child_widgets() {

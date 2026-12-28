@@ -80,6 +80,18 @@ name = "classic_widgets"
 path = "tests/classic_widgets.rs"
 
 [[test]]
+name = "list_box_classic"
+path = "tests/list_box_classic.rs"
+
+[[test]]
+name = "menu_button"
+path = "tests/menu_button.rs"
+
+[[test]]
+name = "statusbar_classic"
+path = "tests/statusbar_classic.rs"
+
+[[test]]
 name = "toggle_button"
 path = "tests/toggle_button.rs"
 
@@ -94,6 +106,10 @@ path = "tests/search_entry_classic.rs"
 [[test]]
 name = "preferences_spacing"
 path = "tests/preferences_spacing.rs"
+
+[[test]]
+name = "rendering_perf"
+path = "tests/rendering_perf.rs"
 
 [[example]]
 name = "audio_gpu_visualizer"
@@ -134,6 +150,10 @@ path = "examples/search_entry_gallery.rs"
 [[example]]
 name = "preferences_spacing_gallery"
 path = "examples/preferences_spacing_gallery.rs"
+
+[[example]]
+name = "event_gallery"
+path = "examples/event_gallery.rs"
 
 [[example]]
 name = "paned_gallery"

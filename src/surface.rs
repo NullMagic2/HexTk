@@ -168,7 +168,7 @@ pub struct CpuSurface {
 }
 
 impl CpuSurface {
-    pub(crate) fn from_pixels(dimensions: PixelDimensions, pixels: Vec<RgbaPixel>) -> Result<Self, SurfaceError> {
+    pub fn from_pixels(dimensions: PixelDimensions, pixels: Vec<RgbaPixel>) -> Result<Self, SurfaceError> {
         if pixels.len() != surface_pixel_count(dimensions)? {
             return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Render, "surface: invalid pixel count"));
         }
@@ -191,9 +191,9 @@ impl CpuSurface {
         self.pixels.get_or_init(|| vec![self.initial; self.dimensions.width() as usize * self.dimensions.height() as usize])
     }
 
-    pub(crate) fn into_pixels(self) -> Vec<RgbaPixel> { self.pixels(); self.pixels.into_inner().unwrap() }
+    pub fn into_pixels(self) -> Vec<RgbaPixel> { self.pixels(); self.pixels.into_inner().unwrap() }
 
-    fn pixels_mut(&mut self) -> &mut [RgbaPixel] {
+    pub fn pixels_mut(&mut self) -> &mut [RgbaPixel] {
         if self.pixels.get_mut().is_none() { self.pixels(); }
         self.pixels.get_mut().unwrap()
     }

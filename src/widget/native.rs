@@ -1261,7 +1261,6 @@ impl WidgetState {
         let interrupted = || self.is_destroyed();
         emission.emit(false, self, interrupted);
         if emission.stopped.get() || interrupted() { return Ok(()); }
-        self.inner.class.composited_changed(self)?;
         emission.emit(true, self, interrupted);
         Ok(())
     }
@@ -1611,17 +1610,13 @@ impl WidgetState {
         let event = WidgetParentEvent { widget: self.clone(), kind, previous_widget, previous_screen };
         let emission = self.inner.parent_lifecycle.signals[kind as usize].begin();
         let interrupted = || self.is_destroyed();
-        let class = || match kind {
-            WidgetParentLifecycleKind::ParentSet => self.inner.class.parent_set(&event),
-            WidgetParentLifecycleKind::HierarchyChanged => self.inner.class.hierarchy_changed(&event),
-            WidgetParentLifecycleKind::ScreenChanged => self.inner.class.screen_changed(&event),
-        };
         if kind == WidgetParentLifecycleKind::ParentSet {
             self.notify_action_groups_changed();
-            class();
         }
         emission.emit(false, &event, interrupted);
-        if kind != WidgetParentLifecycleKind::ParentSet && !emission.stopped.get() { class(); }
+        if kind == WidgetParentLifecycleKind::HierarchyChanged && !emission.stopped.get() {
+            self.inner.class.hierarchy_changed(&event);
+        }
         emission.emit(true, &event, interrupted);
     }
 

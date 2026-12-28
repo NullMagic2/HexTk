@@ -505,12 +505,31 @@ impl Theme {
     pub fn with_border_width(mut self, border_width: f64) -> Self { self.metrics = self.metrics.with_border_width(border_width); self }
     pub fn with_typography(mut self, typography: ThemeTypography) -> Self { self.typography = typography.sanitized(); self }
 
+    /// Neutral Button fill. Keep raised windows and dialogs independent, and
+    /// honor themes that already customize the elevated surface for buttons.
+    pub fn button_face(&self) -> ThemeColor {
+        let elevated = self.palette.surfaces.elevated;
+        if self.variant == ThemeVariant::Light && elevated == ThemePalette::light().surfaces.elevated {
+            ThemeColor::from_hex(0xe4e4e9)
+        } else {
+            elevated
+        }
+    }
+
+    // Use the same Button tokens in the fallback and settings stylesheets
+    // even when no StyleEngine has been attached to the screen.
+    pub(crate) fn with_button_defaults(&self, css: &str) -> String {
+        format!("@define-color button_face {};\n@define-color border_default {};\n{css}",
+            self.button_face(), self.palette.borders.default)
+    }
+
     /// Canonical table of all CSS `@define-color` token names and resolved colors.
-    pub fn defined_colors(&self) -> [(&'static str, ThemeColor); 37] {
+    pub fn defined_colors(&self) -> [(&'static str, ThemeColor); 38] {
         let (s, t, b, st, a) = (&self.palette.surfaces, &self.palette.text, &self.palette.borders, &self.palette.status, &self.resolved_accent);
         [
             ("surface_canvas", s.canvas), ("surface_window", s.window), ("surface_panel", s.panel), ("surface_popup", s.popup),
             ("surface_card", s.card), ("surface_inset", s.inset), ("surface_elevated", s.elevated), ("surface_overlay", s.overlay),
+            ("button_face", self.button_face()),
             ("text_primary", t.primary), ("text_secondary", t.secondary), ("text_muted", t.muted), ("text_disabled", t.disabled),
             ("text_on_accent", t.on_accent), ("border_subtle", b.subtle), ("border_default", b.default), ("border_strong", b.strong),
             ("border_focus_ring", b.focus_ring), ("border_divider", b.divider), ("status_warning", st.warning), ("status_warning_bg", st.warning_bg),
@@ -537,6 +556,10 @@ impl Theme {
         let (bw, fw, fo) = (m.border_width.round() as i32, m.focus_ring_width.round() as i32, m.focus_ring_offset.round() as i32);
         let (pad_v, pad_h) = (m.control_padding_v(), m.control_padding_h());
         let (menu_pad, min_h, min_w, row_min_h) = ((pad_v - 1).max(2), m.css_content_min_height(), m.css_content_min_width(), m.effective_hit_target());
+        // Inset the row paint without shrinking its clickable band.
+        let list_gap = m.row_spacing() / 4;
+        let list_edge = m.row_spacing() / 2;
+        let list_pad = pad_h + pad_v;
         let (font_family, mono_family) = (escape_css_string(&ty.font_family), escape_css_string(&ty.mono_family));
         let (base_pt, title_pt, dim_pt) = (format_css_num(ty.base_size_pt), format_css_num(ty.title_size_pt), format_css_num((ty.base_size_pt * 0.88).max(6.0)));
         let on_destructive = readable_foreground(self.palette.status.destructive).to_css();
@@ -563,22 +586,28 @@ monospace, .monospace {{ font-family: "{mono_family}"; }}
 .card row:last-child, row:last-child {{ border-bottom-width: 0px; }}
 .card row:hover, row:hover {{ background-color: @accent_soft_hover; }}
 .card row:selected, row:selected, treeview:selected {{ background-color: @accent_soft; color: @on_accent_soft; }}
+list, listbox {{ padding: {list_gap}px 0px; }}
+list > row, listbox > row {{ margin: {list_gap}px {list_edge}px; padding: 0px {list_pad}px; border-width: 0px; border-radius: {item_r}px; }}
+list > row:selected > label, listbox > row:selected > label {{ color: @on_accent_soft; }}
+list > row > label:disabled, listbox > row > label:disabled {{ color: @text_disabled; }}
 treeview {{ background-color: @surface_card; color: @text_primary; }}
 dialog.message, messagedialog {{ background-color: @surface_elevated; background-image: none; color: @text_primary; border: {bw}px solid @border_default; border-radius: {dialog_r}px; }}
-button, combobox button {{ background-color: @surface_elevated; background-image: none; color: @text_primary; border: {bw}px solid @border_default; border-radius: {r}px; padding: {pad_v}px {pad_h}px; min-height: {min_h}px; min-width: {min_w}px; outline-color: @focus_ring; outline-width: {fw}px; outline-offset: {fo}px; }}
+button, combobox button {{ background-color: @button_face; background-image: none; color: @text_primary; border: {bw}px solid @border_default; border-radius: {r}px; padding: {pad_v}px {pad_h}px; min-height: {min_h}px; min-width: {min_w}px; outline-color: @focus_ring; outline-width: {fw}px; outline-offset: {fo}px; }}
 button label {{ color: @text_primary; }}
 button:hover, combobox button:hover {{ background-color: @accent_soft_hover; border-color: @accent_hover; }}
 button:active {{ background-color: @accent_soft; border-color: @accent_active; color: @on_accent_soft; }}
 button:checked {{ background-color: @accent_soft; border-color: @accent; color: @on_accent_soft; }}
 button:checked label {{ color: @on_accent_soft; }}
-button:disabled, button:disabled label {{ background-color: @surface_window; background-image: none; border-color: @border_subtle; color: @text_disabled; }}
+button:disabled label {{ background-color: transparent; color: @text_disabled; }}
+button:disabled {{ background-color: @surface_window; background-image: none; border-color: @border_subtle; color: @text_disabled; }}
 button.flat {{ background-color: transparent; background-image: none; border-color: transparent; }}
 button.flat:hover {{ background-color: @accent_soft_hover; border-color: transparent; }}
 button.suggested-action {{ background-color: @accent; background-image: none; border-color: @accent_active; color: @on_accent; }}
 button.suggested-action label {{ color: @on_accent; }}
 button.suggested-action:hover {{ background-color: @accent_hover; border-color: @accent; }}
 button.suggested-action:active {{ background-color: @accent_active; border-color: @accent_active; }}
-button.suggested-action:disabled, button.suggested-action:disabled label {{ background-color: @surface_window; border-color: @border_subtle; color: @text_disabled; }}
+button.suggested-action:disabled label {{ background-color: transparent; color: @text_disabled; }}
+button.suggested-action:disabled {{ background-color: @surface_window; border-color: @border_subtle; color: @text_disabled; }}
 button.warning-action, .warning {{ background-color: @status_warning_bg; background-image: none; border-color: @status_warning; color: @status_warning; }}
 button.warning-action label {{ color: @status_warning; }}
 button.destructive-action {{ background-color: @status_destructive; background-image: none; border-color: @status_destructive; color: {on_destructive}; }}
@@ -592,7 +621,8 @@ entry selection, textview selection, text selection, label selection {{ backgrou
 menu, popover, tooltip {{ background-color: @surface_popup; color: @text_primary; border: {bw}px solid @border_default; border-radius: {card_r}px; padding: {menu_pad}px; }}
 menuitem {{ background-color: transparent; color: @text_primary; border-radius: {item_r}px; padding: {pad_v}px {pad_h}px; min-height: {min_h}px; }}
 menuitem:hover, menuitem:selected {{ background-color: @accent_soft; color: @on_accent_soft; }}
-menuitem:disabled, menuitem:disabled label {{ color: @text_disabled; }}
+menuitem accelerator {{ color: @text_secondary; }}
+menuitem:disabled, menuitem:disabled label, menuitem:disabled accelerator {{ color: @text_disabled; }}
 menubar {{ background-color: @surface_panel; color: @text_primary; border-bottom: {bw}px solid @border_divider; }}
 separator, menu separator {{ background-color: @border_divider; min-height: 1px; min-width: 1px; }}
 calendar, .calendar {{ background-color: @surface_popup; color: @text_primary; border: {bw}px solid @border_default; border-radius: {card_r}px; padding: 8px; }}

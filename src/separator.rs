@@ -175,10 +175,8 @@ impl SeparatorWidgetClass {
 }
 
 impl WidgetClass for SeparatorWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
     fn get_request_mode(&self, _w: &WidgetState) -> WidgetRequestMode { WidgetRequestMode::ConstantSize }
-    fn get_preferred_width(&self, _w: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal) }
-    fn get_preferred_height(&self, _w: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical) }
+    fn preferred_size(&self, _w: &WidgetState, axis: WidgetLayoutAxis, _: i32) -> WidgetAxisSize { self.measure(axis) }
     fn size_allocate(&self, w: &WidgetState, alloc: GdkRectangle, _b: i32) -> Result<(), ToolkitError> {
         if alloc.width < 0 || alloc.height < 0 {
             return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget class: invalid request"));
@@ -186,11 +184,11 @@ impl WidgetClass for SeparatorWidgetClass {
         w.set_allocation(alloc)?;
         w.set_clip(alloc)
     }
-    fn draw(&self, draw: &crate::widget::WidgetDraw) -> bool {
+    fn draw(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
         if let Some(sep) = self.separator() {
             if let Err(err) = sep.draw_styled(&draw.context) { sep.inner.class_error.replace(Some(err)); }
         }
-        false
+        Ok(false)
     }
 }
 

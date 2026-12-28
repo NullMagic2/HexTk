@@ -651,7 +651,6 @@ pub struct Inner {
     mnemonics_visible: Cell<bool>,
     focus_visible: Cell<bool>,
     focus_on_map: Cell<bool>,
-    need_default_size: Cell<bool>,
     rt: WindowRuntimeState,
 }
 
@@ -705,7 +704,6 @@ impl WindowWidgetClass {
 }
 
 impl WidgetClass for WindowWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
     fn destroy(&self, widget: &WidgetState) {
         if let Some(o) = self.owner_of(widget) { o.announce_children_destroying(); }
     }
@@ -753,7 +751,6 @@ impl WidgetClass for WindowWidgetClass {
         Box::pin(async move {
             if let Some(o) = self.owner_of(widget) {
                 o.release_automatic_native(false);
-                o.inner.need_default_size.set(true);
             }
             widget.unrealize_default().await
         })
@@ -768,7 +765,6 @@ impl WidgetClass for WindowWidgetClass {
     fn map<'a>(&'a self, widget: &'a WidgetState) -> WidgetNativeClassFuture<'a> {
         Box::pin(async move {
             let owner = self.owner_of(widget).ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Native, "widget native: wrong window"))?;
-            owner.inner.need_default_size.set(false);
             if widget.has_container_parent() { return widget.map_container_default().await; }
             owner.run_subclass_map_step(true);
             let startup = owner.prepare_startup_map().await?;
@@ -800,10 +796,7 @@ impl WidgetClass for WindowWidgetClass {
             _ => req.widget.move_focus_default(req.direction),
         }
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1) }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size) }
     fn adjust_size_request(&self, w: &WidgetState, axis: WidgetLayoutAxis, req: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError> {
         w.layout_properties().adjust_size_request(axis, req)
     }
@@ -839,7 +832,7 @@ impl WidgetClass for WindowWidgetClass {
             owner.sync_window_shape();
         }
     }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         let Some(owner) = self.owner_of(&draw.widget) else { return Ok(false); };
         let use_base_chrome = owner.uses_unified_base_chrome();
         if owner.inner.flags.offscreen.get() && !use_base_chrome { return Ok(false); }
@@ -985,7 +978,6 @@ impl Window {
                 mnemonics_visible: Cell::new(true),
                 focus_visible: Cell::new(true),
                 focus_on_map: Cell::new(true),
-                need_default_size: Cell::new(true),
                 rt: WindowRuntimeState::default(),
             }),
         };
@@ -2118,18 +2110,22 @@ impl Window {
     }
 
     fn focus_toplevel(&self, direction: WidgetFocusDirection) -> Result<bool, WidgetError> {
-        if let Some(old) = self.widget().get_focus_child() && old.child_focus(direction)? { return Ok(true); }
+        let old = self.widget().get_focus_child();
+        if let Some(old) = &old && old.child_focus(direction)? { return Ok(true); }
         if self.selected_focus().is_some() {
             if !matches!(direction, WidgetFocusDirection::TabForward | WidgetFocusDirection::TabBackward) { return Ok(false); }
             self.set_focus(None).map_err(|e| e.to_widget_error())?;
         }
         let s = self.snapshot();
         let (tb, content) = (s.titlebar.as_ref().map(|c| c.widget.clone()), s.content.as_ref().map(|c| c.widget.clone()));
-        let order = if matches!(direction, WidgetFocusDirection::TabBackward | WidgetFocusDirection::Up | WidgetFocusDirection::Left) {
-            [content, tb]
-        } else {
+        let mut order = if matches!(direction, WidgetFocusDirection::TabBackward | WidgetFocusDirection::Up | WidgetFocusDirection::Left) {
             [tb, content]
+        } else {
+            [content, tb]
         };
+        if let Some(prev) = old && order[0].as_ref().is_some_and(|first| first.shares_state_with(&prev)) {
+            order.swap(0, 1);
+        }
         for child in order.into_iter().flatten() {
             if child.child_focus(direction)? { return Ok(true); }
         }
@@ -2825,7 +2821,10 @@ impl Window {
         let applies = w.get_realized() && w.is_visible() && !w.has_container_parent()
             && !self.inner.flags.offscreen.get() && self.inner.plug_role.borrow().is_none();
         let Some(adapter) = self.native_adapter().filter(|_| applies) else { return Ok(false); };
-        self.move_resize(&adapter)?;
+        match adapter.0.pending_configure.take() {
+            Some(geometry) => adapter.allocate_configured(geometry)?,
+            None => self.move_resize(&adapter)?,
+        }
         Ok(true)
     }
     fn move_resize(&self, adapter: &WindowNative) -> Result<(), ToolkitError> {
@@ -2836,12 +2835,9 @@ impl Window {
             return self.allocate_configure_request((alloc.width, alloc.height));
         }
         let current = widget.allocation();
-        let req = if !self.inner.need_default_size.get() {
-            let (min, _) = widget.get_preferred_size()?;
-            (current.width.max(min.width), current.height.max(min.height))
-        } else {
-            self.requested_size()
-        };
+        // A child relayout must respect the window manager's assigned size.
+        // Only initial placement and fixed-size dialogs negotiate their size.
+        let req = if self.resizable() { self.current_size() } else { self.requested_size() };
         if self.inner.flags.configure_request.get() == Some(req) || req == (current.width, current.height) {
             self.inner.flags.configure_request.set(Some(req));
             return widget.size_allocate(current);
@@ -3322,6 +3318,7 @@ struct WindowNativeState {
     resize_restore: RefCell<Option<X11NormalSizeHints>>,
     forced_size: Cell<bool>,
     physical_bounds: Cell<Option<PixelRect>>,
+    pending_configure: Cell<Option<X11WindowGeometry>>,
     event_handler: Cell<Option<HandlerId>>,
     scale_handler: Cell<Option<HandlerId>>,
     widget_handler: Cell<Option<HandlerId>>,
@@ -3507,7 +3504,7 @@ impl WindowNative {
                     a.queue_chrome();
                 }
                 X11EventKind::Configure { geometry, .. } => {
-                    let _ = a.allocate_configured(geometry);
+                    owner.record_err(a.schedule_configure(geometry));
                     if owner.get_position_policy() == WindowPosition::CenterAlways {
                         owner.inner.flags.position_pending.set(true);
                         a.queue_placement();
@@ -3586,6 +3583,18 @@ impl WindowNative {
         native.refresh_scaled_cursors().await?;
         widget.size_allocate(alloc).map_err(|e| win_fmt(ErrorKind::InvalidArgument, "window native: layout", e))?;
         widget.queue_draw()
+    }
+
+    fn schedule_configure(&self, geometry: X11WindowGeometry) -> Result<(), ToolkitError> {
+        let widget = self.0.owner.widget();
+        if widget.get_mapped() && widget.attached_frame_clock().is_some() {
+            // Normal layout consumes the most recent configure once per frame.
+            self.0.pending_configure.set(Some(geometry));
+            widget.queue_layout_request(false)
+        } else {
+            self.0.pending_configure.take();
+            self.allocate_configured(geometry)
+        }
     }
 
     fn allocate_configured(&self, geometry: X11WindowGeometry) -> Result<(), ToolkitError> {
@@ -3757,7 +3766,6 @@ impl WindowNative {
             Self::physical_allocation(b, self.0.native.get_scale_factor())?;
         }
         self.0.physical_bounds.set(bounds);
-        self.0.owner.inner.need_default_size.set(false);
         self.0.owner.inner.flags.configure_request.set(None);
         if bounds.is_some() {
             self.0.initial_size_applied.set(true);

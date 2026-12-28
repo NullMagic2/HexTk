@@ -250,8 +250,7 @@ impl BoxWidgetClass {
 }
 
 impl WidgetClass for BoxWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> { draw_container_children(draw) }
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> { draw_container_children(draw) }
     fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(w.map_container_default()) }
     fn unmap<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(w.unmap_container_default()) }
     fn adjust_size_request(&self, w: &WidgetState, axis: WidgetLayoutAxis, req: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError> {
@@ -273,10 +272,7 @@ impl WidgetClass for BoxWidgetClass {
         let Some(o) = self.owner() else { return WidgetRequestMode::ConstantSize };
         o.request_mode_widgets().unwrap_or_else(|e| { o.inner.layout_error.replace(Some(e)); WidgetRequestMode::ConstantSize })
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1).0 }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1).0 }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h).0 }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w).0 }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size).0 }
     fn has_baseline_support(&self, _: &WidgetState) -> bool { true }
     fn get_preferred_height_and_baseline_for_width(&self, _: &WidgetState, w: i32) -> (WidgetAxisSize, WidgetBaselines) { self.measure(WidgetLayoutAxis::Vertical, w) }
     fn size_allocate(&self, w: &WidgetState, alloc: GdkRectangle, baseline: i32) -> Result<(), ToolkitError> {
@@ -925,8 +921,17 @@ fn plan_main_axis(s: &WidgetBoxSnapshot, reqs: &BTreeMap<WidgetBoxChildId, Widge
     checked_size(min)?;
     let avail = i64::from(extent) - i64::from(pad) * i64::from(BOX_PADDING_EDGES) - i64::from(spacing) * count.saturating_sub(1) as i64;
     signed_gint(avail)?;
-    signed_gint(avail - min as i64)?;
-    let rem_space = if s.homogeneous || count == 0 { 0 } else { distribute_natural_allocation(checked_size((avail - min as i64).max(0) as u64)?, &mut sizes)? };
+    // A native resize can offer less than the requested minimum. Fit the
+    // available space up to each minimum before distributing natural sizes.
+    let mut extra = signed_gint(avail - min as i64)?;
+    if extra < 0 && !s.homogeneous {
+        for size in &mut sizes {
+            let floor = size.minimum().min(MIN_CONTENT_EXTENT);
+            extra += i64::from(size.minimum() - floor);
+            *size = RequestedSize::new(floor, size.minimum())?;
+        }
+    }
+    let rem_space = if s.homogeneous || count == 0 { 0 } else { distribute_natural_allocation(extra.max(0) as u32, &mut sizes)? };
     let (share, mut rem) = if s.homogeneous && count > 0 { (avail / count as i64, avail % count as i64) }
         else if expands > 0 { (i64::from(rem_space) / expands as i64, i64::from(rem_space) % expands as i64) }
         else { (0, 0) };
@@ -1120,8 +1125,6 @@ fn contained_in(c: PixelRect, p: PixelRect) -> bool {
 fn allocate_box(s: &WidgetBoxSnapshot, reqs: &[WidgetBoxChildRequest], rect: PixelRect, pad: u32, parent_bl: Option<i32>) -> Result<WidgetBoxAllocation, ToolkitError> {
     if parent_bl.is_some_and(|b| b < 0) { return Err(box_err(ErrorKind::InvalidArgument, "widget box: invalid baseline")); }
     let idx = requests_by_id(s, reqs)?;
-    let m = measure_box(s, reqs, pad)?;
-    if rect.width() < m.horizontal.minimum() || rect.height() < m.vertical_minimum { return Err(below_min()); }
     let padding = pad.checked_mul(BOX_PADDING_EDGES).ok_or_else(overflow_err)?;
     let (main, cross) = match s.orientation { BoxOrientation::Horizontal => (rect.width(), rect.height()), BoxOrientation::Vertical => (rect.height(), rect.width()) };
     let imain = main.checked_sub(padding).ok_or_else(overflow_err)?;

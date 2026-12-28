@@ -254,7 +254,7 @@ impl SelectionData {
 
     pub fn get_pixbuf(&self) -> Option<Arc<crate::image::ImagePixels>> {
         let data = self.data().filter(|d| !d.is_empty())?;
-        crate::image::decode_image_bytes(data, PngDecodeOptions::pixbuf()).ok().map(|img| img.first_frame())
+        crate::image::decode_image_bytes(data, PngDecodeOptions::pixbuf()).ok()
     }
 
     pub fn set(&mut self, data_type: SelectionTarget, format: SelectionFormat, data: &[u8]) {

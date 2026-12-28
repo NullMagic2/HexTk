@@ -161,17 +161,15 @@ impl GridWidgetClass {
 }
 
 impl WidgetClass for GridWidgetClass {
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> { crate::container::draw_container_children(draw) }
-    fn can_draw_directly(&self) -> bool { true }
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> { crate::container::draw_container_children(draw) }
     fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(w.map_container_default()) }
     fn unmap<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(w.unmap_container_default()) }
     fn get_request_mode(&self, _: &WidgetState) -> GridRequestMode {
         self.owner().and_then(|g| g.widget_measure_context().ok()).map_or(GridRequestMode::ConstantSize, |c| c.request_mode())
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(GridAxis::Columns, -1).0 }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(GridAxis::Rows, -1).0 }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(GridAxis::Columns, h).0 }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(GridAxis::Rows, w).0 }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize {
+        self.measure(if axis == WidgetLayoutAxis::Horizontal { GridAxis::Columns } else { GridAxis::Rows }, for_size).0
+    }
     fn has_baseline_support(&self, _: &WidgetState) -> bool { true }
     fn get_preferred_height_and_baseline_for_width(&self, _: &WidgetState, w: i32) -> (WidgetAxisSize, WidgetBaselines) {
         self.measure(GridAxis::Rows, w)

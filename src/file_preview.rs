@@ -144,25 +144,16 @@ fn fit(
 }
 
 impl WidgetClass for PreviewLayout {
-    fn can_draw_directly(&self) -> bool {
-        true
-    }
     fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> {
         Box::pin(w.map_container_default())
     }
     fn unmap<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> {
         Box::pin(w.unmap_container_default())
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize {
+    fn preferred_size(&self, _: &WidgetState, axis: crate::widget_layout::WidgetLayoutAxis, _: i32) -> WidgetAxisSize {
         WidgetAxisSize {
             minimum: 0,
-            natural: 340,
-        }
-    }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize {
-        WidgetAxisSize {
-            minimum: 0,
-            natural: 240,
+            natural: if axis == crate::widget_layout::WidgetLayoutAxis::Horizontal { 340 } else { 240 },
         }
     }
     fn size_allocate(&self, w: &WidgetState, a: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
@@ -179,7 +170,7 @@ impl WidgetClass for PreviewLayout {
         self.image.widget().size_allocate(picture)?;
         self.caption.widget().size_allocate(label)
     }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         draw_container_children(draw)
     }
 }

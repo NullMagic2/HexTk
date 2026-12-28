@@ -107,6 +107,7 @@ impl ToggleStyle {
     /// Resolves toggle colors and relief switches for Classic Light, Classic Dark, or custom themes.
     pub fn resolve(theme: &Theme, effects: &EffectSettings) -> Self {
         let is_dark = theme.variant == ThemeVariant::Dark;
+        let face = theme.button_face().pixel();
         let defaults = Theme::for_variant(theme.variant);
         let custom_accent = theme.accent != defaults.accent;
         let gradients_enabled = effects.effective_gradients().needs_gradient_pass();
@@ -132,15 +133,15 @@ impl ToggleStyle {
             let focus = theme.palette.borders.focus_ring.pixel();
             Self {
                 corner_radius: radius,
-                off_face_top: RgbaPixel::new(0x3A, 0x40, 0x4C, 255),
-                off_face_mid: RgbaPixel::new(0x33, 0x38, 0x42, 255),
-                off_face_bottom: RgbaPixel::new(0x2B, 0x30, 0x3A, 255),
-                off_solid: RgbaPixel::new(0x33, 0x38, 0x42, 255),
-                off_border: RgbaPixel::new(0x52, 0x5A, 0x69, 255),
+                off_face_top: face,
+                off_face_mid: face,
+                off_face_bottom: face,
+                off_solid: face,
+                off_border: theme.palette.borders.default.pixel(),
                 off_top_highlight: RgbaPixel::new(0xFF, 0xFF, 0xFF, 28),
                 off_bottom_highlight: RgbaPixel::new(0xFF, 0xFF, 0xFF, 10),
                 off_outer_shadow: RgbaPixel::new(0x00, 0x00, 0x00, 96),
-                off_ink: RgbaPixel::new(0xEC, 0xEF, 0xF4, 255),
+                off_ink: theme.palette.text.primary.pixel(),
                 on_face_top: on_top,
                 on_face_bottom: on_bottom,
                 on_solid,
@@ -184,15 +185,15 @@ impl ToggleStyle {
             };
             Self {
                 corner_radius: radius,
-                off_face_top: RgbaPixel::new(0xFF, 0xFF, 0xFF, 255),
-                off_face_mid: RgbaPixel::new(0xF6, 0xF7, 0xF9, 255),
-                off_face_bottom: RgbaPixel::new(0xE2, 0xE6, 0xED, 255),
-                off_solid: RgbaPixel::new(0xF4, 0xF6, 0xF9, 255),
-                off_border: RgbaPixel::new(0xA2, 0xAC, 0xBA, 255),
+                off_face_top: face,
+                off_face_mid: face,
+                off_face_bottom: face,
+                off_solid: face,
+                off_border: theme.palette.borders.default.pixel(),
                 off_top_highlight: RgbaPixel::new(0xFF, 0xFF, 0xFF, 255),
                 off_bottom_highlight: RgbaPixel::new(0xFF, 0xFF, 0xFF, 115),
                 off_outer_shadow: RgbaPixel::new(0x23, 0x33, 0x47, 36),
-                off_ink: RgbaPixel::new(0x24, 0x2B, 0x38, 255),
+                off_ink: theme.palette.text.primary.pixel(),
                 on_face_top: on_top,
                 on_face_bottom: on_bottom,
                 on_solid,
@@ -256,14 +257,10 @@ impl ScalarTransition {
 
     fn set_target(&mut self, next: f32, animate: bool) -> bool {
         let next = next.clamp(0.0, 1.0);
+        // A different channel changing (e.g. hover) must not restart this one.
         if (self.target - next).abs() <= TRANSITION_EPSILON
-            && (!animate || !self.is_animating())
+            && (animate || !self.is_animating())
         {
-            if !animate {
-                self.current = next;
-                self.start = next;
-                self.elapsed_ms = self.duration_ms;
-            }
             return false;
         }
         self.target = next;
@@ -468,7 +465,7 @@ pub fn paint_classic_toggle_button(
 
     // 2. Outer drop shadow (Off raised) transitioning into fine light bottom edge (On recessed).
     if !disabled && style.shadows_enabled {
-        let off_weight = (1.0 - checked_t) * (1.0 - press_t * 0.8);
+        let off_weight = hover_t * (1.0 - checked_t) * (1.0 - press_t * 0.8);
         if off_weight > 0.02 {
             let shadow = with_alpha(
                 style.off_outer_shadow,
@@ -542,7 +539,7 @@ pub fn paint_classic_toggle_button(
     ).unwrap_or(bounds)).ok();
 
     if !disabled && style.highlights_enabled {
-        let raised_strength = (1.0 - checked_t) * (1.0 - press_t);
+        let raised_strength = hover_t * (1.0 - checked_t) * (1.0 - press_t);
         if raised_strength > 0.02 {
             let top_hi = with_alpha(
                 style.off_top_highlight,

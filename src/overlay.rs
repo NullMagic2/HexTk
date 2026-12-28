@@ -587,7 +587,6 @@ impl OverlayWidgetClass {
 }
 
 impl WidgetClass for OverlayWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
     fn raster_child_window_origin(&self, _: &WidgetState, child: &WidgetState) -> Option<WidgetWindowOrigin> {
         let o = self.overlay()?;
         let id = o.inner.state.borrow().children.iter()
@@ -597,10 +596,7 @@ impl WidgetClass for OverlayWidgetClass {
         Some(placed.unwrap_or_default())
     }
     fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode { self.run(WidgetRequestMode::ConstantSize, Overlay::class_request_mode) }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1) }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size) }
     fn realize(&self, w: &WidgetState) -> Result<(), ToolkitError> {
         w.realize_default()?;
         self.overlay().map_or(Ok(()), |o| o.realize_child_windows())
@@ -639,7 +635,7 @@ impl WidgetClass for OverlayWidgetClass {
             ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget class: invalid request")
         })
     }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> { draw_container_children(draw) }
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> { draw_container_children(draw) }
 }
 
 fn narrow(v: i64) -> Result<i32, ToolkitError> { i32::try_from(v).map_err(|_| overflow_err()) }

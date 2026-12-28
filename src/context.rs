@@ -1570,7 +1570,6 @@ impl EventRuntime {
             self.0.coordinates.unregister_admission(&window, admission);
             return Err(error);
         }
-        native.bind_device_policy_context(Some(&self.context()));
         let runtime = self.downgrade();
         let weak_native = native.downgrade();
         let handler = native.connect_event(move |event| {

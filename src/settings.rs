@@ -926,7 +926,7 @@ impl Drop for StyleBindingInner {
 const BUILTIN_GTK4_LIGHT_CSS: &str = r#"
 window { background-color: #edeef0; color: #202329; font-size: 14px; }
 window.popup { background-color: transparent; }
-button { background-color: #ffffff; color: #202329; border: 1px solid #abb2be; border-radius: 6px; padding: 5px 9px; }
+button { background-color: @button_face; color: #202329; border: 1px solid @border_default; border-radius: 6px; padding: 5px 9px; }
 button:hover { background-color: #d8e5f8; border-color: #3869bb; }
 button:active { background-color: #bfd6f6; border-color: #2b5499; }
 button:checked { background-color: #ced9eb; border-color: #41659f; color: #243a60; }
@@ -996,7 +996,7 @@ notebook > header { background-color: #202328; }
 notebook tab { background-color: #30353d; }
 notebook tab:hover { background-color: #394961; }
 notebook tab:checked { background-color: #444d5c; border-bottom-color: #73baff; }
-button { background-color: #343942; color: #eceff4; border: 1px solid #4c5361; border-radius: 6px; padding: 5px 9px; }
+button { background-color: @button_face; color: #eceff4; border: 1px solid @border_default; border-radius: 6px; padding: 5px 9px; }
 button:hover { background-color: #294360; border-color: #4cc2ff; color: #ffffff; }
 button:active { background-color: #1f3650; border-color: #38a8e8; color: #ffffff; }
 button:checked { background-color: #354764; border-color: #4e76b8; color: #f2f6ff; }
@@ -1059,9 +1059,16 @@ calendar:disabled { background-color: #2a2e36; border-color: #3a404a; color: #6a
 label.section-heading { font-family: Ubuntu, Cantarell, "Noto Sans", sans-serif; font-size: 15px; font-weight: 700; letter-spacing: -0.15px; color: #eaecf2; background-color: transparent; }
 "#;
 
+fn builtin_theme_css(variant: Option<&str>) -> &'static str {
+    use crate::theme::Theme;
+    use std::sync::LazyLock;
+    static LIGHT: LazyLock<String> = LazyLock::new(|| Theme::light().with_button_defaults(BUILTIN_GTK4_LIGHT_CSS));
+    static DARK: LazyLock<String> = LazyLock::new(|| Theme::dark().with_button_defaults(BUILTIN_GTK4_DARK_CSS));
+    if variant == Some("dark") { &DARK } else { &LIGHT }
+}
+
 impl StyleBindingInner {
     fn load_named(&self, name: &str, variant: Option<&str>) -> (crate::css::CssProvider, Option<PathBuf>) {
-        let builtin = |v: Option<&str>| if v == Some("dark") { BUILTIN_GTK4_DARK_CSS } else { BUILTIN_GTK4_LIGHT_CSS };
         if let Some(named) = self.providers.get_named(name, variant) {
             let dir = named.theme_directory();
             return (named, dir);
@@ -1070,14 +1077,14 @@ impl StyleBindingInner {
             let provider = crate::css::CssProvider::new();
             let _ = provider.load_from_path(&path, STYLE_PROVIDER_PRIORITY_THEME);
             if provider.stylesheet().rule_count() == 0 && variant != Some("keys") {
-                let _ = provider.load_from_data(builtin(variant), STYLE_PROVIDER_PRIORITY_THEME);
+                let _ = provider.load_from_data(builtin_theme_css(variant), STYLE_PROVIDER_PRIORITY_THEME);
             }
             return (provider, path.parent().map(Path::to_path_buf));
         }
         if variant.is_some() && name != DEFAULT_THEME_NAME { return self.load_named(name, None); }
         if name != DEFAULT_THEME_NAME { return self.load_named(DEFAULT_THEME_NAME, variant); }
         let provider = crate::css::CssProvider::new();
-        if variant != Some("keys") { let _ = provider.load_from_data(builtin(variant), STYLE_PROVIDER_PRIORITY_THEME); }
+        if variant != Some("keys") { let _ = provider.load_from_data(builtin_theme_css(variant), STYLE_PROVIDER_PRIORITY_THEME); }
         (provider, None)
     }
 
@@ -1126,8 +1133,8 @@ mod tests {
 
     #[test]
     fn builtin_light_and_dark_themes_parse_cleanly() {
-        let light = crate::css::CssStylesheet::parse(BUILTIN_GTK4_LIGHT_CSS, STYLE_PROVIDER_PRIORITY_THEME).expect("valid built-in light CSS");
-        let dark = crate::css::CssStylesheet::parse(BUILTIN_GTK4_DARK_CSS, STYLE_PROVIDER_PRIORITY_THEME).expect("valid built-in dark CSS");
+        let light = crate::css::CssStylesheet::parse(builtin_theme_css(None), STYLE_PROVIDER_PRIORITY_THEME).expect("valid built-in light CSS");
+        let dark = crate::css::CssStylesheet::parse(builtin_theme_css(Some("dark")), STYLE_PROVIDER_PRIORITY_THEME).expect("valid built-in dark CSS");
         assert!(light.rule_count() > 0);
         assert!(dark.rule_count() > 0);
     }

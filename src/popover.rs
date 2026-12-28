@@ -622,17 +622,12 @@ impl PopoverWidgetClass {
             (o.final_position(), o.effective_position(o.get_position()))
         });
         let (frame, extra) = style.axis_extras(axis, final_pos);
-        let child = match (axis, for_size) {
-            (WidgetLayoutAxis::Horizontal, -1) => self.parent.get_preferred_width(widget),
-            (WidgetLayoutAxis::Vertical, -1) => self.parent.get_preferred_height(widget),
-            (WidgetLayoutAxis::Horizontal, h) => {
-                let (f, e) = style.axis_extras(WidgetLayoutAxis::Vertical, final_pos);
-                self.parent.get_preferred_width_for_height(widget, (h - f - e).max(0))
-            }
-            (WidgetLayoutAxis::Vertical, w) => {
-                let (f, e) = style.axis_extras(WidgetLayoutAxis::Horizontal, final_pos);
-                self.parent.get_preferred_height_for_width(widget, (w - f - e).max(0))
-            }
+        let child = if for_size < 0 {
+            self.parent.preferred_size(widget, axis, -1)
+        } else {
+            let other = if axis == WidgetLayoutAxis::Horizontal { WidgetLayoutAxis::Vertical } else { WidgetLayoutAxis::Horizontal };
+            let (f, e) = style.axis_extras(other, final_pos);
+            self.parent.preferred_size(widget, axis, (for_size - f - e).max(0))
         };
         let min = style.minimal_size(axis, pref);
         let size = |v: i32| v.max(min).saturating_add(frame + extra);
@@ -675,9 +670,9 @@ impl WidgetClass for PopoverWidgetClass {
         })
     }
 
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         if let Some(owner) = self.owner.upgrade().map(Popover) { owner.draw_frame(draw)?; }
-        self.parent.draw_checked(draw)
+        self.parent.draw(draw)
     }
 
     fn adjust_size_request(&self, w: &WidgetState, a: WidgetLayoutAxis, r: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError> {
@@ -694,10 +689,7 @@ impl WidgetClass for PopoverWidgetClass {
     }
     fn direction_changed(&self, w: &WidgetState, prev: WidgetLayoutDirection) { self.parent.direction_changed(w, prev); }
     fn get_request_mode(&self, w: &WidgetState) -> WidgetRequestMode { self.parent.get_request_mode(w) }
-    fn get_preferred_width(&self, w: &WidgetState) -> WidgetAxisSize { self.measure(w, WidgetLayoutAxis::Horizontal, -1) }
-    fn get_preferred_height(&self, w: &WidgetState) -> WidgetAxisSize { self.measure(w, WidgetLayoutAxis::Vertical, -1) }
-    fn get_preferred_width_for_height(&self, w: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(w, WidgetLayoutAxis::Horizontal, h) }
-    fn get_preferred_height_for_width(&self, w: &WidgetState, width: i32) -> WidgetAxisSize { self.measure(w, WidgetLayoutAxis::Vertical, width) }
+    fn preferred_size(&self, w: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(w, axis, for_size) }
     fn has_baseline_support(&self, _: &WidgetState) -> bool { false }
     fn get_preferred_height_and_baseline_for_width(&self, w: &WidgetState, width: i32) -> (WidgetAxisSize, WidgetBaselines) {
         (

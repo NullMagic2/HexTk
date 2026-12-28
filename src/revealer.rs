@@ -256,10 +256,7 @@ impl WidgetClass for RevealerWidgetClass {
         self.revealer().and_then(|r| r.child()).and_then(|c| c.widget.request_mode().ok())
             .unwrap_or(WidgetRequestMode::ConstantSize)
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1) }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size) }
     fn realize(&self, _: &WidgetState) -> Result<(), ToolkitError> {
         self.revealer().ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Native, "widget native: wrong window"))?.realize_native()
     }
@@ -280,7 +277,7 @@ impl WidgetClass for RevealerWidgetClass {
             r.inner.class_error.replace(Some(ToolkitError::message(ErrorDomain::Widget, ErrorKind::Render, format!("widget class: drawing: {:?}", e.to_string()))));
         })
     }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> { draw_container_children(draw) }
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> { draw_container_children(draw) }
 }
 
 fn measure_failure(e: impl fmt::Display) -> ToolkitError {

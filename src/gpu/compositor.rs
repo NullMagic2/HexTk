@@ -529,10 +529,6 @@ struct ActiveAnimation {
 }
 
 impl ActiveAnimation {
-    fn is_continuous(&self) -> bool {
-        !matches!(self.state, ActiveAnimationState::CaretBlink { .. })
-    }
-
     fn next_deadline(&self, now: Instant, refresh_interval: Duration) -> Instant {
         match &self.state {
             ActiveAnimationState::CaretBlink { next_toggle_at, .. } => *next_toggle_at,
@@ -951,7 +947,7 @@ impl SceneTree {
                 Some(current) => current.min(candidate),
                 None => candidate,
             });
-            if anim.is_continuous() && earliest.is_some_and(|t| t <= now) {
+            if !matches!(anim.state, ActiveAnimationState::CaretBlink { .. }) && earliest.is_some_and(|t| t <= now) {
                 break;
             }
         }
@@ -1275,6 +1271,40 @@ fn transform_draw_op(
                 fill: modulate_alpha(*fill, opacity),
                 border_width: *border_width * scale,
                 border_color: modulate_alpha(*border_color, opacity),
+            })
+        }
+        GpuDrawOp::RoundedVerticalGradient {
+            rect,
+            clip: op_clip,
+            radii,
+            top,
+            mid,
+            bottom,
+            y_span,
+            mid_stop,
+        } => {
+            let transformed = transform.transform_rect(*rect)?;
+            let merged_clip = transform.transform_rect(*op_clip)?.intersection(clip)?;
+            transformed.intersection(merged_clip)?;
+            let scale = transform.scale_x.abs().min(transform.scale_y.abs());
+            let effective_radii = if radii_override { layer_radii } else { *radii };
+            Some(GpuDrawOp::RoundedVerticalGradient {
+                rect: transformed,
+                clip: merged_clip,
+                radii: [
+                    effective_radii[0] * scale,
+                    effective_radii[1] * scale,
+                    effective_radii[2] * scale,
+                    effective_radii[3] * scale,
+                ],
+                top: modulate_alpha(*top, opacity),
+                mid: modulate_alpha(*mid, opacity),
+                bottom: modulate_alpha(*bottom, opacity),
+                y_span: [
+                    y_span[0] * transform.scale_y + transform.ty,
+                    y_span[1] * transform.scale_y + transform.ty,
+                ],
+                mid_stop: *mid_stop,
             })
         }
         GpuDrawOp::GlyphQuad {

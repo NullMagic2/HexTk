@@ -13,6 +13,7 @@ use hex_toolkit::effects::{EffectSettings, set_effect_settings};
 use hex_toolkit::file_chooser::{FileChooserAction, FileChooserDialog};
 use hex_toolkit::file_filter::FilterMimeDatabase;
 use hex_toolkit::font_chooser::FontChooserDialog;
+use hex_toolkit::gdk_event::{GdkEvent, GdkEventPayload, GdkEventType};
 use hex_toolkit::gdk_desktop::{GdkDisplay, GdkScreen};
 use hex_toolkit::geometry::{GdkRectangle, PixelDimensions};
 use hex_toolkit::gpu::GpuDrawList;
@@ -477,7 +478,7 @@ fn headerbar_controls_keyboard_focus_non_resizable_rtl_and_gpu_draw_list() {
         .unwrap();
     attach_classic_sheet(&win);
 
-    // Resizable window has 3 controls: Minimize, Maximize, Close — all keyboard focusable!
+    // Resizable window has 3 controls: Minimize, Maximize, Close — never keyboard-focusable!
     bar.synchronize_window_controls(
         HeaderBarDecorationContext {
             is_toplevel: true,
@@ -495,7 +496,8 @@ fn headerbar_controls_keyboard_focus_non_resizable_rtl_and_gpu_draw_list() {
     let controls = bar.window_controls();
     assert_eq!(controls.len(), 3);
     for (_, btn) in &controls {
-        assert!(btn.widget().can_focus(), "default-decoration titlebutton must be focusable");
+        assert!(!btn.widget().can_focus(), "window decoration controls must not take keyboard focus");
+        assert!(!btn.focus_on_click(), "window controls must not steal focus on click");
     }
 
     // Non-resizable window omits Maximize button (only Minimize and Close).
@@ -597,7 +599,14 @@ fn render_native_captures_across_scales_and_states() {
         if let Some(i) = focus_idx
             && let Some((_, btn)) = ctrls.get(i)
         {
-            let _ = btn.widget().set_state_flags(WidgetStateFlags::FOCUSED, false);
+            // Map before sending keyboard focus. Initial mapping resets focus visibility.
+            win.widget().set_realized(true).unwrap();
+            render_window_surface(&win, 520, 260, ScaleFactor::default());
+            win.set_focus_visible(true).unwrap();
+            let mut event = GdkEvent::new(GdkEventType::FocusChange);
+            event.set_payload(GdkEventPayload::Focus { in_: true }).unwrap();
+            btn.widget().send_focus_change(&event, true);
+            assert!(btn.widget().has_visible_focus().unwrap());
         }
         win
     };
@@ -659,6 +668,9 @@ fn render_native_captures_across_scales_and_states() {
     let close_hover = build_win("Título da janela", false, false, Some(2), Some(0));
     let close_surf = render_window_surface(&close_hover, 520, 260, ScaleFactor::new(2, 1).unwrap());
     save_capture_if_requested("hover_close_focus_min_200", &close_surf);
+    close_hover.set_focus_visible(false).unwrap();
+    let hidden = render_window_surface(&close_hover, 520, 260, ScaleFactor::new(2, 1).unwrap());
+    assert!(close_surf.pixels() != hidden.pixels(), "focus ring must follow keyboard visibility");
 
     // Narrow compact mode (320 px <= 350 px) with long ellipsized title.
     let narrow = build_win("Título da janela muito longo para modo compacto", false, false, None, None);
@@ -773,4 +785,61 @@ fn silver_body_gradient_stops_partial_repaint_and_solid_fallback() {
     assert_rgb_near(flat_top, (0xED, 0xF0, 0xF3), 2, "solid fallback top");
     assert_rgb_near(flat_bot, (0xED, 0xF0, 0xF3), 2, "solid fallback bottom");
     reset_globals();
+}
+
+#[test]
+fn narrow_native_resize_reflows_toolbar_and_repositions_footer() {
+    use hex_toolkit::{box_layout::BoxOrientation, widget::WidgetState, widget_box::WidgetBox};
+
+    let page = WidgetBox::new(BoxOrientation::Vertical, 0);
+    let toolbar = WidgetBox::new(BoxOrientation::Horizontal, 0);
+    let items = [WidgetState::new(), WidgetState::new()];
+    for item in &items {
+        item.set_size_request(70, 20);
+        item.show().unwrap();
+        toolbar.pack_start(OwnedWidget::new(item.clone()), false, true, 0).unwrap();
+    }
+    let body = WidgetState::new();
+    let footer = WidgetState::new();
+    footer.set_size_request(40, 12);
+    page.pack_start(OwnedWidget::new(toolbar.clone()), false, true, 0).unwrap();
+    page.pack_start(OwnedWidget::new(body.clone()), true, true, 0).unwrap();
+    page.pack_start(OwnedWidget::new(footer.clone()), false, true, 0).unwrap();
+    page.widget().show_all().unwrap();
+    for (width, height) in [(160, 100), (101, 80), (160, 100)] {
+        page.widget().size_allocate(GdkRectangle { x: 0, y: 0, width, height }).unwrap();
+        let [first, second] = items.each_ref().map(|i| i.allocation());
+        assert_eq!(first.x + first.width, second.x);
+        assert_eq!(second.x + second.width, width.min(140));
+        assert_eq!(footer.allocation().y, height - 12);
+        assert_eq!(body.allocation().height, height - 32);
+    }
+    page.widget().destroy();
+}
+
+#[test]
+fn resize_requested_by_wrapping_child_survives_parent_allocation() {
+    use hex_toolkit::{box_layout::BoxOrientation, widget::WidgetState, widget_box::WidgetBox};
+
+    let page = WidgetBox::new(BoxOrientation::Vertical, 0);
+    let text = WidgetState::new();
+    let next = WidgetState::new();
+    text.set_size_request(1, 20);
+    page.pack_start(OwnedWidget::new(text.clone()), false, true, 0).unwrap();
+    page.pack_start(OwnedWidget::new(next.clone()), true, true, 0).unwrap();
+    page.widget().show_all().unwrap();
+    let child = text.downgrade();
+    text.connect_size_allocate(move |area| {
+        child.upgrade().unwrap().set_size_request(1, if area.width < 120 { 40 } else { 20 });
+    }).unwrap();
+
+    for (width, expected) in [(160, 20), (100, 40), (160, 20)] {
+        let bounds = GdkRectangle { x: 0, y: 0, width, height: 90 };
+        page.widget().size_allocate(bounds).unwrap();
+        // The second pass has identical outer bounds but new row measurements.
+        page.widget().size_allocate(bounds).unwrap();
+        assert_eq!(next.allocation().y, expected);
+        assert_eq!(text.allocation().height, expected);
+    }
+    page.widget().destroy();
 }

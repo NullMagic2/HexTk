@@ -555,7 +555,6 @@ impl Entry {
     pub fn downgrade(&self) -> WeakEntry { crate::handle::RcHandle::downgrade(self) }
     pub fn set_class(&self, class: Option<Rc<dyn EntryClass>>) { drop(self.inner.class.replace(class)); }
     fn class(&self) -> Option<Rc<dyn EntryClass>> { self.inner.class.borrow().clone() }
-    pub(crate) fn record_error(&self, _: Result<(), ToolkitError>) {}
     fn error_bell(&self) { let _ = self.widget().request_error_bell(); }
     fn ensure_live(&self) -> Result<(), ToolkitError> { self.inner.widget.ensure_live() }
     fn ensure_interactive(&self) -> Result<(), ToolkitError> { self.inner.widget.ensure_interactive() }
@@ -2407,7 +2406,6 @@ impl EntryWidgetClass {
 }
 
 impl crate::widget::WidgetClass for EntryWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
     fn grab_focus(&self, widget: &WidgetState) -> Result<bool, WidgetError> {
         match self.entry() { Some(e) => e.grab_focus_selecting(), None => widget.grab_focus_default() }
     }
@@ -2467,16 +2465,13 @@ impl crate::widget::WidgetClass for EntryWidgetClass {
         self.entry().ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget tooltip: stale"))?
             .query_allocated_icon_tooltip(query)
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1).0 }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1).0 }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h).0 }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w).0 }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size).0 }
     fn has_baseline_support(&self, _: &WidgetState) -> bool { true }
     fn get_preferred_height_and_baseline_for_width(&self, _: &WidgetState, w: i32) -> (WidgetAxisSize, WidgetBaselines) {
         let (sz, bl) = self.measure(WidgetLayoutAxis::Vertical, w);
         (sz, WidgetBaselines { minimum: bl, natural: bl })
     }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         let e = self.entry().ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget class: stale operation"))?;
         EntryRenderer::new(e, true).and_then(|r| r.draw(draw)).map(|()| false)
             .map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Render, format!("widget class: drawing: {e:?}")))
@@ -2493,8 +2488,6 @@ impl crate::widget::WidgetClass for EntryWidgetClass {
     fn drag_leave(&self, _: &WidgetDragLeave) { if let Some(e) = self.entry() { let _ = e.drag_leave_text(); } }
     fn drag_drop(&self, ev: &WidgetDragDestinationEvent) -> bool { if let Some(e) = self.entry() { let _ = e.drag_drop_text(ev); } true }
     fn drag_data_received(&self, ev: &WidgetDragDataReceived) { if let Some(e) = self.entry() { let _ = e.drag_data_received_text(ev); } }
-    fn drag_end(&self, _: &WidgetDragSourceEvent) {}
-    fn popup_menu(&self, _: &WidgetState) -> Result<bool, WidgetError> { Ok(false) }
     fn event(&self, ev: &WidgetEvent) -> bool { self.entry().is_some_and(|e| e.icon_window_event(&ev.event)) }
     fn enter_notify_event(&self, ev: &WidgetEvent) -> bool {
         if let Some(e) = self.entry() { e.icon_window_crossing(&ev.event, true); }

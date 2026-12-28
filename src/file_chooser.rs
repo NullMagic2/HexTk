@@ -1049,7 +1049,7 @@ impl FileChooser {
             use std::io::Read;
             std::fs::File::open(path).ok()?.take(options.max_bytes as u64 + 1).read_to_end(&mut bytes).ok()?;
             if bytes.len() > options.max_bytes || !(bytes.starts_with(b"\x89PNG\r\n\x1a\n") || crate::jpeg::is_jpeg(&bytes)) { return None; }
-            crate::image::decode_image_bytes(&bytes, options).ok().map(|image| image.first_frame())
+            crate::image::decode_image_bytes(&bytes, options).ok()
         }) else { return self.show_image_preview(false); };
         let weak = self.downgrade();
         let expected = file.clone();

@@ -2110,7 +2110,7 @@ unsafe extern "C" fn layer_surface_dispatcher(
 }
 
 fn surface_configured(state: &mut WaylandState, win_id: u32) {
-    let (override_redirect, resized) = {
+    let (override_redirect, resized, first) = {
         let Some(entry) = state.windows.get_mut(&win_id) else { return };
         let Some(role) = entry.role.as_mut() else { return };
         let pending = (std::mem::take(&mut role.pending_w), std::mem::take(&mut role.pending_h));
@@ -2118,12 +2118,13 @@ fn surface_configured(state: &mut WaylandState, win_id: u32) {
         let (nw, nh) = resolve_configured_physical_size(previous, pending, role.scale.max(1));
         (entry.geometry.width, entry.geometry.height) = (nw, nh);
         let first = !std::mem::replace(&mut role.configured, true);
-        (entry.override_redirect, first || previous != (nw, nh))
+        (entry.override_redirect, first || previous != (nw, nh), first)
     };
     if !resized && !override_redirect { return; }
     state.apply_surface_scale_and_geometry(win_id, true);
     state.sync_shadow(win_id);
-    state.announce_geometry(win_id, resized);
+    // GdkWindow tracks newly exposed strips on subsequent size changes.
+    state.announce_geometry(win_id, first);
 }
 
 unsafe extern "C" fn xdg_toplevel_dispatcher(

@@ -1217,7 +1217,6 @@ impl PanedWidgetClass {
 }
 
 impl WidgetClass for PanedWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
     fn realize(&self, _: &WidgetState) -> Result<(), ToolkitError> {
         let o = self.owner()?;
         o.realize_native()?;
@@ -1227,19 +1226,16 @@ impl WidgetClass for PanedWidgetClass {
     fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode {
         self.owner().ok().and_then(|o| { let m = o.measure_context().map(|c| c.request_mode()); o.retained(m) }).unwrap_or(WidgetRequestMode::ConstantSize)
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, UNSET_WIDGET_SIZE_REQUEST) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, UNSET_WIDGET_SIZE_REQUEST) }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size) }
     fn size_allocate(&self, w: &WidgetState, alloc: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
         let o = self.owner().map_err(|_| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget class: stale operation"))?;
         w.set_allocation(alloc)?;
         let res = o.allocate_class(alloc);
         o.retained(res).ok_or(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget class: invalid request"))
     }
-    fn draw(&self, draw: &WidgetDraw) -> bool {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         if let Ok(o) = self.owner() { o.retain(o.draw_class(&draw.context)); }
-        false
+        Ok(false)
     }
     fn state_flags_changed(&self, _: &WidgetStateFlagsChange) {
         if let Ok(o) = self.owner() { o.retain(o.update_handle_cursor()); o.retain(o.widget().queue_draw()); }

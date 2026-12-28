@@ -79,7 +79,7 @@ impl StackSwitcherClass { fn switcher(&self) -> Option<StackSwitcher> { self.swi
 impl WidgetClass for StackSwitcherClass {
     fn drag_motion(&self, ev: &WidgetDragDestinationEvent) -> bool { self.switcher().is_some_and(|s| s.drag_motion_default(ev)) }
     fn drag_leave(&self, _: &WidgetDragLeave) { if let Some(s) = self.switcher() { s.remove_switch_timer(); } }
-    fn draw_checked(&self, d: &WidgetDraw) -> Result<bool, ToolkitError> { self.parent.draw_checked(d) }
+    fn draw(&self, d: &WidgetDraw) -> Result<bool, ToolkitError> { self.parent.draw(d) }
     fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { self.parent.map(w) }
     fn unmap<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { self.parent.unmap(w) }
     fn adjust_size_request(&self, w: &WidgetState, a: WidgetLayoutAxis, r: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError> { self.parent.adjust_size_request(w, a, r) }
@@ -88,10 +88,7 @@ impl WidgetClass for StackSwitcherClass {
     fn adjust_baseline_allocation(&self, w: &WidgetState, b: i32) -> Result<i32, ToolkitError> { self.parent.adjust_baseline_allocation(w, b) }
     fn direction_changed(&self, w: &WidgetState, p: WidgetLayoutDirection) { self.parent.direction_changed(w, p) }
     fn get_request_mode(&self, w: &WidgetState) -> WidgetRequestMode { self.parent.get_request_mode(w) }
-    fn get_preferred_width(&self, w: &WidgetState) -> WidgetAxisSize { self.parent.get_preferred_width(w) }
-    fn get_preferred_height(&self, w: &WidgetState) -> WidgetAxisSize { self.parent.get_preferred_height(w) }
-    fn get_preferred_width_for_height(&self, w: &WidgetState, h: i32) -> WidgetAxisSize { self.parent.get_preferred_width_for_height(w, h) }
-    fn get_preferred_height_for_width(&self, w: &WidgetState, wi: i32) -> WidgetAxisSize { self.parent.get_preferred_height_for_width(w, wi) }
+    fn preferred_size(&self, w: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.parent.preferred_size(w, axis, for_size) }
     fn has_baseline_support(&self, w: &WidgetState) -> bool { self.parent.has_baseline_support(w) }
     fn get_preferred_height_and_baseline_for_width(&self, w: &WidgetState, wi: i32) -> (WidgetAxisSize, WidgetBaselines) { self.parent.get_preferred_height_and_baseline_for_width(w, wi) }
     fn size_allocate(&self, w: &WidgetState, a: GdkRectangle, b: i32) -> Result<(), ToolkitError> { self.parent.size_allocate(w, a, b) }

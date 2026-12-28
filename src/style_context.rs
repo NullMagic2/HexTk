@@ -1320,6 +1320,7 @@ const CONTROL_DEFAULTS: &str = "
     notebook tab:checked { background-color: #ffffff; border-bottom-color: #346bcf; }
     button, entry, combobox { border-radius: 8px; }
     button, entry { background-color: #ffffff; color: #202329; border: 1px solid #abb2be; padding: 5px 9px; }
+    button { background-color: @button_face; border-color: @border_default; }
     button:hover { background-color: #d8e5f8; border-color: #3869bb; }
     button:active { background-color: #bfd6f6; border-color: #2b5499; }
     button:checked { background-color: #ced9eb; border-color: #41659f; color: #243a60; }
@@ -1406,8 +1407,10 @@ impl StyleEnvironment {
     }
 
     pub fn new() -> Self {
+        static DEFAULTS: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
+            crate::theme::Theme::light().with_button_defaults(CONTROL_DEFAULTS));
         Self(Rc::new(StyleEnvironmentInner {
-            defaults: Arc::new(CssStylesheet::parse(CONTROL_DEFAULTS, 0).expect("built-in HexTk CSS")),
+            defaults: Arc::new(CssStylesheet::parse(&DEFAULTS, 0).expect("built-in HexTk CSS")),
             providers: RefCell::new(Vec::new()),
             contexts: RefCell::new(Vec::new()),
             image_resources: RefCell::new(None),
@@ -1847,7 +1850,7 @@ mod tests {
         assert_eq!(popup.get_background_color(WidgetPathState::NORMAL).unwrap().to_pixel().alpha, 0);
 
         let (_b, button) = context_for(&screen, &env, "button", &[]);
-        assert_eq!(button.get_background_color(WidgetPathState::NORMAL).unwrap().to_pixel(), RgbaPixel::new(0xff, 0xff, 0xff, 0xff));
+        assert_eq!(button.get_background_color(WidgetPathState::NORMAL).unwrap().to_pixel(), crate::theme::Theme::light().button_face().pixel());
         assert_eq!(button.get_background_color(WidgetPathState::PRELIGHT).unwrap().to_pixel(), RgbaPixel::new(0xd8, 0xe5, 0xf8, 0xff));
         assert_eq!(button.get_border_color(WidgetPathState::FOCUSED).unwrap().to_pixel(), RgbaPixel::new(0x38, 0x69, 0xbb, 0xff));
         let pad = button.get_padding(WidgetPathState::NORMAL).unwrap();

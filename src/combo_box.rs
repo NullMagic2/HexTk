@@ -610,6 +610,7 @@ impl ComboBoxStyle {
         let popup_radius = if corner_radius <= 0.0 { 0.0 } else { corner_radius + COMBO_POPUP_CORNER_EXTRA_PX };
         let stroke_width = theme.metrics.sanitized().border_width.clamp(1.0, 4.0);
 
+        let face = theme.button_face().pixel();
         let mut style = if is_dark {
             let acc = if custom_accent { theme.resolved_accent.base } else { ThemeColor::from_hex(0x4E76B8) };
             let acc_px = acc.pixel();
@@ -617,10 +618,10 @@ impl ComboBoxStyle {
                 corner_radius,
                 popup_radius,
                 stroke_width,
-                field_top: RgbaPixel::new(0x34, 0x39, 0x44, 255),
-                field_mid: RgbaPixel::new(0x2D, 0x31, 0x3B, 255),
-                field_bottom: RgbaPixel::new(0x25, 0x29, 0x32, 255),
-                field_border: RgbaPixel::new(0x4A, 0x52, 0x64, 255),
+                field_top: face,
+                field_mid: face,
+                field_bottom: face,
+                field_border: theme.palette.borders.default.pixel(),
                 field_border_hover: acc.mix(ThemeColor::WHITE, 0.25).pixel(),
                 field_border_focus: acc_px,
                 field_focus_halo: RgbaPixel::new(acc_px.red, acc_px.green, acc_px.blue, 96),
@@ -661,10 +662,10 @@ impl ComboBoxStyle {
                 corner_radius,
                 popup_radius,
                 stroke_width,
-                field_top: RgbaPixel::new(0xFF, 0xFF, 0xFF, 255),
-                field_mid: RgbaPixel::new(0xF7, 0xF8, 0xFA, 255),
-                field_bottom: RgbaPixel::new(0xE4, 0xE8, 0xEE, 255),
-                field_border: RgbaPixel::new(0xA5, 0xAF, 0xBC, 255),
+                field_top: face,
+                field_mid: face,
+                field_bottom: face,
+                field_border: theme.palette.borders.default.pixel(),
                 field_border_hover: RgbaPixel::new(0x72, 0x8C, 0xAA, 255),
                 field_border_focus: acc_px,
                 field_focus_halo: RgbaPixel::new(acc_px.red, acc_px.green, acc_px.blue, 76),
@@ -762,13 +763,10 @@ macro_rules! fwd_parent {
 }
 
 impl WidgetClass for ComboWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
     fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { self.parent.map(w) }
     fn unmap<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { self.parent.unmap(w) }
     fwd_parent! {
         fn get_request_mode(&self, w: &WidgetState) -> WidgetRequestMode;
-        fn get_preferred_width(&self, w: &WidgetState) -> WidgetAxisSize;
-        fn get_preferred_width_for_height(&self, w: &WidgetState, h: i32) -> WidgetAxisSize;
         fn has_baseline_support(&self, w: &WidgetState) -> bool;
         fn direction_changed(&self, w: &WidgetState, prev: WidgetLayoutDirection) -> ();
     }
@@ -783,9 +781,9 @@ impl WidgetClass for ComboWidgetClass {
         (sz, bl)
     }
 
-    fn get_preferred_height(&self, w: &WidgetState) -> WidgetAxisSize {
-        let mut sz = self.parent.get_preferred_height(w);
-        if let Some(i) = self.owner.upgrade() {
+    fn preferred_size(&self, w: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize {
+        let mut sz = self.parent.preferred_size(w, axis, for_size);
+        if axis == WidgetLayoutAxis::Vertical && let Some(i) = self.owner.upgrade() {
             let floor = ComboBox(i).min_field_height();
             sz.minimum = sz.minimum.max(floor);
             sz.natural = sz.natural.max(floor);
@@ -793,17 +791,7 @@ impl WidgetClass for ComboWidgetClass {
         sz
     }
 
-    fn get_preferred_height_for_width(&self, w: &WidgetState, width: i32) -> WidgetAxisSize {
-        let mut sz = self.parent.get_preferred_height_for_width(w, width);
-        if let Some(i) = self.owner.upgrade() {
-            let floor = ComboBox(i).min_field_height();
-            sz.minimum = sz.minimum.max(floor);
-            sz.natural = sz.natural.max(floor);
-        }
-        sz
-    }
-
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         let Some(i) = self.owner.upgrade() else { return Ok(false); };
         let combo = ComboBox(i);
         combo.draw_classic_field(&draw.context)?;
@@ -2477,20 +2465,12 @@ impl ComboBox {
 
         let mut fills = Vec::with_capacity(14);
 
-        // 1. Subtle drop shadow below field.
-        if sensitive && style.shadows_enabled && style.field_shadow.alpha > 0 {
-            let sh = rounded_rect_path(x, y + 1.5, w, h, [r; 4])?;
-            fills.push(VectorClippedPaintFill {
-                fill: VectorPaintFill {
-                    path: Arc::new(sh),
-                    rule: PathFillRule::NonZero,
-                    paint: VectorPaint::Solid(ProfiledColor::from_pixel(style.field_shadow, RgbProfile::Srgb)),
-                },
-                clip,
-            });
-        }
+        // Reuse the actual child Button without laying out its contents a
+        // second time. The field owns the inset, chevron and interaction ring.
+        let bounds = PixelRect::new(i64::from(alloc.x), i64::from(alloc.y), alloc.width as u32, alloc.height as u32)?;
+        self.0.button.paint_face(ctx, bounds, None)?;
 
-        // 2. Soft focus/open outer ring (2 px accent at 30%).
+        // Soft focus/open outer ring (2 px accent at 30%).
         if focused && style.field_focus_halo.alpha > 0 {
             let halo = stroke_rounded_rect(x - 1.0, y - 1.0, w + 2.0, h + 2.0, [r + 1.0; 4], 2.0)?;
             fills.push(VectorClippedPaintFill {
@@ -2503,31 +2483,7 @@ impl ComboBox {
             });
         }
 
-        // 3. Outer field face fill (classic button gradient or muted disabled face).
-        let face_path = Arc::new(rounded_rect_path(x + s * 0.5, y + s * 0.5, (w - s).max(1.0), (h - s).max(1.0), [(r - s * 0.5).max(0.0); 4])?);
-        let face_paint = if !sensitive {
-            if style.gradients_enabled {
-                linear_gradient_paint(x, y, x, y + h, &[(0.0, style.disabled_top), (1.0, style.disabled_bottom)])?
-            } else {
-                VectorPaint::Solid(ProfiledColor::from_pixel(style.disabled_bottom, RgbProfile::Srgb))
-            }
-        } else if style.gradients_enabled {
-            linear_gradient_paint(
-                x,
-                y,
-                x,
-                y + h,
-                &[(0.0, style.field_top), (0.46, style.field_mid), (1.0, style.field_bottom)],
-            )?
-        } else {
-            VectorPaint::Solid(ProfiledColor::from_pixel(style.field_mid, RgbProfile::Srgb))
-        };
-        fills.push(VectorClippedPaintFill {
-            fill: VectorPaintFill { path: face_path, rule: PathFillRule::NonZero, paint: face_paint },
-            clip,
-        });
-
-        // 4. Editable inset white entry region with subtle top inset shadow.
+        // Editable inset white entry region with subtle top inset shadow.
         if editable && sensitive {
             let ir = (r - s).max(0.0);
             let (ex, ew, radii) = if rtl {
@@ -2555,34 +2511,7 @@ impl ComboBox {
             }
         }
 
-        // 5. Top inner white highlight line inside the button face (inset past corner curves).
-        if style.highlights_enabled && style.field_inner_highlight.alpha > 0 && (!editable || !sensitive) {
-            let hi_col = if sensitive {
-                style.field_inner_highlight
-            } else {
-                RgbaPixel::new(
-                    style.field_inner_highlight.red,
-                    style.field_inner_highlight.green,
-                    style.field_inner_highlight.blue,
-                    style.field_inner_highlight.alpha / 2,
-                )
-            };
-            let hi_inset = r.max(s + 1.0);
-            let hi_w = (w - hi_inset * 2.0).max(0.0);
-            if hi_w > 1.0 {
-                let hi = rounded_rect_path(x + hi_inset, y + s, hi_w, s, [0.0; 4])?;
-                fills.push(VectorClippedPaintFill {
-                    fill: VectorPaintFill {
-                        path: Arc::new(hi),
-                        rule: PathFillRule::NonZero,
-                        paint: VectorPaint::Solid(ProfiledColor::from_pixel(hi_col, RgbProfile::Srgb)),
-                    },
-                    clip,
-                });
-            }
-        }
-
-        // 6. Vertical separator between content and arrow area.
+        // Vertical separator between content and arrow area.
         let sep_x = snap_coord(if rtl { x + aw } else { x + w - aw }, scale);
         let sep_inset = if editable { s } else { 6.0 };
         let sep_y = y + sep_inset;
@@ -2608,27 +2537,21 @@ impl ComboBox {
             });
         }
 
-        // 7. Shared outer 1 px border.
-        let border_col = if !sensitive {
-            style.disabled_border
-        } else if focused {
-            style.field_border_focus
-        } else if hovered {
-            style.field_border_hover
-        } else {
-            style.field_border
-        };
-        let border = stroke_rounded_rect(x + s * 0.5, y + s * 0.5, (w - s).max(1.0), (h - s).max(1.0), [(r - s * 0.5).max(0.0); 4], s)?;
-        fills.push(VectorClippedPaintFill {
-            fill: VectorPaintFill {
-                path: Arc::new(border),
-                rule: PathFillRule::NonZero,
-                paint: VectorPaint::Solid(ProfiledColor::from_pixel(border_col, RgbProfile::Srgb)),
-            },
-            clip,
-        });
+        // The base border remains visible unless the combo is interacting.
+        if focused || hovered {
+            let border_col = if focused { style.field_border_focus } else { style.field_border_hover };
+            let border = stroke_rounded_rect(x + s * 0.5, y + s * 0.5, (w - s).max(1.0), (h - s).max(1.0), [(r - s * 0.5).max(0.0); 4], s)?;
+            fills.push(VectorClippedPaintFill {
+                fill: VectorPaintFill {
+                    path: Arc::new(border),
+                    rule: PathFillRule::NonZero,
+                    paint: VectorPaint::Solid(ProfiledColor::from_pixel(border_col, RgbProfile::Srgb)),
+                },
+                clip,
+            });
+        }
 
-        // 8. Centered downward (or upward when open) chevron in arrow area.
+        // Centered downward (or upward when open) chevron in arrow area.
         let chev_cx = if rtl { x + aw * 0.5 } else { x + w - aw * 0.5 };
         let chev_cy = y + h * 0.5;
         let chev_col = if !sensitive {
@@ -2640,7 +2563,7 @@ impl ComboBox {
         };
         push_chevron(&mut fills, chev_cx, chev_cy, open, chev_col, clip)?;
 
-        // 9. Standard / With-Icon collapsed content (optional icon + active text).
+        // Standard / With-Icon collapsed content (optional icon + active text).
         let mut custom_image: Option<(Arc<ImagePixels>, PixelRect)> = None;
         if !editable {
             let active_idx = self.get_active().ok().flatten();
@@ -2721,7 +2644,7 @@ impl ComboBox {
         let outer_clip = Some(VectorClipRect::from_rect(visible_outer)?);
         let mut fills = Vec::with_capacity(32);
 
-        // 1. Subtle multi-layer popup drop shadow.
+        // Subtle multi-layer popup drop shadow.
         if style.shadows_enabled {
             for (dy, expand, col) in [
                 (7.0, 4.0, RgbaPixel::new(style.popup_shadow_far.red, style.popup_shadow_far.green, style.popup_shadow_far.blue, style.popup_shadow_far.alpha / 3)),
@@ -2742,7 +2665,7 @@ impl ComboBox {
             }
         }
 
-        // 2. Opaque near-white popup surface and 1 px neutral outline.
+        // Opaque near-white popup surface and 1 px neutral outline.
         let bg = rounded_rect_path(x + s * 0.5, y + s * 0.5, (w - s).max(1.0), (h - s).max(1.0), [(rad - s * 0.5).max(0.0); 4])?;
         fills.push(VectorClippedPaintFill {
             fill: VectorPaintFill {
@@ -2762,7 +2685,7 @@ impl ComboBox {
             clip: outer_clip,
         });
 
-        // 3. Clipped inner row list (respects vertical scroll offset).
+        // Clipped inner row list (respects vertical scroll offset).
         let pad = COMBO_POPUP_PADDING_PX;
         let inner_rect = PixelRect::new(
             i64::from(r.x + pad),
@@ -2875,7 +2798,7 @@ impl ComboBox {
             }
         }
 
-        // 4. Subtle scrollbar thumb for scrollable long lists.
+        // Subtle scrollbar thumb for scrollable long lists.
         if placement.scrollable && placement.content_height > 0 {
             let track_h = f64::from((r.height - pad * 2).max(1));
             let thumb_h = (track_h * (f64::from(r.height) / f64::from(placement.content_height))).clamp(18.0, track_h);

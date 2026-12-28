@@ -1413,7 +1413,7 @@ impl HoverEffect {
                 hover_applied: false,
             };
         }
-        let mut fill = theme.palette.surfaces.elevated;
+        let mut fill = theme.button_face();
         let mut border = theme.palette.borders.default;
         let foreground = theme.palette.text.primary;
         let mut hover_applied = false;
@@ -2203,7 +2203,7 @@ impl EffectSettings {
             fr.resolve_surface_fill(theme.palette.surfaces.popup, ThemeColor::WHITE),
         );
         let text_primary = tr.resolve_text_color(theme.palette.text.primary);
-        let hover_fill = hv.resolve_hover_fill(theme, theme.palette.surfaces.elevated);
+        let hover_fill = hv.resolve_hover_fill(theme, theme.button_face());
         let rim_color = bh
             .resolve_rim_color(theme.palette.surfaces.card)
             .unwrap_or(ThemeColor::TRANSPARENT);
@@ -2268,7 +2268,7 @@ impl EffectSettings {
                 css,
                 r#".card row:hover, row:hover {{ background-color: transparent; }}
 .card row:selected:hover, row:selected:hover {{ background-color: @accent_soft; color: @on_accent_soft; }}
-button:hover, combobox button:hover {{ background-color: @surface_elevated; border-color: @border_default; }}
+button:hover, combobox button:hover {{ background-color: @button_face; border-color: @border_default; }}
 button:active:hover, button:checked:hover {{ background-color: @accent_soft; border-color: @accent_active; color: @on_accent_soft; }}
 button:disabled, button:disabled:hover, button:disabled label {{ background-color: @surface_window; border-color: @border_subtle; color: @text_disabled; }}
 button.flat:hover {{ background-color: transparent; border-color: transparent; }}

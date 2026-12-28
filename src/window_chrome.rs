@@ -796,11 +796,6 @@ struct IconCacheKey {
     color_rgba: u32,
 }
 
-fn icon_cache() -> &'static Mutex<HashMap<IconCacheKey, Arc<ImagePixels>>> {
-    static CACHE: OnceLock<Mutex<HashMap<IconCacheKey, Arc<ImagePixels>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// Renders one shared window control symbol into crisp device-scaled pixels.
 pub fn render_control_icon_pixels(
     kind: WindowControlKind,
@@ -808,6 +803,8 @@ pub fn render_control_icon_pixels(
     scale: ScaleFactor,
     color: RgbaPixel,
 ) -> Result<Arc<ImagePixels>, ToolkitError> {
+    static CACHE: OnceLock<Mutex<HashMap<IconCacheKey, Arc<ImagePixels>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let logical = logical_size.max(1);
     let dev_w = scale.snap_edge(i64::from(logical)).unwrap_or(i64::from(logical)).max(1) as u32;
     let dev_h = dev_w;
@@ -822,7 +819,7 @@ pub fn render_control_icon_pixels(
         color_rgba,
     };
 
-    if let Ok(guard) = icon_cache().lock()
+    if let Ok(guard) = cache.lock()
         && let Some(cached) = guard.get(&key)
     {
         return Ok(Arc::clone(cached));
@@ -837,7 +834,7 @@ pub fn render_control_icon_pixels(
         ToolkitError::message(ErrorDomain::Render, ErrorKind::Render, format!("window control render: {e}"))
     })?;
     let arc = Arc::new(pixels);
-    if let Ok(mut guard) = icon_cache().lock() {
+    if let Ok(mut guard) = cache.lock() {
         if guard.len() >= MAX_ICON_CACHE_ENTRIES {
             guard.clear();
         }
@@ -881,6 +878,102 @@ impl ImageIconProvider for WindowControlIconProvider {
     }
 }
 
+/// Returns true if `clip` intersects the border band or any rounded corner of `bounds`.
+fn clip_intersects_chrome_border(
+    clip: crate::geometry::PixelRect,
+    bounds: crate::geometry::PixelRect,
+    radii: [f64; 4],
+    border_band: i64,
+) -> bool {
+    let Some(vis) = clip.intersection(bounds) else {
+        return false;
+    };
+    let bx0 = bounds.x();
+    let by0 = bounds.y();
+    let bx1 = bounds.right();
+    let by1 = bounds.bottom();
+    if vis.x() < bx0 + border_band
+        || vis.y() < by0 + border_band
+        || vis.right() > bx1 - border_band
+        || vis.bottom() > by1 - border_band
+    {
+        return true;
+    }
+    let corner_checks = [
+        (radii[0], bx0, by0, true, true),
+        (radii[1], bx1, by0, false, true),
+        (radii[2], bx1, by1, false, false),
+        (radii[3], bx0, by1, true, false),
+    ];
+    for (r, cx, cy, left, top) in corner_checks {
+        let span = (r.ceil() as i64) + border_band;
+        if span <= border_band {
+            continue;
+        }
+        let x0 = if left { cx } else { cx - span };
+        let x1 = if left { cx + span } else { cx };
+        let y0 = if top { cy } else { cy - span };
+        let y1 = if top { cy + span } else { cy };
+        if vis.x() < x1 && vis.right() > x0 && vis.y() < y1 && vis.bottom() > y0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Paints the unified base title bar gradient and bottom divider on GPU (or analytical CPU)
+/// without invoking per-frame CPU vector rasterization.
+pub fn paint_window_chrome_titlebar(
+    ctx: &WidgetDrawContext,
+    rect: GdkRectangle,
+    radii: [f64; 4],
+    backdrop: bool,
+    style: &WindowChromeStyle,
+) -> Result<(), ToolkitError> {
+    if rect.width <= 0 || rect.height <= 0 {
+        return Ok(());
+    }
+    let bounds = crate::geometry::PixelRect::new(
+        i64::from(rect.x),
+        i64::from(rect.y),
+        rect.width as u32,
+        rect.height as u32,
+    )?;
+    if bounds.intersection(ctx.clip).is_none() {
+        return Ok(());
+    }
+    if backdrop {
+        ctx.fill_rounded_box_radii(bounds, radii, style.titlebar_backdrop, 0.0, RgbaPixel::TRANSPARENT)?;
+    } else if style.titlebar_top == style.titlebar_bottom {
+        ctx.fill_rounded_box_radii(bounds, radii, style.titlebar_top, 0.0, RgbaPixel::TRANSPARENT)?;
+    } else {
+        let mid = lerp_rgba(style.titlebar_top, style.titlebar_bottom, 0.5);
+        ctx.fill_rounded_vertical_gradient(
+            bounds,
+            radii,
+            style.titlebar_top,
+            mid,
+            style.titlebar_bottom,
+            bounds.y() as f64,
+            bounds.bottom() as f64,
+            0.5,
+        )?;
+    }
+    let div_h = style.metrics.divider_height.min(bounds.height());
+    if div_h > 0 && style.divider.alpha > 0 {
+        let div_rect = crate::geometry::PixelRect::new(
+            bounds.x(),
+            bounds.bottom() - i64::from(div_h),
+            bounds.width(),
+            div_h,
+        )?;
+        if div_rect.intersection(ctx.clip).is_some() {
+            let _ = ctx.fill(div_rect, style.divider)?;
+        }
+    }
+    Ok(())
+}
+
 /// Paints the opaque window body gradient clipped to the window outline.
 /// For vertical gradients (180 deg), stops span the visible client area from the bottom of the
 /// allocated title bar to the inside of the bottom rim (0%, 50%, 100%) with no double offset.
@@ -895,59 +988,64 @@ pub fn paint_window_chrome_background(
     if rect.width <= 0 || rect.height <= 0 {
         return Ok(());
     }
-    let rx = f64::from(rect.x);
-    let ry = f64::from(rect.y);
-    let rw = f64::from(rect.width);
-    let rh = f64::from(rect.height);
-
-    let path = rounded_rect_path(rx, ry, rw, rh, radii)?;
-    let clip = Some(VectorClipRect::new(rx, ry, rx + rw, ry + rh)?);
-
-    // Solid fallback when gradients are disabled (all three stops identical).
-    if style.surface_top == style.surface_mid && style.surface_mid == style.surface_bottom {
-        ctx.paint_vector_paints(&[VectorClippedPaintFill {
-            fill: VectorPaintFill {
-                path: Arc::new(path),
-                rule: PathFillRule::NonZero,
-                paint: VectorPaint::Solid(ProfiledColor::from_pixel(
-                    style.surface_mid,
-                    RgbProfile::Srgb,
-                )),
-            },
-            clip,
-        }])?;
+    let bounds = crate::geometry::PixelRect::new(
+        i64::from(rect.x),
+        i64::from(rect.y),
+        rect.width as u32,
+        rect.height as u32,
+    )?;
+    if bounds.intersection(ctx.clip).is_none() {
         return Ok(());
     }
 
-    let cx = rx + rw * 0.5;
-    let (start, end) = if (style.surface_angle_deg - 180.0).abs() < 0.01 {
+    // Solid fallback when gradients are disabled (all three stops identical).
+    if style.surface_top == style.surface_mid && style.surface_mid == style.surface_bottom {
+        ctx.fill_rounded_box_radii(bounds, radii, style.surface_mid, 0.0, RgbaPixel::TRANSPARENT)?;
+        return Ok(());
+    }
+
+    // Standard vertical 3-stop gradient (180 deg): GPU SDF shader / analytical CPU row fill.
+    if (style.surface_angle_deg - 180.0).abs() < 0.01 {
         let rim_inset = if maximized_or_fullscreen {
             0.0
         } else {
             style.metrics.outer_rim_width
         };
+        let ry = f64::from(rect.y);
+        let rh = f64::from(rect.height);
         let body_top = ry + f64::from(titlebar_height.max(0));
         let body_bottom = (ry + rh - rim_inset).max(body_top + 1.0);
-        (
-            PathPoint::new(cx, body_top)
-                .map_err(|_| ToolkitError::new(ErrorDomain::Render, ErrorKind::InvalidArgument, "chrome gradient start"))?,
-            PathPoint::new(cx, body_bottom)
-                .map_err(|_| ToolkitError::new(ErrorDomain::Render, ErrorKind::InvalidArgument, "chrome gradient end"))?,
-        )
-    } else {
-        // CSS linear-gradient angle: 0deg = up, 90deg = right, 180deg = down.
-        let rad = f64::from(style.surface_angle_deg).to_radians();
-        let dx = rad.sin();
-        let dy = -rad.cos();
-        let half_len = (rw * dx.abs() + rh * dy.abs()).max(1.0) * 0.5;
-        let cy = ry + rh * 0.5;
-        (
-            PathPoint::new(cx - dx * half_len, cy - dy * half_len)
-                .map_err(|_| ToolkitError::new(ErrorDomain::Render, ErrorKind::InvalidArgument, "chrome gradient start"))?,
-            PathPoint::new(cx + dx * half_len, cy + dy * half_len)
-                .map_err(|_| ToolkitError::new(ErrorDomain::Render, ErrorKind::InvalidArgument, "chrome gradient end"))?,
-        )
-    };
+        let mid_stop = f64::from(style.surface_mid_stop).clamp(0.01, 0.99);
+        ctx.fill_rounded_vertical_gradient(
+            bounds,
+            radii,
+            style.surface_top,
+            style.surface_mid,
+            style.surface_bottom,
+            body_top,
+            body_bottom,
+            mid_stop,
+        )?;
+        return Ok(());
+    }
+
+    // Non-vertical theme gradient angle (CSS linear-gradient: 0deg = up, 90deg = right, 180deg = down).
+    let rx = f64::from(rect.x);
+    let ry = f64::from(rect.y);
+    let rw = f64::from(rect.width);
+    let rh = f64::from(rect.height);
+    let path = rounded_rect_path(rx, ry, rw, rh, radii)?;
+    let clip = Some(VectorClipRect::new(rx, ry, rx + rw, ry + rh)?);
+    let cx = rx + rw * 0.5;
+    let cy = ry + rh * 0.5;
+    let rad = f64::from(style.surface_angle_deg).to_radians();
+    let dx = rad.sin();
+    let dy = -rad.cos();
+    let half_len = (rw * dx.abs() + rh * dy.abs()).max(1.0) * 0.5;
+    let start = PathPoint::new(cx - dx * half_len, cy - dy * half_len)
+        .map_err(|_| ToolkitError::new(ErrorDomain::Render, ErrorKind::InvalidArgument, "chrome gradient start"))?;
+    let end = PathPoint::new(cx + dx * half_len, cy + dy * half_len)
+        .map_err(|_| ToolkitError::new(ErrorDomain::Render, ErrorKind::InvalidArgument, "chrome gradient end"))?;
     let mid_stop = f64::from(style.surface_mid_stop).clamp(0.01, 0.99);
     let stops = vec![
         VectorGradientStop {
@@ -965,7 +1063,6 @@ pub fn paint_window_chrome_background(
     ];
     let gradient = VectorLinearGradient::new(start, end, VectorGradientSpread::Pad, stops)?
         .with_interpolation(VectorGradientInterpolation::EncodedSrgb)?;
-
     ctx.paint_vector_paints(&[VectorClippedPaintFill {
         fill: VectorPaintFill {
             path: Arc::new(path),
@@ -989,98 +1086,57 @@ pub fn paint_window_chrome_overlay(
     if rect.width <= 0 || rect.height <= 0 {
         return Ok(());
     }
-    let rx = f64::from(rect.x);
-    let ry = f64::from(rect.y);
-    let rw = f64::from(rect.width);
-    let rh = f64::from(rect.height);
-    let clip = Some(VectorClipRect::new(rx, ry, rx + rw, ry + rh)?);
-    let mut fills = Vec::with_capacity(3);
+    let bounds = crate::geometry::PixelRect::new(
+        i64::from(rect.x),
+        i64::from(rect.y),
+        rect.width as u32,
+        rect.height as u32,
+    )?;
+    if bounds.intersection(ctx.clip).is_none() {
+        return Ok(());
+    }
 
-    // Highlight directly below the title bar divider.
+    // Highlight directly below the title bar divider (1 px solid GPU FillRect).
     if titlebar_height > 0 && titlebar_height < rect.height && style.divider_highlight.alpha > 0 {
-        let hi_path = rounded_rect_path(
-            rx,
-            f64::from(rect.y + titlebar_height),
-            rw,
-            1.0,
-            [0.0; 4],
+        let hi_rect = crate::geometry::PixelRect::new(
+            i64::from(rect.x),
+            i64::from(rect.y + titlebar_height),
+            rect.width as u32,
+            1,
         )?;
-        fills.push(VectorClippedPaintFill {
-            fill: VectorPaintFill {
-                path: Arc::new(hi_path),
-                rule: PathFillRule::NonZero,
-                paint: VectorPaint::Solid(ProfiledColor::from_pixel(
-                    style.divider_highlight,
-                    RgbProfile::Srgb,
-                )),
-            },
-            clip,
-        });
+        if hi_rect.intersection(ctx.clip).is_some() {
+            let _ = ctx.fill(hi_rect, style.divider_highlight)?;
+        }
     }
 
-    // The outer stroke stays inside the restored window bounds.
+    // The outer rim and inner highlight only exist around the window perimeter & corners.
     if !maximized_or_fullscreen {
-        // Use the shared analytical rounded-box renderer for the standard frame.
-        // The vector fallback supports transformed clips and fractional strokes.
+        let border_band = (style.metrics.outer_rim_width + style.metrics.inner_highlight_width)
+            .ceil()
+            .max(1.0) as i64;
+        if !clip_intersects_chrome_border(ctx.clip, bounds, radii, border_band) {
+            return Ok(());
+        }
+
         let width = style.metrics.outer_rim_width;
-        let analytical = style.outer_rim.alpha > 0 && width >= 1.0 && width.fract() == 0.0
-            && radii.iter().all(|r| *r == radii[0]);
-        if analytical && !fills.is_empty() {
-            ctx.paint_vector_paints(&fills)?;
-            fills.clear();
-        }
-        let painted = analytical && ctx.fill_rounded_box(
-            crate::geometry::PixelRect::new(i64::from(rect.x), i64::from(rect.y), rect.width as u32, rect.height as u32)?,
-            radii[0], RgbaPixel::TRANSPARENT, width as u32, style.outer_rim,
-        )?;
-        if !painted && style.outer_rim.alpha > 0 && width > 0.0 {
-            let inset = style.metrics.outer_rim_width * 0.5;
-            let rim_radii = radii.map(|r| (r - inset).max(0.0));
-            let stroke = stroke_rounded_rect(
-                rx + inset,
-                ry + inset,
-                (rw - style.metrics.outer_rim_width).max(1.0),
-                (rh - style.metrics.outer_rim_width).max(1.0),
-                rim_radii,
-                style.metrics.outer_rim_width,
-            )?;
-            fills.push(VectorClippedPaintFill {
-                fill: VectorPaintFill {
-                    path: Arc::new(stroke),
-                    rule: PathFillRule::NonZero,
-                    paint: VectorPaint::Solid(ProfiledColor::from_pixel(style.outer_rim, RgbProfile::Srgb)),
-                },
-                clip,
-            });
+        if style.outer_rim.alpha > 0 && width > 0.0 {
+            ctx.fill_rounded_box_radii(bounds, radii, RgbaPixel::TRANSPARENT, width, style.outer_rim)?;
         }
 
-        if style.inner_highlight.alpha > 0 && style.metrics.inner_highlight_width > 0.0 {
-            let inset = style.metrics.outer_rim_width + style.metrics.inner_highlight_width * 0.5;
-            let hi_radii = radii.map(|r| (r - inset).max(0.0));
-            let stroke = stroke_rounded_rect(
-                rx + inset,
-                ry + inset,
-                (rw - 2.0 * inset).max(1.0),
-                (rh - 2.0 * inset).max(1.0),
-                hi_radii,
-                style.metrics.inner_highlight_width,
-            )?;
-            fills.push(VectorClippedPaintFill {
-                fill: VectorPaintFill {
-                    path: Arc::new(stroke),
-                    rule: PathFillRule::NonZero,
-                    paint: VectorPaint::Solid(ProfiledColor::from_pixel(
-                        style.inner_highlight,
-                        RgbProfile::Srgb,
-                    )),
-                },
-                clip,
-            });
+        let hi_w = style.metrics.inner_highlight_width;
+        if style.inner_highlight.alpha > 0 && hi_w > 0.0 {
+            let rim_px = style.metrics.outer_rim_width.round() as i64;
+            if bounds.width() > (rim_px as u32) * 2 && bounds.height() > (rim_px as u32) * 2 {
+                let hb = crate::geometry::PixelRect::new(
+                    bounds.x() + rim_px,
+                    bounds.y() + rim_px,
+                    bounds.width() - (rim_px as u32) * 2,
+                    bounds.height() - (rim_px as u32) * 2,
+                )?;
+                let hi_radii = radii.map(|r| (r - style.metrics.outer_rim_width).max(0.0));
+                ctx.fill_rounded_box_radii(hb, hi_radii, RgbaPixel::TRANSPARENT, hi_w, style.inner_highlight)?;
+            }
         }
-    }
-
-    if !fills.is_empty() {
-        ctx.paint_vector_paints(&fills)?;
     }
     Ok(())
 }

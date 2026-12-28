@@ -67,7 +67,7 @@ impl WidgetClass for ActionBarClass {
     }
 
     forward_parent! {
-        fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError>;
+        fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError>;
         fn map<'a>(&'a self, widget: &'a WidgetState) -> WidgetNativeClassFuture<'a>;
         fn unmap<'a>(&'a self, widget: &'a WidgetState) -> WidgetNativeClassFuture<'a>;
         fn adjust_size_request(&self, w: &WidgetState, a: WidgetLayoutAxis, r: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError>;
@@ -76,10 +76,7 @@ impl WidgetClass for ActionBarClass {
         fn adjust_baseline_allocation(&self, w: &WidgetState, b: i32) -> Result<i32, ToolkitError>;
         fn direction_changed(&self, w: &WidgetState, p: WidgetLayoutDirection) -> ();
         fn get_request_mode(&self, w: &WidgetState) -> WidgetRequestMode;
-        fn get_preferred_width(&self, w: &WidgetState) -> WidgetAxisSize;
-        fn get_preferred_height(&self, w: &WidgetState) -> WidgetAxisSize;
-        fn get_preferred_width_for_height(&self, w: &WidgetState, h: i32) -> WidgetAxisSize;
-        fn get_preferred_height_for_width(&self, w: &WidgetState, wd: i32) -> WidgetAxisSize;
+        fn preferred_size(&self, w: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize;
         fn has_baseline_support(&self, w: &WidgetState) -> bool;
         fn get_preferred_height_and_baseline_for_width(&self, w: &WidgetState, wd: i32) -> (WidgetAxisSize, WidgetBaselines);
         fn size_allocate(&self, w: &WidgetState, a: GdkRectangle, b: i32) -> Result<(), ToolkitError>;

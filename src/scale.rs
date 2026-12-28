@@ -653,9 +653,9 @@ impl ScaleWidgetClass {
 }
 
 impl crate::widget::WidgetClass for ScaleWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(BoxOrientation::Horizontal) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(BoxOrientation::Vertical) }
+    fn preferred_size(&self, _: &WidgetState, axis: crate::widget_layout::WidgetLayoutAxis, _: i32) -> WidgetAxisSize {
+        self.measure(if axis == crate::widget_layout::WidgetLayoutAxis::Horizontal { BoxOrientation::Horizontal } else { BoxOrientation::Vertical })
+    }
 
     fn size_allocate(&self, widget: &WidgetState, alloc: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
         let scale = self.scale().ok_or(scale_err(ErrorKind::Stale, "widget class: stale operation"))?;
@@ -692,7 +692,7 @@ impl crate::widget::WidgetClass for ScaleWidgetClass {
     }
     fn grab_notify(&self, _: &WidgetState, was_shadowed: bool) { if let Some(i) = self.scale().and_then(|s| s.input()) { i.grab_notify(was_shadowed); } }
 
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         let scale = self.scale().ok_or(scale_err(ErrorKind::Stale, "widget class: stale operation"))?;
         let alloc = draw.widget.allocation();
         if alloc.width <= 0 || alloc.height <= 0 { return Ok(false); }

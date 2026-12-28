@@ -251,8 +251,7 @@ impl SearchEntry {
         search.inner.icon_handler.set(Some(search.entry().connect_icon_button(move |ev| {
             if !ev.pressed && ev.position == EntryIconPosition::Secondary {
                 if let Some(s) = weak.upgrade().filter(|s| s.widget().is_effectively_sensitive()) {
-                    let r = s.entry().set_text("");
-                    s.entry().record_error(r);
+                    let _ = s.entry().set_text("");
                     if !s.widget().has_focus() {
                         let _ = s.entry().grab_focus_without_selecting();
                     }
@@ -340,9 +339,7 @@ impl SearchEntry {
         let empty = entry.editable().text().is_empty();
         let show_clear = !empty;
         if self.inner.clear_visible.replace(show_clear) != show_clear {
-            let res = entry.set_icon_from_icon_name(EntryIconPosition::Secondary, show_clear.then_some(SEARCH_CLEAR_ICON), None)
-                .map_err(|_| ToolkitError::new(ErrorDomain::Entry, ErrorKind::InvalidArgument, "entry: icon content"));
-            entry.record_error(res);
+            let _ = entry.set_icon_from_icon_name(EntryIconPosition::Secondary, show_clear.then_some(SEARCH_CLEAR_ICON), None);
             entry.set_icon_activatable(EntryIconPosition::Secondary, show_clear);
             entry.set_icon_sensitive(EntryIconPosition::Secondary, show_clear);
             let _ = entry.set_icon_tooltip_text(EntryIconPosition::Secondary, show_clear.then_some(SEARCH_CLEAR_TOOLTIP));

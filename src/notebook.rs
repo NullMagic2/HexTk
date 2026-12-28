@@ -1576,7 +1576,6 @@ impl NotebookWidgetClass {
 }
 
 impl WidgetClass for NotebookWidgetClass {
-    fn can_draw_directly(&self) -> bool { true }
     fn focus(&self, req: &crate::widget::WidgetFocusRequest) -> Result<bool, WidgetError> { Ok(self.owner().is_some_and(|o| o.focus(req.direction).unwrap_or(false))) }
     fn realize(&self, w: &WidgetState) -> Result<(), ToolkitError> { w.realize_default()?; match self.owner() { Some(o) => o.realize_event_window(), None => Ok(()) } }
     fn map<'a>(&'a self, w: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> {
@@ -1616,15 +1615,12 @@ impl WidgetClass for NotebookWidgetClass {
         }
         if hfw == 0 && wfh == 0 { WidgetRequestMode::ConstantSize } else if wfh > hfw { WidgetRequestMode::WidthForHeight } else { WidgetRequestMode::HeightForWidth }
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1) }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size) }
     fn size_allocate(&self, w: &WidgetState, alloc: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
         w.set_allocation(alloc)?; w.set_clip(alloc)?;
         match self.owner() { Some(o) => o.allocate_class(alloc).map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Render, format!("widget class: drawing: {:?}", Box::new(e)))), None => Ok(()) }
     }
-    fn draw_checked(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
         if let Some(o) = self.owner() { o.paint(draw).map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Render, format!("widget class: drawing: {:?}", Box::new(e))))?; }
         crate::container::draw_container_children(draw)
     }

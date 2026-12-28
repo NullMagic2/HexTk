@@ -1250,7 +1250,7 @@ fn draw_drag_highlight(row: &ListBoxRow, draw: &WidgetDraw) -> Result<(), Widget
 impl WidgetClass for ListRowWidgetClass {
     fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(w.map_container_default()) }
     fn unmap<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(w.unmap_container_default()) }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         let Some(row) = self.row() else { return Ok(false); };
         draw_css_box(&draw.widget, &draw.context, draw.widget.allocation())?;
         draw_container_children(draw)?;
@@ -1261,10 +1261,7 @@ impl WidgetClass for ListRowWidgetClass {
     fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode {
         self.row().and_then(|r| r.child()).and_then(|c| c.widget_state().request_mode().ok()).unwrap_or_default()
     }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w) }
-    fn get_preferred_width_for_height(&self, _: &WidgetState, h: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, h) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size) }
     fn size_allocate(&self, w: &WidgetState, alloc: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
         w.set_allocation(alloc)?;
         if let Some(st) = self.row().and_then(|r| r.child()).map(|c| c.widget_state()).filter(WidgetState::is_visible) {
@@ -1332,15 +1329,15 @@ impl WidgetClass for ListWidgetClass {
             Ok(req)
         })
     }
-    fn draw_checked(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         if self.list().is_none() { return Ok(false); }
         draw_css_box(&draw.widget, &draw.context, draw.widget.allocation())?;
         draw_container_children(draw)
     }
     fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode { WidgetRequestMode::HeightForWidth }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize {
+        self.measure(axis, if axis == WidgetLayoutAxis::Vertical { for_size } else { -1 })
+    }
 
     fn size_allocate(&self, w: &WidgetState, alloc: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
         w.set_allocation(alloc)?;

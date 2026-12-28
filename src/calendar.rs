@@ -1835,8 +1835,7 @@ impl WidgetClass for CalClass {
         })
     }
     fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode { WidgetRequestMode::ConstantSize }
-    fn get_preferred_width(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(true) }
-    fn get_preferred_height(&self, _: &WidgetState) -> WidgetAxisSize { self.measure(false) }
+    fn preferred_size(&self, _: &WidgetState, axis: crate::widget_layout::WidgetLayoutAxis, _: i32) -> WidgetAxisSize { self.measure(axis == crate::widget_layout::WidgetLayoutAxis::Horizontal) }
     fn size_allocate(&self, w: &WidgetState, alloc: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
         w.set_allocation(alloc)?; w.set_clip(alloc)?;
         let Some(c) = self.cal() else { return Ok(()); };
@@ -1848,7 +1847,7 @@ impl WidgetClass for CalClass {
         }
         Ok(())
     }
-    fn draw_checked(&self, d: &WidgetDraw) -> Result<bool, ToolkitError> {
+    fn draw(&self, d: &WidgetDraw) -> Result<bool, ToolkitError> {
         if let Some(c) = self.cal() {
             c.paint(d).map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Render, format!("widget class: drawing: {:?}", Box::new(e))))?;
         }

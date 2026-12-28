@@ -1280,9 +1280,6 @@ struct RadioWidgetClass {
 }
 
 impl WidgetClass for RadioWidgetClass {
-    fn can_draw_directly(&self) -> bool {
-        true
-    }
 
     fn direction_changed(&self, w: &WidgetState, p: WidgetLayoutDirection) {
         self.parent.direction_changed(w, p);
@@ -1311,12 +1308,8 @@ impl WidgetClass for RadioWidgetClass {
         }
     }
 
-    fn draw(&self, d: &WidgetDraw) -> bool {
+    fn draw(&self, d: &WidgetDraw) -> Result<bool, ToolkitError> {
         self.parent.draw(d)
-    }
-
-    fn draw_checked(&self, d: &WidgetDraw) -> Result<bool, ToolkitError> {
-        self.parent.draw_checked(d)
     }
 
     fn mnemonic_activate(&self, w: &WidgetState, g: bool) -> Result<bool, WidgetError> {
@@ -1327,20 +1320,8 @@ impl WidgetClass for RadioWidgetClass {
         self.parent.get_request_mode(w)
     }
 
-    fn get_preferred_width(&self, w: &WidgetState) -> WidgetAxisSize {
-        self.parent.get_preferred_width(w)
-    }
-
-    fn get_preferred_height(&self, w: &WidgetState) -> WidgetAxisSize {
-        self.parent.get_preferred_height(w)
-    }
-
-    fn get_preferred_width_for_height(&self, w: &WidgetState, h: i32) -> WidgetAxisSize {
-        self.parent.get_preferred_width_for_height(w, h)
-    }
-
-    fn get_preferred_height_for_width(&self, w: &WidgetState, wi: i32) -> WidgetAxisSize {
-        self.parent.get_preferred_height_for_width(w, wi)
+    fn preferred_size(&self, w: &WidgetState, axis: crate::widget_layout::WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize {
+        self.parent.preferred_size(w, axis, for_size)
     }
 
     fn size_allocate(&self, w: &WidgetState, a: GdkRectangle, b: i32) -> Result<(), ToolkitError> {

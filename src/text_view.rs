@@ -254,7 +254,6 @@ impl crate::widget::WidgetClass for TextViewWidgetClass {
         { return Ok(()); }
         widget.queue_draw()
     }
-    fn can_draw_directly(&self) -> bool { true }
     fn retire_signal_handlers(&self, _: &WidgetState) {
         if let Some(view) = self.0.borrow().upgrade() {
             let i = &view.0;
@@ -266,9 +265,9 @@ impl crate::widget::WidgetClass for TextViewWidgetClass {
         }
     }
     fn get_request_mode(&self, _: &WidgetState) -> crate::widget_layout::WidgetRequestMode { crate::widget_layout::WidgetRequestMode::HeightForWidth }
-    fn get_preferred_width(&self, _: &WidgetState) -> crate::widget_layout::WidgetAxisSize { self.measure(WidgetLayoutAxis::Horizontal, -1) }
-    fn get_preferred_height(&self, _: &WidgetState) -> crate::widget_layout::WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, -1) }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> crate::widget_layout::WidgetAxisSize { self.measure(WidgetLayoutAxis::Vertical, w) }
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> crate::widget_layout::WidgetAxisSize {
+        self.measure(axis, if axis == WidgetLayoutAxis::Vertical { for_size } else { -1 })
+    }
     fn realize(&self, _: &WidgetState) -> Result<(), ToolkitError> {
         self.0.borrow().upgrade().ok_or_else(|| ToolkitError::new(ErrorDomain::Native, ErrorKind::Stale, "widget native: stale operation"))?.realize_native()
     }
@@ -306,7 +305,7 @@ impl crate::widget::WidgetClass for TextViewWidgetClass {
         view.0.alignment.widget().size_allocate_with_baseline(GdkRectangle { x: 0, y: 0, ..text }, -1)?;
         view.allocate_children().map_err(failed)
     }
-    fn draw(&self, draw: &crate::widget::WidgetDraw) -> bool { self.0.borrow().upgrade().is_some_and(|v| v.draw_children(draw).is_ok()) }
+    fn draw(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> { Ok(self.0.borrow().upgrade().is_some_and(|v| v.draw_children(draw).is_ok())) }
     fn scroll_event(&self, event: &crate::widget::WidgetEvent) -> bool { self.0.borrow().upgrade().is_some_and(|v| v.handle_standalone_scroll(&event.event)) }
 }
 
@@ -3402,14 +3401,17 @@ impl TextViewDisplayClass {
 }
 
 impl crate::widget::WidgetClass for TextViewDisplayClass {
-    fn can_draw_directly(&self) -> bool { true }
     fn get_request_mode(&self, _: &WidgetState) -> crate::widget_layout::WidgetRequestMode { crate::widget_layout::WidgetRequestMode::HeightForWidth }
-    fn get_preferred_width(&self, _: &WidgetState) -> crate::widget_layout::WidgetAxisSize { self.measure(None, true) }
-    fn get_preferred_height(&self, w: &WidgetState) -> crate::widget_layout::WidgetAxisSize {
-        let width = w.allocation().width;
-        self.measure((width > 0).then_some(width), false)
+    fn preferred_size(&self, w: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> crate::widget_layout::WidgetAxisSize {
+        if axis == WidgetLayoutAxis::Horizontal {
+            self.measure(None, true)
+        } else if for_size >= 0 {
+            self.measure(Some(for_size), false)
+        } else {
+            let width = w.allocation().width;
+            self.measure((width > 0).then_some(width), false)
+        }
     }
-    fn get_preferred_height_for_width(&self, _: &WidgetState, w: i32) -> crate::widget_layout::WidgetAxisSize { self.measure(Some(w), false) }
 
     fn size_allocate(&self, widget: &WidgetState, allocation: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
         widget.set_allocation(allocation)?;
@@ -3420,10 +3422,10 @@ impl crate::widget::WidgetClass for TextViewDisplayClass {
         view.update_adjustments(&layout).and_then(|()| view.flush_scroll()).map_err(failed)
     }
 
-    fn draw(&self, draw: &crate::widget::WidgetDraw) -> bool {
-        let Some(view) = self.view() else { return false };
+    fn draw(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
+        let Some(view) = self.view() else { return Ok(false) };
         let r = draw.widget.allocation();
-        if r.width <= 0 || r.height <= 0 { return false; }
+        if r.width <= 0 || r.height <= 0 { return Ok(false); }
         let _ = (|| -> Result<(), ToolkitError> {
             let (w, h) = (r.width as u32, r.height as u32);
             let bounds = crate::geometry::PixelRect::new(i64::from(r.x), i64::from(r.y), w, h).map_err(source)?;
@@ -3458,7 +3460,7 @@ impl crate::widget::WidgetClass for TextViewDisplayClass {
                 None => Ok(()),
             }
         })();
-        false
+        Ok(false)
     }
 }
 
