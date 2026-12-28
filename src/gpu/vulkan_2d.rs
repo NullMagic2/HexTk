@@ -8,14 +8,14 @@
 
 use super::scene::{GpuDrawList, GpuDrawOp, QuadPixels};
 use super::vulkan::{
-    PfnVkGetInstanceProcAddr, VkBufferImageCopy, VkCommandBuffer, VkDevice, VkDeviceMemory,
-    VkDeviceSize, VkExtent2D, VkExtent3D, VkFlags, VkImage, VkImageCreateInfo,
-    VkImageMemoryRequirementsInfo2, VkImageSubresource, VkImageSubresourceLayers,
-    VkImageSubresourceRange, VkInstance, VkMemoryAllocateInfo, VkMemoryDedicatedRequirements,
-    VkMemoryFdPropertiesKHR, VkMemoryRequirements, VkMemoryRequirements2, VkOffset3D, VkResult,
-    VkSubresourceLayout, VulkanWindow,
+    PfnVkGetInstanceProcAddr, VkBuffer, VkBufferCreateInfo, VkBufferImageCopy, VkCommandBuffer,
+    VkDevice, VkDeviceMemory, VkDeviceSize, VkExtent2D, VkExtent3D, VkFlags, VkImage,
+    VkImageCreateInfo, VkImageMemoryRequirementsInfo2, VkImageSubresource,
+    VkImageSubresourceLayers, VkImageSubresourceRange, VkInstance, VkMemoryAllocateInfo,
+    VkMemoryDedicatedRequirements, VkMemoryFdPropertiesKHR, VkMemoryRequirements,
+    VkMemoryRequirements2, VkOffset3D, VkResult, VkSubresourceLayout, VulkanWindow,
 };
-use super::vulkan_shaders::{VK2D_FRAG_SPV, VK2D_VERT_SPV};
+use super::vulkan_shaders::{VK2D_FRAG_SPV, VK2D_GLYPH_FRAG_SPV, VK2D_GLYPH_VERT_SPV, VK2D_VERT_SPV};
 use super::GpuError;
 use crate::geometry::PixelRect;
 use std::collections::HashMap;
@@ -41,11 +41,17 @@ const VK_SUCCESS: VkResult = 0;
 const VK_FORMAT_R8_UNORM: u32 = 9;
 const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
 const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
+const VK_FORMAT_R32G32B32A32_SFLOAT: u32 = 109;
 const VK_IMAGE_ASPECT_COLOR_BIT: VkFlags = 1;
 const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x1;
 const VK_IMAGE_USAGE_TRANSFER_DST_BIT: VkFlags = 0x2;
 const VK_IMAGE_USAGE_SAMPLED_BIT: VkFlags = 0x4;
+const VK_BUFFER_USAGE_VERTEX_BUFFER_BIT: VkFlags = 0x80;
 const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: VkFlags = 0x1;
+const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: VkFlags = 0x2;
+const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: VkFlags = 0x4;
+const VK_VERTEX_INPUT_RATE_INSTANCE: u32 = 1;
+const VK_STYPE_BUFFER_CREATE_INFO: u32 = 12;
 
 const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
 const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
@@ -299,14 +305,40 @@ struct VkPipelineShaderStageCreateInfo {
 const _: () = assert!(size_of::<VkPipelineShaderStageCreateInfo>() == 48);
 
 #[repr(C)]
+struct VkVertexInputBindingDescription {
+    binding: u32,
+    stride: u32,
+    input_rate: u32,
+}
+const _: () = assert!(size_of::<VkVertexInputBindingDescription>() == 12);
+
+#[repr(C)]
+struct VkVertexInputAttributeDescription {
+    location: u32,
+    binding: u32,
+    format: u32,
+    offset: u32,
+}
+const _: () = assert!(size_of::<VkVertexInputAttributeDescription>() == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GlyphInstance {
+    rect: [f32; 4],
+    uv: [f32; 4],
+    color: [f32; 4],
+}
+const _: () = assert!(size_of::<GlyphInstance>() == 48);
+
+#[repr(C)]
 struct VkPipelineVertexInputStateCreateInfo {
     s_type: u32,
     p_next: *const c_void,
     flags: VkFlags,
     vertex_binding_description_count: u32,
-    p_vertex_binding_descriptions: *const c_void,
+    p_vertex_binding_descriptions: *const VkVertexInputBindingDescription,
     vertex_attribute_description_count: u32,
-    p_vertex_attribute_descriptions: *const c_void,
+    p_vertex_attribute_descriptions: *const VkVertexInputAttributeDescription,
 }
 const _: () = assert!(size_of::<VkPipelineVertexInputStateCreateInfo>() == 48);
 
@@ -601,6 +633,8 @@ type PfnCmdSetViewport = unsafe extern "C" fn(VkCommandBuffer, u32, u32, *const 
 type PfnCmdSetScissor = unsafe extern "C" fn(VkCommandBuffer, u32, u32, *const VkRect2D);
 type PfnCmdPushConstants =
     unsafe extern "C" fn(VkCommandBuffer, VkPipelineLayout, VkFlags, u32, u32, *const c_void);
+type PfnCmdBindVertexBuffers =
+    unsafe extern "C" fn(VkCommandBuffer, u32, u32, *const VkBuffer, *const VkDeviceSize);
 type PfnCmdDraw = unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32, u32);
 
 #[derive(Clone, Copy)]
@@ -634,6 +668,7 @@ pub(super) struct Vk2dFns {
     cmd_set_viewport: PfnCmdSetViewport,
     cmd_set_scissor: PfnCmdSetScissor,
     cmd_push_constants: PfnCmdPushConstants,
+    cmd_bind_vertex_buffers: PfnCmdBindVertexBuffers,
     cmd_draw: PfnCmdDraw,
 }
 
@@ -685,6 +720,7 @@ impl Vk2dFns {
                 cmd_set_viewport: load(get_proc, instance, b"vkCmdSetViewport\0")?,
                 cmd_set_scissor: load(get_proc, instance, b"vkCmdSetScissor\0")?,
                 cmd_push_constants: load(get_proc, instance, b"vkCmdPushConstants\0")?,
+                cmd_bind_vertex_buffers: load(get_proc, instance, b"vkCmdBindVertexBuffers\0")?,
                 cmd_draw: load(get_proc, instance, b"vkCmdDraw\0")?,
             })
         }
@@ -791,6 +827,11 @@ pub(super) struct Vulkan2dState {
     desc_set_layout: VkDescriptorSetLayout,
     pipeline_layout: VkPipelineLayout,
     pipeline: VkPipeline,
+    glyph_pipeline: VkPipeline,
+    glyph_vbo: VkBuffer,
+    glyph_vbo_mem: VkDeviceMemory,
+    glyph_vbo_ptr: *mut u8,
+    glyph_vbo_cap: usize,
     desc_pool: VkDescriptorPool,
     desc_set: VkDescriptorSet,
     dmabuf_desc_pool: VkDescriptorPool,
@@ -1228,6 +1269,71 @@ impl Vulkan2dState {
             return Err(GpuError(format!("vkCreateGraphicsPipelines failed ({res})")));
         }
 
+        let gvs = create_mod(VK2D_GLYPH_VERT_SPV)?;
+        let gfs = match create_mod(VK2D_GLYPH_FRAG_SPV) {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { (fns.destroy_shader_module)(device, gvs, ptr::null()) };
+                return Err(e);
+            }
+        };
+        let glyph_stages = [
+            VkPipelineShaderStageCreateInfo {
+                s_type: VK_STYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_VERTEX_BIT,
+                module: gvs,
+                p_name: entry,
+                p_specialization_info: ptr::null(),
+            },
+            VkPipelineShaderStageCreateInfo {
+                s_type: VK_STYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_FRAGMENT_BIT,
+                module: gfs,
+                p_name: entry,
+                p_specialization_info: ptr::null(),
+            },
+        ];
+        let glyph_binding = VkVertexInputBindingDescription {
+            binding: 0,
+            stride: size_of::<GlyphInstance>() as u32,
+            input_rate: VK_VERTEX_INPUT_RATE_INSTANCE,
+        };
+        let glyph_attrs = [
+            VkVertexInputAttributeDescription { location: 0, binding: 0, format: VK_FORMAT_R32G32B32A32_SFLOAT, offset: 0 },
+            VkVertexInputAttributeDescription { location: 1, binding: 0, format: VK_FORMAT_R32G32B32A32_SFLOAT, offset: 16 },
+            VkVertexInputAttributeDescription { location: 2, binding: 0, format: VK_FORMAT_R32G32B32A32_SFLOAT, offset: 32 },
+        ];
+        let glyph_vi = VkPipelineVertexInputStateCreateInfo {
+            s_type: VK_STYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            vertex_binding_description_count: 1,
+            p_vertex_binding_descriptions: &glyph_binding,
+            vertex_attribute_description_count: glyph_attrs.len() as u32,
+            p_vertex_attribute_descriptions: glyph_attrs.as_ptr(),
+        };
+        let glyph_gp_ci = VkGraphicsPipelineCreateInfo {
+            p_stages: glyph_stages.as_ptr(),
+            p_vertex_input_state: &glyph_vi,
+            ..gp_ci
+        };
+        let mut glyph_pipeline = 0u64;
+        let gres = unsafe {
+            (fns.create_graphics_pipelines)(device, 0, 1, &glyph_gp_ci, ptr::null(), &mut glyph_pipeline)
+        };
+        unsafe {
+            (fns.destroy_shader_module)(device, gvs, ptr::null());
+            (fns.destroy_shader_module)(device, gfs, ptr::null());
+        }
+        if gres != VK_SUCCESS {
+            unsafe { (fns.destroy_pipeline)(device, pipeline, ptr::null()) };
+            return Err(GpuError(format!("vkCreateGraphicsPipelines (glyphs) failed ({gres})")));
+        }
+
         let (glyph_image, glyph_mem, glyph_view) =
             create_atlas_image(win, &fns, GLYPH_ATLAS_DIM, GLYPH_ATLAS_DIM, VK_FORMAT_R8_UNORM)?;
         let (img_image, img_mem, img_view) =
@@ -1297,6 +1403,11 @@ impl Vulkan2dState {
             desc_set_layout,
             pipeline_layout,
             pipeline,
+            glyph_pipeline,
+            glyph_vbo: 0,
+            glyph_vbo_mem: 0,
+            glyph_vbo_ptr: ptr::null_mut(),
+            glyph_vbo_cap: 0,
             desc_pool,
             desc_set,
             dmabuf_desc_pool,
@@ -1363,6 +1474,21 @@ impl Vulkan2dState {
             if self.img_mem != 0 {
                 (win.fns.free_memory)(device, self.img_mem, ptr::null());
             }
+            if !self.glyph_vbo_ptr.is_null() && self.glyph_vbo_mem != 0 {
+                (win.fns.unmap_memory)(device, self.glyph_vbo_mem);
+                self.glyph_vbo_ptr = ptr::null_mut();
+            }
+            if self.glyph_vbo != 0 {
+                (win.fns.destroy_buffer)(device, self.glyph_vbo, ptr::null());
+                self.glyph_vbo = 0;
+            }
+            if self.glyph_vbo_mem != 0 {
+                (win.fns.free_memory)(device, self.glyph_vbo_mem, ptr::null());
+                self.glyph_vbo_mem = 0;
+            }
+            if self.glyph_pipeline != 0 {
+                (self.fns.destroy_pipeline)(device, self.glyph_pipeline, ptr::null());
+            }
             if self.pipeline != 0 {
                 (self.fns.destroy_pipeline)(device, self.pipeline, ptr::null());
             }
@@ -1382,6 +1508,82 @@ impl Vulkan2dState {
                 (self.fns.destroy_sampler)(device, self.sampler, ptr::null());
             }
         }
+    }
+
+    fn ensure_glyph_vbo(&mut self, win: &VulkanWindow, required_bytes: usize) -> Result<(), GpuError> {
+        if self.glyph_vbo != 0 && self.glyph_vbo_cap >= required_bytes {
+            return Ok(());
+        }
+        let device = win.device;
+        unsafe {
+            if !self.glyph_vbo_ptr.is_null() && self.glyph_vbo_mem != 0 {
+                (win.fns.unmap_memory)(device, self.glyph_vbo_mem);
+                self.glyph_vbo_ptr = ptr::null_mut();
+            }
+            if self.glyph_vbo != 0 {
+                (win.fns.destroy_buffer)(device, self.glyph_vbo, ptr::null());
+                self.glyph_vbo = 0;
+            }
+            if self.glyph_vbo_mem != 0 {
+                (win.fns.free_memory)(device, self.glyph_vbo_mem, ptr::null());
+                self.glyph_vbo_mem = 0;
+            }
+        }
+        let cap = required_bytes.max(4096 * size_of::<GlyphInstance>()).next_power_of_two();
+        let bci = VkBufferCreateInfo {
+            s_type: VK_STYPE_BUFFER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            size: cap as VkDeviceSize,
+            usage: VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+            sharing_mode: 0,
+            queue_family_index_count: 0,
+            p_queue_family_indices: ptr::null(),
+        };
+        let mut buf = 0u64;
+        let res = unsafe { (win.fns.create_buffer)(device, &bci, ptr::null(), &mut buf) };
+        if res != VK_SUCCESS {
+            return Err(GpuError(format!("vkCreateBuffer (glyph vbo) failed ({res})")));
+        }
+        let mut req: VkMemoryRequirements = unsafe { zeroed() };
+        unsafe { (win.fns.get_buffer_mem_req)(device, buf, &mut req) };
+        let mem_type = win.find_memory_type(
+            req.memory_type_bits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        )?;
+        let mai = VkMemoryAllocateInfo {
+            s_type: VK_STYPE_MEMORY_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            allocation_size: req.size,
+            memory_type_index: mem_type,
+        };
+        let mut mem = 0u64;
+        let res = unsafe { (win.fns.allocate_memory)(device, &mai, ptr::null(), &mut mem) };
+        if res != VK_SUCCESS {
+            unsafe { (win.fns.destroy_buffer)(device, buf, ptr::null()) };
+            return Err(GpuError(format!("vkAllocateMemory (glyph vbo) failed ({res})")));
+        }
+        if unsafe { (win.fns.bind_buffer_mem)(device, buf, mem, 0) } != VK_SUCCESS {
+            unsafe {
+                (win.fns.free_memory)(device, mem, ptr::null());
+                (win.fns.destroy_buffer)(device, buf, ptr::null());
+            }
+            return Err(GpuError("vkBindBufferMemory (glyph vbo) failed".into()));
+        }
+        let mut mapped = ptr::null_mut();
+        let res = unsafe { (win.fns.map_memory)(device, mem, 0, cap as VkDeviceSize, 0, &mut mapped) };
+        if res != VK_SUCCESS || mapped.is_null() {
+            unsafe {
+                (win.fns.free_memory)(device, mem, ptr::null());
+                (win.fns.destroy_buffer)(device, buf, ptr::null());
+            }
+            return Err(GpuError(format!("vkMapMemory (glyph vbo) failed ({res})")));
+        }
+        self.glyph_vbo = buf;
+        self.glyph_vbo_mem = mem;
+        self.glyph_vbo_ptr = mapped.cast();
+        self.glyph_vbo_cap = cap;
+        Ok(())
     }
 
     fn destroy_cached_dmabuf(&self, win: &VulkanWindow, c: CachedVkDmabuf) {
@@ -2018,6 +2220,47 @@ impl Vulkan2dState {
                 ]
             };
 
+            let rect_f = |r: PixelRect| [r.x() as f32, r.y() as f32, r.width() as f32, r.height() as f32];
+            let slot_uv = |s: AtlasSlot, inv: [f32; 2]| [s.x as f32 * inv[0], s.y as f32 * inv[1], (s.x + s.w) as f32 * inv[0], (s.y + s.h) as f32 * inv[1]];
+
+            enum DrawStep {
+                GlyphRun { scissor: PixelRect, first: u32, count: u32 },
+                Single(usize),
+            }
+            let mut glyph_instances: Vec<GlyphInstance> = Vec::new();
+            let mut steps: Vec<DrawStep> = Vec::with_capacity(list.ops.len().min(256));
+            for (idx, op) in list.ops.iter().enumerate() {
+                if let GpuDrawOp::GlyphQuad { rect, clip, color, .. } = op {
+                    let (Some(slot), Some(sc)) = (op_slots[idx], clip.intersection(list.clip)) else { continue };
+                    let first = glyph_instances.len() as u32;
+                    glyph_instances.push(GlyphInstance {
+                        rect: rect_f(*rect),
+                        uv: slot_uv(slot, [inv_glyph; 2]),
+                        color: rgba_f(*color),
+                    });
+                    if let Some(DrawStep::GlyphRun { scissor, count, .. }) = steps.last_mut()
+                        && *scissor == sc
+                    {
+                        *count += 1;
+                    } else {
+                        steps.push(DrawStep::GlyphRun { scissor: sc, first, count: 1 });
+                    }
+                } else {
+                    steps.push(DrawStep::Single(idx));
+                }
+            }
+            if !glyph_instances.is_empty() {
+                let bytes = glyph_instances.len() * size_of::<GlyphInstance>();
+                state.ensure_glyph_vbo(win, bytes)?;
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        glyph_instances.as_ptr().cast::<u8>(),
+                        state.glyph_vbo_ptr,
+                        bytes,
+                    );
+                }
+            }
+
             let list_bounds = PixelRect::new(0, 0, w, h).unwrap();
             unsafe {
                 (state.fns.cmd_begin_render_pass)(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
@@ -2053,61 +2296,106 @@ impl Vulkan2dState {
                     ptr::null(),
                 );
                 (state.fns.cmd_set_viewport)(cmd, 0, 1, &viewport);
-                let rect_f = |r: PixelRect| [r.x() as f32, r.y() as f32, r.width() as f32, r.height() as f32];
-                let slot_uv = |s: AtlasSlot, inv: [f32; 2]| [s.x as f32 * inv[0], s.y as f32 * inv[1], (s.x + s.w) as f32 * inv[0], (s.y + s.h) as f32 * inv[1]];
+                let mut active_pipeline = state.pipeline;
                 let mut current_desc_set = state.desc_set;
+                let mut last_scissor: Option<PixelRect> = None;
+                let mut glyph_vbo_bound = false;
+                let mut glyph_pc_pushed = false;
+                let glyph_viewport_pc = [wf, hf, 0.0f32, 0.0];
 
-                for (idx, op) in list.ops.iter().enumerate() {
-                    let (target_set, sc, pc) = match op {
-                        GpuDrawOp::FillRect { rect, color } => (
-                            None, to_scissor(list.clip),
-                            PushConstants2D { rect: rect_f(*rect), radii: [0.0; 4], fill: rgba_f(*color), border: [0.0; 4], uv: [0.0; 4], params: [wf, hf, 0.0, 0.0], extra: [0.0; 4] },
-                        ),
-                        GpuDrawOp::RoundedBox { rect, clip, radii, fill, border_width, border_color } => {
-                            let Some(sc) = clip.intersection(list.clip) else { continue };
-                            (None, to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: *radii, fill: rgba_f(*fill), border: rgba_f(*border_color), uv: [0.0; 4], params: [wf, hf, *border_width, 0.0], extra: [0.0; 4] })
+                for step in steps {
+                    match step {
+                        DrawStep::GlyphRun { scissor, first, count } => {
+                            if active_pipeline != state.glyph_pipeline {
+                                (state.fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, state.glyph_pipeline);
+                                active_pipeline = state.glyph_pipeline;
+                                glyph_pc_pushed = false;
+                            }
+                            if current_desc_set != state.desc_set {
+                                (state.fns.cmd_bind_desc_sets)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, state.pipeline_layout, 0, 1, &state.desc_set, 0, ptr::null());
+                                current_desc_set = state.desc_set;
+                            }
+                            if !glyph_vbo_bound {
+                                let offset: VkDeviceSize = 0;
+                                (state.fns.cmd_bind_vertex_buffers)(cmd, 0, 1, &state.glyph_vbo, &offset);
+                                glyph_vbo_bound = true;
+                            }
+                            if !glyph_pc_pushed {
+                                (state.fns.cmd_push_constants)(
+                                    cmd,
+                                    state.pipeline_layout,
+                                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                    0,
+                                    size_of::<[f32; 4]>() as u32,
+                                    glyph_viewport_pc.as_ptr().cast(),
+                                );
+                                glyph_pc_pushed = true;
+                            }
+                            if last_scissor != Some(scissor) {
+                                let sc = to_scissor(scissor);
+                                (state.fns.cmd_set_scissor)(cmd, 0, 1, &sc);
+                                last_scissor = Some(scissor);
+                            }
+                            (state.fns.cmd_draw)(cmd, 4, count, 0, first);
                         }
-                        GpuDrawOp::RoundedVerticalGradient { rect, clip, radii, top, mid, bottom, y_span, mid_stop } => {
-                            let Some(sc) = clip.intersection(list.clip) else { continue };
-                            (None, to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: *radii, fill: rgba_f(*top), border: rgba_f(*bottom), uv: [y_span[0], y_span[1], *mid_stop, 0.0], params: [wf, hf, 0.0, 3.0], extra: rgba_f(*mid) })
-                        }
-                        GpuDrawOp::GlyphQuad { rect, clip, color, .. } => {
-                            let (Some(slot), Some(sc)) = (op_slots[idx], clip.intersection(list.clip)) else { continue };
-                            (Some(state.desc_set), to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: [0.0; 4], fill: rgba_f(*color), border: [0.0; 4], uv: slot_uv(slot, [inv_glyph; 2]), params: [wf, hf, 0.0, 1.0], extra: [0.0; 4] })
-                        }
-                        GpuDrawOp::ImageQuad { rect, clip, .. } => {
-                            let Some(sc) = clip.intersection(list.clip) else { continue };
-                            let (ds, uv) = if let Some((ds, uv)) = op_cached_img[idx] {
-                                (ds, uv)
-                            } else if let Some(slot) = op_slots[idx] {
-                                (state.desc_set, slot_uv(slot, inv_img))
-                            } else {
-                                continue;
+                        DrawStep::Single(idx) => {
+                            let (target_set, sc_rect, pc) = match &list.ops[idx] {
+                                GpuDrawOp::FillRect { rect, color } => (
+                                    None, list.clip,
+                                    PushConstants2D { rect: rect_f(*rect), radii: [0.0; 4], fill: rgba_f(*color), border: [0.0; 4], uv: [0.0; 4], params: [wf, hf, 0.0, 0.0], extra: [0.0; 4] },
+                                ),
+                                GpuDrawOp::RoundedBox { rect, clip, radii, fill, border_width, border_color } => {
+                                    let Some(sc) = clip.intersection(list.clip) else { continue };
+                                    (None, sc, PushConstants2D { rect: rect_f(*rect), radii: *radii, fill: rgba_f(*fill), border: rgba_f(*border_color), uv: [0.0; 4], params: [wf, hf, *border_width, 0.0], extra: [0.0; 4] })
+                                }
+                                GpuDrawOp::RoundedVerticalGradient { rect, clip, radii, top, mid, bottom, y_span, mid_stop } => {
+                                    let Some(sc) = clip.intersection(list.clip) else { continue };
+                                    (None, sc, PushConstants2D { rect: rect_f(*rect), radii: *radii, fill: rgba_f(*top), border: rgba_f(*bottom), uv: [y_span[0], y_span[1], *mid_stop, 0.0], params: [wf, hf, 0.0, 3.0], extra: rgba_f(*mid) })
+                                }
+                                GpuDrawOp::ImageQuad { rect, clip, .. } => {
+                                    let Some(sc) = clip.intersection(list.clip) else { continue };
+                                    let (ds, uv) = if let Some((ds, uv)) = op_cached_img[idx] {
+                                        (ds, uv)
+                                    } else if let Some(slot) = op_slots[idx] {
+                                        (state.desc_set, slot_uv(slot, inv_img))
+                                    } else {
+                                        continue;
+                                    };
+                                    (Some(ds), sc, PushConstants2D { rect: rect_f(*rect), radii: [0.0; 4], fill: [1.0; 4], border: [0.0; 4], uv, params: [wf, hf, 0.0, 2.0], extra: [0.0; 4] })
+                                }
+                                GpuDrawOp::DmabufQuad { rect, clip, radii, frame, .. } => {
+                                    let Some(sc) = clip.intersection(list.clip) else { continue };
+                                    let (ds, uv) = if let Some(ds) = op_dmabuf_sets[idx] { (ds, frame.normalized_uv()) }
+                                        else if let Some(slot) = op_slots[idx] { (state.desc_set, slot_uv(slot, inv_img)) }
+                                        else { continue };
+                                    (Some(ds), sc, PushConstants2D { rect: rect_f(*rect), radii: *radii, fill: [1.0; 4], border: [0.0; 4], uv, params: [wf, hf, 0.0, 2.0], extra: [0.0; 4] })
+                                }
+                                GpuDrawOp::GlyphQuad { .. } => continue,
                             };
-                            (Some(ds), to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: [0.0; 4], fill: [1.0; 4], border: [0.0; 4], uv, params: [wf, hf, 0.0, 2.0], extra: [0.0; 4] })
+                            if active_pipeline != state.pipeline {
+                                (state.fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, state.pipeline);
+                                active_pipeline = state.pipeline;
+                            }
+                            if let Some(ds) = target_set && ds != current_desc_set {
+                                (state.fns.cmd_bind_desc_sets)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, state.pipeline_layout, 0, 1, &ds, 0, ptr::null());
+                                current_desc_set = ds;
+                            }
+                            if last_scissor != Some(sc_rect) {
+                                let sc = to_scissor(sc_rect);
+                                (state.fns.cmd_set_scissor)(cmd, 0, 1, &sc);
+                                last_scissor = Some(sc_rect);
+                            }
+                            (state.fns.cmd_push_constants)(
+                                cmd,
+                                state.pipeline_layout,
+                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                0,
+                                size_of::<PushConstants2D>() as u32,
+                                (&pc as *const PushConstants2D).cast(),
+                            );
+                            (state.fns.cmd_draw)(cmd, 4, 1, 0, 0);
                         }
-                        GpuDrawOp::DmabufQuad { rect, clip, radii, frame, .. } => {
-                            let Some(sc) = clip.intersection(list.clip) else { continue };
-                            let (ds, uv) = if let Some(ds) = op_dmabuf_sets[idx] { (ds, frame.normalized_uv()) }
-                                else if let Some(slot) = op_slots[idx] { (state.desc_set, slot_uv(slot, inv_img)) }
-                                else { continue };
-                            (Some(ds), to_scissor(sc), PushConstants2D { rect: rect_f(*rect), radii: *radii, fill: [1.0; 4], border: [0.0; 4], uv, params: [wf, hf, 0.0, 2.0], extra: [0.0; 4] })
-                        }
-                    };
-                    if let Some(ds) = target_set && ds != current_desc_set {
-                        (state.fns.cmd_bind_desc_sets)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, state.pipeline_layout, 0, 1, &ds, 0, ptr::null());
-                        current_desc_set = ds;
                     }
-                    (state.fns.cmd_set_scissor)(cmd, 0, 1, &sc);
-                    (state.fns.cmd_push_constants)(
-                        cmd,
-                        state.pipeline_layout,
-                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                        0,
-                        size_of::<PushConstants2D>() as u32,
-                        (&pc as *const PushConstants2D).cast(),
-                    );
-                    (state.fns.cmd_draw)(cmd, 4, 1, 0, 0);
                 }
 
                 if present && !cuts.is_empty() {

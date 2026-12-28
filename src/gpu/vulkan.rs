@@ -286,15 +286,15 @@ struct VkSwapchainCreateInfoKHR {
 const _: () = assert!(size_of::<VkSwapchainCreateInfoKHR>() == 104);
 
 #[repr(C)]
-struct VkBufferCreateInfo {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: VkFlags,
-    size: VkDeviceSize,
-    usage: VkFlags,
-    sharing_mode: u32,
-    queue_family_index_count: u32,
-    p_queue_family_indices: *const u32,
+pub(super) struct VkBufferCreateInfo {
+    pub(super) s_type: u32,
+    pub(super) p_next: *const c_void,
+    pub(super) flags: VkFlags,
+    pub(super) size: VkDeviceSize,
+    pub(super) usage: VkFlags,
+    pub(super) sharing_mode: u32,
+    pub(super) queue_family_index_count: u32,
+    pub(super) p_queue_family_indices: *const u32,
 }
 
 #[repr(C)]
@@ -707,18 +707,18 @@ pub(super) struct VkFns {
     get_swapchain_images: PfnGetSwapchainImagesKHR,
     acquire_next_image: PfnAcquireNextImageKHR,
     queue_present: PfnQueuePresentKHR,
-    create_buffer: PfnCreateBuffer,
-    destroy_buffer: PfnDestroyBuffer,
-    get_buffer_mem_req: PfnGetBufferMemoryRequirements,
-    bind_buffer_mem: PfnBindBufferMemory,
+    pub(super) create_buffer: PfnCreateBuffer,
+    pub(super) destroy_buffer: PfnDestroyBuffer,
+    pub(super) get_buffer_mem_req: PfnGetBufferMemoryRequirements,
+    pub(super) bind_buffer_mem: PfnBindBufferMemory,
     pub(super) create_image: PfnCreateImage,
     pub(super) destroy_image: PfnDestroyImage,
     pub(super) get_image_mem_req: PfnGetImageMemoryRequirements,
     pub(super) bind_image_mem: PfnBindImageMemory,
     pub(super) allocate_memory: PfnAllocateMemory,
     pub(super) free_memory: PfnFreeMemory,
-    map_memory: PfnMapMemory,
-    unmap_memory: PfnUnmapMemory,
+    pub(super) map_memory: PfnMapMemory,
+    pub(super) unmap_memory: PfnUnmapMemory,
     create_command_pool: PfnCreateCommandPool,
     destroy_command_pool: PfnDestroyCommandPool,
     allocate_command_buffers: PfnAllocateCommandBuffers,

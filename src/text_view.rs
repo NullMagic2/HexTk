@@ -285,10 +285,16 @@ impl crate::widget::WidgetClass for TextViewWidgetClass {
         if let Some(view) = self.0.borrow().upgrade() { view.0.paragraph_cache.take(); }
         Box::pin(widget.unmap_container_default())
     }
+    fn style_updated(&self, _widget: &WidgetState) {
+        if let Some(view) = self.0.borrow().upgrade() { view.0.derived_services.take(); }
+    }
     fn state_flags_changed(&self, change: &crate::widget::WidgetStateFlagsChange) {
-        let ins = crate::widget::WidgetStateFlags::INSENSITIVE;
-        if change.previous.contains(ins) != change.current.contains(ins) && change.widget.get_realized() {
-            if let Some(view) = self.0.borrow().upgrade() { let _ = view.sync_text_cursor(); }
+        if let Some(view) = self.0.borrow().upgrade() {
+            view.0.derived_services.take();
+            let ins = crate::widget::WidgetStateFlags::INSENSITIVE;
+            if change.previous.contains(ins) != change.current.contains(ins) && change.widget.get_realized() {
+                let _ = view.sync_text_cursor();
+            }
         }
     }
     fn unrealize<'a>(&'a self, widget: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> {
@@ -340,6 +346,7 @@ pub struct Inner {
     content_size: Cell<[f64; 2]>, native: RefCell<Vec<TextViewNativeWindow>>,
     key_controller: RefCell<Option<EventControllerKey>>, primary_input: RefCell<Option<TextViewPrimaryInput>>,
     display: WidgetState, render_services: RefCell<Option<Rc<TextViewRenderServices>>>,
+    derived_services: RefCell<Option<DerivedServicesCache>>,
     styled_layout: RefCell<Option<Rc<TextViewStyledLayout>>>,
     clipboard_services: RefCell<Option<TextViewClipboardServices>>,
     selection_clipboard: RefCell<Option<TextViewSelectionClipboard>>, realized_primary: Cell<bool>,
@@ -505,7 +512,7 @@ impl TextView {
             virtual_cursor: Cell::new(None), scroll_axes: RefCell::new([None, None]),
             scroll_policies: crate::viewport::ScrollablePolicies::default(), content_size: Cell::new([0.0; 2]),
             native: RefCell::new(Vec::new()), key_controller: RefCell::new(None), primary_input: RefCell::new(None),
-            render_services: RefCell::new(None), styled_layout: RefCell::new(None), clipboard_services: RefCell::new(None),
+            render_services: RefCell::new(None), derived_services: RefCell::new(None), styled_layout: RefCell::new(None), clipboard_services: RefCell::new(None),
             selection_clipboard: RefCell::new(None), realized_primary: Cell::new(false), clipboard_tasks: RefCell::new(Vec::new()),
             clipboard_completed: Signal::new(), lifecycle_handler: Cell::new(None), viewport_only: Cell::new(false),
             layout_epoch: Cell::new(0), paragraph_cache: RefCell::default(), last_frame: RefCell::new(None),
@@ -800,6 +807,7 @@ impl TextView {
     fn invalidate_layout(&self) {
         self.0.layout_epoch.set(self.0.layout_epoch.get() + 1);
         *self.0.paragraph_cache.borrow_mut() = ParagraphCache::default();
+        self.0.derived_services.take();
         self.0.last_frame.take();
         self.0.gpu_frame.take();
         drop(self.0.styled_layout.take());
@@ -1715,6 +1723,7 @@ struct TextViewObjectSpan {
 
 pub struct TextViewStyledLayout {
     caret_em: f64, viewport: (f64, f64, f64), width_independent: bool,
+    uniform_row_height: Option<f64>, has_rtl_paragraph: bool,
     paragraphs: Rc<Vec<StyledParagraphRange>>, buffer: TextBuffer, text_generation: u64, epoch: u64,
     selection: crate::editable::TextSelection, cursor_paragraph: usize, shaped: std::ops::Range<usize>,
     caret_neutral: bool, row_tokens: Vec<(usize, Rc<ParagraphRows>)>,
@@ -2007,12 +2016,75 @@ struct ParagraphCacheScope {
     raster: crate::text_run::GlyphRasterOptions, base: TextAttributesValues,
     widget_direction: crate::widget_layout::WidgetLayoutDirection,
 }
+#[derive(PartialEq)]
+struct DerivedServicesKey {
+    measurement: Option<u64>,
+    state: crate::widget::WidgetStateFlags,
+    direction: crate::widget_layout::WidgetLayoutDirection,
+    font_map: usize,
+}
+struct DerivedServicesCache {
+    key: DerivedServicesKey,
+    shared: std::sync::Arc<crate::widget::LabelRenderServices>,
+    services: Rc<TextViewRenderServices>,
+    background: crate::surface::RgbaPixel,
+}
 #[derive(Default)]
 struct ParagraphCache {
-    scope: Option<ParagraphCacheScope>, rows: std::collections::HashMap<u64, Rc<ParagraphRows>>,
-    settled_for: Option<(u64, u64, u64)>, settled: std::collections::HashMap<usize, SettledRows>,
+    scope: Option<ParagraphCacheScope>,
+    tick: u64,
+    rows: std::collections::HashMap<u64, (u64, Rc<ParagraphRows>)>,
+    settled_for: Option<(u64, u64, u64)>,
+    settled: std::collections::HashMap<usize, (u64, SettledRows)>,
 }
 struct SettledRows { rows: Rc<ParagraphRows>, cursor: bool }
+
+impl ParagraphCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+    fn get_row(&mut self, slot: u64, key: &ParagraphKey) -> Option<Rc<ParagraphRows>> {
+        let tick = self.next_tick();
+        let entry = self.rows.get_mut(&slot)?;
+        if entry.1.key != *key { return None; }
+        entry.0 = tick;
+        Some(entry.1.clone())
+    }
+    fn insert_row(&mut self, slot: u64, rows: Rc<ParagraphRows>) {
+        let tick = self.next_tick();
+        self.rows.insert(slot, (tick, rows));
+        if self.rows.len() > PARAGRAPH_CACHE_LIMIT {
+            let keep = PARAGRAPH_CACHE_LIMIT * 3 / 4;
+            let drop_n = self.rows.len().saturating_sub(keep);
+            let mut ticks: Vec<u64> = self.rows.values().map(|(t, _)| *t).collect();
+            let (_, cutoff, _) = ticks.select_nth_unstable(drop_n);
+            let cutoff = *cutoff;
+            self.rows.retain(|_, (t, _)| *t >= cutoff);
+        }
+    }
+    fn get_settled(&mut self, paragraph: usize, cursor: bool, y_bits: u64, cuts: [Option<usize>; 2]) -> Option<Rc<ParagraphRows>> {
+        let tick = self.next_tick();
+        let entry = self.settled.get_mut(&paragraph)?;
+        if entry.1.cursor != cursor || entry.1.rows.key.y != y_bits || entry.1.rows.key.cuts != cuts {
+            return None;
+        }
+        entry.0 = tick;
+        Some(entry.1.rows.clone())
+    }
+    fn insert_settled(&mut self, paragraph: usize, rows: Rc<ParagraphRows>, cursor: bool) {
+        let tick = self.next_tick();
+        self.settled.insert(paragraph, (tick, SettledRows { rows, cursor }));
+        if self.settled.len() > PARAGRAPH_CACHE_LIMIT {
+            let keep = PARAGRAPH_CACHE_LIMIT * 3 / 4;
+            let drop_n = self.settled.len().saturating_sub(keep);
+            let mut ticks: Vec<u64> = self.settled.values().map(|(t, _)| *t).collect();
+            let (_, cutoff, _) = ticks.select_nth_unstable(drop_n);
+            let cutoff = *cutoff;
+            self.settled.retain(|_, (t, _)| *t >= cutoff);
+        }
+    }
+}
 
 impl ParagraphRows {
     fn append(&self, out: &mut StyledOutput, start: usize, paragraph: usize) {
@@ -2021,6 +2093,15 @@ impl ParagraphRows {
         out.lines.extend(self.lines.iter().map(|l| TextViewDisplayLine { source: rebase(l.source), paragraph, ..l.clone() }));
         out.spans.extend(self.spans.iter().map(|s| TextViewLayoutSpan { source: rebase(s.source), ..s.clone() }));
         out.clusters.extend(self.clusters.iter().map(|c| TextViewClusterBox { source: rebase(c.source), line: c.line + first, ..c.clone() }));
+        out.tab_spans.extend(self.tab_spans.iter().map(|s| TextViewObjectSpan { source: rebase(s.source), ..s.clone() }));
+    }
+    fn append_into_line(&self, lines: &mut [TextViewDisplayLine], out: &mut StyledOutput, start: usize, paragraph: usize) {
+        let rebase = |s: crate::editable::TextSelection| crate::editable::TextSelection { start: s.start + start, end: s.end + start };
+        if let Some(l) = self.lines.first() {
+            lines[paragraph] = TextViewDisplayLine { source: rebase(l.source), paragraph, ..l.clone() };
+        }
+        out.spans.extend(self.spans.iter().map(|s| TextViewLayoutSpan { source: rebase(s.source), ..s.clone() }));
+        out.clusters.extend(self.clusters.iter().map(|c| TextViewClusterBox { source: rebase(c.source), line: c.line + paragraph, ..c.clone() }));
         out.tab_spans.extend(self.tab_spans.iter().map(|s| TextViewObjectSpan { source: rebase(s.source), ..s.clone() }));
     }
 }
@@ -2112,24 +2193,69 @@ impl TextView {
     pub fn set_render_services(&self, services: Option<Rc<TextViewRenderServices>>) -> Result<(), ToolkitError> {
         if let Some(s) = &services { s.validate()?; }
         drop(self.0.render_services.replace(services));
+        self.0.derived_services.take();
         self.invalidate_layout();
         self.synchronize()
     }
 
     fn render_services(&self) -> Result<Rc<TextViewRenderServices>, ToolkitError> {
         if let Some(s) = self.0.render_services.borrow().clone() { return Ok(s); }
-        self.derived_render_services().map(Rc::new)
+        self.cached_derived_services().map(|(s, _)| s)
     }
 
+    fn viewport_background(&self) -> Result<crate::surface::RgbaPixel, ToolkitError> {
+        if self.0.render_services.borrow().is_none() {
+            return self.cached_derived_services().map(|(_, bg)| bg);
+        }
+        Ok(self.widget().get_style_context().map_err(source)?.capture().map_err(source)?.computed().background.to_pixel())
+    }
+
+    fn cached_derived_services(&self) -> Result<(Rc<TextViewRenderServices>, crate::surface::RgbaPixel), ToolkitError> {
+        let missing = |w: &str| source(format!("text view has no inherited {w}"));
+        let widget = self.widget();
+        widget.prepare_style_for_request().map_err(source)?;
+        let shared = widget.effective_label_render_services()?.ok_or_else(|| missing("text render services"))?;
+        let map = widget.effective_font_map()?.ok_or_else(|| missing("font map"))?;
+        let key = DerivedServicesKey {
+            measurement: widget.measurement_revision(),
+            state: widget.get_state_flags(),
+            direction: widget.direction(),
+            font_map: map.identity(),
+        };
+        if let Some(cached) = self.0.derived_services.borrow().as_ref()
+            && cached.key == key && std::sync::Arc::ptr_eq(&cached.shared, &shared)
+        {
+            return Ok((cached.services.clone(), cached.background));
+        }
+        let (services, background) = self.build_derived_render_services(&widget, &shared, map)?;
+        let services = Rc::new(services);
+        self.0.derived_services.replace(Some(DerivedServicesCache {
+            key, shared, services: services.clone(), background,
+        }));
+        Ok((services, background))
+    }
+
+    #[cfg(test)]
     fn derived_render_services(&self) -> Result<TextViewRenderServices, ToolkitError> {
         let missing = |w: &str| source(format!("text view has no inherited {w}"));
         let widget = self.widget();
+        widget.prepare_style_for_request().map_err(source)?;
         let shared = widget.effective_label_render_services()?.ok_or_else(|| missing("text render services"))?;
         let map = widget.effective_font_map()?.ok_or_else(|| missing("font map"))?;
-        widget.prepare_style_for_request().map_err(source)?;
+        self.build_derived_render_services(&widget, &shared, map).map(|(s, _)| s)
+    }
+
+    fn build_derived_render_services(
+        &self,
+        widget: &WidgetState,
+        shared: &std::sync::Arc<crate::widget::LabelRenderServices>,
+        map: crate::FontMap,
+    ) -> Result<(TextViewRenderServices, crate::surface::RgbaPixel), ToolkitError> {
+        let missing = |w: &str| source(format!("text view has no inherited {w}"));
         let context = widget.get_style_context().map_err(source)?;
         let (base, capture) = context.font_and_capture(context.get_state(), true).map_err(source)?;
         let base = base.ok_or_else(|| missing("font description"))?;
+        let background = capture.computed().background.to_pixel();
         let dpi = crate::gdk_desktop::DEFAULT_SCREEN_FONT_DPI;
         let font_size = f64::from(base.size) / f64::from(crate::text_attributes::TEXT_FONT_SCALE)
             * if base.absolute_size { 1.0 } else { dpi / TEXT_VIEW_POINTS_PER_INCH };
@@ -2153,11 +2279,270 @@ impl TextView {
             decorations, shared.flatten, crate::vector_render::VectorCoverage::FourSamples,
         )?;
         services.derived_font = derived_font;
-        Ok(services)
+        Ok((services, background))
     }
 
     pub fn styled_layout(&self, width: f64) -> Result<Rc<TextViewStyledLayout>, ToolkitError> {
         self.layout_rows(width, 0, self.0.text_window_size.get().1.max(1) as u32, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_paragraph(
+        &self,
+        paragraph: usize,
+        range: &StyledParagraphRange,
+        mut y: f64,
+        width: f64,
+        fixed_rows: bool,
+        cursor_paragraph: usize,
+        widget_direction: crate::widget_layout::WidgetLayoutDirection,
+        base: &TextAttributesValues,
+        services: &TextViewRenderServices,
+        buffer: &TextBuffer,
+        image: &crate::text_buffer::TextBufferSnapshot,
+        selection: crate::editable::TextSelection,
+        out: &mut StyledOutput,
+    ) -> Result<(f64, f64, Option<Rc<ParagraphRows>>), ToolkitError> {
+        let (start, end) = (range.start, range.end);
+        let (text, objects, bytes) = (image.text(), image.embedded_objects(), image.byte_offsets());
+        let values_at = |pos: usize| buffer.attributes_at(image.iter_at_offset(pos as i64).map_err(source)?, base).map(|(v, _)| v).map_err(source);
+        let cuts = [selection.start, selection.end].map(|c| (!selection.is_empty() && start < c && c < end).then(|| c - start));
+        if let Some(rows) = self.0.paragraph_cache.borrow_mut().get_settled(paragraph, paragraph == cursor_paragraph, y.to_bits(), cuts) {
+            rows.append(out, start, paragraph);
+            return Ok((rows.next_y, rows.extent, Some(rows)));
+        }
+        let attributes = image.attribute_runs(
+            image.iter_at_offset(start as i64).map_err(source)?,
+            image.iter_at_offset(end as i64).map_err(source)?,
+            base,
+        ).map_err(source)?;
+        let paragraph_values = values_at(start)?;
+        y += f64::from(paragraph_values.pixels_above_lines);
+        let paragraph_direction = if paragraph == cursor_paragraph && range.strong.is_none() {
+            Some(if services.keyboard_direction == crate::text_run::TextShapeDirection::RightToLeft {
+                crate::text_bidi::TextBidiDirection::RightToLeft
+            } else { crate::text_bidi::TextBidiDirection::LeftToRight })
+        } else { range.propagated };
+        let paragraph_rtl = paragraph_direction.map_or_else(
+            || match paragraph_values.direction {
+                crate::text_attributes::TextDirection::LeftToRight => false,
+                crate::text_attributes::TextDirection::RightToLeft => true,
+                crate::text_attributes::TextDirection::None => widget_direction == crate::widget_layout::WidgetLayoutDirection::RightToLeft,
+            },
+            |d| d == crate::text_bidi::TextBidiDirection::RightToLeft,
+        );
+        let paragraph_text = &text[bytes[start]..bytes[end]];
+        let first_obj = objects.partition_point(|s| s.offset < start);
+        let cacheable = objects.get(first_obj).is_none_or(|s| s.offset >= end);
+        let mut key = cacheable.then(|| ParagraphKey {
+            text: paragraph_text.into(),
+            runs: attributes.iter().map(|r| crate::text_buffer::TextAttributeRun {
+                range: crate::editable::TextSelection { start: r.range.start.saturating_sub(start), end: r.range.end.saturating_sub(start) },
+                values: r.values.clone(),
+            }).collect(),
+            values: paragraph_values.clone(), cuts, right_to_left: paragraph_rtl,
+            y: (y - f64::from(paragraph_values.pixels_above_lines)).to_bits(), width: width.to_bits(),
+        });
+        if fixed_rows && objects.is_empty() && let Some(k) = key.as_mut().filter(|k| k.width_independent()) { k.width = 0; }
+        let slot = key.as_ref().map(ParagraphKey::slot);
+        let rows_before = [out.lines.len(), out.spans.len(), out.clusters.len(), out.tab_spans.len(), out.embedded.len()];
+        if let (Some(k), Some(sl)) = (&key, slot) {
+            let cached = self.0.paragraph_cache.borrow_mut().get_row(sl, k);
+            if let Some(rows) = cached {
+                rows.append(out, start, paragraph);
+                self.0.paragraph_cache.borrow_mut().insert_settled(paragraph, rows.clone(), paragraph == cursor_paragraph);
+                return Ok((rows.next_y, rows.extent, Some(rows)));
+            }
+        }
+        let bidi = crate::text_bidi::TextBidiParagraph::resolve(
+            paragraph_text,
+            Some(if paragraph_rtl { crate::text_bidi::TextBidiDirection::RightToLeft } else { crate::text_bidi::TextBidiDirection::LeftToRight }),
+        ).map_err(source)?;
+        let mixed = bidi.levels().iter().flatten().any(|l| (*l % 2 != 0) != paragraph_rtl);
+        if mixed && attributes.iter().any(|r| r.range.start < end && r.range.end > start && r.values.invisible) {
+            return Err(source("mixed-direction invisible text itemization is unfinished"));
+        }
+        let has_bidi_content = bidi.levels().iter().any(Option::is_some);
+        let shaping_levels = bidi.shaping_levels();
+        let cursor_boundaries = crate::text_boundaries::TextCursorMap::for_gtk_paragraph(paragraph_text, usize::MAX).map_err(source)?;
+        let line_breaks = crate::text_boundaries::TextLineBreakMap::new(paragraph_text, usize::MAX).map_err(source)?;
+        let is_cursor_pos = |off: usize| cursor_boundaries.is_cursor_position(off - start).map_err(source);
+        let paragraph_source = StyledParagraph {
+            values: &paragraph_values, text: paragraph_text, source_bytes: &bytes[start..=end],
+            bidi, shaping_levels, offset: start, services,
+        };
+        let indent = f64::from(paragraph_values.indent);
+        let line_geometry = |first: bool| {
+            let inset = if first { indent.max(0.0) } else { (-indent).max(0.0) };
+            (
+                f64::from(paragraph_values.left_margin) + if paragraph_rtl { 0.0 } else { inset },
+                (width - f64::from(paragraph_values.left_margin) - f64::from(paragraph_values.right_margin) - inset).max(0.0),
+            )
+        };
+        let tab_offset = |first: bool| {
+            if paragraph_values.justification == TextJustification::Center { 0.0 }
+            else if first { indent.max(0.0) } else { (-indent).max(0.0) }
+        };
+        let tabs = if paragraph_text.contains('\t') {
+            let mut dv = paragraph_values.clone();
+            dv.invisible = false; dv.font_features = None; dv.letter_spacing = 0; dv.letter_spacing_active = false;
+            let measured = self.shape_styled_part(TEXT_TAB_DEFAULT_SPACES, start, dv, services, None)?;
+            let interval = measured.layout.lines().first().map_or(0.0, |l| l.run().advance()[0]);
+            Some(TextTabStops::from_array(paragraph_values.tabs.as_ref(), interval).map_err(source)?)
+        } else { None };
+        let (x, available) = line_geometry(true);
+        let mut line = StyledLine {
+            parts: Vec::new(), start, x, y, available, width: 0.0, tab_index: 0,
+            pending_tab: None, wrap_geometry: line_geometry(false), paragraph,
+        };
+        let mut pos = start;
+        while pos < end {
+            if text[bytes[pos]..].starts_with('\u{2028}') {
+                if !values_at(pos)?.invisible {
+                    if line.parts.is_empty() {
+                        line.parts.push(self.shape_styled_part("", pos, paragraph_values.clone(), services, Some(&paragraph_source))?);
+                    }
+                    self.break_styled_line(&mut line, pos, pos + 1, &paragraph_source, out)?;
+                }
+                pos += 1; continue;
+            }
+            if text.as_bytes()[bytes[pos]] == b'\t' {
+                let vals = values_at(pos)?;
+                if !vals.invisible {
+                    let tabs = tabs.as_ref().ok_or_else(invalid)?;
+                    let mut pl = tabs.placement(line.width, tab_offset(line.start == start), line.tab_index).map_err(source)?;
+                    if paragraph_values.wrap_mode != TextAttributeWrap::None && line.width + pl.advance > line.available && !line.parts.is_empty() {
+                        self.break_styled_line(&mut line, pos, pos, &paragraph_source, out)?;
+                        pl = tabs.placement(line.width, tab_offset(false), line.tab_index).map_err(source)?;
+                    }
+                    let field = crate::text_layout::TextTabField::new(pl).map_err(source)?;
+                    let mut part = self.shape_styled_part("", pos, vals, services, Some(&paragraph_source))?;
+                    part.source.end = pos + 1; part.width = pl.advance; part.tab = true;
+                    line.width += pl.advance; line.tab_index = pl.index;
+                    line.pending_tab = Some(StyledTabField { part: line.parts.len(), field });
+                    line.parts.push(part);
+                }
+                pos += 1; continue;
+            }
+            let mut token_end = pos + 1;
+            while token_end < end && !text[bytes[token_end]..].starts_with(['\t', '\u{2028}']) {
+                if line_breaks.at(token_end - start).map_err(source)?.opportunity != crate::text_boundaries::TextLineBreak::Prohibited
+                    && is_cursor_pos(token_end)?
+                {
+                    break;
+                }
+                token_end += 1;
+            }
+            let (mut token, mut token_width) = (Vec::new(), 0.0);
+            let first_run = attributes.partition_point(|r| r.range.end <= pos);
+            for run in attributes[first_run..].iter().take_while(|r| r.range.start < token_end) {
+                let (ps, pe) = (pos.max(run.range.start), token_end.min(run.range.end));
+                if run.values.invisible || !has_bidi_content { continue; }
+                let mut cuts = vec![ps, pe];
+                if !selection.is_empty() && (!self.0.viewport_only.get() || selection_needs_boxes(&run.values)) {
+                    for b in [selection.start, selection.end] { if ps < b && b < pe { cuts.push(b); } }
+                }
+                let fo = objects.partition_point(|s| s.offset < ps);
+                for s in objects[fo..].iter().take_while(|s| s.offset < pe) {
+                    for b in [s.offset, s.offset + 1] { if ps < b && b < pe { cuts.push(b); } }
+                }
+                let (classes, levels) = (paragraph_source.bidi.classes(), &paragraph_source.shaping_levels);
+                let resettable = |c| {
+                    use crate::text_bidi::BidiClass;
+                    matches!(c, BidiClass::Ws | BidiClass::S | BidiClass::Lri | BidiClass::Rli | BidiClass::Fsi | BidiClass::Pdi)
+                };
+                for b in ps + 1..pe {
+                    let l = b - start;
+                    if levels[l - 1] != levels[l] || resettable(classes[l - 1]) != resettable(classes[l]) { cuts.push(b); }
+                }
+                cuts.sort_unstable(); cuts.dedup();
+                for pair in cuts.windows(2) {
+                    let level = paragraph_source.shaping_levels[pair[0] - start];
+                    let mut vals = run.values.clone();
+                    vals.direction = if level % 2 == 0 { crate::text_attributes::TextDirection::LeftToRight } else { crate::text_attributes::TextDirection::RightToLeft };
+                    let obj = objects.binary_search_by_key(&pair[0], |s| s.offset).ok().map(|i| &objects[i]);
+                    let mut part = self.shape_styled_part(
+                        if obj.is_some() { "" } else { &text[bytes[pair[0]]..bytes[pair[1]]] },
+                        pair[0], vals, services, Some(&paragraph_source),
+                    )?;
+                    if let Some(slot) = obj {
+                        let measured = match &slot.object {
+                            TextEmbeddedObject::ChildAnchor(a) => self.measure_anchor(a)?,
+                            TextEmbeddedObject::Image(p) => {
+                                let d = p.dimensions();
+                                TextViewEmbeddedMeasure { child: None, pixels: Some(p.clone()), width: f64::from(d.width()), height: f64::from(d.height()), baseline: f64::from(d.height()) }
+                            }
+                        };
+                        part.source.end = pair[1]; part.text = "\u{fffc}".to_owned(); part.width = measured.width; part.embedded = Some(measured);
+                    }
+                    token_width += part.fitting_width();
+                    token.push(part);
+                }
+            }
+            let mut token_probe = line.pending_tab.map(|f| f.probe(&token)).transpose()?;
+            let mut token_adj = token_probe.as_ref().map_or(0.0, |p| p.adjustment);
+            let absorbed = StyledTabField::absorbs_items(&line);
+            let final_space = if token_end < end && !absorbed {
+                token.last()
+                    .filter(|p| p.source.end == token_end && !p.tab && p.embedded.is_none())
+                    .and_then(|p| p.layout.lines().last())
+                    .map(|s| s.run().final_space_advance()).transpose().map_err(source)?.unwrap_or(0.0)
+            } else { 0.0 };
+            if matches!(paragraph_values.wrap_mode, TextAttributeWrap::Word | TextAttributeWrap::WordCharacter)
+                && line.width + token_width - final_space + token_adj > line.available
+                && !line.parts.is_empty() && !absorbed
+            {
+                self.break_styled_line(&mut line, pos, pos, &paragraph_source, out)?;
+                token_probe = None; token_adj = 0.0;
+            }
+            if paragraph_values.wrap_mode == TextAttributeWrap::Character
+                || (paragraph_values.wrap_mode == TextAttributeWrap::WordCharacter && token_width - final_space + token_adj > line.available)
+            {
+                for part in token {
+                    if part.embedded.is_some() {
+                        self.place_wrapped_atom(&mut line, part, &is_cursor_pos, &paragraph_source, out)?;
+                        continue;
+                    }
+                    let mut bounds = vec![0, part.text.len()];
+                    if let Some(sh) = part.layout.lines().first() {
+                        for g in sh.run().glyphs() { if !g.source.unsafe_to_break { bounds.push(g.source.byte_cluster); } }
+                    }
+                    bounds.sort_unstable(); bounds.dedup();
+                    for pair in bounds.windows(2) {
+                        let off = bytes.binary_search(&(bytes[part.source.start] + pair[0])).map_err(|_| invalid())?;
+                        let atom = self.shape_styled_part(&part.text[pair[0]..pair[1]], off, part.values.clone(), services, Some(&paragraph_source))?;
+                        self.place_wrapped_atom(&mut line, atom, &is_cursor_pos, &paragraph_source, out)?;
+                    }
+                }
+            } else {
+                if let Some(probe) = token_probe { line.pending_tab = Some(probe.commit(&mut line.parts)?); }
+                line.width += token_width + token_adj;
+                line.parts.extend(token);
+            }
+            pos = token_end;
+        }
+        if line.parts.is_empty() {
+            line.parts.push(self.shape_styled_part("", end, paragraph_values.clone(), services, Some(&paragraph_source))?);
+        }
+        self.finish_styled_line(std::mem::take(&mut line.parts), line.start, end, paragraph, line.x, line.y, line.available, &paragraph_source, out)?;
+        let last = out.lines.last().expect("paragraph line");
+        let next_y = line.y + last.height + f64::from(paragraph_values.pixels_below_lines);
+        let extent = last.x + last.width + f64::from(paragraph_values.right_margin);
+        let token = if let (Some(key), Some(slot)) = (key, slot) && out.embedded.len() == rows_before[4] {
+            let local = |s: crate::editable::TextSelection| crate::editable::TextSelection { start: s.start - start, end: s.end - start };
+            let rows = Rc::new(ParagraphRows {
+                key, next_y, extent,
+                lines: out.lines[rows_before[0]..].iter().map(|l| TextViewDisplayLine { source: local(l.source), paragraph: 0, ..l.clone() }).collect(),
+                spans: out.spans[rows_before[1]..].iter().map(|s| TextViewLayoutSpan { source: local(s.source), ..s.clone() }).collect(),
+                clusters: out.clusters[rows_before[2]..].iter().map(|c| TextViewClusterBox { source: local(c.source), line: c.line - rows_before[0], ..c.clone() }).collect(),
+                tab_spans: out.tab_spans[rows_before[3]..].iter().map(|s| TextViewObjectSpan { source: local(s.source), ..s.clone() }).collect(),
+            });
+            let mut cache = self.0.paragraph_cache.borrow_mut();
+            cache.insert_row(slot, rows.clone());
+            cache.insert_settled(paragraph, rows.clone(), paragraph == cursor_paragraph);
+            Some(rows)
+        } else { None };
+        Ok((next_y, extent, token))
     }
 
     fn layout_rows(&self, width: f64, first: u32, height: u32, services: Option<Rc<TextViewRenderServices>>) -> Result<Rc<TextViewStyledLayout>, ToolkitError> {
@@ -2166,11 +2551,10 @@ impl TextView {
         let bottom = top + f64::from(height);
         let base = self.base_attributes();
         let fixed_rows = self.0.viewport_only.get() && self.get_monospace() && base.wrap_mode == TextAttributeWrap::None;
-        let previous = self.layout_snapshot().ok();
-        if let Some(layout) = previous.as_ref() {
+        if let Ok(layout) = self.layout_snapshot() {
             let (ow, ot, ob) = layout.viewport;
             if (ow == width || layout.width_independent) && (!fixed_rows || (ot <= top && bottom <= ob)) {
-                return Ok(layout.clone());
+                return Ok(layout);
             }
         }
         let services = services.map_or_else(|| self.render_services(), Ok)?;
@@ -2180,35 +2564,174 @@ impl TextView {
         let buffer = self.get_buffer();
         let image = buffer.snapshot();
         let tag_table = buffer.tag_table().snapshot();
-        let (text, objects, selection, bytes) = (image.text(), image.embedded_objects(), image.selection_bounds(), image.byte_offsets());
-        let values_at = |pos: usize| buffer.attributes_at(image.iter_at_offset(pos as i64).map_err(source)?, &base).map(|(v, _)| v).map_err(source);
-        let known = self.0.styled_layout.borrow().clone()
-            .filter(|l| l.buffer.same_buffer(&buffer) && l.text_generation == image.text_generation());
-        drop(previous);
-        let seen_width = known.as_ref().filter(|l| fixed_rows && l.epoch == self.0.layout_epoch.get()).map_or(0.0, |l| l.width);
-        let paragraphs = match known { Some(l) => l.paragraphs.clone(), None => Rc::new(styled_paragraph_ranges(&image)?) };
-        let mut out = StyledOutput { lines: Vec::with_capacity(paragraphs.len()), ..StyledOutput::default() };
-        let cursor_paragraph = image.iter_at_mark(image.insert_mark()).map_err(source)?.get_line(&image).map_err(source)?;
-        let (mut y, mut maximum_width) = (0.0, seen_width);
-        let mut shaped = if fixed_rows { 0..0 } else { 0..paragraphs.len() };
-        {
+        let (objects, selection) = (image.embedded_objects(), image.selection_bounds());
+        let epoch = self.0.layout_epoch.get();
+        let text_generation = image.text_generation();
+        let scope_changed = {
             let scope = ParagraphCacheScope {
                 font: services.derived_font.clone(), services: services_id, options: services.options,
                 script: services.script, dpi: services.dpi.to_bits(), keyboard: services.keyboard_direction,
                 raster: services.raster, base: base.clone(), widget_direction,
             };
             let mut cache = self.0.paragraph_cache.borrow_mut();
-            if cache.scope.as_ref() != Some(&scope) || cache.rows.len() > PARAGRAPH_CACHE_LIMIT {
+            let changed = cache.scope.as_ref() != Some(&scope);
+            if changed {
                 cache.rows.clear(); cache.settled.clear(); cache.scope = Some(scope);
             }
-            let settled_for = (image.text_generation(), self.0.layout_epoch.get(), width.to_bits());
+            let settled_for = (text_generation, epoch, width.to_bits());
             if cache.settled_for != Some(settled_for) { cache.settled.clear(); cache.settled_for = Some(settled_for); }
+            changed
+        };
+        let overscan = if fixed_rows { f64::from(height).min(1024.0) * 0.5 } else { 0.0 };
+        let (shape_top, shape_bottom) = ((top - overscan).max(0.0), bottom + overscan);
+        let cursor_paragraph = image.iter_at_mark(image.insert_mark()).map_err(source)?.get_line(&image).map_err(source)?;
+        let prev_layout = self.0.styled_layout.take()
+            .filter(|l| l.buffer.same_buffer(&buffer) && l.text_generation == text_generation);
+
+        if fixed_rows && objects.is_empty() && !scope_changed
+            && let Some(prev) = prev_layout.as_ref()
+            && prev.epoch == epoch && prev.widget_direction == widget_direction
+            && Rc::ptr_eq(&prev.tag_table, &tag_table)
+            && let Some(row_h) = prev.uniform_row_height
+            && row_h > 0.0 && prev.lines.len() == prev.paragraphs.len() && !prev.paragraphs.is_empty()
+        {
+            let prev = prev_layout.unwrap();
+            let n = prev.paragraphs.len();
+            let vis_start = ((shape_top / row_h).floor().max(0.0) as usize).saturating_sub(2).max(1).min(n);
+            let vis_end = ((shape_bottom / row_h).ceil().max(0.0) as usize + 2).min(n);
+            let mut active = Vec::with_capacity(vis_end.saturating_sub(vis_start) + 2);
+            active.push(0);
+            if cursor_paragraph > 0 && cursor_paragraph < vis_start && cursor_paragraph < n {
+                active.push(cursor_paragraph);
+            }
+            active.extend(vis_start..vis_end);
+            if cursor_paragraph >= vis_end && cursor_paragraph < n {
+                active.push(cursor_paragraph);
+            }
+            let old_shaped = prev.shaped.clone();
+            let old_cursor = prev.cursor_paragraph;
+            let paragraphs = prev.paragraphs.clone();
+            let has_rtl_paragraph = prev.has_rtl_paragraph;
+            let mut maximum_width = prev.width;
+            let total_height = prev.height;
+            let mut lines = match Rc::try_unwrap(prev) {
+                Ok(owned) => owned.lines,
+                Err(shared) => shared.lines.clone(),
+            };
+            let reset_placeholder = |lines: &mut [TextViewDisplayLine], p: usize| {
+                if let Some(row) = lines.get_mut(p) {
+                    row.width = 0.0; row.advance = 0.0; row.background = None;
+                }
+            };
+            for p in old_shaped { if p > 0 { reset_placeholder(&mut lines, p); } }
+            if old_cursor > 0 { reset_placeholder(&mut lines, old_cursor); }
+            let mut out = StyledOutput::default();
+            let mut row_tokens = Vec::with_capacity(active.len());
+            let mut uniform = true;
+            let mut scratch = StyledOutput::default();
+            for p in active {
+                let y = p as f64 * row_h;
+                scratch.lines.clear(); scratch.spans.clear(); scratch.clusters.clear();
+                scratch.tab_spans.clear(); scratch.embedded.clear();
+                let (next_y, extent, token) = self.layout_paragraph(
+                    p, &paragraphs[p], y, width, fixed_rows, cursor_paragraph, widget_direction,
+                    &base, services, &buffer, &image, selection, &mut scratch,
+                )?;
+                let Some(rows) = token.filter(|r| {
+                    r.lines.len() == 1 && r.lines[0].height == row_h && next_y == y + row_h
+                }) else {
+                    uniform = false;
+                    break;
+                };
+                rows.append_into_line(&mut lines, &mut out, paragraphs[p].start, p);
+                maximum_width = maximum_width.max(extent);
+                if let Some(l) = lines.get(p) {
+                    maximum_width = maximum_width.max(l.x + l.width + l.margin_right);
+                }
+                row_tokens.push((p, rows));
+            }
+            if uniform {
+                let shaped = if vis_start < vis_end { vis_start..vis_end } else { 0..0 };
+                let caret_neutral = services.keyboard_direction != crate::text_run::TextShapeDirection::RightToLeft
+                    && widget_direction != crate::widget_layout::WidgetLayoutDirection::RightToLeft
+                    && !has_rtl_paragraph;
+                let layout = Rc::new(TextViewStyledLayout {
+                    caret_em: services.options.font_size * base.font_scale,
+                    viewport: (width, shape_top, shape_bottom),
+                    width_independent: row_tokens.iter().all(|(_, r)| r.key.width_independent()),
+                    uniform_row_height: Some(row_h), has_rtl_paragraph,
+                    paragraphs, text_generation, epoch,
+                    selection, cursor_paragraph, shaped, caret_neutral, row_tokens, buffer, tag_table, widget_direction,
+                    width: maximum_width, height: total_height, spans: out.spans, lines, clusters: out.clusters,
+                    embedded: out.embedded, tab_spans: out.tab_spans,
+                });
+                self.0.styled_layout.replace(Some(layout.clone()));
+                if self.0.viewport_only.get() && self.0.first_validated.get() && first == 0
+                    && i64::from(height) >= i64::from(self.0.text_window_size.get().1)
+                {
+                    let m = self.0.state.borrow().margins;
+                    let content = [layout.width + TEXT_VIEW_SPACE_FOR_CURSOR, layout.height + f64::from(m[0]) + f64::from(m[1])];
+                    if self.0.content_size.get() != content { self.update_adjustments(&layout)?; }
+                }
+                self.update_im_cursor_location(&layout)?;
+                return Ok(layout);
+            }
+            return self.layout_rows_full(
+                width, first, height, shape_top, shape_bottom, fixed_rows, cursor_paragraph,
+                widget_direction, &base, services, buffer, image, tag_table, selection, epoch,
+                text_generation, Some((paragraphs, has_rtl_paragraph, maximum_width)),
+            );
         }
+        let reused = prev_layout.map(|l| (
+            l.paragraphs.clone(),
+            l.has_rtl_paragraph,
+            if fixed_rows && l.epoch == epoch { l.width } else { 0.0 },
+        ));
+        self.layout_rows_full(
+            width, first, height, shape_top, shape_bottom, fixed_rows, cursor_paragraph,
+            widget_direction, &base, services, buffer, image, tag_table, selection, epoch,
+            text_generation, reused,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_rows_full(
+        &self,
+        width: f64,
+        first: u32,
+        height: u32,
+        shape_top: f64,
+        shape_bottom: f64,
+        fixed_rows: bool,
+        cursor_paragraph: usize,
+        widget_direction: crate::widget_layout::WidgetLayoutDirection,
+        base: &TextAttributesValues,
+        services: &TextViewRenderServices,
+        buffer: TextBuffer,
+        image: Rc<crate::text_buffer::TextBufferSnapshot>,
+        tag_table: Rc<crate::text_tag::TextTagTableSnapshot>,
+        selection: crate::editable::TextSelection,
+        epoch: u64,
+        text_generation: u64,
+        reused: Option<(Rc<Vec<StyledParagraphRange>>, bool, f64)>,
+    ) -> Result<Rc<TextViewStyledLayout>, ToolkitError> {
+        let objects = image.embedded_objects();
+        let (paragraphs, has_rtl_paragraph, seen_width) = match reused {
+            Some((p, rtl, w)) => (p, rtl, w),
+            None => {
+                let p = Rc::new(styled_paragraph_ranges(&image)?);
+                let rtl = p.iter().any(|r| r.propagated == Some(crate::text_bidi::TextBidiDirection::RightToLeft));
+                (p, rtl, 0.0)
+            }
+        };
+        let mut out = StyledOutput { lines: Vec::with_capacity(paragraphs.len()), ..StyledOutput::default() };
+        let (mut y, mut maximum_width) = (0.0, seen_width);
+        let mut shaped = if fixed_rows { 0..0 } else { 0..paragraphs.len() };
         let mut row_tokens = Vec::new();
         for (paragraph, range) in paragraphs.iter().enumerate() {
             let (start, end) = (range.start, range.end);
             let placeholder = fixed_rows && paragraph > 0
-                && (y + out.lines[0].height * 2.0 < top || y > bottom + out.lines[0].height);
+                && (y + out.lines[0].height * 2.0 < shape_top || y > shape_bottom + out.lines[0].height);
             if fixed_rows && paragraph > 0 && !placeholder {
                 if shaped.is_empty() { shaped.start = paragraph; }
                 shaped.end = paragraph + 1;
@@ -2223,262 +2746,31 @@ impl TextView {
                 out.lines.push(row);
                 continue;
             }
-            let cuts = [selection.start, selection.end].map(|c| (!selection.is_empty() && start < c && c < end).then(|| c - start));
-            let settled = self.0.paragraph_cache.borrow().settled.get(&paragraph)
-                .filter(|k| k.cursor == (paragraph == cursor_paragraph) && k.rows.key.y == y.to_bits() && k.rows.key.cuts == cuts)
-                .map(|k| k.rows.clone());
-            if let Some(rows) = settled {
-                rows.append(&mut out, start, paragraph);
-                y = rows.next_y;
-                maximum_width = maximum_width.max(rows.extent);
-                row_tokens.push((paragraph, rows));
-                continue;
-            }
-            let attributes = image.attribute_runs(
-                image.iter_at_offset(start as i64).map_err(source)?,
-                image.iter_at_offset(end as i64).map_err(source)?,
-                &base,
-            ).map_err(source)?;
-            let paragraph_values = values_at(start)?;
-            y += f64::from(paragraph_values.pixels_above_lines);
-            let paragraph_direction = if paragraph == cursor_paragraph && range.strong.is_none() {
-                Some(if services.keyboard_direction == crate::text_run::TextShapeDirection::RightToLeft {
-                    crate::text_bidi::TextBidiDirection::RightToLeft
-                } else { crate::text_bidi::TextBidiDirection::LeftToRight })
-            } else { range.propagated };
-            let paragraph_rtl = paragraph_direction.map_or_else(
-                || match paragraph_values.direction {
-                    crate::text_attributes::TextDirection::LeftToRight => false,
-                    crate::text_attributes::TextDirection::RightToLeft => true,
-                    crate::text_attributes::TextDirection::None => widget_direction == crate::widget_layout::WidgetLayoutDirection::RightToLeft,
-                },
-                |d| d == crate::text_bidi::TextBidiDirection::RightToLeft,
-            );
-            let paragraph_text = &text[bytes[start]..bytes[end]];
-            let first_obj = objects.partition_point(|s| s.offset < start);
-            let cacheable = objects.get(first_obj).is_none_or(|s| s.offset >= end);
-            let mut key = cacheable.then(|| ParagraphKey {
-                text: paragraph_text.into(),
-                runs: attributes.iter().map(|r| crate::text_buffer::TextAttributeRun {
-                    range: crate::editable::TextSelection { start: r.range.start.saturating_sub(start), end: r.range.end.saturating_sub(start) },
-                    values: r.values.clone(),
-                }).collect(),
-                values: paragraph_values.clone(), cuts, right_to_left: paragraph_rtl,
-                y: (y - f64::from(paragraph_values.pixels_above_lines)).to_bits(), width: width.to_bits(),
-            });
-            if fixed_rows && objects.is_empty() && let Some(k) = key.as_mut().filter(|k| k.width_independent()) { k.width = 0; }
-            let slot = key.as_ref().map(ParagraphKey::slot);
-            let rows_before = [out.lines.len(), out.spans.len(), out.clusters.len(), out.tab_spans.len(), out.embedded.len()];
-            if let (Some(k), Some(sl)) = (&key, slot) {
-                let cached = self.0.paragraph_cache.borrow().rows.get(&sl).cloned().filter(|r| r.key == *k);
-                if let Some(rows) = cached {
-                    rows.append(&mut out, start, paragraph);
-                    y = rows.next_y;
-                    maximum_width = maximum_width.max(rows.extent);
-                    self.0.paragraph_cache.borrow_mut().settled.insert(paragraph, SettledRows { rows: rows.clone(), cursor: paragraph == cursor_paragraph });
-                    row_tokens.push((paragraph, rows));
-                    continue;
-                }
-            }
-            let bidi = crate::text_bidi::TextBidiParagraph::resolve(
-                paragraph_text,
-                Some(if paragraph_rtl { crate::text_bidi::TextBidiDirection::RightToLeft } else { crate::text_bidi::TextBidiDirection::LeftToRight }),
-            ).map_err(source)?;
-            let mixed = bidi.levels().iter().flatten().any(|l| (*l % 2 != 0) != paragraph_rtl);
-            if mixed && attributes.iter().any(|r| r.range.start < end && r.range.end > start && r.values.invisible) {
-                return Err(source("mixed-direction invisible text itemization is unfinished"));
-            }
-            let has_bidi_content = bidi.levels().iter().any(Option::is_some);
-            let shaping_levels = bidi.shaping_levels();
-            let cursor_boundaries = crate::text_boundaries::TextCursorMap::for_gtk_paragraph(paragraph_text, usize::MAX).map_err(source)?;
-            let line_breaks = crate::text_boundaries::TextLineBreakMap::new(paragraph_text, usize::MAX).map_err(source)?;
-            let is_cursor_pos = |off: usize| cursor_boundaries.is_cursor_position(off - start).map_err(source);
-            let paragraph_source = StyledParagraph {
-                values: &paragraph_values, text: paragraph_text, source_bytes: &bytes[start..=end],
-                bidi, shaping_levels, offset: start, services,
-            };
-            let indent = f64::from(paragraph_values.indent);
-            let line_geometry = |first: bool| {
-                let inset = if first { indent.max(0.0) } else { (-indent).max(0.0) };
-                (
-                    f64::from(paragraph_values.left_margin) + if paragraph_rtl { 0.0 } else { inset },
-                    (width - f64::from(paragraph_values.left_margin) - f64::from(paragraph_values.right_margin) - inset).max(0.0),
-                )
-            };
-            let tab_offset = |first: bool| {
-                if paragraph_values.justification == TextJustification::Center { 0.0 }
-                else if first { indent.max(0.0) } else { (-indent).max(0.0) }
-            };
-            let tabs = if paragraph_text.contains('\t') {
-                let mut dv = paragraph_values.clone();
-                dv.invisible = false; dv.font_features = None; dv.letter_spacing = 0; dv.letter_spacing_active = false;
-                let measured = self.shape_styled_part(TEXT_TAB_DEFAULT_SPACES, start, dv, services, None)?;
-                let interval = measured.layout.lines().first().map_or(0.0, |l| l.run().advance()[0]);
-                Some(TextTabStops::from_array(paragraph_values.tabs.as_ref(), interval).map_err(source)?)
-            } else { None };
-            let (x, available) = line_geometry(true);
-            let mut line = StyledLine {
-                parts: Vec::new(), start, x, y, available, width: 0.0, tab_index: 0,
-                pending_tab: None, wrap_geometry: line_geometry(false), paragraph,
-            };
-            let mut pos = start;
-            while pos < end {
-                if text[bytes[pos]..].starts_with('\u{2028}') {
-                    if !values_at(pos)?.invisible {
-                        if line.parts.is_empty() {
-                            line.parts.push(self.shape_styled_part("", pos, paragraph_values.clone(), services, Some(&paragraph_source))?);
-                        }
-                        self.break_styled_line(&mut line, pos, pos + 1, &paragraph_source, &mut out)?;
-                    }
-                    pos += 1; continue;
-                }
-                if text.as_bytes()[bytes[pos]] == b'\t' {
-                    let vals = values_at(pos)?;
-                    if !vals.invisible {
-                        let tabs = tabs.as_ref().ok_or_else(invalid)?;
-                        let mut pl = tabs.placement(line.width, tab_offset(line.start == start), line.tab_index).map_err(source)?;
-                        if paragraph_values.wrap_mode != TextAttributeWrap::None && line.width + pl.advance > line.available && !line.parts.is_empty() {
-                            self.break_styled_line(&mut line, pos, pos, &paragraph_source, &mut out)?;
-                            pl = tabs.placement(line.width, tab_offset(false), line.tab_index).map_err(source)?;
-                        }
-                        let field = crate::text_layout::TextTabField::new(pl).map_err(source)?;
-                        let mut part = self.shape_styled_part("", pos, vals, services, Some(&paragraph_source))?;
-                        part.source.end = pos + 1; part.width = pl.advance; part.tab = true;
-                        line.width += pl.advance; line.tab_index = pl.index;
-                        line.pending_tab = Some(StyledTabField { part: line.parts.len(), field });
-                        line.parts.push(part);
-                    }
-                    pos += 1; continue;
-                }
-                let mut token_end = pos + 1;
-                while token_end < end && !text[bytes[token_end]..].starts_with(['\t', '\u{2028}']) {
-                    if line_breaks.at(token_end - start).map_err(source)?.opportunity != crate::text_boundaries::TextLineBreak::Prohibited
-                        && is_cursor_pos(token_end)?
-                    {
-                        break;
-                    }
-                    token_end += 1;
-                }
-                let (mut token, mut token_width) = (Vec::new(), 0.0);
-                let first_run = attributes.partition_point(|r| r.range.end <= pos);
-                for run in attributes[first_run..].iter().take_while(|r| r.range.start < token_end) {
-                    let (ps, pe) = (pos.max(run.range.start), token_end.min(run.range.end));
-                    if run.values.invisible || !has_bidi_content { continue; }
-                    let mut cuts = vec![ps, pe];
-                    if !selection.is_empty() && (!self.0.viewport_only.get() || selection_needs_boxes(&run.values)) {
-                        for b in [selection.start, selection.end] { if ps < b && b < pe { cuts.push(b); } }
-                    }
-                    let fo = objects.partition_point(|s| s.offset < ps);
-                    for s in objects[fo..].iter().take_while(|s| s.offset < pe) {
-                        for b in [s.offset, s.offset + 1] { if ps < b && b < pe { cuts.push(b); } }
-                    }
-                    let (classes, levels) = (paragraph_source.bidi.classes(), &paragraph_source.shaping_levels);
-                    let resettable = |c| {
-                        use crate::text_bidi::BidiClass;
-                        matches!(c, BidiClass::Ws | BidiClass::S | BidiClass::Lri | BidiClass::Rli | BidiClass::Fsi | BidiClass::Pdi)
-                    };
-                    for b in ps + 1..pe {
-                        let l = b - start;
-                        if levels[l - 1] != levels[l] || resettable(classes[l - 1]) != resettable(classes[l]) { cuts.push(b); }
-                    }
-                    cuts.sort_unstable(); cuts.dedup();
-                    for pair in cuts.windows(2) {
-                        let level = paragraph_source.shaping_levels[pair[0] - start];
-                        let mut vals = run.values.clone();
-                        vals.direction = if level % 2 == 0 { crate::text_attributes::TextDirection::LeftToRight } else { crate::text_attributes::TextDirection::RightToLeft };
-                        let obj = objects.binary_search_by_key(&pair[0], |s| s.offset).ok().map(|i| &objects[i]);
-                        let mut part = self.shape_styled_part(
-                            if obj.is_some() { "" } else { &text[bytes[pair[0]]..bytes[pair[1]]] },
-                            pair[0], vals, services, Some(&paragraph_source),
-                        )?;
-                        if let Some(slot) = obj {
-                            let measured = match &slot.object {
-                                TextEmbeddedObject::ChildAnchor(a) => self.measure_anchor(a)?,
-                                TextEmbeddedObject::Image(p) => {
-                                    let d = p.dimensions();
-                                    TextViewEmbeddedMeasure { child: None, pixels: Some(p.clone()), width: f64::from(d.width()), height: f64::from(d.height()), baseline: f64::from(d.height()) }
-                                }
-                            };
-                            part.source.end = pair[1]; part.text = "\u{fffc}".to_owned(); part.width = measured.width; part.embedded = Some(measured);
-                        }
-                        token_width += part.fitting_width();
-                        token.push(part);
-                    }
-                }
-                let mut token_probe = line.pending_tab.map(|f| f.probe(&token)).transpose()?;
-                let mut token_adj = token_probe.as_ref().map_or(0.0, |p| p.adjustment);
-                let absorbed = StyledTabField::absorbs_items(&line);
-                let final_space = if token_end < end && !absorbed {
-                    token.last()
-                        .filter(|p| p.source.end == token_end && !p.tab && p.embedded.is_none())
-                        .and_then(|p| p.layout.lines().last())
-                        .map(|s| s.run().final_space_advance()).transpose().map_err(source)?.unwrap_or(0.0)
-                } else { 0.0 };
-                if matches!(paragraph_values.wrap_mode, TextAttributeWrap::Word | TextAttributeWrap::WordCharacter)
-                    && line.width + token_width - final_space + token_adj > line.available
-                    && !line.parts.is_empty() && !absorbed
-                {
-                    self.break_styled_line(&mut line, pos, pos, &paragraph_source, &mut out)?;
-                    token_probe = None; token_adj = 0.0;
-                }
-                if paragraph_values.wrap_mode == TextAttributeWrap::Character
-                    || (paragraph_values.wrap_mode == TextAttributeWrap::WordCharacter && token_width - final_space + token_adj > line.available)
-                {
-                    for part in token {
-                        if part.embedded.is_some() {
-                            self.place_wrapped_atom(&mut line, part, &is_cursor_pos, &paragraph_source, &mut out)?;
-                            continue;
-                        }
-                        let mut bounds = vec![0, part.text.len()];
-                        if let Some(sh) = part.layout.lines().first() {
-                            for g in sh.run().glyphs() { if !g.source.unsafe_to_break { bounds.push(g.source.byte_cluster); } }
-                        }
-                        bounds.sort_unstable(); bounds.dedup();
-                        for pair in bounds.windows(2) {
-                            let off = bytes.binary_search(&(bytes[part.source.start] + pair[0])).map_err(|_| invalid())?;
-                            let atom = self.shape_styled_part(&part.text[pair[0]..pair[1]], off, part.values.clone(), services, Some(&paragraph_source))?;
-                            self.place_wrapped_atom(&mut line, atom, &is_cursor_pos, &paragraph_source, &mut out)?;
-                        }
-                    }
-                } else {
-                    if let Some(probe) = token_probe { line.pending_tab = Some(probe.commit(&mut line.parts)?); }
-                    line.width += token_width + token_adj;
-                    line.parts.extend(token);
-                }
-                pos = token_end;
-            }
-            if line.parts.is_empty() {
-                line.parts.push(self.shape_styled_part("", end, paragraph_values.clone(), services, Some(&paragraph_source))?);
-            }
-            self.finish_styled_line(std::mem::take(&mut line.parts), line.start, end, paragraph, line.x, line.y, line.available, &paragraph_source, &mut out)?;
-            let last = out.lines.last().expect("paragraph line");
-            y = line.y + last.height + f64::from(paragraph_values.pixels_below_lines);
-            let extent = last.x + last.width + f64::from(paragraph_values.right_margin);
+            let (next_y, extent, token) = self.layout_paragraph(
+                paragraph, range, y, width, fixed_rows, cursor_paragraph, widget_direction,
+                base, services, &buffer, &image, selection, &mut out,
+            )?;
+            y = next_y;
             maximum_width = maximum_width.max(extent);
-            if let (Some(key), Some(slot)) = (key, slot) && out.embedded.len() == rows_before[4] {
-                let local = |s: crate::editable::TextSelection| crate::editable::TextSelection { start: s.start - start, end: s.end - start };
-                let rows = Rc::new(ParagraphRows {
-                    key, next_y: y, extent,
-                    lines: out.lines[rows_before[0]..].iter().map(|l| TextViewDisplayLine { source: local(l.source), paragraph: 0, ..l.clone() }).collect(),
-                    spans: out.spans[rows_before[1]..].iter().map(|s| TextViewLayoutSpan { source: local(s.source), ..s.clone() }).collect(),
-                    clusters: out.clusters[rows_before[2]..].iter().map(|c| TextViewClusterBox { source: local(c.source), line: c.line - rows_before[0], ..c.clone() }).collect(),
-                    tab_spans: out.tab_spans[rows_before[3]..].iter().map(|s| TextViewObjectSpan { source: local(s.source), ..s.clone() }).collect(),
-                });
-                let mut cache = self.0.paragraph_cache.borrow_mut();
-                cache.rows.insert(slot, rows.clone());
-                cache.settled.insert(paragraph, SettledRows { rows: rows.clone(), cursor: paragraph == cursor_paragraph });
-                row_tokens.push((paragraph, rows));
-            }
+            if let Some(rows) = token { row_tokens.push((paragraph, rows)); }
         }
         maximum_width = out.lines.iter().map(|l| l.x + l.width + l.margin_right).fold(maximum_width, f64::max);
+        let uniform_row_height = (fixed_rows && objects.is_empty() && !out.lines.is_empty()
+            && out.lines.len() == paragraphs.len() && out.lines[0].height > 0.0
+            && row_tokens.iter().all(|(_, r)| {
+                r.lines.len() == 1 && r.lines[0].height == out.lines[0].height
+                    && r.next_y == f64::from_bits(r.key.y) + out.lines[0].height
+            }))
+            .then(|| out.lines[0].height);
         let caret_neutral = services.keyboard_direction != crate::text_run::TextShapeDirection::RightToLeft
             && widget_direction != crate::widget_layout::WidgetLayoutDirection::RightToLeft
-            && !paragraphs.iter().any(|r| r.propagated == Some(crate::text_bidi::TextBidiDirection::RightToLeft));
+            && !has_rtl_paragraph;
         let layout = Rc::new(TextViewStyledLayout {
             caret_em: services.options.font_size * base.font_scale,
-            viewport: (width, top, bottom),
+            viewport: (width, shape_top, shape_bottom),
             width_independent: fixed_rows && objects.is_empty() && row_tokens.iter().all(|(_, r)| r.key.width_independent()),
-            paragraphs, text_generation: image.text_generation(), epoch: self.0.layout_epoch.get(),
+            uniform_row_height, has_rtl_paragraph,
+            paragraphs, text_generation, epoch,
             selection, cursor_paragraph, shaped, caret_neutral, row_tokens, buffer, tag_table, widget_direction,
             width: maximum_width, height: y, spans: out.spans, lines: out.lines, clusters: out.clusters,
             embedded: out.embedded, tab_spans: out.tab_spans,
@@ -3204,23 +3496,39 @@ impl TextView {
         let layout = self.layout_rows(f64::from(bounds.width()), 0, bounds.height(), Some(services.clone()))?;
         if layout.embedded.iter().any(|p| p.measure.pixels.is_some()) { return Ok(false); }
         self.0.last_frame.take();
-        let background = self.widget().get_style_context().map_err(source)?.capture().map_err(source)?.computed().background.to_pixel();
+        let background = self.viewport_background()?;
         let origin @ (_, top) = self.scroll_origin();
         let scale = context.device_scale();
         let previous = self.0.gpu_frame.take();
         let height = bounds.height();
-        if self.0.class.scrolls_with_text() && scale.denominator() == 1 && background.alpha == 255
+        if self.0.class.scrolls_with_text() && background.alpha == 255
             && let Some(rows) = self.frame_rows(&layout, top, height)
         {
             let stamp = self.frame_stamp(scale, &services);
             let prev_w = previous.as_ref().map(|f| f.ink_width);
             let mut strips = None;
+            let phys_y = |logical: i32| -> Option<i32> {
+                let num = i64::from(scale.numerator());
+                let den = i64::from(scale.denominator());
+                let scaled = i64::from(logical).checked_mul(num)?;
+                let rounded = if scaled >= 0 { (scaled + den / 2) / den } else { (scaled - den / 2) / den };
+                i32::try_from(rounded).ok()
+            };
             if let Some(old) = previous.as_ref().filter(|o| o.stamp == stamp && o.bounds == bounds
                 && o.background == background && o.origin.1 != top && o.origin.1.abs_diff(top) < height)
             {
-                let bands = changed_bands(&old.rows, &rows, old.origin, origin, height);
+                let mut bands = changed_bands(&old.rows, &rows, old.origin, origin, height);
+                if scale.denominator() > 1 && !bands.is_empty() {
+                    let padded: Vec<(u32, u32)> = bands.into_iter().map(|(first, count)| {
+                        let start = first.saturating_sub(1);
+                        let end = (first.saturating_add(count).saturating_add(1)).min(height);
+                        (start, end)
+                    }).collect();
+                    bands = merge_bands(padded);
+                }
                 if bands.iter().map(|b| b.1).sum::<u32>() < height
-                    && let Some(dy) = (old.origin.1 - top).checked_mul(scale.numerator() as i32)
+                    && let (Some(old_py), Some(new_py)) = (phys_y(old.origin.1), phys_y(top))
+                    && let Some(dy) = old_py.checked_sub(new_py)
                     && context.scroll_viewport(bounds, dy)
                 {
                     strips = Some(bands);
