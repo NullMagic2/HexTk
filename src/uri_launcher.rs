@@ -232,20 +232,13 @@ fn is_response(m: &BusMessage, owner: &str) -> bool {
 }
 
 fn read_response(m: &BusMessage) -> Result<PortalOutcome, ToolkitError> {
-    let [BusValue::U32(code), BusValue::Array { element_signature, values }] = m.body.as_slice() else {
+    let [BusValue::U32(code), BusValue::Array { element_signature, .. }] = m.body.as_slice() else {
         return Err(err(ErrorKind::Native, "portal Response signature"));
     };
     if element_signature != "{sv}" {
         return Err(err(ErrorKind::Native, "portal Response signature"));
     }
-    let results = values.iter().filter_map(|e| match e {
-        BusValue::DictEntry(k, v) => match (&**k, &**v) {
-            (BusValue::String(k), BusValue::Variant(v)) => Some((k.clone(), (**v).clone())),
-            _ => None,
-        },
-        _ => None,
-    }).collect();
-    Ok(PortalOutcome::Response(*code, results))
+    Ok(PortalOutcome::Response(*code))
 }
 
 pub(crate) struct PortalCall {
@@ -262,10 +255,8 @@ pub(crate) struct PortalCall {
 pub(crate) enum PortalOutcome {
     Unavailable(ToolkitError),
     Failed(ToolkitError),
-    Response(u32, Vec<(String, BusValue)>),
+    Response(u32),
 }
-
-pub(crate) fn portal_option(key: &str, value: BusValue) -> BusValue { dict(key, value) }
 
 #[cfg(target_os = "windows")]
 fn launch(req: &UriLaunchRequest, cancelled: &AtomicBool) -> Result<UriLaunchResponse, ToolkitError> {
@@ -292,9 +283,9 @@ fn launch(req: &UriLaunchRequest, cancelled: &AtomicBool) -> Result<UriLaunchRes
     };
     match portal_request(call, cancelled) {
         PortalOutcome::Unavailable(e) | PortalOutcome::Failed(e) => Err(e),
-        PortalOutcome::Response(0, _) => Ok(UriLaunchResponse::Success),
-        PortalOutcome::Response(1, _) => Ok(UriLaunchResponse::UserCancelled),
-        PortalOutcome::Response(other, _) => Ok(UriLaunchResponse::Other(other)),
+        PortalOutcome::Response(0) => Ok(UriLaunchResponse::Success),
+        PortalOutcome::Response(1) => Ok(UriLaunchResponse::UserCancelled),
+        PortalOutcome::Response(other) => Ok(UriLaunchResponse::Other(other)),
     }
 }
 
@@ -382,7 +373,7 @@ pub(crate) fn portal_request(call: PortalCall, cancelled: &AtomicBool) -> Portal
                     return Err(err(ErrorKind::Native, "portal request namespace"));
                 }
                 req_path = Some(path.clone());
-                if !call.await_response { return Ok(PortalOutcome::Response(0, Vec::new())); }
+                if !call.await_response { return Ok(PortalOutcome::Response(0)); }
                 if let Some(resp) = early.iter().find(|e| e.path.as_deref() == Some(path.as_str())) {
                     return read_response(resp);
                 }

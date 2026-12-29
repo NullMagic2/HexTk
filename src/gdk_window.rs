@@ -3265,6 +3265,11 @@ impl GpuFrameBatch {
 impl GdkFrameUpload {
     async fn submit(mut self, batch: Option<&mut GpuFrameBatch>) -> Result<(), GdkWindowError> {
         let window = &self.context.0.window;
+        // Exposes queued while painting are already satisfied by the upcoming
+        // upload where it covers them. Keep any that arrive during submission.
+        window.0.raster.exposed.borrow_mut().retain(|rect| {
+            !self.context.0.clip.rectangles().iter().any(|clip| clip.intersection(*rect) == Some(*rect))
+        });
         let result = window.upload_frame(&self.context, batch).await;
         self.complete = result.is_ok();
         let bounds = self.context.0.surface.borrow().dimensions().bounds();
@@ -3858,6 +3863,7 @@ impl GdkWindow {
         let parent_queued = batch.as_ref().is_some_and(|b| b.0.contains_key(&toplevel.native_window().id()));
         if presenter.needs_full_redraw(top_w, top_h) && !parent_queued {
             toplevel.0.raster.full_damage.set(true);
+            let _ = toplevel.0.frame_clock.request_phase(crate::frame_pacing::GdkFramePhases::phase(crate::frame_pacing::GdkFramePhase::Paint));
             return true;
         }
         let (mut ox, mut oy, mut cx0, mut cy0, mut cx1, mut cy1) = (0i32, 0i32, 0i32, 0i32, top_w_i, top_h_i);

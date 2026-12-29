@@ -1032,6 +1032,27 @@ impl MainLoop {
         )
     }
 
+    pub(crate) fn schedule_at(
+        &self,
+        priority: i32,
+        due: Instant,
+        callback: impl FnOnce() + 'static,
+    ) -> Result<MainSourceId, ToolkitError> {
+        self.drain_shared()?;
+        let id = self.handle().reserve(None)?;
+        let mut once = Some(callback);
+        self.0.sources.borrow_mut().insert(id, LoopSource {
+            priority,
+            interval: None,
+            due,
+            callback: Some(Box::new(move || {
+                if let Some(run) = once.take() { run(); }
+                false
+            })),
+        });
+        Ok(id)
+    }
+
 
 
     pub fn source_remove(&self, id: MainSourceId) -> bool {

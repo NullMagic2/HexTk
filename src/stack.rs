@@ -1254,6 +1254,11 @@ impl WidgetClass for StackWidgetClass {
         let Some(clip) = draw.context.clip.intersection(content) else { return Ok(false) };
         let mut clipped = draw.clone();
         clipped.context.clip = clip;
+        // Page allocations are relative to the bin. Native propagation includes
+        // its offset, while an offscreen surface has no bin window.
+        if o.native_windows().is_none() {
+            clipped.context = clipped.context.translated(content.x(), content.y())?;
+        }
         draw_container_children(&clipped)
     }
 }

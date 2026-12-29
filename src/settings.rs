@@ -948,11 +948,13 @@ scrollbar slider { background-color: #8a9099; min-width: 8px; min-height: 8px; b
 scrollbar.vertical slider { min-height: 20px; }
 scrollbar.horizontal slider { min-width: 20px; }
 scrollbar:hover slider { background-color: #687789; }
-menu { background-color: #ffffff; color: #2e3436; border: 1px solid #d5d7dc; border-radius: 12px; padding: 6px; }
-menuitem { background-color: transparent; color: #2e3436; border-radius: 6px; padding: 6px 12px; margin: 1px 0; }
+menu { background-color: #ffffff; color: #2e3436; border: 1px solid #d5d7dc; border-radius: 12px; padding: 6px; min-width: 144px; }
+menuitem { background-color: transparent; color: #2e3436; border-radius: 6px; padding: 4px 10px; min-height: 24px; margin: 1px 0; }
 menuitem:hover, menuitem:selected { background-color: #d8e5f8; color: #1e2226; }
-menuitem:disabled { color: #9a9fa8; }
-menu separator { min-height: 1px; background-color: #e4e6ea; margin: 5px 6px; }
+menuitem arrow { min-width: 12px; min-height: 12px; margin-left: 8px; }
+menuitem arrow.left { margin-left: 0; margin-right: 8px; }
+menuitem:disabled, menuitem:disabled label, menuitem:disabled accelerator, menuitem:disabled arrow { color: #9a9fa8; }
+menu separator { min-height: 1px; background-color: #e4e6ea; margin: 4px 6px; }
 menubar { background-color: #f6f6f7; color: #2e3436; border-bottom: 1px solid #dcdee2; padding: 0 6px; }
 menubar > menuitem { border-radius: 6px; padding: 5px 10px; margin: 0 1px; }
 menubar > menuitem:hover, menubar > menuitem:selected { background-color: #d8e5f8; color: #1e2226; }
@@ -1018,11 +1020,13 @@ scrollbar slider { background-color: #5c6370; min-width: 8px; min-height: 8px; b
 scrollbar.vertical slider { min-height: 20px; }
 scrollbar.horizontal slider { min-width: 20px; }
 scrollbar:hover slider { background-color: #7c8594; }
-menu { background-color: #2e3239; color: #eceff4; border: 1px solid #454b56; border-radius: 12px; padding: 6px; }
-menuitem { background-color: transparent; color: #eceff4; border-radius: 6px; padding: 6px 12px; margin: 1px 0; }
+menu { background-color: #2e3239; color: #eceff4; border: 1px solid #454b56; border-radius: 12px; padding: 6px; min-width: 144px; }
+menuitem { background-color: transparent; color: #eceff4; border-radius: 6px; padding: 4px 10px; min-height: 24px; margin: 1px 0; }
 menuitem:hover, menuitem:selected { background-color: #3f4550; color: #ffffff; }
-menuitem:disabled { color: #7c8391; }
-menu separator { min-height: 1px; background-color: #434954; margin: 5px 6px; }
+menuitem arrow { min-width: 12px; min-height: 12px; margin-left: 8px; }
+menuitem arrow.left { margin-left: 0; margin-right: 8px; }
+menuitem:disabled, menuitem:disabled label, menuitem:disabled accelerator, menuitem:disabled arrow { color: #7c8391; }
+menu separator { min-height: 1px; background-color: #434954; margin: 4px 6px; }
 menubar { background-color: #23262c; color: #eceff4; border-bottom: 1px solid #383d46; padding: 0 6px; }
 menubar > menuitem { border-radius: 6px; padding: 5px 10px; margin: 0 1px; }
 menubar > menuitem:hover, menubar > menuitem:selected { background-color: #294360; color: #ffffff; }

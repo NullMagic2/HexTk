@@ -41,8 +41,8 @@ impl State {
     fn needs_indicator(&self) -> bool { self.role != ModelButtonRole::Normal || self.menu_name.is_some() }
     fn indicator_checked(&self) -> bool { self.role != ModelButtonRole::Normal && self.active && self.menu_name.is_none() }
     fn indicator_node(&self) -> (&'static str, bool) {
+        if self.menu_name.is_some() { return ("arrow", !self.iconic); }
         let (name, vis) = match self.role {
-            ModelButtonRole::Normal if self.menu_name.is_some() => ("arrow", true),
             ModelButtonRole::Normal => ("check", false),
             ModelButtonRole::Check => ("check", true),
             ModelButtonRole::Radio => ("radio", true),
@@ -96,6 +96,9 @@ impl ModelButton {
         label.set_xalign(0.0);
         label.set_mnemonic_widget(Some(button.widget())).map_err(source)?;
         let image = Image::new();
+        // synchronize() owns the two faces. A parent show_all must not reveal an empty icon.
+        image.widget().set_no_show_all(true)?;
+        label.widget().set_no_show_all(true)?;
         content.pack_start(OwnedWidget::new(image.clone()), false, true, 0).map_err(source)?;
         content.pack_start(OwnedWidget::new(label.clone()), false, true, 0).map_err(source)?;
         button.set_child(Some(&OwnedWidget::new(content.clone()))).map_err(source)?;
@@ -283,7 +286,9 @@ impl ModelButtonLayout {
     }
 
     fn reservation(&self, w: i32) -> (i32, i32) {
-        if self.state.centered { (w, w) } else if !self.state.needs_indicator() { (0, 0) } else if self.left { (w, 0) } else { (0, w) }
+        if !self.state.needs_indicator() { return (0, 0); }
+        let space = w.saturating_add(MODEL_BUTTON_CONTENT_GAP as i32);
+        if self.state.centered { (space, space) } else if self.left { (space, 0) } else { (0, space) }
     }
 
     pub(crate) fn measure(&self, axis: WidgetLayoutAxis, for_size: i32, child_vis: bool, measure_child: impl Fn(i32) -> Result<WidgetAxisSize, ToolkitError>) -> Result<WidgetAxisSize, ToolkitError> {

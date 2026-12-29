@@ -3,6 +3,8 @@
 
 #![deny(unsafe_code)]
 
+mod ripple;
+
 use crate::box_layout::{BOX_PADDING_EDGES, BoxMeasurement, BoxOrientation};
 use crate::color::{ProfiledColor, RgbProfile};
 use crate::css::CssComputedStyle;
@@ -12,11 +14,11 @@ use crate::layout::{MAX_PIXEL_COUNT, RequestedSize};
 use crate::signal::HandlerId;
 use crate::style_context::{StyleCapture, StyleChild, StyleContext};
 use crate::surface::RgbaPixel;
-use crate::vector_render::{VectorClipRect, VectorClippedFill, VectorClippedPaintFill};
+use crate::vector_render::VectorClippedFill;
 use crate::widget::{LabelRenderServices, LabelWidthMetrics, WidgetClass, WidgetDraw, WidgetState, WidgetTickId};
 use crate::widget_layout::{WidgetAxisSize, WidgetLayoutAxis, WidgetLayoutDirection};
 use crate::widget_object::{OwnedWidget, WidgetObject};
-use crate::widget_paint::{WidgetPaintAlignment, WidgetPaintPalette, WidgetPaintSnapshot, WidgetPaintStyle, rectangle_fill};
+use crate::widget_paint::{WidgetPaintAlignment, WidgetPaintPalette, WidgetPaintSnapshot, WidgetPaintStyle};
 use crate::widget_path::WidgetPathState;
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -206,6 +208,7 @@ pub struct Inner {
     widget: WidgetState,
     state: RefCell<ProgressBarSnapshot>,
     tick: Cell<Option<WidgetTickId>>,
+    ripple: ripple::Ripple,
     class_error: RefCell<Option<ToolkitError>>,
     style_context: StyleContext,
     text_style: RefCell<Option<ProgressTextStyle>>,
@@ -233,7 +236,7 @@ impl ProgressBar {
                         orientation: BoxOrientation::Horizontal, inverted: false,
                         direction: WidgetLayoutDirection::LeftToRight, ellipsize: ProgressBarEllipsize::None, activity: None,
                     }),
-                    tick: Cell::new(None), class_error: RefCell::new(None), style_context, text_style: RefCell::new(None),
+                    tick: Cell::new(None), ripple: ripple::Ripple::default(), class_error: RefCell::new(None), style_context, text_style: RefCell::new(None),
                 }
             }),
         };
@@ -257,18 +260,29 @@ impl ProgressBar {
     pub fn take_class_error(&self) -> Option<ToolkitError> { self.inner.class_error.borrow_mut().take() }
     fn notify(&self, p: ProgressBarProperty) { self.widget().notify_property(p.name()); }
 
+    /// Changing a visible Classic bar animates the fill for one slow ripple
+    /// cycle after the last change. Empty, complete and static meters are idle.
     pub fn set_fraction(&self, fraction: f64) {
         if self.widget().is_destroyed() { return; }
+        let value = crate::widget::clamp_unit_f64(fraction);
         let leaving = {
             let mut s = self.inner.state.borrow_mut();
-            s.fraction = crate::widget::clamp_unit_f64(fraction);
+            if s.fraction == value && s.activity.is_none() { return; }
+            s.fraction = value;
             s.activity.take().is_some()
         };
-        if leaving {
+        let moving = value > 0.0 && value < 1.0;
+        if leaving || !moving {
             if let Some(t) = self.inner.tick.take() { self.widget().remove_tick_callback(t); }
-            let _ = self.widget().queue_resize();
         }
-        let _ = self.widget().queue_allocate();
+        self.inner.ripple.pending.set(moving && self.widget().is_drawable());
+        // The fill is computed during paint. Only a changing label or mode
+        // can change the widget's size request.
+        if leaving || (self.show_text() && self.text().is_none()) {
+            let _ = self.widget().queue_resize();
+        } else {
+            let _ = self.widget().queue_draw();
+        }
         self.notify(ProgressBarProperty::Fraction);
     }
 
@@ -371,13 +385,14 @@ impl ProgressBar {
     pub fn pulse(&self, now_ns: u64) -> Result<(), ToolkitError> {
         self.widget().ensure_live()?;
         if self.inner.state.borrow().activity.is_none() {
+            self.inner.ripple.pending.set(false);
+            if let Some(t) = self.inner.tick.take() { self.widget().remove_tick_callback(t); }
             let inv = self.snapshot().effective_inverted();
             self.inner.state.borrow_mut().activity = Some(ProgressBarActivity {
                 position: if inv { 1.0 } else { 0.0 },
                 direction: if inv { ProgressBarActivityDirection::Backward } else { ProgressBarActivityDirection::Forward },
                 previous_pulse_ns: 0, latest_pulse_ns: 0, last_frame_ns: None, iteration: 0.0, last_iteration: 0.0,
             });
-            self.start_activity_tick()?;
             self.widget().queue_resize()?;
         }
         let mut st = self.inner.state.borrow_mut();
@@ -385,8 +400,18 @@ impl ProgressBar {
         if now_ns < a.latest_pulse_ns {
             return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "progress bar: time went backwards"));
         }
-        if a.latest_pulse_ns != now_ns { a.previous_pulse_ns = a.latest_pulse_ns; a.latest_pulse_ns = now_ns; }
-        Ok(())
+        // The first pulse shows the block. The next one establishes its speed.
+        if a.last_frame_ns.is_none() {
+            a.previous_pulse_ns = now_ns;
+            a.latest_pulse_ns = now_ns;
+            a.last_frame_ns = Some(now_ns);
+            return Ok(());
+        }
+        if a.latest_pulse_ns == now_ns { return Ok(()); }
+        a.previous_pulse_ns = a.latest_pulse_ns;
+        a.latest_pulse_ns = now_ns;
+        drop(st);
+        self.start_activity_tick()
     }
 
     pub fn pulse_now(&self) -> Result<(), ToolkitError> {
@@ -400,18 +425,21 @@ impl ProgressBar {
         let mut st = self.inner.state.borrow().clone();
         let step = st.pulse_step;
         let Some(a) = st.activity.as_mut() else { return Ok(()); };
-        if a.previous_pulse_ns == 0 && a.latest_pulse_ns == 0 { return Ok(()); }
-        match a.last_frame_ns.filter(|p| *p != 0) {
-            Some(prev) if now_ns >= prev => { a.iteration += (now_ns - prev) as f64 / PROGRESS_BAR_TRACKER_DURATION_NS as f64; a.last_frame_ns = Some(now_ns); }
-            None => a.last_frame_ns = Some(now_ns),
-            Some(_) => {}
-        }
-        let pi = (a.latest_pulse_ns - a.previous_pulse_ns) as f64 / PROGRESS_BAR_TRACKER_DURATION_NS as f64;
-        let ci = (i128::from(now_ns) - i128::from(a.previous_pulse_ns)) as f64 / PROGRESS_BAR_TRACKER_DURATION_NS as f64;
-        let disp = step * (a.iteration - a.last_iteration) / pi.max(ci);
-        a.last_iteration = a.iteration;
-        let expired = ci > f64::from(PROGRESS_BAR_PULSE_TIMEOUT_INTERVALS) * pi;
-        if expired { a.previous_pulse_ns = 0; } else {
+
+        let Some(prev) = a.last_frame_ns else { return Ok(()); };
+        let interval = a.latest_pulse_ns - a.previous_pulse_ns;
+        if interval == 0 || now_ns <= prev { return Ok(()); }
+        let elapsed = now_ns.saturating_sub(a.previous_pulse_ns);
+        let expired = elapsed > interval.saturating_mul(u64::from(PROGRESS_BAR_PULSE_TIMEOUT_INTERVALS));
+        if expired {
+            a.last_frame_ns = None;
+            if let Some(id) = self.inner.tick.take() { self.widget().remove_tick_callback(id); }
+        } else {
+            let delta = now_ns - prev;
+            a.last_frame_ns = Some(now_ns);
+            a.iteration += delta as f64 / PROGRESS_BAR_TRACKER_DURATION_NS as f64;
+            a.last_iteration = a.iteration;
+            let disp = step * delta as f64 / interval.max(elapsed) as f64;
             if !disp.is_finite() { return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "progress bar: non finite activity")); }
             match a.direction {
                 ProgressBarActivityDirection::Forward => { a.position += disp; if a.position > 1.0 { a.position = 1.0; a.direction = ProgressBarActivityDirection::Backward; } }
@@ -420,7 +448,7 @@ impl ProgressBar {
             if !a.position.is_finite() { return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "progress bar: non finite activity")); }
         }
         *self.inner.state.borrow_mut() = st;
-        if !expired { self.widget().queue_allocate()?; self.widget().queue_draw()?; }
+        if !expired { self.widget().queue_draw()?; }
         Ok(())
     }
 
@@ -506,8 +534,8 @@ impl Capture {
         let pc = cls(&[(nf.pulse, "pulse"), (nf.touches_left, "left"), (nf.touches_right, "right"), (nf.touches_top, "top"), (nf.touches_bottom, "bottom")]);
         let root = ctx.capture().map_err(|e| stage_err("root style", e))?;
         let flags = ctx.get_state();
-        let trough = ctx.capture().and_then(|s| s.child("trough", &tc, flags)).map_err(|e| stage_err("trough style", e))?;
-        let progress = ctx.capture().and_then(|s| s.child("trough", &tc, flags)).and_then(|s| s.child("progress", &pc, flags)).map_err(|e| stage_err("progress style", e))?;
+        let trough = root.clone().child("trough", &tc, flags).map_err(|e| stage_err("trough style", e))?;
+        let progress = trough.clone().child("progress", &pc, flags).map_err(|e| stage_err("progress style", e))?;
         let text_style = if source.show_text {
             let styles = owner.inner.text_style.borrow();
             let c = styles.as_ref().ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unsupported, "missing text style node"))?;
@@ -515,7 +543,12 @@ impl Capture {
         } else { None };
         let root_css = root.computed();
         let insets = progress_insets(root_css.clone())?;
-        for s in [&trough, &progress].into_iter().chain(text_style.iter()) {
+        // Track borders are painted inside the track.
+        let track = trough.computed();
+        if track.padding != Default::default() || track.margin != Default::default() {
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unsupported, "trough spacing"));
+        }
+        for s in [&progress].into_iter().chain(text_style.iter()) {
             if progress_insets(s.computed())? != [0; 4] {
                 return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unsupported, "child gadget insets"));
             }
@@ -563,60 +596,54 @@ impl Capture {
         for s in [&self.root, &self.trough, &self.progress].into_iter().chain(self.text_style.iter()) {
             s.computed().check_uniform_border_paint().map_err(|e| stage_err("gadget border colors", e))?;
         }
-        let flatten = self.text.as_ref().map_or_else(Default::default, |t| t.services.flatten);
-        let bg = |style: &StyleCapture, bb: PixelRect, clip: Option<PixelRect>, st: &'static str| -> Result<Vec<VectorClippedPaintFill>, ToolkitError> {
-            if bb.is_empty() { return Ok(Vec::new()); }
-            let css = style.computed();
-            if !css.border_radii.is_right_angled() {
-                return crate::scale::ScalePainter::rounded_fills(&css, bb, clip.unwrap_or(bb), 0).map_err(|e| stage_err(st, e));
-            }
-            let vc = clip.map(VectorClipRect::from_rect).transpose().map_err(|e| stage_err(st, e))?;
-            css.background_fills(bb, vc).map_err(|e| stage_err(st, e))
-        };
-        let root = self.root.computed();
-        let rb = root.margin.inner_box(bounds).map_err(|_| cap_err())?;
-        let mut fills = bg(&self.root, rb, None, "root background")?;
-        let prog_shown = geom.progress.intersection(geom.trough).is_some_and(|r| !r.is_empty());
-        let b = root.border_width;
-        if b > rb.width() / BOX_PADDING_EDGES || b > rb.height() / BOX_PADDING_EDGES {
-            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unsupported, "undersized root border"));
-        }
-        let sh = rb.height() - b * BOX_PADDING_EDGES;
-        let iy = rb.y() + i64::from(b);
-        for (x, y, w, h) in [(rb.x(), rb.y(), rb.width(), b), (rb.x(), rb.bottom() - i64::from(b), rb.width(), b), (rb.x(), iy, b, sh), (rb.right() - i64::from(b), iy, b, sh)] {
-            if w > 0 && h > 0 {
-                let r = PixelRect::new(x, y, w, h).map_err(|e| stage_err("root border bounds", e))?;
-                fills.push(VectorClippedFill { fill: rectangle_fill(r, root.border, flatten).map_err(|e| stage_err("root border", e))?, clip: None }.into());
-            }
-        }
-        if let (Some(text), Some(ts)) = (&self.text, &self.text_style) {
-            let (tc, pc) = (self.trough.computed(), self.progress.computed());
-            let mut normal = WidgetPaintPalette { background: tc.background, border: tc.border, text: ts.computed().color };
-            let mut active = WidgetPaintPalette { background: pc.background, ..normal };
-            if tc.background_image.is_some() || pc.background_image.is_some() || !tc.border_radii.is_right_angled() || !pc.border_radii.is_right_angled() {
-                fills.extend(bg(&self.trough, geom.trough, None, "trough background")?);
-                if prog_shown { fills.extend(bg(&self.progress, geom.progress, Some(geom.trough), "progress background")?); }
-                let tr = ProfiledColor::from_pixel(RgbaPixel::TRANSPARENT, RgbProfile::Srgb);
-                normal.background = tr; active.background = tr;
-            }
-            let style = WidgetPaintStyle {
-                normal, disabled: normal, active, active_disabled: active, border_width: 0, padding: Default::default(),
-                font_size: text.size, horizontal: WidgetPaintAlignment::Start, vertical: WidgetPaintAlignment::Start,
-                missing_glyphs: text.services.missing_glyphs, kerning: crate::text_run::TextKerningPolicy::Disabled,
-            };
-            let paint = WidgetPaintSnapshot::capture_progress_bar(&self.owner, geom.bounds, self.metrics)
-                .map_err(|e| stage_err("paint capture", e))?
-                .paint_shaped(text.font.clone(), style, flatten, text.direction, &text.services.shaping)
-                .map_err(|e| stage_err("text paint", e))?;
-            for (i, f) in paint.fills().iter().enumerate() {
-                fills.push(VectorClippedFill { fill: f.clone(), clip: paint.clips().and_then(|c| c.get(i)).copied().flatten() }.into());
-            }
-        } else {
-            fills.extend(bg(&self.trough, geom.trough, None, "trough background")?);
-            if prog_shown { fills.extend(bg(&self.progress, geom.progress, Some(geom.trough), "progress background")?); }
-        }
         let mut ctx = draw.context.clone();
         ctx.clip = clip;
+        let root = self.root.computed();
+        let rb = root.margin.inner_box(bounds).map_err(|_| cap_err())?;
+        let tc = self.trough.computed();
+        let pc = self.progress.computed();
+        let paint = crate::css_paint::paint_css_box;
+        paint(&root, &ctx, rb)?;
+        paint(&tc, &ctx, geom.trough)?;
+        let fill = geom.progress.intersection(geom.trough).filter(|r| !r.is_empty());
+        let effects = crate::effects::current_effect_settings();
+        let ripple = &self.owner.inner.ripple;
+        let height = f64::from(geom.trough.width().min(geom.trough.height()));
+        let color = pc.background.to_pixel();
+        let sapphire = color == crate::theme::Theme::PROGRESS_SAPPHIRE.pixel();
+        let water = (sapphire || color == crate::theme::AccentColor::BLUE.base().pixel())
+            && pc.background_image.is_none() && pc.border_width == 0
+            && pc.border_radii.top_left.x.resolve(height) >= height / 2.0
+            && effects.effective_gradients().needs_gradient_pass() && effects.effective_rounded_corners()
+            && effects.effective_reflections().needs_reflection_pass();
+        ripple.record(alloc, fill.filter(|_| water));
+        if ripple.pending.take() && water && fill.is_some() { ripple.advance(&self.owner)?; }
+        if let Some(rect) = fill {
+            if water {
+                ripple.paint(&ctx, rect, self.source.orientation == BoxOrientation::Vertical, self.source.effective_inverted(), sapphire)?;
+            } else {
+                paint(&pc, &ctx, rect)?;
+            }
+        }
+        let Some((text, ts)) = self.text.as_ref().zip(self.text_style.as_ref()) else { return Ok(()); };
+        if !geom.text.is_some_and(|r| r.intersection(clip).is_some()) { return Ok(()); }
+        let mut fills = Vec::new();
+        let normal = WidgetPaintPalette {
+            background: ProfiledColor::from_pixel(RgbaPixel::TRANSPARENT, RgbProfile::Srgb),
+            border: tc.border, text: ts.computed().color,
+        };
+        let style = WidgetPaintStyle {
+            normal, disabled: normal, active: normal, active_disabled: normal, border_width: 0, padding: Default::default(),
+            font_size: text.size, horizontal: WidgetPaintAlignment::Start, vertical: WidgetPaintAlignment::Start,
+            missing_glyphs: text.services.missing_glyphs, kerning: crate::text_run::TextKerningPolicy::Disabled,
+        };
+        let paint = WidgetPaintSnapshot::capture_progress_bar(&self.owner, geom.bounds, self.metrics)
+            .map_err(|e| stage_err("paint capture", e))?
+            .paint_shaped(text.font.clone(), style, text.services.flatten, text.direction, &text.services.shaping)
+            .map_err(|e| stage_err("text paint", e))?;
+        for (i, f) in paint.fills().iter().enumerate() {
+            fills.push(VectorClippedFill { fill: f.clone(), clip: paint.clips().and_then(|c| c.get(i)).copied().flatten() }.into());
+        }
         ctx.paint_vector_paints(&fills).map_err(|e| stage_err("vector paint", e))
     }
 }

@@ -40,6 +40,7 @@ pub(crate) const TOOLBAR_MAX_CHILD_EXPAND_PROPERTY: &str = "max-child-expand";
 pub(crate) const DEFAULT_TOOLBAR_MAX_CHILD_EXPAND: i32 = i32::MAX;
 pub(crate) const TOOL_ICON_SPACING_PROPERTY: &str = "icon-spacing";
 pub(crate) const DEFAULT_TOOL_ICON_SPACING: i32 = 3;
+pub(crate) const RADIO_TOOL_ICON_SPACING: i32 = 8;
 pub(crate) const TOOL_GROUP_EXPANDER_SIZE_PROPERTY: &str = "expander-size";
 pub(crate) const DEFAULT_TOOL_GROUP_EXPANDER_SIZE: i32 = 16;
 pub(crate) const TOOL_GROUP_HEADER_SPACING_PROPERTY: &str = "header-spacing";
@@ -349,7 +350,9 @@ impl ToolItem {
         };
         if let Some(obj) = control.owned() {
             obj.widget_state().set_visible(true)?;
-            contents.pack_start(obj, true, true, 0)?;
+            // Keep space between adjacent radio faces without changing caller margins.
+            let padding = if kind == ToolItemKind::Radio { 4 } else { 0 };
+            contents.pack_start(obj, true, true, padding)?;
         }
         let arrow = if kind == ToolItemKind::Menu {
             let btn = ToggleButton::new("");
@@ -422,7 +425,10 @@ impl ToolItem {
             let w = item.downgrade();
             item.0.style_handler.set(Some(item.widget().connect_style_updated(move |_| { if let Some(i) = w.upgrade() { let _ = i.refresh_icon_spacing(); } })?));
         }
-        if let Control::Radio(r) = &item.0.control { r.button().widget().tag_tool_item(item.downgrade()); }
+        if let Control::Radio(r) = &item.0.control {
+            item.widget().get_style_context()?.add_class("radio-tool")?;
+            r.button().widget().tag_tool_item(item.downgrade());
+        }
         if let Some(l) = label { item.update_accessible_label(l)?; }
         item.refresh_contents()?;
         Ok(item)
@@ -695,6 +701,7 @@ impl ToolItem {
     fn refresh_contents(&self) -> Result<(), ToolkitError> {
         self.0.contents_invalid.set(false);
         let orientation = self.get_orientation();
+        if self.kind() == ToolItemKind::Radio { self.0.body.set_orientation(orientation)?; }
         let (important, label, underline, icon_name, icon_widget, label_widget) = {
             let s = self.0.state.borrow();
             (s.important, s.label.clone(), s.use_underline, s.icon_name.clone(), s.icon_widget.clone(), s.label_widget.clone())

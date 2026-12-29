@@ -228,6 +228,7 @@ impl WidgetStyleClass {
         let nums: &[(&str, f64)] = match name {
             "GtkButton" => &[(BUTTON_IMAGE_SPACING_STYLE_PROPERTY, DEFAULT_BUTTON_IMAGE_SPACING as f64)],
             "GtkToolButton" => &[(crate::tool_item::TOOL_ICON_SPACING_PROPERTY, crate::tool_item::DEFAULT_TOOL_ICON_SPACING as f64)],
+            "GtkRadioToolButton" => &[(crate::tool_item::TOOL_ICON_SPACING_PROPERTY, crate::tool_item::RADIO_TOOL_ICON_SPACING as f64)],
             "GtkToolbar" => &[(crate::tool_item::TOOLBAR_MAX_CHILD_EXPAND_PROPERTY, crate::tool_item::DEFAULT_TOOLBAR_MAX_CHILD_EXPAND as f64)],
             "GtkToolItemGroup" => &[
                 (crate::tool_item::TOOL_GROUP_EXPANDER_SIZE_PROPERTY, crate::tool_item::DEFAULT_TOOL_GROUP_EXPANDER_SIZE as f64),

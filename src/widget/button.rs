@@ -180,7 +180,7 @@ impl WidgetNativeTask {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum ButtonCaptionKind { Label, Accelerator }
+enum ButtonCaptionKind { Label, Accelerator, Link }
 
 struct OwnedChild { owner: OwnerId, object: OwnedWidget, handler: HandlerId }
 impl Drop for OwnedChild {
@@ -515,7 +515,16 @@ impl Button {
         self.inner.label_present.set(label.is_some());
         let current = label.unwrap_or_default();
         let previous = self.inner.text.text.replace(current.clone());
-        self.install_caption_child()?;
+        // Plain captions retain their theme and image layout. Links and accelerators
+        // rebuild text-dependent attributes (e.g. the underline byte range).
+        if self.inner.caption_kind.get() == ButtonCaptionKind::Label
+            && self.inner.label_present.get() && self.inner.caption_visible.get()
+            && let Some(caption) = self.caption_label()
+        {
+            caption.set_label(&current)?;
+        } else {
+            self.install_caption_child()?;
+        }
         self.widget().notify_property("label");
         self.inner.text.changed.emit(&PropertyChange { previous, current });
         Ok(())
@@ -1056,6 +1065,11 @@ impl Button {
         self.widget().queue_resize()
     }
 
+    pub(crate) fn use_link_caption(&self, caption: &str) -> Result<(), WidgetError> {
+        self.inner.caption_kind.set(ButtonCaptionKind::Link);
+        self.set_label(caption)
+    }
+
     pub(crate) fn use_accelerator_caption(&self) -> Result<(), WidgetError> {
         self.widget().ensure_live()?;
         if self.inner.caption_kind.get() != ButtonCaptionKind::Accelerator {
@@ -1076,7 +1090,7 @@ impl Button {
     fn bind_content_direction(&self, widget: &WidgetState) -> Result<(), WidgetError> {
         let defaults = self.widget().inner.direction_defaults.borrow().clone();
         widget.bind_direction_defaults(defaults.as_ref())?;
-        Ok(())
+        widget.set_direction(self.widget().inner.direction.get())
     }
 
     fn apply_child_alignment(&self, object: &OwnedWidget) -> Result<(), WidgetError> {
@@ -1177,9 +1191,6 @@ impl Button {
             pres.set_alignment(WidgetLayoutAxis::Horizontal, WidgetAlignment::Fill);
         }
         self.bind_content_direction(&pres)?;
-        if let Some(dir) = self.widget().inner.direction.get() {
-            let _ = pres.set_direction(Some(dir));
-        }
         if !has_image {
             if self.inner.alignment_set.get() {
                 self.apply_child_alignment(&object)?;
@@ -1190,6 +1201,9 @@ impl Button {
             }
         }
         label.set_use_underline(underline)?;
+        if self.inner.caption_kind.get() == ButtonCaptionKind::Link {
+            crate::link_button::style_caption(&label)?;
+        }
         label.set_mnemonic_widget(Some(self.widget()))?;
         pres.set_alignment(WidgetLayoutAxis::Vertical, if accelerator { WidgetAlignment::Center } else { WidgetAlignment::Baseline });
         pres.set_visible(true)?;
@@ -1703,7 +1717,7 @@ impl ButtonLayout {
         let visible_child = self.child.as_ref().filter(|_| self.child_visible).map(OwnedWidget::widget_state);
         if let Some(mi) = &self.menu_item {
             if let Some(child) = &self.child {
-                let geom = mi.geometry(rect, inner)?;
+                let geom = mi.geometry(inner)?;
                 mi.allocate_arrow(&geom)?;
                 child.widget_state().size_allocate_with_baseline(geom.child, baseline)?;
             }
@@ -1848,11 +1862,16 @@ impl WidgetClass for ButtonWidgetClass {
 
     fn direction_changed(&self, widget: &WidgetState, _previous: WidgetLayoutDirection) {
         if let Some(item) = widget.inner.menu_item.borrow().as_ref() { item.direction_changed(widget.direction()); }
-        if let Some(b) = self.button()
-            && b.inner.custom_child.borrow().is_none()
-            && let Some(label) = b.caption_label()
-        {
-            let _ = label.widget().set_direction(widget.inner.direction.get());
+        if let Some(b) = self.button() && b.inner.custom_child.borrow().is_none() {
+            // The managed box owns the order of the label and trailing symbol.
+            let tree = b.inner.content_tree.borrow().clone();
+            if let Some(tree) = tree {
+                let _ = b.bind_content_direction(&tree.root.widget());
+                let _ = b.bind_content_direction(&tree.content_box.widget());
+            }
+            if let Some(label) = b.caption_label() {
+                let _ = b.bind_content_direction(label.widget());
+            }
         }
         let _ = widget.queue_resize();
     }

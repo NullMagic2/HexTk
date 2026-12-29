@@ -111,6 +111,14 @@ path = "tests/preferences_spacing.rs"
 name = "rendering_perf"
 path = "tests/rendering_perf.rs"
 
+[[test]]
+name = "menu_bar_classic"
+path = "tests/menu_bar_classic.rs"
+
+[[test]]
+name = "notebook_classic"
+path = "tests/notebook_classic.rs"
+
 [[example]]
 name = "audio_gpu_visualizer"
 path = "examples/audio_gpu_visualizer.rs"
@@ -159,6 +167,14 @@ path = "examples/event_gallery.rs"
 name = "paned_gallery"
 path = "examples/paned_gallery.rs"
 
+[[example]]
+name = "menu_bar_gallery"
+path = "examples/menu_bar_gallery.rs"
+
+[[example]]
+name = "notebook_gallery"
+path = "examples/notebook_gallery.rs"
+
 [[test]]
 name = "file_preview"
 path = "tests/file_preview.rs"
@@ -180,3 +196,31 @@ unsafe_code = { level = "deny", priority = -1 }
 
 [lints.clippy]
 all = "warn"
+
+[[test]]
+name = "scrollbar_classic"
+path = "tests/scrollbar_classic.rs"
+
+[[test]]
+name = "entry_classic"
+path = "tests/entry_classic.rs"
+
+[[test]]
+name = "text_view_classic"
+path = "tests/text_view_classic.rs"
+
+[[test]]
+name = "classic_action_buttons"
+path = "tests/classic_action_buttons.rs"
+
+[[test]]
+name = "widget_damage"
+path = "tests/widget_damage.rs"
+
+[[test]]
+name = "spin_button_classic"
+path = "tests/spin_button_classic.rs"
+
+[[example]]
+name = "progress_bar_gallery"
+path = "examples/progress_bar_gallery.rs"

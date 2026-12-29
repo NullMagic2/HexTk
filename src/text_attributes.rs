@@ -1457,10 +1457,16 @@ impl TextUnderlineLine {
         if matches!(seg.kind, TextUnderline::Error | TextUnderline::ErrorLine) {
             fills.push(error_underline_fill(seg.left, seg.top, seg.width, seg.thickness * ERROR_UNDERLINE_THICKNESS_MULTIPLIER, seg.color, flatten)?);
         } else {
+            let x0 = seg.left.floor();
+            let w = ((seg.left + seg.width).ceil() - x0).max(1.0);
+            let y0 = seg.top.round();
+            let h = seg.thickness.round().max(1.0);
             if matches!(seg.kind, TextUnderline::Double | TextUnderline::DoubleLine) {
-                fills.push(text_rectangle(seg.left, seg.top + seg.thickness * DOUBLE_UNDERLINE_SEPARATION, seg.width, seg.thickness, seg.color, flatten)?);
+                let y1 = (seg.top + seg.thickness * DOUBLE_UNDERLINE_SEPARATION).round();
+                let y1 = if y1 <= y0 + h { y0 + h + 1.0 } else { y1 };
+                fills.push(text_rectangle(x0, y1, w, h, seg.color, flatten)?);
             }
-            fills.push(text_rectangle(seg.left, seg.top, seg.width, seg.thickness, seg.color, flatten)?);
+            fills.push(text_rectangle(x0, y0, w, h, seg.color, flatten)?);
         }
         Ok(())
     }
@@ -1479,7 +1485,13 @@ impl TextAttributesValues {
 
     fn push_span_background(&self, b: TextAttributeSpanBox, flatten: FlattenOptions, fills: &mut Vec<VectorFill>) -> Result<(), ToolkitError> {
         if self.draw_background {
-            if let Some(c) = self.background { fills.push(text_rectangle(b.x, b.top, b.width, b.height.max(0.0), c, flatten)?); }
+            if let Some(c) = self.background {
+                let x0 = b.x.floor();
+                let y0 = b.top.floor();
+                let w = if b.width > 0.0 { ((b.x + b.width).ceil() - x0).max(1.0) } else { 0.0 };
+                let h = if b.height > 0.0 { ((b.top + b.height).ceil() - y0).max(1.0) } else { 0.0 };
+                fills.push(text_rectangle(x0, y0, w, h, c, flatten)?);
+            }
         }
         Ok(())
     }
@@ -1490,7 +1502,11 @@ impl TextAttributesValues {
     ) -> Result<(), ToolkitError> {
         if self.strikethrough && b.width != 0.0 {
             let color = self.strikethrough_color.or(self.foreground).unwrap_or(foreground);
-            fills.push(text_rectangle(b.x, b.baseline + decorations.strikethrough_top, b.width, decorations.strikethrough_thickness, color, flatten)?);
+            let x0 = b.x.floor();
+            let w = ((b.x + b.width).ceil() - x0).max(1.0);
+            let y0 = (b.baseline + decorations.strikethrough_top).round();
+            let h = decorations.strikethrough_thickness.round().max(1.0);
+            fills.push(text_rectangle(x0, y0, w, h, color, flatten)?);
         }
         let mut underline = TextUnderlineLine::new();
         underline.push(self, b, foreground, decorations, flatten, fills)?;

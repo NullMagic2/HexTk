@@ -1053,7 +1053,9 @@ impl ScaleRenderer {
         painter.control_box(&draw.context, &self.contents, frame.contents)?;
         painter.control_box(&draw.context, &self.trough, frame.trough)?;
         if let (Some(f), Some(b)) = (&self.fill, frame.geometry.fill_level) { painter.control_box(&draw.context, f, b)?; }
-        if let (Some(h), Some(b)) = (&self.highlight, frame.geometry.highlight) { painter.control_box(&draw.context, h, b)?; }
+        if let (Some(h), Some(b)) = (&self.highlight, frame.geometry.highlight) {
+            painter.highlight(&draw.context, h, frame.geometry.trough, b)?;
+        }
         if self.widget.has_visible_focus()? { painter.outline(&self.trough, frame.trough)?; }
         if frame.geometry.slider.is_some() { painter.control_box(&draw.context, &self.slider, frame.slider)?; }
         if let (Some(g), Some(v)) = (&self.value, frame.value) {
@@ -1140,6 +1142,29 @@ impl ScalePainter {
         vec![(x, y, PathCorner::Start), (x + w, y, PathCorner::Line), (x + w, y + h, PathCorner::Line), (x, y + h, PathCorner::Line)]
     }
 
+    fn highlight(&mut self, ctx: &crate::widget::WidgetDrawContext, g: &ScaleGadget, track: PixelRect, value: PixelRect) -> Result<(), ToolkitError> {
+        // Keep explicit borders, margins and images relative to the value box.
+        let style = &g.style;
+        if style.background_image.is_some() || g.border_widths() != [0; BOX_SIDE_COUNT]
+            || style.margin != Default::default() || style.border_radii.is_right_angled()
+        {
+            return self.control_box(ctx, g, value);
+        }
+        // Clip the full rounded track at the thumb centre. Rounding the moving
+        // end independently would leave two small gaps against the thumb.
+        let Some(clip) = value.intersection(ctx.clip) else { return Ok(()); };
+        let mut clipped = ctx.clone();
+        clipped.clip = clip;
+        if self.fills.is_empty() && clipped.paint_rounded_css_box(track, style)? {
+            return Ok(());
+        }
+        let saved = self.clip;
+        self.clip = VectorClipRect::from_rect(clip).map_err(|e| render_failure("highlight clip", e))?;
+        let result = self.gadget(g, track);
+        self.clip = saved;
+        result
+    }
+
     fn control_box(&mut self, ctx: &crate::widget::WidgetDrawContext, g: &ScaleGadget, mbox: PixelRect) -> Result<(), ToolkitError> {
         let style = &g.style;
         let bounds = style.margin.inner_box(mbox)?;
@@ -1157,13 +1182,6 @@ impl ScalePainter {
 
     pub(crate) fn gadget(&mut self, g: &ScaleGadget, mbox: PixelRect) -> Result<(), ToolkitError> {
         self.paint_box(&g.style, g.style.margin.inner_box(mbox)?, g.border_widths())
-    }
-
-    pub(crate) fn rounded_fills(style: &CssComputedStyle, bounds: PixelRect, clip: PixelRect, border: u32) -> Result<Vec<VectorClippedPaintFill>, ToolkitError> {
-        let mut p = Self::new(clip, FlattenOptions::default())?;
-        let b = border.min(bounds.width() / 2).min(bounds.height() / 2);
-        p.paint_box(style, bounds, [b; BOX_SIDE_COUNT])?;
-        Ok(p.fills)
     }
 
     fn paint_box(&mut self, style: &CssComputedStyle, border_box: PixelRect, widths: [u32; BOX_SIDE_COUNT]) -> Result<(), ToolkitError> {

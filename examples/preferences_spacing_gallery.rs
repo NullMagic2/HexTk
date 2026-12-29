@@ -112,7 +112,6 @@ fn build_preferences_window(
     }
 
     let profile = Entry::new("Alex").expect("profile entry");
-    profile.widget().set_size_request(-1, 38);
     profile.widget().set_expand(WidgetLayoutAxis::Horizontal, true).expect("profile hexpand");
     profile.widget().set_alignment(WidgetLayoutAxis::Horizontal, WidgetAlignment::Fill);
     form.attach_object(OwnedWidget::new(profile), GridAttachment::new(1, 0, 1, 1).expect("att"))

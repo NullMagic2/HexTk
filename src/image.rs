@@ -168,6 +168,51 @@ pub struct ImageIconRequest {
     pub symbolic: Option<crate::icon_theme::IconSymbolicColors>,
 }
 
+/// Symbolic icons share the current foreground and the image widget's scale cache.
+pub(crate) struct ButtonSymbol;
+
+impl ImageIconProvider for ButtonSymbol {
+    fn load(&self, request: &ImageIconRequest) -> Result<Option<Arc<ImagePixels>>, ImageError> {
+        self.load_for_scale(request, ScaleFactor::default())
+    }
+
+    fn load_for_scale(&self, request: &ImageIconRequest, scale: ScaleFactor) -> Result<Option<Arc<ImagePixels>>, ImageError> {
+        let ImageIcon::Name(name) = &request.icon else { return Ok(None); };
+        let path = match name.as_ref() {
+            "external-link-symbolic" => "M7 2.5H3A1.5 1.5 0 0 0 1.5 4v9A1.5 1.5 0 0 0 3 14.5h9a1.5 1.5 0 0 0 1.5-1.5V9M7 9L14.5 1.5M9.5 1.5h5v5",
+            "pan-down-symbolic" => "M3 5.5 L8 10.5 L13 5.5",
+            "pan-up-symbolic" => "M3 10.5 L8 5.5 L13 10.5",
+            "pan-start-symbolic" => "M10.5 3 L5.5 8 L10.5 13",
+            "pan-end-symbolic" => "M5.5 3 L10.5 8 L5.5 13",
+            "changes-prevent-symbolic" => "M4.5 7V4.5a3.5 3.5 0 0 1 7 0V7",
+            "changes-allow-symbolic" => "M4.5 7V4.5a3.5 3.5 0 0 1 6.9-.9",
+            "open-menu-symbolic" => "M2 3 H14 M2 8 H14 M2 13 H14",
+            _ => return Ok(None),
+        };
+        let size = i64::from(request.width.min(request.height).max(1));
+        let px = scale.snap_edge(size).unwrap_or(size).clamp(1, 256) as u32;
+        let ink = request.symbolic.as_ref()
+            .map(|s| s.foreground.convert(crate::color::RgbProfile::Srgb).color.to_pixel())
+            .unwrap_or_else(|| crate::toggle_style::ToggleStyle::current().off_ink);
+        let (body, stroke) = match name.as_ref() {
+            "changes-prevent-symbolic" | "changes-allow-symbolic" => (
+                "M4 7h8q1.5 0 1.5 1.5v5q0 1.5-1.5 1.5H4q-1.5 0-1.5-1.5v-5Q2.5 7 4 7z ",
+                1.3,
+            ),
+            _ => ("", 1.8),
+        };
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="{body}{path}" fill="none" stroke="#{:02x}{:02x}{:02x}" stroke-opacity="{}" stroke-width="{stroke}" stroke-linecap="round" stroke-linejoin="round"/></svg>"##,
+            ink.red, ink.green, ink.blue, f64::from(ink.alpha) / 255.0
+        );
+        let doc = crate::svg::SvgDocument::parse(svg.as_bytes())
+            .map_err(|_| img_err(ErrorKind::Render, "button symbol path"))?;
+        let pixels = doc.render(px, px, None)
+            .map_err(|_| img_err(ErrorKind::Render, "button symbol render"))?;
+        Ok(Some(Arc::new(pixels)))
+    }
+}
+
 pub trait ImageIconProvider {
     fn load(&self, request: &ImageIconRequest) -> Result<Option<Arc<ImagePixels>>, ImageError>;
 
@@ -839,8 +884,10 @@ impl Image {
             if let Some(v) = pixel_size { s.pixel_size = v; }
             if let Some(v) = size { s.icon_size = v; }
             if let Some(v) = fallback { s.use_fallback = v; }
-            s.logical_dimensions = None;
-            if matches!(s.origin, Some(ImageOrigin::Icon(_))) { s.storage = ImageStorage::Empty; }
+            if matches!(s.origin, Some(ImageOrigin::Icon(_))) {
+                s.logical_dimensions = None;
+                s.storage = ImageStorage::Empty;
+            }
         })
     }
 

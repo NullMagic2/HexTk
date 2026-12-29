@@ -3092,7 +3092,7 @@ impl TreeView {
         Ok(())
     }
 
-    fn scroll_to_cell(&self, path: Option<&TreePath>, col: Option<&TreeViewColumn>, align: Option<(f64, f64)>) -> Result<(), ToolkitError> {
+    pub(crate) fn scroll_to_cell(&self, path: Option<&TreePath>, col: Option<&TreeViewColumn>, align: Option<(f64, f64)>) -> Result<(), ToolkitError> {
         self.ensure_writable()?;
         let model = self.get_model().ok_or_else(no_model)?;
         if path.is_none() && col.is_none() { return Err(invalid()); }
@@ -3110,7 +3110,8 @@ impl TreeView {
     }
 
     fn flush_pending_scroll(&self) -> Result<(), ToolkitError> {
-        if !self.widget().is_visible() || !self.widget().get_realized() { return Ok(()); }
+        // Row scrolling only needs layout and adjustments, including for offscreen widgets.
+        if !self.widget().is_visible() { return Ok(()); }
         let Ok(alloc) = self.allocation() else { return Ok(()); };
         if alloc.bounds.height() <= alloc.header_height { return Ok(()); }
         let Some(req) = self.0.pending_scroll.take() else { return Ok(()); };
@@ -3171,7 +3172,8 @@ impl TreeView {
         };
         // In the single-column browser, inset the highlight without shrinking the hit area.
         let style = self.widget().get_style_context()?;
-        let selection = if style.has_class("preview-list") && self.get_columns().iter().filter(|col| col.get_visible()).count() == 1 {
+        let selection = if (style.has_class("preview-list") || style.has_class("rounded-list"))
+            && self.get_columns().iter().filter(|col| col.get_visible()).count() == 1 {
             Some(style.capture()?.computed_for_state_classes(
                 ctx.state.union(crate::widget_path::WidgetPathState::SELECTED), &[], &[])?)
         } else { None };

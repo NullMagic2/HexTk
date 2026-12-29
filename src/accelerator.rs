@@ -668,7 +668,7 @@ impl<'a> AcceleratorMapScanner<'a> {
     }
 }
 
-const ACCELERATOR_LABEL_PADDING: u32 = 3;
+const ACCELERATOR_LABEL_PADDING: u32 = 20;
 
 struct AcceleratorLabelBinding { group: AcceleratorGroup, handler: HandlerId }
 impl Drop for AcceleratorLabelBinding { fn drop(&mut self) { self.group.disconnect_changed(self.handler); } }
@@ -727,7 +727,7 @@ impl AcceleratorLabelWidthClass {
         let (mut cb, mut ab) = (alloc, alloc);
         if fits {
             cb.width -= res; ab.width = aw;
-            if rtl { cb.x += res; } else { ab.x += alloc.width - res; }
+            if rtl { cb.x += res; } else { ab.x += alloc.width - aw; }
         } else {
             ab.x += if rtl { 0 } else { alloc.width }; ab.width = 0;
         }
@@ -788,7 +788,9 @@ impl AcceleratorLabel {
         });
         body.widget().set_constructed_type("GtkAccelLabel", "label");
         let label = Label::new(text);
+        label.set_xalign(0.0);
         let accelerator = Label::new_css_subnode("", "GtkAccelLabelAccelerator", "accelerator");
+        accelerator.set_xalign(1.0);
         label.widget().set_visible(true)?;
         accelerator.widget().set_visible(true)?;
         body.pack_start(OwnedWidget::new(label.clone()), true, true, 0)?;

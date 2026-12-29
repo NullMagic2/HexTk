@@ -2825,7 +2825,7 @@ impl ComboBox {
     }
 }
 
-fn push_chevron(
+pub(crate) fn push_chevron(
     out: &mut Vec<VectorClippedPaintFill>,
     cx: f64,
     cy: f64,

@@ -26,7 +26,7 @@ struct Key {
     shape: u64,
     scale: [u64; 2],
     phase: [u8; 2],
-    binary: bool,
+    coverage: PathCoverageMask,
 }
 
 pub(crate) struct Mask {
@@ -68,7 +68,10 @@ fn place(value: f64, whole: bool) -> (i64, u8) {
     (value.floor() as i64, ((value - value.floor()) * 4.0) as u8)
 }
 
-fn glyph_key(path: &FlattenedPath, [sx, sy, dx, dy]: [f64; 4]) -> Option<(i64, i64, Key, bool, usize)> {
+fn glyph_key(
+    path: &FlattenedPath,
+    [sx, sy, dx, dy]: [f64; 4],
+) -> Option<(i64, i64, Key, usize)> {
     let origin = path.glyph_origin?;
     let binary = path.coverage_mask() == PathCoverageMask::Center;
     let (x, px) = place(origin.x() * sx + dx, binary);
@@ -77,10 +80,10 @@ fn glyph_key(path: &FlattenedPath, [sx, sy, dx, dy]: [f64; 4]) -> Option<(i64, i
         shape: path.glyph_shape,
         scale: [sx.to_bits(), sy.to_bits()],
         phase: [px, py],
-        binary,
+        coverage: path.coverage_mask(),
     };
     let shard_idx = if key.shape != 0 { mask_shard_index(&key) } else { 0 };
-    Some((x, y, key, binary, shard_idx))
+    Some((x, y, key, shard_idx))
 }
 
 fn place_mask(x: i64, y: i64, mask: Arc<Mask>) -> Option<(PixelRect, Arc<Mask>)> {
@@ -99,7 +102,6 @@ fn rasterize_glyph(
     path: &FlattenedPath,
     [sx, sy]: [f64; 2],
     key: Key,
-    binary: bool,
     shard_idx: usize,
 ) -> Option<Arc<Mask>> {
     let origin = path.glyph_origin?;
@@ -114,10 +116,10 @@ fn rasterize_glyph(
             ]
         })
         .collect();
-    if path.glyph_hinted || binary {
+    if path.glyph_hinted || key.coverage == PathCoverageMask::Center {
         fit_vertical(path, &mut points);
     }
-    let mask = Arc::new(scan(path, &points, binary)?);
+    let mask = Arc::new(scan(path, &points)?);
     if key.shape != 0 {
         let mut cache = mask_cache_shards()[shard_idx]
             .write()
@@ -138,7 +140,7 @@ pub(crate) fn glyph(
     path: &FlattenedPath,
     transform: [f64; 4],
 ) -> Option<(PixelRect, Arc<Mask>)> {
-    let (x, y, key, binary, shard_idx) = glyph_key(path, transform)?;
+    let (x, y, key, shard_idx) = glyph_key(path, transform)?;
     let known = if key.shape != 0 {
         mask_cache_shards()[shard_idx]
             .read()
@@ -151,7 +153,7 @@ pub(crate) fn glyph(
     };
     let mask = match known {
         Some(mask) => mask,
-        None => rasterize_glyph(path, [transform[0], transform[1]], key, binary, shard_idx)?,
+        None => rasterize_glyph(path, [transform[0], transform[1]], key, shard_idx)?,
     };
     place_mask(x, y, mask)
 }
@@ -165,7 +167,7 @@ pub(crate) fn prewarm_glyph_masks(
     let mut misses: Vec<usize> = Vec::new();
     let shards = mask_cache_shards();
     for (idx, path) in paths.iter().enumerate() {
-        let Some((x, y, key, _, shard_idx)) = glyph_key(path, transform) else {
+        let Some((x, y, key, shard_idx)) = glyph_key(path, transform) else {
             continue;
         };
         if key.shape != 0 {
@@ -333,7 +335,13 @@ fn edge(rows: &mut [f64], stride: usize, a: [f64; 2], b: [f64; 2]) {
     }
 }
 
-fn scan(path: &FlattenedPath, points: &[[f64; 2]], binary: bool) -> Option<Mask> {
+// Steepen the antialiased edge around half coverage, without sampling neighbours.
+// Complementary coverages still sum to one, so a stem keeps its nominal width.
+fn edge_contrast(t: f64) -> f64 {
+    t + 0.4 * t * (1.0 - t) * (2.0 * t - 1.0)
+}
+
+fn scan(path: &FlattenedPath, points: &[[f64; 2]]) -> Option<Mask> {
     let mut min = *points.first()?;
     let mut max = min;
     for p in points {
@@ -369,12 +377,13 @@ fn scan(path: &FlattenedPath, points: &[[f64; 2]], binary: bool) -> Option<Mask>
         let mut ink = 0.0;
         for &change in row {
             ink += change;
-            let value = (ink.abs().min(1.0) * 255.0).round() as u8;
-            coverage.push(if binary {
-                u8::from(value >= 128) * 255
-            } else {
-                value
-            });
+            let area = ink.abs().min(1.0);
+            let alpha = match path.coverage_mask() {
+                PathCoverageMask::Area => edge_contrast(area),
+                PathCoverageMask::Center => area.round(),
+                PathCoverageMask::Subpixel(_) => area,
+            };
+            coverage.push((alpha * 255.0).round() as u8);
         }
     }
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -414,9 +423,50 @@ mod tests {
         assert_eq!(place(-0.2, false), (-1, 3));
         assert_eq!(place(0.875, false), (1, 0));
         assert_eq!(place(1.25, true), (1, 0));
-        let path = outline(&[[0.0, 0.0, 1.0, 1.0]]);
-        let (_, m) = glyph(&path, [1.0, 1.0, 0.25, 0.0]).unwrap();
-        assert_eq!(&*m.coverage, &[191, 64]);
+    }
+
+    #[test]
+    fn glyph_masks_use_physical_resolution_in_both_render_paths() {
+        let mut p = outline(&[[0.0, 0.0, 1.0, 1.0]]);
+        p.glyph_shape = u64::MAX;
+        let path = Arc::new(p);
+        for scale in [1.0, 1.25, 2.0, 4.0] {
+            let transform = [scale, scale, 0.0, 0.0];
+            let (area, mask) = glyph(&path, transform).unwrap();
+            assert_eq!(area.width(), scale.ceil() as u32);
+            assert_eq!(area.height(), scale.ceil() as u32);
+            let batch = prewarm_glyph_masks(std::slice::from_ref(&path), transform);
+            let (rect, cached) = batch[0].as_ref().unwrap();
+            assert_eq!(area, *rect);
+            assert!(Arc::ptr_eq(&mask, cached));
+            if scale == 1.25 {
+                assert_eq!(mask.coverage[0], 255);
+                assert!((1..64).contains(&mask.coverage[1]));
+            } else {
+                assert!(mask.coverage.iter().all(|&v| v == 255));
+            }
+        }
+    }
+
+    #[test]
+    fn text_contrast_preserves_stem_width_and_fractional_edges() {
+        let p = outline(&[[0.0, 0.0, 1.0, 1.0]]);
+        let transform = [1.0, 1.0, 0.25, 0.0];
+        let (_, sharp) = glyph(&p, transform).unwrap();
+        let [left, right] = *sharp.coverage else { panic!("expected a two-pixel stem") };
+        assert!(left > 191 && left < 255);
+        assert!(right < 64 && right > 0);
+        assert_eq!(u16::from(left) + u16::from(right), 255);
+        for t in [0.0, 0.5, 1.0] {
+            assert_eq!(edge_contrast(t), t);
+        }
+        let rgb = outline(&[[0.0, 0.0, 1.0, 1.0]]).with_coverage_mask(PathCoverageMask::Subpixel(
+            crate::vector_path::PathSubpixelOrder::Rgb,
+        ));
+        assert_eq!(&*glyph(&rgb, transform).unwrap().1.coverage, &[191, 64]);
+        let mono = p.with_coverage_mask(PathCoverageMask::Center);
+        let (_, binary) = glyph(&mono, transform).unwrap();
+        assert_eq!(&*binary.coverage, &[255]);
     }
 
     #[test]
@@ -424,7 +474,7 @@ mod tests {
         for base in [0.0, 3.36] {
             let mut p = outline(&[[0.0, -7.50, 1.35, base], [0.0, -10.32, 1.35, -8.75]]);
             p.glyph_hinted = true;
-            for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 4.0] {
                 let (rect, m) = glyph(&p, [scale, scale, 0.0, 0.25]).unwrap();
                 let rows: Vec<_> = m
                     .coverage

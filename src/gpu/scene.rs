@@ -293,11 +293,14 @@ mod tests {
                 let ops = &list.borrow().ops;
                 assert!(!ops.iter().any(|op| matches!(op, GpuDrawOp::ImageQuad { .. })));
                 let boxes: Vec<_> = ops.iter().filter_map(|op| match op {
-                    GpuDrawOp::RoundedBox { rect, border_width, .. } => Some((rect, border_width)),
+                    GpuDrawOp::RoundedBox { rect, border_width, clip, .. } => Some((rect, border_width, clip)),
                     _ => None,
                 }).collect();
                 assert_eq!(boxes.len(), 3);
-                let (thumb, border) = boxes[2];
+                let (thumb, border, _) = boxes[2];
+                let (accent, _, clip) = boxes[1];
+                assert_eq!(accent, boxes[0].0, "accent shares the full track contour");
+                assert_eq!(clip.right(), thumb.x() + i64::from(thumb.width() / 2));
                 assert_eq!(*border, 2. * density as f32);
                 assert!(previous.is_none_or(|x| thumb.x() > x));
                 previous = Some(thumb.x());

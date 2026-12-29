@@ -2,9 +2,9 @@
 
 use crate::context::{MainContext, TaskId};
 use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
-use crate::image::{Image, ImageGicon, ImageIconProvider};
+use crate::image::{ButtonSymbol, Image, ImageGicon, ImageIconProvider};
 use crate::signal::{HandlerId, Signal};
-use crate::widget::{Button, Label, WidgetError, WidgetState};
+use crate::widget::{Button, WidgetError, WidgetState};
 use crate::widget_object::{OwnedWidget, WidgetObject};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -18,7 +18,7 @@ const TEXT_UNLOCK: usize = 1;
 const TOOLTIP_LOCK: usize = 2;
 const TOOLTIP_UNAVAILABLE: usize = 3;
 const TOOLTIP_UNLOCK: usize = 4;
-const LOCK_CONTENT_SPACING: i16 = 6;
+const LOCK_CONTENT_SPACING: u32 = 12;
 const LOCK_TEXT_MESSAGES: [&str; LOCK_TEXT_COUNT] = [
     "Lock",
     "Unlock",
@@ -29,8 +29,6 @@ const LOCK_TEXT_MESSAGES: [&str; LOCK_TEXT_COUNT] = [
 const TEXT_PROPERTIES: [&str; LOCK_TEXT_COUNT] = [
     "text-lock", "text-unlock", "tooltip-lock", "tooltip-not-authorized", "tooltip-unlock",
 ];
-const LOCK_PAGE: &str = "lock";
-const UNLOCK_PAGE: &str = "unlock";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PermissionState {
@@ -129,7 +127,7 @@ struct PendingRequest { task: TaskId, cancelled: Rc<Cell<bool>> }
 
 struct LockInner {
     button: Button,
-    content: LockContent,
+    image: Image,
     context: MainContext,
     permission: RefCell<Option<PermissionBinding>>,
     pending: RefCell<Option<PendingRequest>>,
@@ -155,42 +153,6 @@ impl Drop for LockInner {
     }
 }
 
-struct LockContent {
-    container: crate::widget_box::WidgetBox,
-    image: Image,
-    stack: crate::stack::Stack,
-    labels: [Label; 2],
-    icons: [Arc<ImageGicon>; 2],
-}
-
-impl LockContent {
-    fn new(provider: Option<Rc<dyn ImageIconProvider>>) -> Result<Self, ToolkitError> {
-        let container = crate::widget_box::WidgetBox::new(crate::box_layout::BoxOrientation::Horizontal, LOCK_CONTENT_SPACING);
-        for axis in [crate::widget_layout::WidgetLayoutAxis::Horizontal, crate::widget_layout::WidgetLayoutAxis::Vertical] {
-            container.widget().set_alignment(axis, crate::widget_layout::WidgetAlignment::Center);
-        }
-        let image = Image::new();
-        image.set_icon_provider(provider).map_err(presentation_error)?;
-        let stack = crate::stack::Stack::new();
-        let labels = [Label::new(LOCK_TEXT_MESSAGES[TEXT_LOCK]), Label::new(LOCK_TEXT_MESSAGES[TEXT_UNLOCK])];
-        for (label, name) in labels.iter().zip([LOCK_PAGE, UNLOCK_PAGE]) {
-            label.set_xalign(0.0);
-            label.widget().set_visible(true)?;
-            stack.add_named(OwnedWidget::new(label.clone()), name.to_owned()).map_err(presentation_error)?;
-        }
-        image.widget().set_visible(true)?;
-        stack.widget().set_visible(true)?;
-        container.pack_start(OwnedWidget::new(image.clone()), false, false, 0).map_err(presentation_error)?;
-        container.pack_start(OwnedWidget::new(stack.clone()), false, true, 0).map_err(presentation_error)?;
-        container.widget().set_visible(true)?;
-        let themed = |names: [&str; 2]| Arc::new(ImageGicon::Themed(names.map(Arc::<str>::from).to_vec().into()));
-        Ok(Self {
-            container, image, stack, labels,
-            icons: [themed(["changes-prevent-symbolic", "changes-prevent"]), themed(["changes-allow-symbolic", "changes-allow"])],
-        })
-    }
-}
-
 fn presentation_error(error: impl std::fmt::Display) -> ToolkitError {
     ToolkitError::message(ErrorDomain::Io, ErrorKind::InvalidArgument, format!("permission: service: {:?}", error.to_string()))
 }
@@ -203,12 +165,7 @@ impl crate::accessibility::AccessibleClass for LockAccessibleClass {
         if !accessible.get_widget().is_some_and(|w| w.shares_state_with(button.button.widget()) && !w.is_destroyed()) {
             return Ok(None);
         }
-        let label = match button.content.stack.visible_child_name().as_deref() {
-            Some(LOCK_PAGE) => &button.content.labels[TEXT_LOCK],
-            Some(UNLOCK_PAGE) => &button.content.labels[TEXT_UNLOCK],
-            _ => return Ok(None),
-        };
-        Ok(Some(label.text()))
+        Ok(Some(button.button.label()))
     }
 }
 
@@ -240,9 +197,16 @@ impl LockButton {
                 *slot = Some(t.translate(Some(crate::localization::GTK_COMPAT_TRANSLATION_DOMAIN), msg).map_err(presentation_error)?);
             }
         }
+        let button = Button::new_empty();
+        button.widget().set_constructed_type("GtkLockButton", "button");
+        button.set_image_spacing(LOCK_CONTENT_SPACING);
+        button.set_always_show_image(true)?;
+        let image = Image::new();
+        image.set_icon_provider(Some(icon_provider.unwrap_or_else(|| Rc::new(ButtonSymbol))))?;
+        image.set_pixel_size(24)?;
+        button.set_image(Some(&image))?;
         let result = Self(Rc::new(LockInner {
-            button: Button::new_empty(),
-            content: LockContent::new(icon_provider)?,
+            button, image,
             context: context.clone(),
             permission: RefCell::new(None),
             pending: RefCell::new(None),
@@ -252,10 +216,10 @@ impl LockButton {
             last_error: RefCell::new(None),
         }));
         let widget = result.widget();
-        widget.set_constructed_type("GtkLockButton", "button");
+        // Permission state owns visibility, even when an ancestor calls show_all.
+        widget.set_no_show_all(true)?;
         let weak = Rc::downgrade(&result.0);
         widget.set_owned_body_capture(move || weak.upgrade().map(|i| OwnedWidget::new(LockButton(i))))?;
-        result.button().set_child(Some(&OwnedWidget::new(result.0.content.container.clone())))?;
         widget.get_style_context().map_err(presentation_error)?.add_class("lock").map_err(presentation_error)?;
         let weak = Rc::downgrade(&result.0);
         let class = widget.style_class();
@@ -273,14 +237,14 @@ impl LockButton {
             }
         })?;
         result.0.clicked.set(Some(handler));
-        result.set_permission(permission)?;
-        result.synchronize()?;
+        if permission.is_some() { result.set_permission(permission)?; }
+        else { result.synchronize()?; }
         Ok(result)
     }
 
     pub fn widget(&self) -> WidgetState { self.0.button.widget().clone() }
     pub fn button(&self) -> Button { self.0.button.clone() }
-    pub fn image(&self) -> Image { self.0.content.image.clone() }
+    pub fn image(&self) -> Image { self.0.image.clone() }
     pub fn get_permission(&self) -> Option<Permission> { self.0.permission.borrow().as_ref().map(|b| b.permission.clone()) }
     pub fn take_error(&self) -> Option<ToolkitError> { self.0.last_error.borrow_mut().take() }
     fn record(&self, outcome: Result<(), ToolkitError>) { if let Err(e) = outcome { *self.0.last_error.borrow_mut() = Some(e); } }
@@ -354,18 +318,22 @@ impl LockButton {
         let (label, tooltip) = if state.allowed { (TEXT_LOCK, TOOLTIP_LOCK) }
             else if state.can_acquire { (TEXT_UNLOCK, TOOLTIP_UNLOCK) }
             else { (TEXT_UNLOCK, TOOLTIP_UNAVAILABLE) };
-        let content = &self.0.content;
-        content.image.set_from_gicon(Some(content.icons[label].clone()), crate::icon_set::IconSize::MENU).map_err(presentation_error)?;
-        for i in [TEXT_LOCK, TEXT_UNLOCK] {
-            content.labels[i].set_text(text[i].as_deref().unwrap_or_default())?;
+        // The padlock shows the current state. The caption names the next action.
+        let names = if state.allowed { ["changes-allow-symbolic", "changes-allow"] }
+            else { ["changes-prevent-symbolic", "changes-prevent"] };
+        let icon = ImageGicon::Themed(names.map(Arc::<str>::from).to_vec().into());
+        if self.0.image.get_gicon().0.as_deref() != Some(&icon) {
+            self.0.image.set_from_gicon(Some(Arc::new(icon)), crate::icon_set::IconSize::MENU)?;
         }
-        content.stack.set_visible_child_name(if state.allowed { LOCK_PAGE } else { UNLOCK_PAGE }).map_err(presentation_error)?;
-        if let Some(a) = self.widget().peek_accessible() { a.notify_name_changed(); }
+        let caption = text[label].as_deref().unwrap_or_default();
+        if self.0.button.label() != caption {
+            self.0.button.set_label(caption)?;
+            if let Some(a) = self.widget().peek_accessible() { a.notify_name_changed(); }
+        }
         let widget = self.widget();
         widget.set_tooltip_markup(text[tooltip].as_deref())?;
-        widget.set_sensitive(state.allowed || state.can_acquire)?;
+        widget.set_sensitive(if state.allowed { state.can_release } else { state.can_acquire })?;
         widget.set_visible(!(state.allowed && !state.can_release))?;
-        widget.queue_resize()?;
         Ok(())
     }
 
@@ -399,11 +367,6 @@ impl Drop for PendingGuard {
         if self.cancelled.get() { return; }
         if let Some(inner) = self.button.upgrade() {
             inner.pending.borrow_mut().take();
-            let button = LockButton(inner);
-            if !button.widget().is_destroyed() {
-                let outcome = button.synchronize();
-                button.record(outcome);
-            }
         }
     }
 }

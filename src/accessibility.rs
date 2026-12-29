@@ -48,6 +48,7 @@ impl AccessibleRole {
     pub const STATUSBAR: Self = Self(53);
     pub const TOGGLE_BUTTON: Self = Self(61);
     pub const HEADING: Self = Self(81);
+    pub const LINK: Self = Self(86);
     pub(crate) const LEVEL_BAR: Self = Self(101);
     pub(crate) const INFO_BAR: Self = Self(100);
 }

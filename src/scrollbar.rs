@@ -157,6 +157,7 @@ impl ScrollbarSnapshot {
         if self.range.effective_inverted {
             pos = end.checked_sub(pos - start).and_then(|v| v.checked_sub(i64::from(thumb_len))).ok_or_else(overflow_err)?;
         }
+        let slider_cross = slider_cross.min(cross);
         let cross_pos = add(cross_start, (i64::from(cross) - i64::from(slider_cross)) / 2)?;
         let thumb = if horiz {
             PixelRect::new(add(input.widget.x(), pos)?, add(input.widget.y(), cross_pos)?, thumb_len, slider_cross)?
@@ -168,7 +169,7 @@ impl ScrollbarSnapshot {
         let mut steppers = [None; SCROLLBAR_STEPPER_COUNT];
         for s in STEPPERS {
             if input.steppers[s.index()].is_some() {
-                let toward_lower = s.backward() != self.range.inverted;
+                let toward_lower = s.backward() != self.range.effective_inverted;
                 steppers[s.index()] = Some(StepperGeom { sensitive: if toward_lower { lower } else { upper } });
             }
         }
@@ -229,6 +230,7 @@ impl Scrollbar {
                 input: RefCell::new(None),
             }),
         };
+        sb.widget().set_can_focus(true)?;
         let input = RangeInput::new(&sb.widget(), Box::new(ScrollbarInputTarget(sb.downgrade())))
             .map_err(|_| ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "scrollbar: invalid metrics"))?;
         sb.inner.input.replace(Some(input));
@@ -330,9 +332,16 @@ impl Scrollbar {
                 steppers[s.index()] = Some(RangeInputStepper { bounds: border(st, rect)?, backward: s.backward(), sensitive });
             }
         }
+        // Keep the drag target as wide as the track while the visible thumb changes width.
+        let thumb = boxes.geometry.thumb;
+        let track = boxes.trough_content;
+        let hit = match self.range().get_orientation() {
+            BoxOrientation::Horizontal => PixelRect::new(thumb.x(), track.y(), thumb.width(), track.height())?,
+            BoxOrientation::Vertical => PixelRect::new(track.x(), thumb.y(), track.width(), thumb.height())?,
+        };
         Ok(RangeInputLayout {
             bounds: boxes.local, trough: border(&styles.trough, boxes.trough)?, trough_content: boxes.trough_content,
-            slider: Some(boxes.geometry.thumb), slider_border: Some(border(&styles.slider, boxes.geometry.thumb)?), steppers,
+            slider: Some(thumb), slider_border: Some(hit), steppers,
         })
     }
 
@@ -355,9 +364,12 @@ impl Scrollbar {
                 BoxOrientation::Vertical => PixelRect::new(inner.x(), start, inner.width(), len)?,
             })
         };
+        // In a short viewport, share the available length instead of overlapping the arrows.
+        let length = if orient == BoxOrientation::Horizontal { inner.width() } else { inner.height() };
+        let limit = length / (styles.steppers.len() as u32).max(1);
         let mut sizes = [None; SCROLLBAR_STEPPER_COUNT];
         for (s, st) in STEPPERS.into_iter().filter(|s| snap.steppers.contains(*s)).zip(&styles.steppers) {
-            sizes[s.index()] = Some(i64::from(gadget_extent(st, orient, stepper_content(st, orient))?));
+            sizes[s.index()] = Some(i64::from(gadget_extent(st, orient, stepper_content(st, orient))?.min(limit)));
         }
         let mut start = if orient == BoxOrientation::Horizontal { inner.x() } else { inner.y() };
         let mut end = add(start, i64::from(if orient == BoxOrientation::Horizontal { inner.width() } else { inner.height() }))?;
@@ -379,9 +391,9 @@ impl Scrollbar {
     fn draw(&self, draw: &WidgetDraw) -> Result<(), ToolkitError> {
         let alloc = draw.widget.allocation();
         if alloc.width <= 0 || alloc.height <= 0 { return Ok(()); }
-        let (local, contents, trough, geometry, steppers) = {
+        let (local, contents, trough, geometry, steppers, slider) = {
             let b = self.gadget_boxes(self.inner.range.get_value())?;
-            (b.local, b.contents, b.trough, b.geometry, b.steppers)
+            (b.local, b.contents, b.trough, b.geometry, b.steppers, b.styles.slider)
         };
         let w = self.widget();
         let input = self.input();
@@ -407,7 +419,8 @@ impl Scrollbar {
             pass.node(&[contents_node, trough_node, (FILL_NODE, &[cls][..], trough_flags)], fill, NodeInk::Box)?;
         }
         if w.has_visible_focus()? { pass.node(&[contents_node, trough_node], trough, NodeInk::Focus)?; }
-        pass.node(&[contents_node, trough_node, (SLIDER_NODE, &[][..], flags(RangeLocation::Slider)?)], geometry.thumb, NodeInk::Box)?;
+        // Paint the same CSS animation sample used to measure the thumb.
+        pass.painter.gadget(&CssGadget::new(slider)?, geometry.thumb.translated(pass.origin.0, pass.origin.1)?)?;
         let horiz = snap.range.orientation == BoxOrientation::Horizontal;
         for s in STEPPERS {
             let Some(rect) = steppers[s.index()] else { continue; };
@@ -416,7 +429,12 @@ impl Scrollbar {
                 (true, true) => STEPPER_ARROW_LEFT, (true, false) => STEPPER_ARROW_RIGHT,
                 (false, true) => STEPPER_ARROW_UP, (false, false) => STEPPER_ARROW_DOWN,
             };
-            pass.node(&[contents_node, (STEPPER_NODE, &[cls][..], flags(RangeLocation::Stepper(s.index()))?)], rect, NodeInk::Arrow(angle))?;
+            let state = if geometry.steppers[s.index()].is_some_and(|g| !g.sensitive) {
+                flags(RangeLocation::None)?.union(WidgetPathState::INSENSITIVE)
+            } else {
+                flags(RangeLocation::Stepper(s.index()))?
+            };
+            pass.node(&[contents_node, (STEPPER_NODE, &[cls][..], state)], rect, NodeInk::Arrow(angle))?;
         }
         pass.painter.finish(&draw.context)
     }
@@ -496,6 +514,11 @@ impl ScrollbarStyles {
         let child = |p: &StyleCapture, name: &str, cls: &[&str]| p.clone().child(name, cls, flags).map_err(|_| style_err());
         let contents = child(&root, CONTENTS_NODE, &[])?;
         let trough = child(&contents, TROUGH_NODE, &[])?;
+        let mut thumb_flags = sb.input().map_or(flags, |i| {
+            WidgetPathState::from_bits(i.gadget_state(RangeLocation::Slider).bits()).unwrap_or(flags)
+        });
+        if w.has_visible_focus()? { thumb_flags = thumb_flags.union(WidgetPathState::ACTIVE); }
+        let slider = trough.clone().child(SLIDER_NODE, &[], thumb_flags)?.computed();
         let snap = sb.snapshot();
         let fill = snap.range.show_fill_level.then(|| {
             let cls = if snap.range.effective_inverted { FILL_BOTTOM_CLASS } else { FILL_TOP_CLASS };
@@ -510,7 +533,7 @@ impl ScrollbarStyles {
         }
         Ok(Self {
             root: root.computed(), contents: contents.computed(), trough: trough.computed(),
-            slider: child(&trough, SLIDER_NODE, &[])?.computed(), fill, steppers,
+            slider, fill, steppers,
         })
     }
 
@@ -571,6 +594,25 @@ impl ScrollbarWidgetClass {
     }
 }
 
+pub(crate) fn navigation_action(e: &WidgetEvent) -> Option<RangeAction> {
+    let mask = crate::accelerator::AcceleratorPolicy::default().get_default_mod_mask();
+    if !e.widget.is_effectively_sensitive() || e.event.get_state().unwrap_or(0) & mask != 0 {
+        return None;
+    }
+    let key = e.event.get_keyval().and_then(crate::keysym::keyval_name);
+    Some(match key.as_deref() {
+        Some("Left" | "KP_Left") => RangeAction::StepLeft,
+        Some("Right" | "KP_Right") => RangeAction::StepRight,
+        Some("Up" | "KP_Up") => RangeAction::StepUp,
+        Some("Down" | "KP_Down") => RangeAction::StepDown,
+        Some("Page_Up" | "Prior" | "KP_Page_Up" | "KP_Prior") => RangeAction::PageUp,
+        Some("Page_Down" | "Next" | "KP_Page_Down" | "KP_Next") => RangeAction::PageDown,
+        Some("Home" | "KP_Home") => RangeAction::Start,
+        Some("End" | "KP_End") => RangeAction::End,
+        _ => return None,
+    })
+}
+
 impl WidgetClass for ScrollbarWidgetClass {
     fn preferred_size(&self, _: &WidgetState, axis: crate::widget_layout::WidgetLayoutAxis, _: i32) -> WidgetAxisSize {
         self.measure(if axis == crate::widget_layout::WidgetLayoutAxis::Horizontal { BoxOrientation::Horizontal } else { BoxOrientation::Vertical })
@@ -606,7 +648,10 @@ impl WidgetClass for ScrollbarWidgetClass {
         Ok(false)
     }
     fn key_press_event(&self, e: &WidgetEvent) -> bool {
-        self.input().is_some_and(|i| i.key_press(e)) || e.widget.key_event_default(e)
+        if self.input().is_some_and(|i| i.key_press(e)) { return true; }
+        if e.widget.key_event_default(e) { return true; }
+        let Some(action) = navigation_action(e) else { return false; };
+        self.0.upgrade().is_some_and(|i| i.range.move_slider(action).is_ok())
     }
     fn grab_notify(&self, _: &WidgetState, was_shadowed: bool) {
         if let Some(i) = self.input() { i.grab_notify(was_shadowed); }

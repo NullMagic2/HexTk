@@ -320,20 +320,20 @@ impl ShmSurface {
             }
         }
         if !defer {
-            self.retry_pending(wl, shm, surface, scale)?;
+            let _ = self.retry_pending(wl, shm, surface, scale)?;
         }
         Ok(())
     }
 
     pub(crate) fn retry_pending(&mut self, wl: &WaylandClientLib, shm: *mut WlProxy,
-                         surface: *mut WlProxy, scale: i32) -> Result<(), String> {
+                         surface: *mut WlProxy, scale: i32) -> Result<bool, String> {
         if self.pending.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let (w, h, alpha) = (self.width, self.height, self.alpha);
         // Coalesce in backing until wl_buffer.release. Never write a busy slot.
         let Some(idx) = self.slots.iter().position(|s| s.as_ref().is_none_or(|s| !s.is_busy())) else {
-            return Ok(());
+            return Ok(false);
         };
         if self.slots[idx].is_none() {
             self.slots[idx] = Some(ShmSlot::create(wl, shm, w, h, alpha)?);
@@ -377,7 +377,7 @@ impl ShmSurface {
             // wl_surface.commit (opcode 6)
             wl.call(surface, 6, &mut []);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn backing_pixels(&self) -> (u32, u32, &[RgbaPixel]) {

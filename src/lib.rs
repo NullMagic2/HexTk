@@ -191,6 +191,7 @@ pub use cell_renderer::{
 
 pub use tree_view_column::{TreeColumnProperty, TreeColumnSizing, TreeViewColumn};
 
+pub use menu::SlidingController;
 pub use menu::{
     CheckMenuItem, ImageMenuEnvironment, ImageMenuItem, Menu, MenuActivateCurrent, MenuBar,
     MenuCycleFocus, MenuDetach, MenuDetacher, MenuDirection, MenuEnvironment, MenuErrorCause,
@@ -950,6 +951,9 @@ pub use dmabuf::{
 pub use cell_renderer::{CellRendererSpin, CellRendererSpinner};
 
 pub use gl_area::GlArea;
-pub use lock_button::{LockButton, Permission};
+pub use lock_button::{
+    LockButton, LockButtonNotification, LockButtonValue, Permission, PermissionAction,
+    PermissionBackend, PermissionFuture, PermissionState,
+};
 pub use invisible::Invisible;
 pub use places_sidebar::PlacesSidebar;

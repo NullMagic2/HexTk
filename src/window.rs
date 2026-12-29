@@ -1227,6 +1227,7 @@ impl Window {
     pub(crate) fn set_popover_position(&self, widget: &WidgetState, position: PopoverPosition, pointing: GdkRectangle) -> bool {
         let mut popovers = self.inner.popovers.borrow_mut();
         let Some(entry) = popovers.iter_mut().find(|e| e.holds(widget)) else { return false; };
+        if entry.position == position && entry.pointing == pointing { return false; }
         entry.position = position;
         entry.pointing = pointing;
         true
@@ -1828,7 +1829,9 @@ impl Window {
         } else {
             self.inner.mnemonics.focused.set(false);
             let _ = self.set_mnemonics_visible(false);
-            if !self.widget().get_window().is_some_and(|n| n.has_toplevel_focus_window()) {
+            // Non-focusable hosts can receive focus-out during a popup grab
+            // without losing input ownership. Match is_focused_for_input().
+            if self.accept_focus() && !self.widget().get_window().is_some_and(|n| n.has_toplevel_focus_window()) {
                 self.sync_backdrop_state(true);
                 self.popdown_active_widget_menu();
             }

@@ -39,13 +39,16 @@ pub(crate) const MENU_HORIZONTAL_OFFSET_PROPERTY: &str = "horizontal-offset";
 pub(crate) const MENU_VERTICAL_OFFSET_PROPERTY: &str = "vertical-offset";
 pub(crate) const DEFAULT_MENU_HORIZONTAL_OFFSET: i32 = -2;
 pub(crate) const DEFAULT_MENU_VERTICAL_OFFSET: i32 = 0;
+pub const DEFAULT_MENU_SUBMENU_OVERLAP: i32 = 6;
+const DEFAULT_MENU_ARROW_SIZE: i32 = 12;
 pub(crate) const MENU_ITEM_TOGGLE_SPACING_PROPERTY: &str = "toggle-spacing";
-pub(crate) const DEFAULT_MENU_ITEM_TOGGLE_SPACING: i32 = 5;
+pub(crate) const DEFAULT_MENU_ITEM_TOGGLE_SPACING: i32 = 10;
 pub(crate) const MENU_ITEM_HORIZONTAL_PADDING_PROPERTY: &str = "horizontal-padding";
 pub(crate) const DEFAULT_MENU_ITEM_HORIZONTAL_PADDING: i32 = 0;
 const MENU_INDICATOR_DEFAULT_SIZE: u32 = crate::check_button::DEFAULT_CHECK_INDICATOR_SIZE;
 const MENU_SHELL_RELEASE_GUARD_MILLISECONDS: u32 = 500;
 const MENU_SUBMENU_POPDOWN_DELAY: std::time::Duration = std::time::Duration::from_millis(1_000);
+const MENU_SUBMENU_STEER_WINDOW: std::time::Duration = std::time::Duration::from_millis(350);
 const MENU_PLACEMENT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn menu_err(kind: ErrorKind, msg: &'static str) -> ToolkitError {
@@ -61,6 +64,36 @@ struct MenuPointerState {
     button: u32,
     activation_time: u32,
     activated_submenu: bool,
+}
+
+#[derive(Clone, Copy)]
+struct MenuSubmenuSteer {
+    origin: [f64; 2],
+    last_x: f64,
+    edge_x: f64,
+    edge_y0: f64,
+    edge_y1: f64,
+    opening_right: bool,
+    until: std::time::Instant,
+}
+
+impl MenuSubmenuSteer {
+    fn contains_advancing(&mut self, x: f64, y: f64, now: std::time::Instant) -> bool {
+        if now > self.until { return false; }
+        let dx_total = self.edge_x - self.origin[0];
+        if dx_total.abs() < 1.0 { return false; }
+        let advancing = if self.opening_right { x >= self.last_x - 1.0 } else { x <= self.last_x + 1.0 };
+        if !advancing { return false; }
+        let t = ((x - self.origin[0]) / dx_total).clamp(0.0, 1.0);
+        let lo = self.origin[1] + (self.edge_y0 - self.origin[1]) * t - 4.0;
+        let hi = self.origin[1] + (self.edge_y1 - self.origin[1]) * t + 4.0;
+        if y >= lo && y <= hi {
+            self.last_x = x;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -226,7 +259,8 @@ impl MenuItem {
 
     fn toggle_spacing(&self) -> Result<i32, ToolkitError> { style_integer(&self.widget(), MENU_ITEM_TOGGLE_SPACING_PROPERTY) }
     fn indicator_toggle_request(&self) -> Result<i32, ToolkitError> {
-        Ok(match self.indicator_capture()? { Some(i) => i.size()?[0], None => 0 })
+        let Some(ind) = self.indicator_capture()? else { return Ok(0); };
+        Ok(ind.size()?[0].saturating_add(self.toggle_spacing()?))
     }
 
     fn image_toggle_request(&self) -> Result<i32, ToolkitError> {
@@ -291,14 +325,15 @@ pub(crate) struct MenuItemContentGeometry {
 impl MenuItemLayoutCapture {
     fn pack_of(item: &MenuItem) -> MenuPackDirection {
         item.parent_shell()
-            .and_then(|p| p.0.state.borrow().bar.upgrade().map(MenuBar))
+            .and_then(|p| p.as_menu_bar())
             .map_or(MenuPackDirection::LeftToRight, |b| b.get_child_pack_direction())
     }
 
     pub(crate) fn capture(item: &MenuItem) -> Result<Self, ToolkitError> {
         let direction = item.widget().direction();
-        let draw_arrow = item.get_submenu().is_some() && !item.0.arrow.in_bar.get();
-        let has_arrow = draw_arrow || item.get_reserve_indicator();
+        let owns_submenu = item.get_submenu().is_some() && !item.0.arrow.in_bar.get();
+        let draw_arrow = owns_submenu && !item.submenu_is_mapped();
+        let has_arrow = owns_submenu || item.get_reserve_indicator();
         let css = item.css_observation(if has_arrow { MenuItemCssTarget::Arrow } else { MenuItemCssTarget::Owner })?;
         let ctx = item.widget().get_style_context().map_err(menu_native_error)?;
         let arrow = if has_arrow {
@@ -321,11 +356,13 @@ impl MenuItemLayoutCapture {
         let Some(arrow) = self.arrow.as_ref() else { return Ok([0, 0]); };
         let s = arrow.computed();
         let ins = crate::css_paint::css_gadget_insets(s.clone()).map_err(menu_native_error)?;
-        Ok([(i64::from(s.minimum_width) + ins.horizontal()).max(0) as i32, (i64::from(s.minimum_height) + ins.vertical()).max(0) as i32])
+        let w = if s.minimum_width > 0 { i64::from(s.minimum_width) } else { i64::from(DEFAULT_MENU_ARROW_SIZE) };
+        let h = if s.minimum_height > 0 { i64::from(s.minimum_height) } else { i64::from(DEFAULT_MENU_ARROW_SIZE) };
+        Ok([(w + ins.horizontal()).max(0) as i32, (h + ins.vertical()).max(0) as i32])
     }
 
     pub(crate) fn child_constraint(&self, axis: WidgetLayoutAxis, for_size: i32) -> Result<i32, ToolkitError> {
-        Ok(if axis == WidgetLayoutAxis::Vertical && for_size >= 0 { for_size.saturating_sub(self.arrow_size()?[1]).max(0) } else { -1 })
+        Ok(if axis == WidgetLayoutAxis::Vertical && for_size >= 0 { for_size.saturating_sub(self.arrow_size()?[0]).max(0) } else { -1 })
     }
 
     pub fn measure(&self, axis: WidgetLayoutAxis, child: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError> {
@@ -343,7 +380,7 @@ impl MenuItemLayoutCapture {
         Ok(size)
     }
 
-    pub(crate) fn geometry(&self, origin: GdkRectangle, mut content: GdkRectangle) -> Result<MenuItemContentGeometry, ToolkitError> {
+    pub(crate) fn geometry(&self, mut content: GdkRectangle) -> Result<MenuItemContentGeometry, ToolkitError> {
         let ltr = self.direction == WidgetLayoutDirection::LeftToRight;
         if self.toggle < 0 { return Err(toggle_err()); }
         if self.pack.horizontal() {
@@ -355,7 +392,7 @@ impl MenuItemLayoutCapture {
         }
         let arrow = if self.arrow.is_some() {
             let [width, height] = self.arrow_size()?;
-            let x = if ltr { content.x + content.width - width } else { content.x += width; origin.x };
+            let x = if ltr { content.x + content.width - width } else { let left = content.x; content.x += width; left };
             let y = content.y + (content.height - height) / 2;
             content.width -= width;
             Some(GdkRectangle { x, y, width, height })
@@ -381,7 +418,9 @@ impl MenuItemLayoutCapture {
         let ltr = self.direction == WidgetLayoutDirection::LeftToRight;
         if let Some(ind) = &self.indicator {
             let [width, height] = ind.size()?;
-            let x = if ltr { content.x + (self.toggle - width) / 2 } else { content.x + content.width - self.toggle + (self.toggle - width) / 2 };
+            // Align with image items. The gap belongs on the caption side of the slot.
+            let inset = (self.toggle - item.toggle_spacing()? - width).max(0) / 2;
+            let x = if ltr { content.x + inset } else { content.x + content.width - width - inset };
             let alloc = GdkRectangle { x, y: content.y + (content.height - height) / 2, width, height };
             item.0.arrow.indicator.set(Some(alloc));
             let s = ind.style.computed();
@@ -423,9 +462,14 @@ impl MenuItemLayoutCapture {
         let item = self.item.upgrade().ok_or_else(stale_err)?;
         if let (true, Some(arrow)) = (self.draw_arrow, self.arrow.as_ref()) {
             let alloc = item.0.arrow.gadget.get().ok_or_else(stale_err)?.unwrap_or(origin);
-            if let Some(c) = menu_draw_gadget_box(context, alloc, arrow.computed())? {
-                let p = menu_icon_request(context, c).paint(arrow).map_err(menu_native_error)?;
-                context.paint_vector_paints(&p.clipped_fills).map_err(menu_native_error)?;
+            let style = arrow.computed();
+            if let Some(c) = menu_draw_gadget_box(context, alloc, style.clone())? {
+                if matches!(style.icon_source, Some(crate::css::CssIconSource::Image(_))) {
+                    let p = menu_icon_request(context, c).paint(arrow).map_err(menu_native_error)?;
+                    context.paint_vector_paints(&p.clipped_fills).map_err(menu_native_error)?;
+                } else {
+                    paint_submenu_arrow_triangle(context, c, self.direction == WidgetLayoutDirection::RightToLeft, style.color)?;
+                }
             }
         }
         if let (Some(ind), Some(alloc)) = (&self.indicator, item.0.arrow.indicator.get()) {
@@ -462,6 +506,40 @@ fn menu_icon_request(context: &WidgetDrawContext, c: GdkRectangle) -> crate::css
         image_resources: None,
         image_decode_options: crate::png::PngDecodeOptions { unmarked_profile: Some(crate::color::RgbProfile::Srgb), ..Default::default() },
     }
+}
+
+fn paint_submenu_arrow_triangle(
+    context: &WidgetDrawContext,
+    bounds: GdkRectangle,
+    left: bool,
+    color: crate::color::ProfiledColor,
+) -> Result<(), ToolkitError> {
+    if bounds.width <= 0 || bounds.height <= 0 || color.alpha() <= 0.0 { return Ok(()); }
+    let cx = f64::from(bounds.x) + f64::from(bounds.width) * 0.5;
+    let cy = f64::from(bounds.y) + f64::from(bounds.height) * 0.5;
+    let side = f64::from(bounds.width.min(bounds.height)).clamp(6.0, 14.0);
+    let half_w = (side * 0.25).clamp(2.25, 3.5);
+    let half_h = (side * 0.38).clamp(3.5, 5.0);
+    let pts = if left {
+        [[cx + half_w, cy - half_h], [cx - half_w, cy], [cx + half_w, cy + half_h]]
+    } else {
+        [[cx - half_w, cy - half_h], [cx + half_w, cy], [cx - half_w, cy + half_h]]
+    };
+    let mut b = crate::vector_path::PathBuilder::new();
+    b.push(crate::vector_path::PathCommand::Move(crate::vector_path::PathPoint::new(pts[0][0], pts[0][1])?))?;
+    b.push(crate::vector_path::PathCommand::Line(crate::vector_path::PathPoint::new(pts[1][0], pts[1][1])?))?;
+    b.push(crate::vector_path::PathCommand::Line(crate::vector_path::PathPoint::new(pts[2][0], pts[2][1])?))?;
+    b.push(crate::vector_path::PathCommand::Close)?;
+    let path = std::sync::Arc::new(b.snapshot().flatten(FlattenOptions::default())?);
+    let fill = crate::vector_render::VectorClippedPaintFill {
+        fill: crate::vector_render::VectorPaintFill {
+            path,
+            rule: crate::vector_path::PathFillRule::NonZero,
+            paint: crate::vector_render::VectorPaint::Solid(color),
+        },
+        clip: None,
+    };
+    context.paint_vector_paints(&[fill]).map_err(menu_native_error)
 }
 
 /// A shared foreign failure; equality compares identity rather than native error values.
@@ -822,6 +900,7 @@ impl MenuItem {
         }
         self.0.arrow.update();
         if self.widget().has_container_parent() { self.widget().queue_resize()?; }
+        if let Some(parent) = self.parent_shell() { parent.refresh_slider(); }
         self.widget().notify_property("submenu");
         Ok(())
     }
@@ -891,9 +970,14 @@ impl MenuItem {
 
     pub fn parent_shell(&self) -> Option<MenuShell> { self.0.state.borrow().shell.upgrade().and_then(MenuShell::from_inner) }
     pub fn is_selected(&self) -> bool { self.0.state.borrow().selected }
+    pub(crate) fn submenu_is_mapped(&self) -> bool {
+        self.get_submenu().is_some_and(|s| s.widget().is_visible() && s.widget().get_mapped())
+    }
     pub fn is_selectable(&self) -> bool {
         !self.is_separator_item() && (self.kind() != MenuItemKind::Plain || self.button().get_child().is_some())
-            && self.widget().is_visible() && self.widget().is_effectively_sensitive() && !self.widget().is_destroyed()
+            && !(self.get_submenu().is_some() && self.parent_shell().is_some_and(|s| s.slider().is_some()) && !sliding::has_menu(self))
+            && self.widget().is_visible() && self.widget().is_child_visible()
+            && self.widget().is_effectively_sensitive() && !self.widget().is_destroyed()
     }
 
     pub fn select(&self) -> Result<(), ToolkitError> { self.live()?; self.0.class.select(self)?; self.0.selected.emit(self); Ok(()) }
@@ -901,13 +985,19 @@ impl MenuItem {
 
     fn set_selected_raw(&self, selected: bool) -> Result<(), ToolkitError> {
         self.0.state.borrow_mut().selected = selected;
-        if selected { self.widget().set_state_flags(WidgetStateFlags::PRELIGHT, false)?; }
-        else { self.popdown_submenu()?; self.widget().unset_state_flags(WidgetStateFlags::PRELIGHT)?; }
+        if let Some(slider) = self.parent_shell().and_then(|p| p.slider()) {
+            slider.highlight(selected.then_some(self.id()))?;
+        }
+        let flags = WidgetStateFlags::from_bits(WidgetStateFlags::PRELIGHT.bits() | WidgetStateFlags::SELECTED.bits())
+            .unwrap_or(WidgetStateFlags::PRELIGHT);
+        if selected { self.widget().set_state_flags(flags, false)?; }
+        else { self.popdown_submenu()?; self.widget().unset_state_flags(flags)?; }
         self.widget().queue_draw()?;
         Ok(())
     }
 
     fn select_default(&self) -> Result<(), ToolkitError> {
+        self.set_selected_raw(true)?;
         if let Some(sub) = self.get_submenu() {
             let touch = self.widget().current_event_runtime()?.as_ref()
                 .and_then(crate::context::EventRuntime::get_current_event)
@@ -915,7 +1005,7 @@ impl MenuItem {
                 .is_some_and(|d| d.get_source() == GdkInputSource::Touchscreen);
             if !touch && !sub.widget().get_mapped() { self.popup_submenu(true)?; }
         }
-        self.set_selected_raw(true)
+        Ok(())
     }
 
     fn cancel_submenu_popup(&self) -> bool { self.0.submenu_timer.borrow_mut().take().is_some() }
@@ -980,23 +1070,55 @@ impl MenuItem {
             let flip = if vertical { GdkAnchorHints::FLIP_Y } else { GdkAnchorHints::FLIP_X };
             sub.set_property(MenuProperty::AnchorHints, MenuPropertyValue::AnchorHints(flip.union(GdkAnchorHints::SLIDE).union(GdkAnchorHints::RESIZE)))?;
             if vertical {
-                let hint = if parent.0.state.borrow().bar.strong_count() != 0 { GdkWindowTypeHint::DropdownMenu } else { GdkWindowTypeHint::PopupMenu };
+                let hint = if parent.as_menu_bar().is_some() { GdkWindowTypeHint::DropdownMenu } else { GdkWindowTypeHint::PopupMenu };
                 sub.set_property(MenuProperty::MenuTypeHint, MenuPropertyValue::TypeHint(hint))?;
+                sub.set_property(MenuProperty::RectAnchorDx, MenuPropertyValue::Integer(0))?;
+                sub.set_property(MenuProperty::RectAnchorDy, MenuPropertyValue::Integer(0))?;
             } else {
-                let pad = |w: WidgetState| -> Result<_, ToolkitError> { Ok(w.get_style_context().map_err(menu_native_error)?.capture().map_err(menu_native_error)?.computed().padding) };
-                let (pp, mp) = (pad(parent.widget())?, pad(sub.widget())?);
+                let computed = |w: WidgetState| -> Result<CssComputedStyle, ToolkitError> {
+                    Ok(w.get_style_context().map_err(menu_native_error)?.capture().map_err(menu_native_error)?.computed())
+                };
+                let (ps, is) = (computed(parent.widget())?, computed(self.widget())?);
+                let (p_left, _, p_right, _) = menu_frame_insets(&parent.widget(), &ps);
                 let (h, v) = (sub.submenu_offset(MENU_HORIZONTAL_OFFSET_PROPERTY)?, sub.submenu_offset(MENU_VERTICAL_OFFSET_PROPERTY)?);
-                let x = match dir { MenuSubmenuDirection::Right => h + pp.right as i32 + mp.left as i32, MenuSubmenuDirection::Left => -(h + pp.left as i32 + mp.right as i32) };
-                sub.set_property(MenuProperty::RectAnchorDy, MenuPropertyValue::Integer(v - mp.top as i32))?;
+                let desired_overlap = if h == DEFAULT_MENU_HORIZONTAL_OFFSET {
+                    DEFAULT_MENU_SUBMENU_OVERLAP
+                } else {
+                    (-h).max(0)
+                };
+                let (side_inset, item_side_pad) = match dir {
+                    MenuSubmenuDirection::Right => (p_right, is.padding.right as i32),
+                    MenuSubmenuDirection::Left => (p_left, is.padding.left as i32),
+                };
+                // Limit overlap to the parent's outer margin + half item padding so trailing shortcuts stay clear,
+                // while keeping frames in contact without doubled borders when space is tight.
+                let max_overlap = (side_inset + (item_side_pad / 2).min(2)).max(1);
+                let overlap = desired_overlap.clamp(1.min(side_inset.max(1)), max_overlap);
+                let x = match dir {
+                    MenuSubmenuDirection::Right => p_right - overlap,
+                    MenuSubmenuDirection::Left => -(p_left - overlap),
+                };
+                let item_h = {
+                    let a = self.widget().allocation().height;
+                    if a > 0 { a } else { self.widget().preferred_axis(WidgetLayoutAxis::Vertical, -1).map_or(32, |s| s.natural.max(1)) }
+                };
+                let (sub_top_inset, first_center) = sub.first_selectable_row_center_offset()?;
+                let dy = (item_h / 2) - (sub_top_inset + first_center) + v;
+                sub.set_property(MenuProperty::RectAnchorDy, MenuPropertyValue::Integer(dy))?;
                 sub.set_property(MenuProperty::RectAnchorDx, MenuPropertyValue::Integer(x))?;
             }
+            let rtl = self.widget().direction() == WidgetLayoutDirection::RightToLeft;
             let left = !vertical && dir == MenuSubmenuDirection::Left;
-            sub.popup_at_widget_with_event(
-                &self.widget(),
-                if vertical { GdkGravity::SouthWest } else if left { GdkGravity::NorthWest } else { GdkGravity::NorthEast },
-                if left { GdkGravity::NorthEast } else { GdkGravity::NorthWest },
-                trigger,
-            )?;
+            let (widget_anchor, menu_anchor) = if vertical {
+                let trailing = parent.slider().is_some() && parent.items().iter().rev()
+                    .find(|i| i.widget().is_visible()).is_some_and(|i| i.id() == self.id());
+                if rtl != trailing { (GdkGravity::SouthEast, GdkGravity::NorthEast) } else { (GdkGravity::SouthWest, GdkGravity::NorthWest) }
+            } else if left {
+                (GdkGravity::NorthWest, GdkGravity::NorthEast)
+            } else {
+                (GdkGravity::NorthEast, GdkGravity::NorthWest)
+            };
+            sub.popup_at_widget_with_event(&self.widget(), widget_anchor, menu_anchor, trigger)?;
         }
         self.widget().queue_draw()?;
         Ok(())
@@ -1012,7 +1134,11 @@ impl MenuItem {
     }
 
     pub fn activate(&self) -> Result<(), ToolkitError> {
-        self.live()?; self.0.class.activate(self)?;
+        self.live()?;
+        if let Some(slider) = self.parent_shell().and_then(|p| p.slider()) {
+            slider.activated(self)?;
+        }
+        self.0.class.activate(self)?;
         if !self.widget().is_destroyed() { self.0.activated.emit(self); }
         Ok(())
     }
@@ -1364,6 +1490,8 @@ pub struct MenuMoveSelected { pub shell: MenuShell, pub distance: i32 }
 #[derive(Clone)]
 pub struct MenuCycleFocus { pub shell: MenuShell, pub direction: WidgetFocusDirection }
 
+/// Override individual policies and inherit the remaining shell behavior.
+/// Call the matching `*_default` method to extend a policy without redispatch.
 pub trait MenuShellClass {
     fn insert(&self, shell: &MenuShell, item: &MenuItem, position: i32) -> Result<(), ToolkitError> { shell.insert_default(item, position) }
     fn select_item(&self, shell: &MenuShell, item: &MenuItem) -> Result<(), ToolkitError> { shell.select_item_default(item) }
@@ -1388,9 +1516,6 @@ impl MenuShellClass for PopupMenuShellClass {
     fn deactivate(&self, shell: &MenuShell) -> Result<(), ToolkitError> {
         let parent = shell.get_parent_shell();
         let menu = shell.as_menu().ok_or_else(stale_err)?;
-        let mut p = shell.0.pointer.get();
-        p.activation_time = 0;
-        shell.0.pointer.set(p);
         menu.popdown()?;
         if let Some(parent) = parent { parent.deactivate()?; }
         Ok(())
@@ -1448,11 +1573,13 @@ struct ShellState {
     active: bool,
     popup_parent: Weak<ShellInner>,
     take_focus: bool,
-    menu: Weak<MenuInner>,
-    bar: Weak<MenuBarInner>,
 }
 
+// Exactly one owner. Rows, controllers and popup ancestry use weak handles.
+enum WeakShellHost { Standalone, Popup(Weak<MenuInner>), Bar(Weak<MenuBarInner>) }
+
 struct ShellInner {
+    host: WeakShellHost,
     id: MenuShellId,
     widget: WidgetState,
     owner: OwnerId,
@@ -1475,6 +1602,7 @@ struct ShellInner {
     in_unselectable_item: Cell<bool>,
     delivering: Cell<bool>,
     pointer: Cell<MenuPointerState>,
+    steer: Cell<Option<MenuSubmenuSteer>>,
     base_handler: Cell<Option<HandlerId>>,
     class_error: Cell<Option<ToolkitError>>,
     model_binding: RefCell<Option<Rc<MenuModelBinding>>>,
@@ -1495,8 +1623,15 @@ impl Drop for ShellInner {
     }
 }
 
+// Keep the concrete host alive for the lifetime of a public shell handle.
 #[derive(Clone)]
-pub struct MenuShell(Rc<ShellInner>, Option<Rc<MenuInner>>);
+enum ShellHost { Standalone, Popup(Menu), Bar(MenuBar) }
+
+/// Structural base for Menu and MenuBar. Owns the ordered rows, active selection,
+/// input routing and popup ancestry. The host supplies geometry and painting.
+/// Use `shell()` on a visual menu, or `with_class` for a custom host.
+#[derive(Clone)]
+pub struct MenuShell(Rc<ShellInner>, ShellHost);
 
 #[derive(Clone)]
 pub struct WeakMenuShell(Weak<ShellInner>);
@@ -1518,15 +1653,24 @@ impl WidgetObject for MenuShell {
 impl MenuShell {
     pub fn new(environment: &MenuEnvironment) -> Self { Self::with_class(environment, Rc::new(StandardMenuShellClass)) }
     pub fn with_class(environment: &MenuEnvironment, class: Rc<dyn MenuShellClass>) -> Self {
-        Self::with_widget(environment, class, WidgetState::new_builtin("GtkMenuShell", "widget"))
+        let inner = Self::with_widget(environment, class, WeakShellHost::Standalone,
+            WidgetState::new_builtin("GtkMenuShell", "widget"));
+        let shell = Self(inner, ShellHost::Standalone);
+        let weak = shell.downgrade();
+        shell.widget().set_owned_body_capture(move || weak.upgrade().map(OwnedWidget::new))
+            .expect("fresh menu shell retains its body");
+        shell
     }
 
-    fn with_widget(environment: &MenuEnvironment, class: Rc<dyn MenuShellClass>, widget: WidgetState) -> Self {
-        let shell = Self(Rc::new(ShellInner {
+    fn with_widget(
+        environment: &MenuEnvironment, class: Rc<dyn MenuShellClass>, host: WeakShellHost, widget: WidgetState,
+    ) -> Rc<ShellInner> {
+        let inner = Rc::new(ShellInner {
+            host,
             id: MenuShellId(OwnerId::new()), widget, owner: OwnerId::new(), environment: environment.clone(), class,
             state: RefCell::new(ShellState {
                 revision: 0, children: Vec::new(), selected: None, active: false,
-                popup_parent: Weak::new(), take_focus: true, menu: Weak::new(), bar: Weak::new(),
+                popup_parent: Weak::new(), take_focus: true,
             }),
             inserted: Signal::new(), deactivated: Signal::new(), cancelled: Signal::new(),
             selection_done: Signal::new(), activate_current: Signal::new(), move_current: Signal::new(),
@@ -1534,29 +1678,30 @@ impl MenuShell {
             take_focus_handlers: RefCell::new(Vec::new()), ordinary_grab: RefCell::new(None),
             seat_grab: RefCell::new(None), ignore_enter: Cell::new(false), keyboard_mode: Cell::new(false),
             in_unselectable_item: Cell::new(false), delivering: Cell::new(false),
-            pointer: Cell::new(MenuPointerState::default()), base_handler: Cell::new(None),
+            pointer: Cell::new(MenuPointerState::default()), steer: Cell::new(None), base_handler: Cell::new(None),
             class_error: Cell::new(None), model_binding: RefCell::new(None),
-        }), None);
-        let weak = Rc::downgrade(&shell.0);
-        let h = shell.widget().connect_changed(move |c| {
+        });
+        let weak = WeakMenuShell(Rc::downgrade(&inner));
+        let h = inner.widget.connect_changed(move |c| {
             if matches!(c, WidgetChange::Destroyed) {
-                if let Some(s) = weak.upgrade().and_then(MenuShell::from_inner) { s.retire_base(); }
+                if let Some(s) = weak.upgrade() { s.retire_base(); }
             }
         }).expect("fresh menu shell state is live");
-        shell.0.base_handler.set(Some(h));
+        inner.base_handler.set(Some(h));
         let mask = GdkEventMask::KEY_PRESS.union(GdkEventMask::BUTTON_PRESS).union(GdkEventMask::BUTTON_RELEASE)
             .union(GdkEventMask::SCROLL).union(GdkEventMask::SMOOTH_SCROLL)
             .union(GdkEventMask::ENTER_NOTIFY).union(GdkEventMask::LEAVE_NOTIFY).union(GdkEventMask::POINTER_MOTION);
         for phase in [crate::event_controller::PropagationPhase::Target, crate::event_controller::PropagationPhase::Bubble] {
             let ctrl = crate::event_controller::EventController::with_class_mask(
-                &shell.widget(), Rc::new(MenuShellInputController(shell.downgrade())), mask,
+                &inner.widget, Rc::new(MenuShellInputController(WeakMenuShell(Rc::downgrade(&inner)))), mask,
             ).expect("fresh menu shell accepts its input controller");
             ctrl.set_propagation_phase(phase).expect("new menu shell controller is attached");
         }
-        shell
+        inner
     }
 
     fn retire_base(&self) {
+        if let Some(slider) = self.slider() { slider.retire(); }
         self.0.inserted.disconnect_all();
         self.0.deactivated.disconnect_all();
         self.0.cancelled.disconnect_all();
@@ -1567,13 +1712,13 @@ impl MenuShell {
         self.0.cycle_focus.disconnect_all();
         let g = self.0.ordinary_grab.borrow_mut().take();
         if let Some(g) = g { g.retire(); }
-        self.set_entry_policy(false);
-        self.0.pointer.set(MenuPointerState::default());
+        self.reset_input();
+        self.release_seat();
         self.0.model_binding.borrow_mut().take();
-        let (children, menu) = {
+        let children = {
             let mut s = self.0.state.borrow_mut();
             s.revision += 1; s.selected = None; s.active = false; s.popup_parent = Weak::new();
-            (std::mem::take(&mut s.children), s.menu.upgrade().map(Menu))
+            std::mem::take(&mut s.children)
         };
         for c in children {
             c.item.widget().disconnect_changed(c.handler);
@@ -1581,7 +1726,7 @@ impl MenuShell {
             c.item.0.state.borrow_mut().shell = Weak::new();
             c.item.widget().destroy();
         }
-        if let Some(menu) = menu {
+        if let Some(menu) = self.as_menu() {
             menu.0.popped_up.disconnect_all();
             menu.0.popped_up_after.disconnect_all();
             menu.0.state.borrow_mut().popup_parent_item = None;
@@ -1592,12 +1737,21 @@ impl MenuShell {
     }
 
     fn from_inner(inner: Rc<ShellInner>) -> Option<Self> {
-        let (derived, owner) = { let s = inner.state.borrow(); (!s.menu.ptr_eq(&Weak::new()), s.menu.upgrade()) };
-        if derived && owner.is_none() { None } else { Some(Self(inner, owner)) }
+        let host = match &inner.host {
+            WeakShellHost::Popup(menu) => ShellHost::Popup(Menu(menu.upgrade()?)),
+            WeakShellHost::Bar(bar) => ShellHost::Bar(MenuBar(bar.upgrade()?)),
+            WeakShellHost::Standalone => ShellHost::Standalone,
+        };
+        Some(Self(inner, host))
     }
 
     pub fn downgrade(&self) -> WeakMenuShell { WeakMenuShell(Rc::downgrade(&self.0)) }
-    pub fn as_menu(&self) -> Option<Menu> { self.1.clone().or_else(|| self.0.state.borrow().menu.upgrade()).map(Menu) }
+    pub fn as_menu(&self) -> Option<Menu> {
+        if let ShellHost::Popup(menu) = &self.1 { Some(menu.clone()) } else { None }
+    }
+    pub fn as_menu_bar(&self) -> Option<MenuBar> {
+        if let ShellHost::Bar(bar) = &self.1 { Some(bar.clone()) } else { None }
+    }
     pub fn id(&self) -> MenuShellId { self.0.id }
     pub fn widget(&self) -> WidgetState { self.0.widget.clone() }
     pub fn revision(&self) -> u64 { self.0.state.borrow().revision }
@@ -1617,7 +1771,7 @@ impl MenuShell {
             let ctx_grab = shell.id() == self.id() && parent.is_none() && shell.widget().has_grab()?;
             let visible = shell.0.keyboard_mode.get() && ((selected && !found) || ctx_grab);
             let win = shell.widget().containing_window()?;
-            if shell.0.state.borrow().bar.upgrade().is_some() {
+            if shell.as_menu_bar().is_some() {
                 if let Some(w) = &win { w.set_mnemonics_visible(false).map_err(menu_native_error)?; }
                 shell.widget().apply_label_mnemonics_visible(visible, &|| true)?;
             } else if let Some(w) = &win {
@@ -1674,18 +1828,32 @@ impl MenuShell {
         Ok(())
     }
 
-    pub(crate) fn insert_default(&self, item: &MenuItem, position: i32) -> Result<(), ToolkitError> {
+    pub fn insert_default(&self, item: &MenuItem, position: i32) -> Result<(), ToolkitError> {
         if item.parent_shell().is_some() || item.widget().has_container_parent() {
             return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::AlreadyAttached, "widget: already parented"));
         }
         if let Some(sub) = item.get_submenu() {
             if sub.contains_shell(self.id())? { return Err(menu_err(ErrorKind::Cycle, "menu: cycle")); }
         }
+        // The item owns the native input window under the pointer. Request
+        // wheel events there so they can bubble to the sliding row.
+        if self.slider().is_some() && !item.widget().get_realized() {
+            let w = item.widget();
+            w.set_events(w.get_events().union(GdkEventMask::SCROLL).union(GdkEventMask::SMOOTH_SCROLL))?;
+        }
         let (token, weak, id) = (OwnerId::new(), Rc::downgrade(&self.0), item.id());
         let handler = item.widget().connect_changed(move |c| {
-            if matches!(c, WidgetChange::Destroyed) {
-                if let Some(s) = weak.upgrade().and_then(MenuShell::from_inner) { let _ = s.remove_token(id, Some(token)); }
+            let Some(shell) = weak.upgrade().and_then(MenuShell::from_inner) else { return; };
+            if matches!(c, WidgetChange::Visible(_) | WidgetChange::ChildVisible(_) | WidgetChange::Sensitive(_)) {
+                shell.refresh_slider();
             }
+            let result = match c {
+                WidgetChange::Destroyed => shell.remove_token(id, Some(token)).map(drop),
+                WidgetChange::Sensitive(p) | WidgetChange::Visible(p) | WidgetChange::ChildVisible(p)
+                    if !p.current && shell.0.state.borrow().selected == Some(id) => shell.deselect(),
+                _ => return,
+            };
+            if let Err(err) = result { shell.0.class_error.set(Some(err)); }
         })?;
         let transition = match item.widget().prepare_parent_transition(Some(&self.widget())) {
             Ok(t) => t,
@@ -1707,6 +1875,7 @@ impl MenuShell {
         }
         item.0.class.parent_changed(item)?;
         transition.publish_now()?;
+        self.refresh_slider();
         self.widget().queue_resize()?;
         if let Some(menu) = self.as_menu() {
             let map = self.0.environment.accelerator_map();
@@ -1737,6 +1906,7 @@ impl MenuShell {
         let unparented = transition.map(crate::widget::WidgetParentTransition::publish_now);
         item.0.class.parent_changed(&item)?;
         if let Some(m) = self.as_menu() { m.forget_item(id); }
+        self.refresh_slider();
         if !self.widget().is_destroyed() { self.widget().queue_resize()?; }
         if !item.widget().is_destroyed() {
             if selected { item.deselect()?; }
@@ -1755,10 +1925,14 @@ impl MenuShell {
         self.0.class.select_item(self, item)
     }
 
-    pub(crate) fn select_item_default(&self, item: &MenuItem) -> Result<(), ToolkitError> {
+    pub fn select_item_default(&self, item: &MenuItem) -> Result<(), ToolkitError> {
         if !self.contains(item) { return Err(foreign_err()); }
         self.deselect_inner()?;
-        if !item.is_selectable() { self.set_in_unselectable_item(true); return self.update_mnemonics(); }
+        // A deselect callback may select a replacement or detach the target.
+        if self.get_selected_item().is_some() || !self.contains(item) { return Ok(()); }
+        let selectable = item.is_selectable();
+        self.set_in_unselectable_item(!selectable);
+        if !selectable { return self.update_mnemonics(); }
         self.activate_shell()?;
         self.bump();
         self.0.state.borrow_mut().selected = Some(item.id());
@@ -1768,7 +1942,9 @@ impl MenuShell {
         });
         item.select()?;
         self.update_mnemonics()?;
-        if item.get_submenu().is_some() { if let Err(e) = item.activate() { item.0.class_error.set(Some(e)); } }
+        if self.0.state.borrow().selected == Some(item.id()) && item.get_submenu().is_some() {
+            if let Err(e) = item.activate() { item.0.class_error.set(Some(e)); }
+        }
         Ok(())
     }
 
@@ -1778,10 +1954,12 @@ impl MenuShell {
     }
 
     fn deselect_inner(&self) -> Result<(), ToolkitError> {
+        self.0.steer.set(None);
+        // Publish the empty selection before calling into user code.
         if let Some(item) = self.get_selected_item() {
+            self.0.state.borrow_mut().selected = None;
             self.bump();
             if !item.widget().is_destroyed() { item.deselect()?; }
-            self.0.state.borrow_mut().selected = None;
         }
         Ok(())
     }
@@ -1803,17 +1981,14 @@ impl MenuShell {
         Ok(())
     }
 
-    pub(crate) fn deactivate_default(&self) -> Result<(), ToolkitError> {
+    pub fn deactivate_default(&self) -> Result<(), ToolkitError> {
         if self.is_active() {
             self.bump();
             self.0.state.borrow_mut().active = false;
-            let mut p = self.0.pointer.get();
-            p.button = 0; p.activation_time = 0;
-            self.0.pointer.set(p);
+            self.reset_input();
             self.deselect_inner()?;
             self.remove_ordinary_grab()?;
             self.release_seat();
-            self.set_keyboard_mode(false);
             self.update_mnemonics()?;
         }
         Ok(())
@@ -1870,6 +2045,8 @@ impl MenuShell {
 
     pub fn activate_item(&self, item: &MenuItem, force_deactivate: bool) -> Result<(), ToolkitError> {
         if !self.contains(item) { return Err(foreign_err()); }
+        item.refresh_named_presentation()?;
+        if !item.is_selectable() { return Ok(()); }
         let mut shells = Vec::new();
         if force_deactivate || item.0.class.hide_on_activate() {
             let mut cur = Some(self.clone());
@@ -1886,7 +2063,7 @@ impl MenuShell {
         self.0.class.activate_current(self, force_hide)
     }
 
-    pub(crate) fn activate_current_default(&self, force_hide: bool) -> Result<(), ToolkitError> {
+    pub fn activate_current_default(&self, force_hide: bool) -> Result<(), ToolkitError> {
         let Some(item) = self.get_selected_item().filter(MenuItem::is_selectable) else { return Ok(()); };
         match item.get_submenu() {
             Some(sub) => { item.popup_submenu(false)?; sub.shell().select_first(true) }
@@ -1899,14 +2076,36 @@ impl MenuShell {
         self.0.class.move_selected(self, distance)
     }
 
-    pub(crate) fn move_selected_default(&self, distance: i32) -> Result<(), ToolkitError> {
-        let Some(sel) = self.get_selected_item() else { return Ok(()); };
-        let items = self.items();
-        let n = items.len();
-        let start = items.iter().position(|i| i.id() == sel.id()).ok_or_else(stale_err)?;
-        for step in 1..=n {
-            let pos = if distance > 0 { (start + step) % n } else { (start + n - step % n) % n };
-            if items[pos].is_selectable() { return self.select_item(&items[pos]); }
+    pub fn move_selected_default(&self, distance: i32) -> Result<(), ToolkitError> {
+        if distance == 0 { return Ok(()); }
+        let Some(selected) = self.get_selected_item() else { return Ok(()); };
+        let mut items = self.items();
+        // Adjacent movement is the hot path. Stop at the first eligible row.
+        if distance == 1 || distance == -1 {
+            let start = items.iter().position(|i| i.id() == selected.id()).ok_or_else(stale_err)?;
+            for step in 1..items.len() {
+                let idx = if distance > 0 { start + step } else { start + items.len() - step };
+                let item = &items[idx % items.len()];
+                if item.is_selectable() { return self.select_item(item); }
+            }
+            return Ok(());
+        }
+        // Count only eligible rows, with bounded work even for i32::MIN.
+        items.retain(MenuItem::is_selectable);
+        let Some(start) = items.iter().position(|i| i.id() == selected.id()) else { return Ok(()); };
+        let index = (start as i64 + i64::from(distance)).rem_euclid(items.len() as i64);
+        self.select_item(&items[index as usize])
+    }
+
+    // Escape and the parent arrow must unwind exactly the same popup level.
+    fn close_submenu(&self) -> Result<(), ToolkitError> {
+        self.deselect()?;
+        if let Some(menu) = self.as_menu() {
+            if let Some(owner) = menu.popup_parent_item().or_else(|| menu.attached_item()) {
+                owner.popdown_submenu()?;
+            } else {
+                menu.popdown()?;
+            }
         }
         Ok(())
     }
@@ -1918,7 +2117,7 @@ impl MenuShell {
 
     fn pack_step(&self, forward: bool) -> i32 { if (self.pack_direction() == MenuPackDirection::LeftToRight) == forward { 1 } else { -1 } }
 
-    pub(crate) fn move_current_default(&self, direction: MenuDirection) -> Result<(), ToolkitError> {
+    pub fn move_current_default(&self, direction: MenuDirection) -> Result<(), ToolkitError> {
         self.set_in_unselectable_item(false);
         let had_sel = self.get_selected_item().is_some();
         let parent = self.get_parent_shell();
@@ -1932,8 +2131,9 @@ impl MenuShell {
             }
             MenuDirection::Parent => {
                 if let Some(parent) = parent {
-                    if parent.submenu_placement() == self.submenu_placement() { self.deselect()?; }
-                    else { parent.move_selected(parent.pack_step(false))?; parent.select_submenu_first()?; }
+                    if parent.submenu_placement() == self.submenu_placement() {
+                        self.close_submenu()?;
+                    } else { parent.move_selected(parent.pack_step(false))?; parent.select_submenu_first()?; }
                 } else if let Some(sub) = self.get_selected_item().filter(MenuItem::is_selectable).and_then(|i| i.get_submenu()) {
                     if self.submenu_placement() != sub.shell().submenu_placement() { sub.shell().select_last(true)?; }
                 }
@@ -1966,7 +2166,7 @@ impl MenuShell {
         if self.as_menu().is_some() { MenuSubmenuPlacement::LeftRight } else { MenuSubmenuPlacement::TopBottom }
     }
     fn pack_direction(&self) -> MenuPackDirection {
-        self.0.state.borrow().bar.upgrade().map_or(MenuPackDirection::LeftToRight, |b| b.pack.get())
+        self.as_menu_bar().map_or(MenuPackDirection::LeftToRight, |b| b.get_pack_direction())
     }
 
     pub fn cycle_focus(&self, direction: WidgetFocusDirection) -> Result<(), ToolkitError> {
@@ -1975,10 +2175,10 @@ impl MenuShell {
         Ok(())
     }
 
-    pub(crate) fn cycle_focus_default(&self, direction: WidgetFocusDirection) -> Result<(), ToolkitError> {
+    pub fn cycle_focus_default(&self, direction: WidgetFocusDirection) -> Result<(), ToolkitError> {
         let mut cur = Some(self.clone());
         while let Some(shell) = cur {
-            let bar = shell.0.state.borrow().bar.upgrade().map(MenuBar);
+            let bar = shell.as_menu_bar();
             if let Some(bar) = bar { return bar.cycle_focus_default(direction); }
             cur = shell.get_parent_shell();
         }
@@ -1986,6 +2186,14 @@ impl MenuShell {
     }
 
     // --- Shell input handling ---
+
+    fn reset_input(&self) {
+        self.set_entry_policy(false);
+        self.set_in_unselectable_item(false);
+        self.set_keyboard_mode(false);
+        self.0.pointer.set(MenuPointerState::default());
+        self.0.steer.set(None);
+    }
 
     fn set_entry_policy(&self, ignore: bool) { self.0.ignore_enter.set(ignore); }
     fn event_runtime(&self) -> Result<crate::context::EventRuntime, ToolkitError> {
@@ -2052,11 +2260,21 @@ impl MenuShell {
             self.selection_done();
         }
         if let Some(it) = selectable {
-            if it.get_submenu().is_some_and(|m| !m.widget().is_visible()) {
+            if let Some(sub) = it.get_submenu().filter(|m| !m.widget().is_visible()) {
                 it.popup_submenu(false)?;
+                let t = event.get_time();
                 let mut ptr = self.0.pointer.get();
                 ptr.activated_submenu = true;
                 self.0.pointer.set(ptr);
+                if let Some(p) = it.parent_shell() {
+                    let mut pp = p.0.pointer.get();
+                    pp.activated_submenu = true;
+                    pp.activation_time = t;
+                    p.0.pointer.set(pp);
+                }
+                let mut sp = sub.shell().0.pointer.get();
+                sp.activation_time = t;
+                sub.shell().0.pointer.set(sp);
             }
         }
         Ok(true)
@@ -2118,12 +2336,28 @@ impl MenuShell {
             return Ok(true);
         }
         let entering = event.get_event_type() == GdkEventType::EnterNotify;
-        if (entering && !self.is_active()) || (!entering && !self.widget().is_visible()) { return Ok(true); }
+        if entering && !self.is_active() {
+            if self.as_menu_bar().is_some()
+                && let Some(item) = self.pointer_event_item(event)?.filter(|i| self.contains(i) && i.is_selectable())
+            {
+                item.widget().set_state_flags(WidgetStateFlags::PRELIGHT, false)?;
+                item.widget().queue_draw()?;
+            }
+            return Ok(true);
+        }
+        if !entering && !self.widget().is_visible() { return Ok(true); }
         let inferior = *detail == GdkNotifyType::Inferior as u32;
         let Some(item) = self.pointer_event_item(event)? else {
             if let Some(p) = self.get_parent_shell() { p.deliver_menu_event(event)?; }
             return Ok(true);
         };
+        if !entering && !self.is_active() {
+            if self.as_menu_bar().is_some() && self.contains(&item) && !inferior {
+                item.widget().unset_state_flags(WidgetStateFlags::PRELIGHT)?;
+                item.widget().queue_draw()?;
+            }
+            return Ok(true);
+        }
         if !item.is_selectable() { self.set_in_unselectable_item(true); return Ok(true); }
         if !self.contains(&item) {
             if let Some(p) = self.get_parent_shell() { p.deliver_menu_event(event)?; }
@@ -2132,7 +2366,11 @@ impl MenuShell {
         let prelight = item.widget().get_state_flags().contains(WidgetStateFlags::PRELIGHT);
         if entering {
             if self.0.ignore_enter.get() || inferior { return Ok(true); }
-            if !prelight { self.select_item(&item)?; }
+            let already_sel = self.get_selected_item().as_ref().map(MenuItem::id) == Some(item.id());
+            if !already_sel {
+                if self.steer_holds_submenu(event, &item)? { return Ok(true); }
+                self.select_item(&item)?;
+            }
             let buttons = crate::gdk_event::GDK_BUTTON1_MASK | crate::gdk_event::GDK_BUTTON2_MASK | crate::gdk_event::GDK_BUTTON3_MASK;
             let sub = item.get_submenu();
             if pointer.state & buttons != 0 && sub.is_some() {
@@ -2147,9 +2385,60 @@ impl MenuShell {
         Ok(true)
     }
 
+    fn steer_holds_submenu(&self, event: &GdkEvent, hovered: &MenuItem) -> Result<bool, ToolkitError> {
+        let Some(sel) = self.get_selected_item() else { self.0.steer.set(None); return Ok(false); };
+        if sel.id() == hovered.id() || !sel.submenu_is_mapped() {
+            self.0.steer.set(None);
+            return Ok(false);
+        }
+        let Some(mut steer) = self.0.steer.get() else { return Ok(false); };
+        let Ok(rt) = self.event_runtime() else { return Ok(false); };
+        let Ok(pt) = rt.event_coordinates().point(event, &self.widget()) else { return Ok(false); };
+        if steer.contains_advancing(pt.x, pt.y, std::time::Instant::now()) {
+            self.0.steer.set(Some(steer));
+            Ok(true)
+        } else {
+            self.0.steer.set(None);
+            Ok(false)
+        }
+    }
+
     fn handle_motion_event(&self, event: &GdkEvent) -> Result<bool, ToolkitError> {
         if event.get_event_type() != GdkEventType::MotionNotify || self.as_menu().is_none() { return Ok(false); }
         let Some(item) = self.pointer_event_item(event)?.filter(|i| self.contains(i)) else { return Ok(false); };
+        if let Some(sel) = self.get_selected_item().filter(|s| s.submenu_is_mapped())
+            && let Ok(rt) = self.event_runtime()
+            && let Ok(pt) = rt.event_coordinates().point(event, &self.widget())
+        {
+            if sel.id() == item.id() {
+                let opening_right = sel.0.submenu_direction.get() == MenuSubmenuDirection::Right;
+                let menu_w = f64::from(self.widget().allocation().width.max(1));
+                let sel_a = sel.widget().allocation();
+                let sub_h = sel.get_submenu().map_or(160.0, |m| {
+                    let ah = m.widget().allocation().height;
+                    if ah > 0 { f64::from(ah) } else { f64::from(m.widget().preferred_axis(WidgetLayoutAxis::Vertical, -1).map_or(160, |s| s.natural.max(32))) }
+                });
+                let y0 = f64::from(sel_a.y).min(pt.y) - 16.0;
+                let y1 = f64::from(sel_a.y) + sub_h + 16.0;
+                self.0.steer.set(Some(MenuSubmenuSteer {
+                    origin: [pt.x, pt.y],
+                    last_x: pt.x,
+                    edge_x: if opening_right { menu_w } else { 0.0 },
+                    edge_y0: y0,
+                    edge_y1: y1,
+                    opening_right,
+                    until: std::time::Instant::now() + MENU_SUBMENU_STEER_WINDOW,
+                }));
+            } else if let Some(mut steer) = self.0.steer.get() {
+                if steer.contains_advancing(pt.x, pt.y, std::time::Instant::now()) {
+                    self.0.steer.set(Some(steer));
+                    return Ok(true);
+                }
+                self.0.steer.set(None);
+                if item.is_selectable() { self.select_item(&item)?; }
+                return Ok(true);
+            }
+        }
         if !item.is_selectable() { self.select_item(&item)?; return Ok(false); }
         if !self.0.ignore_enter.get() { return Ok(false); }
         let pt = self.event_runtime()?.event_coordinates().point(event, &item.widget()).map_err(menu_native_error)?;
@@ -2168,6 +2457,7 @@ impl MenuShell {
     }
 
     fn handle_input_event(&self, event: &GdkEvent) -> Result<bool, ToolkitError> {
+        if let Some(slider) = self.slider() && slider.input(event)? { return Ok(true); }
         match event.get_event_type() {
             GdkEventType::Scroll => self.as_menu().map_or(Ok(false), |m| m.handle_scroll_event(event)),
             GdkEventType::EnterNotify | GdkEventType::LeaveNotify => self.handle_crossing_event(event),
@@ -2182,7 +2472,20 @@ impl MenuShell {
     pub fn handle_key_event(&self, event: &GdkEvent) -> Result<bool, ToolkitError> {
         if event.get_event_type() != GdkEventType::KeyPress { return Ok(false); }
         self.widget().ensure_interactive()?;
+        if !self.is_active() && let Some(slider) = self.slider() && slider.key(event)? { return Ok(true); }
         self.set_keyboard_mode(true);
+        let mods = event.get_state().unwrap_or(0) & crate::accelerator::ACCEL_MODIFIER_MASK & !(crate::accelerator::ACCEL_LOCK | crate::accelerator::ACCEL_MOD2);
+        let Some(key) = event.get_keyval() else { return Ok(false); };
+        let is_key = |names: &[&str]| names.iter().any(|n| key == crate::keysym::keyval_from_name(n));
+        // Escape belongs to the innermost popup, even before its first selection.
+        if mods == 0 && is_key(&["Escape"]) {
+            if self.as_menu().is_some() && self.get_parent_shell().is_some_and(|p| p.submenu_placement() == self.submenu_placement()) {
+                self.close_submenu()?;
+            } else {
+                self.cancel()?;
+            }
+            return Ok(true);
+        }
         if self.0.state.borrow().selected.is_none() && !self.0.in_unselectable_item.get() {
             if let Some(parent) = self.get_parent_shell() {
                 let rt = self.widget().current_event_runtime()?;
@@ -2190,9 +2493,6 @@ impl MenuShell {
                 return parent.deliver_menu_event(event);
             }
         }
-        let mods = event.get_state().unwrap_or(0) & crate::accelerator::ACCEL_MODIFIER_MASK & !(crate::accelerator::ACCEL_LOCK | crate::accelerator::ACCEL_MOD2);
-        let Some(key) = event.get_keyval() else { return Ok(false); };
-        let is_key = |names: &[&str]| names.iter().any(|n| key == crate::keysym::keyval_from_name(n));
         if is_key(&["F10"]) && mods & !crate::accelerator::ACCEL_SHIFT == 0 {
             self.cycle_focus(if mods == 0 { WidgetFocusDirection::TabForward } else { WidgetFocusDirection::TabBackward })?;
             return Ok(true);
@@ -2207,13 +2507,14 @@ impl MenuShell {
                 else { None };
             if action.is_some() { menu.move_scroll_default(action)?; return Ok(true); }
         }
-        if is_key(&["Escape"]) { self.cancel()?; return Ok(true); }
-        let bar = self.0.state.borrow().bar.upgrade().is_some();
+        if is_key(&["Home", "KP_Home"]) { self.select_first(true)?; return Ok(true); }
+        if is_key(&["End", "KP_End"]) { self.select_last(true)?; return Ok(true); }
+        let bar = self.as_menu_bar().is_some();
         let (v, h) = if bar { ((MenuDirection::Parent, MenuDirection::Child), (MenuDirection::Previous, MenuDirection::Next)) }
             else { ((MenuDirection::Previous, MenuDirection::Next), (MenuDirection::Parent, MenuDirection::Child)) };
         let dir = if is_key(&["Up", "KP_Up"]) { Some(v.0) } else if is_key(&["Down", "KP_Down"]) { Some(v.1) }
             else if is_key(&["Left", "KP_Left"]) { Some(h.0) } else if is_key(&["Right", "KP_Right"]) { Some(h.1) } else { None };
-        if let Some(d) = dir.filter(|_| bar || self.as_menu().is_some()) { self.move_current(d)?; return Ok(true); }
+        if let Some(d) = dir { self.move_current(d)?; return Ok(true); }
         let force_hide = if is_key(&["Return", "ISO_Enter", "KP_Enter"]) { true }
             else if is_key(&["space", "KP_Space"]) { false }
             else {
@@ -2232,6 +2533,7 @@ impl MenuShell {
         pub connect connect_cancel(&MenuShell) => [0.cancelled];
         pub connect connect_selection_done(&MenuShell) => [0.selection_done];
         pub connect connect_activate_current(&MenuActivateCurrent) => [0.activate_current];
+        pub connect connect_cycle_focus(&MenuCycleFocus) => [0.cycle_focus];
         pub connect connect_move_current(&MenuMoveCurrent) => [0.move_current];
         pub connect_ret connect_move_selected(&MenuMoveSelected, bool) => [0.move_selected];
     }
@@ -3199,6 +3501,7 @@ impl MenuNativePopup {
         current()?;
         let rtl = menu.widget().direction() == WidgetLayoutDirection::RightToLeft;
         let mut legacy_position = None;
+        let mut trigger_width = 0;
         let anchor = match placement {
             Some(MenuPopupPlacement::Rect(a)) => Some(flip_popup_anchor(a, rtl)),
             Some(MenuPopupPlacement::Widget { widget, widget_anchor, menu_anchor }) => {
@@ -3207,7 +3510,14 @@ impl MenuNativePopup {
                 use GdkGravity::*;
                 let vert = (matches!(widget_anchor, SouthWest | South | SouthEast) && matches!(menu_anchor, NorthWest | North | NorthEast))
                     || (matches!(widget_anchor, NorthWest | North | NorthEast) && matches!(menu_anchor, SouthWest | South | SouthEast));
-                if vert { policy.anchor_hints = policy.anchor_hints.difference(GdkAnchorHints::SLIDE_Y); }
+                if vert {
+                    policy.anchor_hints = policy.anchor_hints.difference(GdkAnchorHints::SLIDE_Y);
+                    // Match the button, even when an ancestor is the alignment anchor.
+                    // Keep the measurement independent of previous popup placements.
+                    if let Some(button) = menu.get_attach_widget().filter(|b| b.style_path_type().name() == "GtkMenuButton") {
+                        trigger_width = button.allocation().width;
+                    }
+                }
                 Some(widget_popup_anchor(&w, &parent, widget_anchor, menu_anchor)?)
             }
             Some(MenuPopupPlacement::Pointer) => {
@@ -3234,7 +3544,7 @@ impl MenuNativePopup {
         let mut legacy_scroll = None;
         if let Some(a) = anchor {
             let (_, nat) = owner.widget().get_preferred_size().map_err(menu_native_error)?;
-            window.resize(f64::from(nat.width.max(1)), f64::from(nat.height.max(1))).await.map_err(menu_native_error)?;
+            window.resize(f64::from(nat.width.max(trigger_width).max(1)), f64::from(nat.height.max(1))).await.map_err(menu_native_error)?;
             current()?;
             policy.place_window(&window, &self.0.native.get_screen(), a.rect, a.rect_anchor, a.menu_anchor).await.map_err(menu_native_error)?;
         } else {
@@ -3606,6 +3916,16 @@ impl MenuNativeGeometry {
     }
 }
 
+// Row layout and cascade placement share the same content origin.
+fn menu_frame_insets(widget: &WidgetState, style: &CssComputedStyle) -> (i32, i32, i32, i32) {
+    let border = i32::from(widget.automatic_container_border_width());
+    let (p, b) = (style.padding, style.border_widths);
+    (border + p.left as i32 + b.left.round() as i32,
+     border + p.top as i32 + b.top.round() as i32,
+     border + p.right as i32 + b.right.round() as i32,
+     border + p.bottom as i32 + b.bottom.round() as i32)
+}
+
 impl Menu {
     fn capture_grid_layout(&self, for_width: i32, measure_rows: bool) -> Result<MenuGridLayout, ToolkitError> {
         use crate::widget_layout::WidgetLayoutAxis as A;
@@ -3613,9 +3933,8 @@ impl Menu {
         shell.refresh_model_actions()?;
         let widget = self.widget();
         widget.ensure_computed_style().map_err(menu_native_error)?;
-        let padding = widget.get_style_context().map_err(menu_native_error)?.capture().map_err(menu_native_error)?.computed().padding;
-        let border = u32::from(widget.automatic_container_border_width());
-        let insets = ((padding.left + border) as i32, (padding.top + border) as i32, (padding.right + border) as i32, (padding.bottom + border) as i32);
+        let style = widget.get_style_context().map_err(menu_native_error)?.capture().map_err(menu_native_error)?.computed();
+        let insets = menu_frame_insets(&widget, &style);
         let items = shell.items();
         let present: BTreeSet<_> = items.iter().map(|i| i.id().0).collect();
         let explicit: std::collections::BTreeMap<_, _> = self.0.state.borrow().grid.iter()
@@ -3659,9 +3978,10 @@ impl Menu {
         }
         layout.reserve = layout.toggle * MENU_TOGGLE_COLUMNS + accel;
         let h_insets = insets.0 + insets.2;
+        let content_width = |col: i32| ((col + layout.reserve) * layout.columns).max(style.minimum_width as i32);
         layout.horizontal = MenuAxisSize {
-            minimum: (col_min + layout.reserve) * layout.columns + h_insets,
-            natural: (col_nat + layout.reserve) * layout.columns + h_insets,
+            minimum: content_width(col_min) + h_insets,
+            natural: content_width(col_nat) + h_insets,
         };
         if !measure_rows { return Ok(layout); }
         let width = if for_width < 0 { layout.horizontal.minimum } else { for_width };
@@ -3678,6 +3998,19 @@ impl Menu {
             layout.natural_rows[r] = layout.natural_rows[r].max(size.natural.max(toggle) / span);
         }
         Ok(layout)
+    }
+
+    fn first_selectable_row_center_offset(&self) -> Result<(i32, i32), ToolkitError> {
+        let layout = self.capture_grid_layout(-1, true)?;
+        let top_inset = layout.insets.1;
+        let target_row = layout.items.iter()
+            .find(|c| c.item.is_selectable())
+            .or_else(|| layout.items.iter().find(|c| c.item.widget().is_visible()))
+            .map(|c| c.attach.top as usize)
+            .unwrap_or(0);
+        let y_off: i32 = layout.minimum_rows.iter().take(target_row).sum();
+        let row_h = layout.minimum_rows.get(target_row).copied().unwrap_or(32).max(1);
+        Ok((top_inset, y_off + row_h / 2))
     }
 
     fn reserved_toggle_size() -> Result<i32, ToolkitError> {
@@ -3995,6 +4328,9 @@ impl Menu {
         let native = self.native_ready()?;
         self.prepare_native_child_windows(&native)?;
         widget.set_mapped(true)?;
+        if let Some(owner) = self.popup_parent_item().or_else(|| self.attached_item()) {
+            let _ = owner.widget().queue_draw();
+        }
         let stale = || ToolkitError::new(ErrorDomain::Native, ErrorKind::Stale, "widget native: stale operation");
         for w in [&native.bin.window, &native.viewport.window] {
             w.show().await?;
@@ -4017,6 +4353,9 @@ impl Menu {
         if let Some(popup) = self.native_popup() { popup.retire_grab_transfer(); }
         let native = self.native_ready()?;
         widget.set_mapped(false)?;
+        if let Some(owner) = self.popup_parent_item().or_else(|| self.attached_item()) {
+            let _ = owner.widget().queue_draw();
+        }
         let stale = || ToolkitError::new(ErrorDomain::Native, ErrorKind::Stale, "widget native: stale operation");
         let mut first = None;
         for item in self.shell().items() {
@@ -4245,7 +4584,7 @@ struct MenuPendingDetach { epoch: OwnerId, binding: Option<OwnerId>, closing: bo
 #[doc(hidden)]
 pub struct MenuInner {
     id: MenuId,
-    shell: MenuShell,
+    shell: Rc<ShellInner>,
     state: RefCell<MenuState>,
     attachment_epoch: Cell<OwnerId>,
     pending_detach: Cell<Option<MenuPendingDetach>>,
@@ -4299,7 +4638,7 @@ impl Menu {
         let menu = Self(Rc::new_cyclic(|weak| MenuInner {
             id: MenuId(OwnerId::new()),
             shell: MenuShell::with_widget(
-                environment, Rc::new(PopupMenuShellClass),
+                environment, Rc::new(PopupMenuShellClass), WeakShellHost::Popup(weak.clone()),
                 WidgetState::with_builtin_class(Rc::new(MenuWidgetClass(weak.clone())), "GtkMenu", "menu"),
             ),
             state: RefCell::new(MenuState { monitor: -1, reserve_toggle_size: false, ..MenuState::default() }),
@@ -4323,7 +4662,6 @@ impl Menu {
         widget.set_action_parent(None)?;
         let weak = menu.downgrade();
         widget.set_owned_body_capture(move || weak.upgrade().map(OwnedWidget::new))?;
-        menu.0.shell.0.state.borrow_mut().menu = Rc::downgrade(&menu.0);
         menu.create_toplevel(environment)?;
         Ok(menu)
     }
@@ -4390,9 +4728,9 @@ impl Menu {
 
     pub fn native_popup(&self) -> Option<MenuNativePopup> { self.0.native_popup.borrow().upgrade().map(MenuNativePopup) }
     pub fn id(&self) -> MenuId { self.0.id }
-    pub fn shell(&self) -> MenuShell { MenuShell(self.0.shell.0.clone(), Some(self.0.clone())) }
+    pub fn shell(&self) -> MenuShell { MenuShell(self.0.shell.clone(), ShellHost::Popup(self.clone())) }
     pub fn downgrade(&self) -> WeakMenu { crate::handle::RcHandle::downgrade(self) }
-    pub fn widget(&self) -> WidgetState { self.shell().widget() }
+    pub fn widget(&self) -> WidgetState { self.0.shell.widget.clone() }
     pub fn revision(&self) -> u64 { self.0.state.borrow().revision }
     pub fn get_for_attach_widget(env: &MenuEnvironment, widget: &WidgetState) -> Vec<Menu> { env.get_for_attach_widget(widget) }
     pub fn get_attach_widget(&self) -> Option<WidgetState> { self.0.state.borrow().attachment.as_ref()?.widget.upgrade() }
@@ -4782,7 +5120,7 @@ impl Menu {
             state.popup_parent = Weak::new();
             state.active = false;
         }
-        shell.set_entry_policy(false);
+        shell.reset_input();
         self.0.hovered_arrow.set(None);
         let popup = self.native_popup();
         if let Some(p) = popup.as_ref() { p.retire_grab_transfer(); }
@@ -4802,6 +5140,9 @@ impl Menu {
             if let Ok(Some(parent)) = attach.containing_window() { parent.clear_active_widget_menu_for(self); }
         }
         self.widget().set_visible(false)?;
+        if let Some(owner) = self.popup_parent_item().or_else(|| self.attached_item()) {
+            let _ = owner.widget().queue_draw();
+        }
         shell.remove_ordinary_grab()?;
         if let Some(popup) = popup { popup.request_synchronization()?; }
         Ok(())
@@ -4866,7 +5207,8 @@ fn menu_focus_bars(window: &crate::window::Window) -> Result<Vec<MenuFocusBar>, 
     while let Some(body) = pending.pop() {
         let widget = body.widget_state();
         if !widget.get_mapped() { continue; }
-        if let Some(bar) = body.downcast_ref::<MenuBar>() {
+        if let Some(bar) = body.downcast_ref::<MenuBar>()
+            .or_else(|| body.downcast_ref::<SlidingController>().map(SlidingController::bar)) {
             if widget.get_realized() {
                 let alloc = widget.allocation();
                 let (x, y) = widget.translate_coordinates(&root, 0, 0)?
@@ -4938,8 +5280,12 @@ impl MenuBar {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MenuBarProperty { PackDirection, ChildPackDirection }
 
+mod sliding;
+pub use sliding::SlidingController;
+
 struct MenuBarInner {
-    shell: MenuShell,
+    sliding: Option<Box<sliding::State>>,
+    shell: Rc<ShellInner>,
     pack: Cell<MenuPackDirection>,
     child_pack: Cell<MenuPackDirection>,
 }
@@ -4950,7 +5296,47 @@ struct MenuBarClass(Weak<MenuBarInner>);
 
 impl crate::widget::WidgetClass for MenuBarClass {
     fn draw(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
-        crate::container::draw_css_box(&draw.widget, &draw.context, draw.widget.allocation())?;
+        if let Some(slider) = self.0.upgrade().and_then(SlidingController::from_inner) {
+            return slider.draw(draw);
+        }
+        let alloc = draw.widget.allocation();
+        let style = draw.widget.get_style_context().map_err(menu_native_error)?
+            .capture().map_err(menu_native_error)?.computed();
+        let fx = crate::effects::current_effect_settings();
+        if style.background_image.is_none()
+            && fx.effective_gradients().needs_gradient_pass()
+            && alloc.width > 0
+            && alloc.height > 0
+        {
+            let rect = PixelRect::new(i64::from(alloc.x), i64::from(alloc.y), alloc.width as u32, alloc.height as u32)?;
+            let base = style.background.convert(crate::color::RgbProfile::Srgb).color.to_pixel();
+            let dark = crate::theme::current_theme().variant.is_dark();
+            let (top, mid, bot) = if dark {
+                (
+                    crate::window_chrome::scale_rgb_brightness(base, 1.10),
+                    base,
+                    crate::window_chrome::scale_rgb_brightness(base, 0.90),
+                )
+            } else {
+                (
+                    crate::frame::blend_rgba(base, crate::surface::RgbaPixel::WHITE, 0.42),
+                    base,
+                    crate::window_chrome::scale_rgb_brightness(base, 0.955),
+                )
+            };
+            let y0 = rect.y() as f64;
+            let y1 = rect.bottom() as f64;
+            if draw.context.fill_rounded_vertical_gradient(rect, [0.0; 4], top, mid, bot, y0, y1, 0.45)? {
+                let bw = style.border_widths.bottom.round() as u32;
+                if bw > 0 && style.border_colors()[2].alpha() > 0.0 {
+                    let div = style.border_colors()[2].convert(crate::color::RgbProfile::Srgb).color.to_pixel();
+                    let line = PixelRect::new(rect.x(), rect.bottom() - i64::from(bw), rect.width(), bw)?;
+                    let _ = draw.context.fill(line, div)?;
+                }
+                return crate::container::draw_container_children(draw);
+            }
+        }
+        crate::container::draw_css_box(&draw.widget, &draw.context, alloc)?;
         crate::container::draw_container_children(draw)
     }
     fn map<'a>(&'a self, widget: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> { Box::pin(widget.map_container_default()) }
@@ -4973,20 +5359,24 @@ impl MenuBarClass {
 
 impl WidgetObject for MenuBar {
     fn widget_state(&self) -> WidgetState { self.widget() }
-    fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> { self.0.shell.show_all_children() }
+    fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> { self.shell().show_all_children() }
 }
 
 impl MenuBar {
     pub fn new(environment: &MenuEnvironment) -> Self {
+        Self::build(environment, None)
+    }
+
+    fn build(environment: &MenuEnvironment, sliding: Option<Box<sliding::State>>) -> Self {
         let bar = Self(Rc::new_cyclic(|weak| MenuBarInner {
+            sliding,
             shell: MenuShell::with_widget(
-                environment, Rc::new(MenuBarShellClass),
+                environment, Rc::new(MenuBarShellClass), WeakShellHost::Bar(weak.clone()),
                 WidgetState::with_builtin_class(Rc::new(MenuBarClass(weak.clone())), "GtkMenuBar", "menubar"),
             ),
             pack: Cell::new(MenuPackDirection::LeftToRight),
             child_pack: Cell::new(MenuPackDirection::LeftToRight),
         }));
-        bar.0.shell.0.state.borrow_mut().bar = Rc::downgrade(&bar.0);
         let weak = Rc::downgrade(&bar.0);
         bar.widget().set_owned_body_capture(move || weak.upgrade().map(|i| OwnedWidget::new(MenuBar(i))))
             .expect("fresh menu bar retains its real body");
@@ -4999,8 +5389,8 @@ impl MenuBar {
         Ok(bar)
     }
 
-    pub fn shell(&self) -> MenuShell { self.0.shell.clone() }
-    pub fn widget(&self) -> WidgetState { self.0.shell.widget() }
+    pub fn shell(&self) -> MenuShell { MenuShell(self.0.shell.clone(), ShellHost::Bar(self.clone())) }
+    pub fn widget(&self) -> WidgetState { self.0.shell.widget.clone() }
     pub fn get_pack_direction(&self) -> MenuPackDirection { self.0.pack.get() }
     pub fn get_child_pack_direction(&self) -> MenuPackDirection { self.0.child_pack.get() }
     pub fn property(&self, property: MenuBarProperty) -> MenuPackDirection {
@@ -5018,7 +5408,7 @@ impl MenuBar {
         if slot.get() == direction { return Ok(()); }
         slot.set(direction);
         self.widget().queue_resize()?;
-        for item in self.0.shell.items() { item.widget().queue_resize()?; }
+        for item in self.shell().items() { item.widget().queue_resize()?; }
         self.widget().notify_property(name);
         Ok(())
     }
@@ -5037,6 +5427,7 @@ impl MenuBar {
     }
 
     pub fn measure(&self, axis: crate::widget_layout::WidgetLayoutAxis, for_size: i32) -> Result<MenuAxisSize, ToolkitError> {
+        if let Some(slider) = self.slider() { return slider.measure(axis); }
         let (insets, [mw, mh]) = self.gadget_box()?;
         let (min, ext, acr) = if axis == crate::widget_layout::WidgetLayoutAxis::Horizontal {
             (mw, insets.horizontal(), insets.vertical())
@@ -5051,10 +5442,10 @@ impl MenuBar {
     }
 
     fn measure_items(&self, axis: crate::widget_layout::WidgetLayoutAxis, for_size: i32) -> Result<MenuAxisSize, ToolkitError> {
-        self.0.shell.refresh_model_actions()?;
+        self.shell().refresh_model_actions()?;
         let horiz = axis == crate::widget_layout::WidgetLayoutAxis::Horizontal;
         let mut res = MenuAxisSize { minimum: 0, natural: 0 };
-        for item in self.0.shell.items() {
+        for item in self.shell().items() {
             if !item.widget().is_visible() { continue; }
             let mut size = item.widget().preferred_axis(axis, for_size).map_err(menu_native_error)?;
             if horiz == self.get_child_pack_direction().horizontal() {
@@ -5075,6 +5466,7 @@ impl MenuBar {
 
     pub fn allocate(&self, rect: MenuRect, baseline: i32) -> Result<(), ToolkitError> {
         use crate::widget_layout::WidgetLayoutAxis as A;
+        if let Some(slider) = self.slider() { return slider.allocate(rect, baseline); }
         let pack = self.get_pack_direction();
         let horiz = pack.horizontal();
         let (insets, _) = self.gadget_box()?;
@@ -5082,7 +5474,7 @@ impl MenuBar {
             (rect.width - insets.left - insets.right).max(0), (rect.height - insets.top - insets.bottom).max(0));
         let (extent, cross) = if horiz { (content.width.max(1), content.height.max(1)) } else { (content.height.max(1), content.width.max(1)) };
         let rtl = self.widget().direction() == crate::widget_layout::WidgetLayoutDirection::RightToLeft;
-        let items: Vec<_> = self.0.shell.items().into_iter().filter(|i| i.widget().is_visible()).collect();
+        let items: Vec<_> = self.shell().items().into_iter().filter(|i| i.widget().is_visible()).collect();
         let bad = |_| ToolkitError::new(ErrorDomain::Menu, ErrorKind::InvalidGeometry, "menu: invalid toggle size");
         let (mut sizes, mut minimum) = (Vec::with_capacity(items.len()), 0_u32);
         for item in &items {
@@ -5785,5 +6177,102 @@ mod tests {
         }
         assert!(!file.widget().is_visible());
         assert!(!recent.widget().is_visible());
+    }
+
+    #[test]
+    fn nested_submenu_escape_left_rtl_and_arrow_release_guard() {
+        let env = MenuEnvironment::default();
+        env.set_popup_delay_milliseconds(0);
+        let bar = MenuBar::new(&env);
+        let file = Menu::new(&env).unwrap();
+        let recent = Menu::new(&env).unwrap();
+
+        let file_h = MenuItem::new_with_label("File").unwrap();
+        let recent_h = MenuItem::new_with_label("Recent files").unwrap();
+        let doc1 = MenuItem::new_with_label("Draft 03.txt").unwrap();
+        let hits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let h = hits.clone();
+        doc1.connect_activate(move |_| h.set(h.get() + 1));
+
+        bar.shell().append(&file_h).unwrap();
+        file.shell().append(&recent_h).unwrap();
+        recent.shell().append(&doc1).unwrap();
+        for s in [bar.shell(), file.shell(), recent.shell()] { s.widget().show_all().unwrap(); }
+        if let Some(t) = file.toplevel() { t.widget().show_all().unwrap(); }
+        if let Some(t) = recent.toplevel() { t.widget().show_all().unwrap(); }
+
+        // Select before attaching submenus so this headless unit test needs no native display.
+        bar.shell().select_item(&file_h).unwrap();
+        file_h.set_submenu(Some(&file)).unwrap();
+        file.shell().set_popup_parent(Some(&bar.shell())).unwrap();
+        file.shell().select_item(&recent_h).unwrap();
+        recent_h.set_submenu(Some(&recent)).unwrap();
+        recent.shell().set_popup_parent(Some(&file.shell())).unwrap();
+        recent.widget().set_visible(true).unwrap();
+        recent.widget().set_mapped(true).unwrap();
+        recent.shell().select_item(&doc1).unwrap();
+        assert!(recent_h.submenu_is_mapped());
+
+        let key_press = |name: &str| {
+            let mut ev = GdkEvent::new(GdkEventType::KeyPress);
+            ev.set_payload(GdkEventPayload::Key {
+                keyval: crate::keysym::keyval_from_name(name),
+                hardware_keycode: 0, group: 0, state: 0, time: 100, text: Vec::new(), is_modifier: false,
+            }).unwrap();
+            ev
+        };
+
+        // First Escape closes ONLY child submenu and restores arrow while keeping File active.
+        assert!(recent.shell().handle_key_event(&key_press("Escape")).unwrap());
+        assert!(!recent.widget().is_visible());
+        assert!(!recent_h.submenu_is_mapped());
+        assert!(bar.shell().is_active());
+        assert_eq!(file.shell().get_selected_item().unwrap().id(), recent_h.id());
+
+        // Left in LTR closes child submenu.
+        recent.shell().set_popup_parent(Some(&file.shell())).unwrap();
+        recent.widget().set_visible(true).unwrap();
+        recent.widget().set_mapped(true).unwrap();
+        recent.shell().select_item(&doc1).unwrap();
+        assert!(recent.shell().handle_key_event(&key_press("Left")).unwrap());
+        assert!(!recent.widget().is_visible());
+
+        // Right in RTL closes child submenu.
+        recent.widget().set_direction(Some(WidgetLayoutDirection::RightToLeft)).unwrap();
+        recent.shell().set_popup_parent(Some(&file.shell())).unwrap();
+        recent.widget().set_visible(true).unwrap();
+        recent.widget().set_mapped(true).unwrap();
+        recent.shell().select_item(&doc1).unwrap();
+        assert!(recent.shell().handle_key_event(&key_press("Right")).unwrap());
+        assert!(!recent.widget().is_visible());
+
+        // Second Escape dismisses File and deactivates MenuBar.
+        assert!(file.shell().handle_key_event(&key_press("Escape")).unwrap());
+        assert!(!bar.shell().is_active());
+
+        // Press on parent submenu item must not activate first child on immediate release.
+        file_h.set_submenu(None).unwrap();
+        recent_h.set_submenu(None).unwrap();
+        bar.shell().select_item(&file_h).unwrap();
+        file_h.set_submenu(Some(&file)).unwrap();
+        file.shell().set_popup_parent(Some(&bar.shell())).unwrap();
+        file.shell().select_item(&recent_h).unwrap();
+        recent_h.set_submenu(Some(&recent)).unwrap();
+        recent.shell().set_popup_parent(Some(&file.shell())).unwrap();
+        recent.widget().set_visible(false).unwrap();
+        let rt = EventRuntime::new(MainContext::new());
+        let _scope = bar.widget().scope_event_runtime(&rt).unwrap();
+        let mut press = GdkEvent::new(GdkEventType::ButtonPress);
+        press.set_payload(GdkEventPayload::Button { pointer: Default::default(), button: GDK_BUTTON_PRIMARY }).unwrap();
+        let mut release = GdkEvent::new(GdkEventType::ButtonRelease);
+        release.set_payload(GdkEventPayload::Button { pointer: Default::default(), button: GDK_BUTTON_PRIMARY }).unwrap();
+        rt.with_current_event(&recent_h.widget(), &press, || {
+            let _ = file.shell().handle_button_press(&press);
+        }).unwrap();
+        recent.shell().select_item(&doc1).unwrap();
+        rt.with_current_event(&doc1.widget(), &release, || {
+            let _ = recent.shell().handle_button_release(&release);
+        }).unwrap();
+        assert_eq!(hits.get(), 0, "release over overlapping first child must not fire activate");
     }
 }

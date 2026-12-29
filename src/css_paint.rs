@@ -1051,9 +1051,10 @@ fn css_builtin_icon_ink(
             }
         }
         CssBuiltinIcon::Option | CssBuiltinIcon::OptionInconsistent => {
-            let (exterior, pad, interior) = css_indicator_metrics(width, height, 2);
-            let origin = [((-(1.0 + exterior as f64 - width) / 2.0) as i64 + pad) as f64, ((-(1.0 + exterior as f64 - height) / 2.0) as i64 + pad) as f64];
+            let (_, _, interior) = css_indicator_metrics(width, height, 2);
             let interior_f = interior as f64;
+            // Keep the half pixel when an odd dot sits inside an even ring.
+            let origin = [(width - interior_f) * 0.5, (height - interior_f) * 0.5];
             let cmds = if icon == CssBuiltinIcon::OptionInconsistent {
                 let line = css_indicator_line(interior) as f64;
                 let mut cmds = Vec::new();

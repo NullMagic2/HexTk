@@ -5,8 +5,7 @@ use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::geometry::PixelRect;
 use crate::identity::OwnerId;
 use crate::icon_set::IconSize;
-use crate::image::{Image, ImageError, ImageIcon, ImageIconProvider, ImageIconRequest, ImagePixels};
-use crate::scaling::ScaleFactor;
+use crate::image::{ButtonSymbol, Image};
 use crate::widget::ButtonImagePosition;
 use crate::menu::{Menu, MenuEnvironment, MenuId};
 use crate::popover::{Popover, PopoverAllocation, PopoverPosition};
@@ -15,7 +14,6 @@ use crate::widget::{ToggleButton, WeakWidgetState, WidgetError, WidgetState};
 use crate::widget_object::{OwnedWidget, WidgetObject};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum MenuButtonDirection { None, Up, #[default] Down, Left, Right }
@@ -29,41 +27,6 @@ impl MenuButtonDirection {
 }
 
 fn mb_err(kind: ErrorKind, detail: &'static str) -> ToolkitError { ToolkitError::new(ErrorDomain::Menu, kind, detail) }
-
-/// Symbolic icons share the current foreground and the image widget's scale cache.
-struct MenuIndicator;
-
-impl ImageIconProvider for MenuIndicator {
-    fn load(&self, request: &ImageIconRequest) -> Result<Option<Arc<ImagePixels>>, ImageError> {
-        self.load_for_scale(request, ScaleFactor::default())
-    }
-
-    fn load_for_scale(&self, request: &ImageIconRequest, scale: ScaleFactor) -> Result<Option<Arc<ImagePixels>>, ImageError> {
-        let ImageIcon::Name(name) = &request.icon else { return Ok(None); };
-        let path = match name.as_ref() {
-            "pan-down-symbolic" => "M3 5.5 L8 10.5 L13 5.5",
-            "pan-up-symbolic" => "M3 10.5 L8 5.5 L13 10.5",
-            "pan-start-symbolic" => "M10.5 3 L5.5 8 L10.5 13",
-            "pan-end-symbolic" => "M5.5 3 L10.5 8 L5.5 13",
-            "open-menu-symbolic" => "M2 3 H14 M2 8 H14 M2 13 H14",
-            _ => return Ok(None),
-        };
-        let size = i64::from(request.width.min(request.height).max(1));
-        let px = scale.snap_edge(size).unwrap_or(size).clamp(1, 256) as u32;
-        let ink = request.symbolic.as_ref()
-            .map(|s| s.foreground.convert(crate::color::RgbProfile::Srgb).color.to_pixel())
-            .unwrap_or_else(|| crate::toggle_style::ToggleStyle::current().off_ink);
-        let svg = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="{path}" fill="none" stroke="#{:02x}{:02x}{:02x}" stroke-opacity="{}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##,
-            ink.red, ink.green, ink.blue, f64::from(ink.alpha) / 255.0
-        );
-        let doc = crate::svg::SvgDocument::parse(svg.as_bytes())
-            .map_err(|_| mb_err(ErrorKind::Render, "menu indicator path"))?;
-        let pixels = doc.render(px, px, None)
-            .map_err(|_| mb_err(ErrorKind::Render, "menu indicator render"))?;
-        Ok(Some(Arc::new(pixels)))
-    }
-}
 
 struct PopoverBinding { source: Popover, identity: OwnerId, closed: HandlerId }
 impl PopoverBinding {
@@ -226,7 +189,7 @@ impl MenuButton {
     }
 
     fn indicator(&self) -> Result<Image, ToolkitError> {
-        let img = Image::new_from_icon_name(Some(self.indicator_name()), IconSize::BUTTON, Rc::new(MenuIndicator))?;
+        let img = Image::new_from_icon_name(Some(self.indicator_name()), IconSize::BUTTON, Rc::new(ButtonSymbol))?;
         img.set_pixel_size(16)?;
         img.widget().show()?;
         Ok(img)

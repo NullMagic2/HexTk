@@ -18,9 +18,10 @@ use crate::x11::X11Request;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-const TIMEOUT_INITIAL_MS: u64 = 500;
-const TIMEOUT_REPEAT_MS: u64 = 50;
-const SCROLL_DELAY_FACTOR: u64 = 5;
+const STEPPER_DELAY_MS: u64 = 380;
+const STEPPER_REPEAT_MS: u64 = 70;
+const PAGE_DELAY_MS: u64 = 750;
+const PAGE_REPEAT_MS: u64 = 250;
 const SCROLL_EDGE_SIZE: f64 = 15.0;
 const MARK_SNAP_LENGTH: f64 = 12.0;
 const MARK_APPROACH_LENGTH: f64 = 3.0;
@@ -165,13 +166,13 @@ impl RangeInput {
     }
 
     pub(crate) fn scroll_event(&self, event: &WidgetEvent) -> bool {
-        if event.widget.get_realized() {
-            if let Some(range) = self.state.target.range() {
-                let v = range.get_value() + wheel_delta(&range, self.state.target.kind(), &event.event);
-                if v.is_finite() { let _ = range.change_value(RangeAction::Jump, v); }
-            }
-        }
-        true
+        let Some(range) = self.state.target.range() else { return false; };
+        if !event.widget.is_effectively_sensitive() { return false; }
+        let delta = wheel_delta(&range, self.state.target.kind(), &event.event);
+        let adj = range.adjustment();
+        let start = adj.get_target_value();
+        let target = adj.snapshot().clamped_value(start + delta);
+        target != start && range.change_value(RangeAction::Jump, target).is_ok()
     }
 
     pub(crate) fn state_flags_changed(&self, c: &WidgetStateFlagsChange) {
@@ -243,14 +244,6 @@ impl State {
         let p = self.pointer.get();
         if matches!(loc, RangeLocation::None | RangeLocation::Widget) {
             return WidgetStateFlags::from_bits(bits).unwrap_or(WidgetStateFlags::NORMAL);
-        }
-        if let RangeLocation::Stepper(i) = loc {
-            if !self.layout().and_then(|l| l.steppers.get(i).copied().flatten()).is_none_or(|s| s.sensitive) {
-                bits |= WidgetStateFlags::INSENSITIVE.bits();
-            }
-            if bits & WidgetStateFlags::INSENSITIVE.bits() != 0 {
-                return WidgetStateFlags::from_bits(bits).unwrap_or(WidgetStateFlags::NORMAL);
-            }
         }
         if p.mouse_location == loc && bits & WidgetStateFlags::INSENSITIVE.bits() == 0 { bits |= WidgetStateFlags::PRELIGHT.bits(); }
         if p.grab == loc { bits |= WidgetStateFlags::ACTIVE.bits(); }
@@ -334,13 +327,13 @@ impl State {
         val.is_finite().then_some(val)
     }
 
-    fn scroll_for_grab(&self) -> RangeAction {
+    fn scroll_for_grab(&self, layout: &RangeInputLayout) -> RangeAction {
         let p = self.pointer.get();
         let inv = self.target.range().is_some_and(|r| r.snapshot().effective_inverted);
         let pick = |fwd: bool, back, onward| if fwd != inv { onward } else { back };
         match p.grab {
             RangeLocation::Stepper(i) => {
-                let fwd = self.layout().and_then(|l| l.steppers[i]).is_some_and(|s| !s.backward);
+                let fwd = layout.steppers[i].is_some_and(|s| !s.backward);
                 match p.grab_button {
                     GDK_BUTTON_PRIMARY => pick(fwd, RangeAction::StepBackward, RangeAction::StepForward),
                     GDK_BUTTON_SECONDARY => pick(fwd, RangeAction::PageBackward, RangeAction::PageForward),
@@ -359,11 +352,13 @@ impl State {
         if step == RangeAction::None { return; }
         drop(self.timer.take());
         self.step.set(step);
-        self.arm_timer(TIMEOUT_INITIAL_MS, false);
+        let arrow = matches!(self.pointer.get().grab, RangeLocation::Stepper(_));
+        let (delay, repeat) = if arrow { (STEPPER_DELAY_MS, STEPPER_REPEAT_MS) } else { (PAGE_DELAY_MS, PAGE_REPEAT_MS) };
+        self.arm_timer(delay, repeat);
         self.scroll(step);
     }
 
-    fn arm_timer(self: &Rc<Self>, ms: u64, repeat: bool) {
+    fn arm_timer(self: &Rc<Self>, ms: u64, repeat: u64) {
         let Some(svc) = self.widget().and_then(|w| w.timer_event_runtime().ok().flatten())
             .and_then(|rt| rt.timing_service()).and_then(|s| s.upgrade()) else { return; };
         let weak = Rc::downgrade(self);
@@ -372,13 +367,13 @@ impl State {
         }).ok());
     }
 
-    fn timer_fired(self: &Rc<Self>, repeat: bool) {
+    fn timer_fired(self: &Rc<Self>, repeat: u64) {
         drop(self.timer.take());
         let step = self.step.get();
         if step == RangeAction::None { return; }
-        if repeat { self.scroll(step); }
+        self.scroll(step);
         if self.step.get() != RangeAction::None && self.timer.borrow().is_none() {
-            self.arm_timer(TIMEOUT_REPEAT_MS * SCROLL_DELAY_FACTOR, true);
+            self.arm_timer(repeat, repeat);
         }
     }
 
@@ -393,7 +388,14 @@ impl State {
         self.set_pointer(|p| { p.mouse = Some((x, y)); p.grab_button = btn; });
         self.update_mouse_location();
         let loc = self.pointer.get().mouse_location;
-        let primary_warps = w.setting_boolean(crate::settings::PRIMARY_BUTTON_WARPS_SLIDER_SETTING, crate::settings::DEFAULT_PRIMARY_BUTTON_WARPS_SLIDER);
+        // A track click pages a scrollbar and seeks on a scale. Respect explicit desktop settings.
+        let primary_warps = || {
+            use crate::settings::{PRIMARY_BUTTON_WARPS_SLIDER_SETTING, SettingSource, SettingValue};
+            match w.bound_settings().ok().flatten().and_then(|s| s.observation(PRIMARY_BUTTON_WARPS_SLIDER_SETTING).ok()) {
+                Some(pref) if pref.source != SettingSource::Default => matches!(pref.value, SettingValue::Boolean(true)),
+                _ => self.target.kind() == RangeInputKind::Scale && crate::settings::DEFAULT_PRIMARY_BUTTON_WARPS_SLIDER,
+            }
+        };
         let (primary, middle, secondary) = (btn == GDK_BUTTON_PRIMARY, btn == GDK_BUTTON_MIDDLE, btn == GDK_BUTTON_SECONDARY);
         let Some(layout) = self.layout() else { return; };
         if loc == RangeLocation::Slider && secondary {
@@ -408,13 +410,14 @@ impl State {
                 self.grab_add(RangeLocation::Slider);
             }
             RangeLocation::Stepper(i) => {
+                if !layout.steppers[i].is_some_and(|s| s.sensitive) { return; }
                 self.grab_add(RangeLocation::Stepper(i));
-                let s = self.scroll_for_grab();
+                let s = self.scroll_for_grab(&layout);
                 if matches!(s, RangeAction::Start | RangeAction::End) { self.scroll(s); }
-                else if s != RangeAction::None { self.add_autoscroll(s); }
+                else { self.add_step_timer(s); }
             }
-            RangeLocation::Trough if touch || (primary && primary_warps != shift) || (middle && !primary_warps) => self.warp(&layout, x, y),
-            RangeLocation::Trough if primary || middle => { self.trough_click(&layout, x, y); self.add_step_timer(self.scroll_for_grab()); }
+            RangeLocation::Trough if touch || (primary && primary_warps() != shift) || (middle && !primary_warps()) => self.warp(&layout, x, y),
+            RangeLocation::Trough if primary || middle => { self.trough_click(&layout, x, y); self.add_step_timer(self.scroll_for_grab(&layout)); }
             RangeLocation::Trough if secondary => {
                 self.trough_click(&layout, x, y);
                 self.add_autoscroll(if self.pointer.get().trough_click_forward { RangeAction::End } else { RangeAction::Start });
@@ -534,10 +537,18 @@ fn location_at(l: &RangeInputLayout, x: f64, y: f64) -> RangeLocation {
     else { RangeLocation::None }
 }
 
+pub(crate) fn scrollbar_unit(n: crate::adjustment::AdjustmentSnapshot) -> f64 {
+    if n.page_size > 0.0 {
+        n.page_size.powf(WHEEL_EXPONENT).min(n.page_size / WHEEL_PAGE_DIVISOR)
+    } else {
+        n.step_increment
+    }
+}
+
 fn wheel_delta(range: &RangeModel, kind: RangeInputKind, ev: &GdkEvent) -> f64 {
     let n = range.adjustment().snapshot();
     let unit = match kind {
-        RangeInputKind::Scrollbar => n.page_size.powf(WHEEL_EXPONENT).min(n.page_size / WHEEL_PAGE_DIVISOR),
+        RangeInputKind::Scrollbar => scrollbar_unit(n),
         RangeInputKind::Scale => n.page_increment,
     };
     let h_range = range.get_orientation() == BoxOrientation::Horizontal;

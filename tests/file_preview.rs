@@ -181,3 +181,20 @@ fn chooser_loads_selected_file_and_discards_obsolete_previews() -> Result {
     fs::remove_dir(folder)?;
     Ok(())
 }
+
+#[test]
+fn native_chooser_shows_hextk_dialog_for_all_actions() -> Result {
+    use hex_toolkit::file_chooser::{FileChooserAction::*, FileChooserNative};
+    for action in [Open, Save, SelectFolder, CreateFolder] {
+        let native = FileChooserNative::new(
+            Some("Choose"), None, action, None, None, MainContext::new(), FilterMimeDatabase::new(),
+        )?;
+        let window = native.fallback_dialog().window();
+        native.show()?;
+        assert!(window.widget().is_visible(), "{action:?}");
+        native.hide()?;
+        assert!(!window.widget().is_visible(), "{action:?}");
+        native.destroy()?;
+    }
+    Ok(())
+}

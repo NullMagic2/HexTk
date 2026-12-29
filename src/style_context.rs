@@ -181,6 +181,7 @@ pub struct Inner {
     widget_handler: Cell<Option<HandlerId>>,
     in_changed: Cell<bool>,
     initializing_sources: Cell<bool>,
+    suppress_owner_redraw: Cell<bool>,
     services: RefCell<StyleContextServices>,
     computed_memo: RefCell<Vec<StyleComputeEntry>>,
     traversal_depth: Cell<u32>,
@@ -275,6 +276,7 @@ impl StyleContext {
                 widget_handler: Cell::new(None),
                 in_changed: Cell::new(false),
                 initializing_sources: Cell::new(true),
+                suppress_owner_redraw: Cell::new(false),
                 services: RefCell::new(StyleContextServices::default()),
                 computed_memo: RefCell::new(Vec::new()),
                 traversal_depth: Cell::new(0),
@@ -302,6 +304,10 @@ impl StyleContext {
     pub fn downgrade(&self) -> WeakHandle<StyleContext> { crate::handle::RcHandle::downgrade(self) }
     pub fn widget(&self) -> Option<WidgetState> { self.inner.widget.upgrade() }
     pub fn node(&self) -> CssNode { self.inner.state.borrow().node.clone() }
+    pub(crate) fn set_suppress_owner_redraw(&self, suppress: bool) {
+        self.inner.suppress_owner_redraw.set(suppress);
+    }
+
     pub fn get_state(&self) -> WidgetPathState { self.inner.state.borrow().flags }
     pub fn get_scale(&self) -> i32 { self.inner.state.borrow().scale }
     pub fn get_parent(&self) -> Option<Self> { self.inner.state.borrow().parent.clone() }
@@ -580,7 +586,9 @@ impl StyleContext {
         if silent || self.inner.in_changed.replace(true) {
             return;
         }
-        if let Some(w) = self.widget().filter(|w| !w.is_destroyed()) {
+        if !self.inner.suppress_owner_redraw.get()
+            && let Some(w) = self.widget().filter(|w| !w.is_destroyed())
+        {
             let skip = kind == ChangeKind::State
                 && self.get_state().bits() == w.get_state_flags().bits()
                 && w.retained_style_context().is_some_and(|o| o.same_context(self));
@@ -1306,18 +1314,24 @@ const CONTROL_DEFAULTS: &str = "
     window.popup { background-color: transparent; }
     frame > border { border: 1px solid rgba(128,128,128,0.55); padding: 5px; }
     frame > border.flat { border: 0; padding: 0; }
-    menu { background-color: #ffffff; color: #202329; border: 1px solid #d5d7dc; border-radius: 12px; padding: 6px; }
-    menuitem { background-color: transparent; color: #202329; border-radius: 6px; padding: 6px 12px; margin: 1px 0; }
-    menuitem:hover, menuitem:selected { background-color: #d8e5f8; color: #202329; }
-    menuitem:disabled { color: #8c93a0; }
-    menu separator { min-height: 1px; background-color: #e4e6ea; margin: 5px 6px; }
-    menubar { background-color: #f6f6f7; color: #202329; border-bottom: 1px solid #dcdee2; padding: 0 6px; }
-    menubar > menuitem { border-radius: 6px; padding: 5px 10px; margin: 0 1px; }
-    menubar > menuitem:hover, menubar > menuitem:selected { background-color: #d8e5f8; color: #202329; }
-    notebook > header { background-color: #e6e8eb; padding: 4px 2px 0 2px; }
-    notebook tab { background-color: #cdd1d6; border-radius: 7px 7px 0 0; margin: 0 2px; padding: 3px 6px; border-bottom: 2px solid transparent; }
-    notebook tab:hover { background-color: #d5e5fa; }
-    notebook tab:checked { background-color: #ffffff; border-bottom-color: #346bcf; }
+    menu { background-color: #fcfdff; color: #202329; border: 1px solid #aeb8c6; border-radius: 8px; padding: 6px; min-width: 144px; }
+    menuitem { background-color: transparent; color: #202329; border-radius: 6px; padding: 4px 10px; min-height: 24px; margin: 1px 0; }
+    menuitem:hover, menuitem:selected { background-color: #d0e4fb; color: #1d2734; }
+    menuitem accelerator { color: #5b6575; }
+    menuitem arrow { min-width: 12px; min-height: 12px; margin-left: 8px; color: #202329; }
+    menuitem arrow.left { margin-left: 0; margin-right: 8px; }
+    menuitem:disabled, menuitem:disabled label, menuitem:disabled accelerator, menuitem:disabled arrow { color: #8c93a0; }
+    menu separator { min-height: 1px; background-color: #dde1e8; margin: 4px 6px; }
+    menubar { background-color: #eef0f4; color: #202329; border-bottom: 1px solid #ccd1da; padding: 4px 12px 0 12px; min-height: 36px; }
+    menubar > menuitem { background-color: transparent; color: #202329; border: 1px solid transparent; border-bottom-width: 0; border-radius: 6px 6px 0 0; padding: 5px 12px; min-height: 26px; margin: 0 1px; }
+    menubar > menuitem:hover { background-color: #e3ecf8; border-color: transparent; border-radius: 6px; }
+    menubar > menuitem:selected { background-color: #d7e7fa; color: #1d2734; border-color: #6a99d5; border-bottom-width: 0; border-radius: 6px 6px 0 0; }
+    notebook > header { background-color: transparent; border-width: 0; padding: 0; }
+    notebook > stack { background-color: #fcfdff; color: #202329; border: 1px solid #b4bcc8; border-radius: 8px; }
+    notebook tab { background-color: #e6eaf1; color: #202329; border-radius: 3px 3px 0 0; padding: 8px 18px; border-width: 0; }
+    notebook tab label { color: #202329; }
+    notebook tab:hover { background-color: #dce7f7; color: #202329; }
+    notebook tab:checked, notebook tab:checked label { background-color: #fcfdff; color: #1f2836; font-weight: bold; }
     button, entry, combobox { border-radius: 8px; }
     button, entry { background-color: #ffffff; color: #202329; border: 1px solid #abb2be; padding: 5px 9px; }
     button { background-color: @button_face; border-color: @border_default; }
@@ -1357,6 +1371,10 @@ const CONTROL_DEFAULTS: &str = "
     scrollbar:hover slider { background-color: #687789; }
     check { border-radius: 4px; }
     progressbar trough, progressbar progress { border-radius: 50px; }
+    progressbar trough { background-color: #cbd2de; background-image: linear-gradient(to bottom, #b6c2d2, #cbd2de 46%, #e2e8f1); }
+    progressbar progress { background-color: #0066cc; }
+    progressbar.horizontal trough, progressbar.horizontal progress { min-height: 25px; }
+    progressbar.vertical trough, progressbar.vertical progress { min-width: 25px; }
     window.csd.default-decoration, window.solid-csd.default-decoration { border-radius: 20px; background-color: #edf0f3; background-image: linear-gradient(180deg, #fbfcfd, #edf0f3 50%, #d6dbe2); color: #282b31; }
     window.csd.default-decoration.maximized, window.csd.default-decoration.fullscreen, window.solid-csd.default-decoration.maximized, window.solid-csd.default-decoration.fullscreen { border-radius: 0px; }
     headerbar, .titlebar { padding: 0 6px; min-height: 46px; border: 0; border-bottom: 1px solid #bfb8b1; color: #2e3436; background-color: #dfdcd8; background-image: linear-gradient(to top, #dad6d2, #e1dedb); box-shadow: inset 0 1px rgba(255, 255, 255, 0.8); }

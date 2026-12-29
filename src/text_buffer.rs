@@ -511,6 +511,26 @@ impl TextBufferSnapshot {
     pub fn character_count(&self) -> usize { self.document.count() }
     pub fn line_count(&self) -> usize { self.document.lines.len() }
     pub fn marks(&self) -> &[TextMarkSnapshot] { &self.marks }
+    pub(crate) fn first_tag_diff(&self, other: &Self) -> Option<usize> {
+        let (a, b) = (&self.intervals, &other.intervals);
+        let (mut i, mut j, mut first) = (0, 0, None::<usize>);
+        let mut mark = |off: usize| first = Some(first.map_or(off, |cur| cur.min(off)));
+        while i < a.len() && j < b.len() {
+            let (x, y) = (a[i], b[j]);
+            if x == y { i += 1; j += 1; }
+            else if x.tag == y.tag && x.range.start == y.range.start {
+                mark(x.range.end.min(y.range.end));
+                i += 1; j += 1;
+            } else if (x.tag, x.range.start, x.range.end) < (y.tag, y.range.start, y.range.end) {
+                mark(x.range.start); i += 1;
+            } else {
+                mark(y.range.start); j += 1;
+            }
+        }
+        for x in &a[i..] { mark(x.range.start); }
+        for y in &b[j..] { mark(y.range.start); }
+        first
+    }
     pub fn embedded_objects(&self) -> &[TextEmbeddedSlot] { &self.objects }
     pub fn tag_table(&self) -> &Rc<TextTagTableSnapshot> { &self.tags }
     pub fn tag_intervals(&self) -> &[TextTagRange] { &self.intervals }

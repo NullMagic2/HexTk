@@ -1,5 +1,5 @@
 //! Module: hex_toolkit.file_chooser
-//! Purpose: Local file selection, async folder listing/search, chooser widget, dialog, native portal, and button.
+//! Purpose: Local file selection, async folder listing/search, chooser widget, dialog, native wrapper, and button.
 
 use crate::accelerator::{ACCEL_ALT, ACCEL_CONTROL, ACCEL_HYPER, ACCEL_META, ACCEL_MOD4, ACCEL_SHIFT, ACCEL_SUPER};
 use crate::box_layout::BoxOrientation;
@@ -10,7 +10,6 @@ use crate::column_store::{ColumnIter, ColumnListStore, ColumnModel, ColumnType, 
 use crate::combo_box::{ComboBox, ComboBoxText, ComboProperty};
 use crate::context::{MainContext, TaskId};
 use crate::css::CssProvider;
-use crate::desktop_bus::BusValue;
 use crate::dialog::{
     DialogOutcome, DialogResponseRevision, DialogWindow, MessageButtons, MessageDialog,
     MessageType, NativeDialog, NativeDialogClass, ResponseId,
@@ -20,7 +19,7 @@ use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::event_controller::{ClassHandlerSlot, ControllerError, EventController, EventControllerClass};
 use crate::file_preview::FilePreview;
 use crate::file_filter::{
-    FileFilter, FileFilterFlags, FileFilterInfo, FileFilterVariant, FileFilterVariantRule,
+    FileFilter, FileFilterFlags, FileFilterInfo,
     FilterMimeDatabase,
 };
 use crate::gdk_event::{GdkEvent, GdkEventType};
@@ -47,13 +46,11 @@ use crate::tree_path::TreePath;
 use crate::tree_view::{view_event_point, TreeView};
 use crate::tree_view_column::TreeViewColumn;
 use crate::unicode_normalization::{full_casefold, is_unicode_mark, normalize, NormalizationForm};
-use crate::uri_launcher::{portal_option, portal_request, PortalCall, PortalOutcome, UriParent};
 use crate::widget::{Button, Label, WidgetChange, WidgetError, WidgetEventKind, WidgetFocusDirection, WidgetState};
 use crate::widget_box::WidgetBox;
 use crate::widget_layout::{WidgetLayoutAxis, WidgetMargins};
 use crate::widget_object::{OwnedWidget, WidgetObject};
-use crate::window::{Window, WindowType};
-use crate::window_group::WindowGroup;
+use crate::window::Window;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 #[cfg(unix)]
@@ -1891,28 +1888,17 @@ pub enum FileChooserNativeProperty { AcceptLabel, CancelLabel }
 #[derive(Clone, Debug)]
 pub struct FileChooserNativeNotification { pub property: FileChooserNativeProperty }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FileChooserNativeMode { Fallback, Portal }
-
-struct NativePortal { cancelled: Arc<AtomicBool>, grab: Option<(WindowGroup, Window)> }
-impl Drop for NativePortal {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-        if let Some((g, w)) = self.grab.take() { g.remove_grab(&w.widget()); w.widget().destroy(); }
-    }
-}
+pub enum FileChooserNativeMode { Fallback }
 
 struct NativeInner {
     native: NativeDialog, fallback: FileChooserDialog, accept_label: RefCell<Option<String>>,
-    cancel_label: RefCell<Option<String>>, mode: Cell<FileChooserNativeMode>, portal: RefCell<Option<NativePortal>>,
-    portal_files: RefCell<Vec<FileLocation>>, current_folder: RefCell<Option<FileLocation>>,
-    current_file: RefCell<Option<FileLocation>>, current_name: RefCell<Option<String>>,
+    cancel_label: RefCell<Option<String>>,
     response_hook: Cell<Option<HandlerId>>, preview_hook: Cell<Option<HandlerId>>,
     notify: Signal<FileChooserNativeNotification>, preview: Signal<Option<FileLocation>>,
     error: RefCell<Option<ToolkitError>>,
 }
 impl Drop for NativeInner {
     fn drop(&mut self) {
-        drop(self.portal.get_mut().take());
         if let Some(h) = self.response_hook.take() { self.fallback.dialog().disconnect(h); }
         if let Some(h) = self.preview_hook.take() { self.fallback.chooser().disconnect(h); }
         let _ = self.native.destroy();
@@ -1923,17 +1909,14 @@ struct NativeClass(Weak<NativeInner>);
 impl NativeDialogClass for NativeClass {
     fn show(&self, _: &NativeDialog) -> Result<(), ToolkitError> {
         let o = FileChooserNative(self.0.upgrade().ok_or_else(|| ToolkitError::new(ErrorDomain::Dialog, ErrorKind::Stale, "dialog window: stale"))?);
-        o.portal_show().and_then(|p| if p { Ok(()) } else { o.prepare_show() }).map_err(|e| {
+        o.prepare_show().map_err(|e| {
             let msg = e.to_string(); o.0.error.replace(Some(e));
             ToolkitError::message(ErrorDomain::Dialog, ErrorKind::InvalidArgument, format!("dialog window: source: {msg:?}"))
         })
     }
-    fn hide(&self, native: &NativeDialog) -> Result<(), ToolkitError> {
-        if let Some(i) = self.0.upgrade() { if i.portal.borrow_mut().take().is_some() { return Ok(()); } }
-        native.window().widget().set_visible(false)?; Ok(())
-    }
 }
 
+/// Always uses HexTk's own file dialog, including in sandboxed applications.
 #[derive(Clone)]
 pub struct FileChooserNative(Rc<NativeInner>);
 impl FileChooserNative {
@@ -1948,8 +1931,6 @@ impl FileChooserNative {
         let owner = Self(Rc::new_cyclic(|weak| NativeInner {
             native: NativeDialog::with_class(fallback.window(), Rc::new(NativeClass(weak.clone()))),
             fallback, accept_label: RefCell::new(accept.map(str::to_owned)), cancel_label: RefCell::new(cancel.map(str::to_owned)),
-            mode: Cell::new(FileChooserNativeMode::Fallback), portal: RefCell::new(None), portal_files: RefCell::new(Vec::new()),
-            current_folder: RefCell::new(None), current_file: RefCell::new(None), current_name: RefCell::new(None),
             response_hook: Cell::new(None), preview_hook: Cell::new(None), notify: Signal::new(),
             preview: Signal::new(), error: RefCell::new(None),
         }));
@@ -1966,7 +1947,7 @@ impl FileChooserNative {
     pub fn native_dialog(&self) -> NativeDialog { self.0.native.clone() }
     pub fn fallback_dialog(&self) -> FileChooserDialog { self.0.fallback.clone() }
     pub fn chooser(&self) -> FileChooser { self.0.fallback.chooser() }
-    pub fn get_mode(&self) -> FileChooserNativeMode { self.0.mode.get() }
+    pub fn get_mode(&self) -> FileChooserNativeMode { FileChooserNativeMode::Fallback }
     pub fn show(&self) -> Result<(), ToolkitError> { Ok(self.0.native.show()?) }
     pub fn hide(&self) -> Result<(), ToolkitError> { Ok(self.0.native.hide()?) }
     pub fn destroy(&self) -> Result<(), ToolkitError> { Ok(self.0.native.destroy()?) }
@@ -1985,94 +1966,11 @@ impl FileChooserNative {
         match name { "accept-label" => self.set_accept_label(v), "cancel-label" => self.set_cancel_label(v), _ => return Err(err_m(ErrorKind::InvalidArgument, "file chooser: invalid value")) }
         Ok(())
     }
-    fn get_files(&self) -> Result<Vec<FileLocation>, ToolkitError> {
-        match self.0.mode.get() { FileChooserNativeMode::Portal => Ok(self.0.portal_files.borrow().clone()), FileChooserNativeMode::Fallback => self.chooser().get_files() }
-    }
-    pub fn get_file(&self) -> Result<Option<FileLocation>, ToolkitError> { Ok(self.get_files()?.into_iter().next()) }
-    pub fn get_filename(&self) -> Result<Option<PathBuf>, ToolkitError> { Ok(self.get_file()?.map(|f| f.path)) }
-    pub fn get_uri(&self) -> Result<Option<String>, ToolkitError> { Ok(self.get_file()?.map(|f| f.uri)) }
-    pub fn get_uris(&self) -> Result<Vec<String>, ToolkitError> { Ok(self.get_files()?.into_iter().map(|f| f.uri).collect()) }
-    pub fn set_current_folder(&self, f: &Path) -> Result<TaskId, ToolkitError> {
-        let loc = FileLocation::from_path(f)?;
-        let t = self.chooser().set_current_folder_file(&loc)?;
-        self.0.current_folder.replace(Some(loc)); self.0.current_file.replace(None);
-        Ok(t)
-    }
-
-    fn portal_show(&self) -> Result<bool, ToolkitError> {
-        let ch = self.chooser();
-        let (method, dir) = match ch.get_action() {
-            FileChooserAction::Open => ("OpenFile", false), FileChooserAction::Save => ("SaveFile", false),
-            FileChooserAction::SelectFolder => ("OpenFile", true), FileChooserAction::CreateFolder => return Ok(false),
-        };
-        if !(Path::new("/.flatpak-info").exists() || std::env::var_os("SNAP").is_some() || std::env::var("GTK_USE_PORTAL").is_ok_and(|v| v.starts_with('1'))) {
-            return Ok(false);
-        }
-        let nat = &self.0.native;
-        let parent = nat.get_transient_for().filter(|p| p.widget().is_visible()).and_then(|p| p.widget().get_window())
-            .and_then(|w| UriParent::x11(&w).ok()).map(|p| p.as_str().to_owned()).unwrap_or_default();
-        let mut opts = vec![
-            portal_option("multiple", BusValue::Bool(ch.get_select_multiple())),
-            portal_option("directory", BusValue::Bool(dir)), portal_option("modal", BusValue::Bool(nat.get_modal())),
-        ];
-        if let Some(l) = self.0.accept_label.borrow().clone() { opts.push(portal_option("accept_label", BusValue::String(l))); }
-        let filters: Vec<BusValue> = ch.list_filters().iter().filter_map(filter_to_bus).collect();
-        if !filters.is_empty() { opts.push(portal_option("filters", BusValue::Array { element_signature: "(sa(us))".into(), values: filters })); }
-        if let Some(f) = ch.get_filter().as_ref().and_then(filter_to_bus) { opts.push(portal_option("current_filter", f)); }
-        if let Some(n) = self.0.current_name.borrow().clone() { opts.push(portal_option("current_name", BusValue::String(n))); }
-        for (k, f) in [("current_folder", self.0.current_folder.borrow().clone()), ("current_file", self.0.current_file.borrow().clone())] {
-            if let Some(mut b) = f.as_ref().and_then(|f| path_bytes(f.path()).ok()) { b.push(0); opts.push(portal_option(k, BusValue::ByteArray(b))); }
-        }
-        let call = PortalCall {
-            interface: "org.freedesktop.portal.FileChooser", method, minimum_version: if dir { 3 } else { 1 },
-            arguments: vec![BusValue::String(parent), BusValue::String(nat.get_title().map(|t| t.to_string()).unwrap_or_default())],
-            options: opts, timeout: None, await_response: true,
-        };
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let wf = cancelled.clone();
-        let fut = spawn_worker(move || portal_request(call, &wf))?;
-        let grab = if nat.get_modal() {
-            let own = nat.get_transient_for().unwrap_or_else(|| self.0.fallback.window());
-            let inv = Window::with_type_environment(WindowType::Popup, &own.environment()).map_err(win_err)?;
-            let g = own.get_group(); g.add_window(&inv).map_err(comp_err)?; g.add_grab(&OwnedWidget::new(inv.clone())).map_err(comp_err)?;
-            Some((g, inv))
-        } else { None };
-        self.0.mode.set(FileChooserNativeMode::Portal);
-        self.0.portal.replace(Some(NativePortal { cancelled: cancelled.clone(), grab }));
-        let w = Rc::downgrade(&self.0);
-        ch.0.context.spawn_local(async move {
-            let out = fut.await;
-            let Some(i) = w.upgrade() else { return; };
-            if !i.portal.borrow().as_ref().is_some_and(|p| Arc::ptr_eq(&p.cancelled, &cancelled)) { return; }
-            let n = Self(i);
-            if let Err(e) = n.portal_finished(out) { n.0.error.replace(Some(e)); }
-        });
-        Ok(true)
-    }
-
-    fn portal_finished(&self, out: PortalOutcome) -> Result<(), ToolkitError> {
-        drop(self.0.portal.borrow_mut().take());
-        let (code, res) = match out {
-            PortalOutcome::Unavailable(_) => { self.0.mode.set(FileChooserNativeMode::Fallback); return self.prepare_show(); }
-            PortalOutcome::Failed(_) => { if self.0.native.get_visible() { self.0.native.response(ResponseId::DELETE_EVENT)?; } return Ok(()); }
-            PortalOutcome::Response(c, r) => (c, r),
-        };
-        let resp = match code { 0 => ResponseId::ACCEPT, 1 => ResponseId::CANCEL, _ => ResponseId::DELETE_EVENT };
-        let ch = self.chooser();
-        let mut files = Vec::new();
-        for (k, v) in &res {
-            match (k.as_str(), v) {
-                ("uris", BusValue::Array { values, .. }) => files.extend(values.iter().filter_map(|u| match u { BusValue::String(s) => FileLocation::from_uri(s).ok(), _ => None })),
-                ("current_filter", v) => if let Some(ret) = bus_to_filter(v) {
-                    let listed = ch.list_filters().into_iter().find(|f| f.get_name() == ret.get_name());
-                    let _ = ch.set_filter(Some(listed.as_ref().unwrap_or(&ret)));
-                },
-                _ => {}
-            }
-        }
-        self.0.portal_files.replace(files);
-        Ok(self.0.native.response(resp)?)
-    }
+    pub fn get_file(&self) -> Result<Option<FileLocation>, ToolkitError> { self.chooser().get_file() }
+    pub fn get_filename(&self) -> Result<Option<PathBuf>, ToolkitError> { self.chooser().get_filename() }
+    pub fn get_uri(&self) -> Result<Option<String>, ToolkitError> { self.chooser().get_uri() }
+    pub fn get_uris(&self) -> Result<Vec<String>, ToolkitError> { self.chooser().get_uris() }
+    pub fn set_current_folder(&self, f: &Path) -> Result<TaskId, ToolkitError> { self.chooser().set_current_folder(f) }
 
     fn prepare_show(&self) -> Result<(), ToolkitError> {
         let win = self.0.fallback.window(); win.widget().ensure_live()?;
@@ -2091,21 +1989,6 @@ impl FileChooserNative {
         pub connect connect_update_preview(&Option<FileLocation>) => [0.preview];
     }
     pub fn disconnect(&self, h: HandlerId) -> bool { self.0.notify.disconnect(h) || self.0.preview.disconnect(h) }
-}
-
-fn filter_to_bus(f: &FileFilter) -> Option<BusValue> {
-    let v = f.to_gvariant().ok()?;
-    let rules = v.rules.into_iter().map(|r| BusValue::Struct(vec![BusValue::U32(r.kind), BusValue::String(r.value)])).collect();
-    Some(BusValue::Struct(vec![BusValue::String(v.name), BusValue::Array { element_signature: "(us)".into(), values: rules }]))
-}
-fn bus_to_filter(v: &BusValue) -> Option<FileFilter> {
-    let BusValue::Struct(fs) = v else { return None; };
-    let [BusValue::String(name), BusValue::Array { values, .. }] = fs.as_slice() else { return None; };
-    let rules = values.iter().filter_map(|r| match r {
-        BusValue::Struct(ps) => match ps.as_slice() { [BusValue::U32(k), BusValue::String(s)] => Some(FileFilterVariantRule { kind: *k, value: s.clone() }), _ => None },
-        _ => None,
-    }).collect();
-    Some(FileFilter::new_from_gvariant(&FileFilterVariant { name: name.clone(), rules }))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

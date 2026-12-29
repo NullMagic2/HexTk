@@ -375,10 +375,14 @@ impl Switch {
         let Some((_, pan)) = self.gestures() else { return; };
         let off = if dir == GesturePanDirection::Left { -off } else { off };
         let _ = pan.set_state(EventSequenceState::Claimed);
-        let half = self.widget().allocated_width() / SWITCH_HANDLE_PARTS as i32;
-        if half <= 0 { return; }
-        let travel = if self.is_active() { off + f64::from(half) } else { off };
-        self.set_handle_position((travel / f64::from(half)).clamp(0.0, 1.0));
+        let widget = self.widget();
+        let Ok(extents) = CssBoxExtents::of(&widget) else { return; };
+        let content = extents.content_box(widget.allocation());
+        let (width, height) = (content.width.max(0) as u32, content.height.max(0) as u32);
+        let travel = width - handle_diameter(width, height);
+        if travel == 0 { return; }
+        let start = if self.is_active() { 1.0 } else { 0.0 };
+        self.set_handle_position((start + off / f64::from(travel)).clamp(0.0, 1.0));
     }
     fn pan_ended(&self) {
         let Some((press, pan)) = self.gestures() else { return; };
@@ -455,15 +459,20 @@ impl Switch {
     }
 }
 
+fn handle_diameter(width: u32, height: u32) -> u32 {
+    (width / SWITCH_HANDLE_PARTS).min(height)
+}
+
 impl SwitchSnapshot {
     pub fn handle_bounds(self, content: PixelRect) -> Result<PixelRect, ToolkitError> {
         if !self.handle_position.is_finite() || !(0.0..=1.0).contains(&self.handle_position) {
             return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidGeometry, "switch: invalid handle position"));
         }
-        let width = content.width() / SWITCH_HANDLE_PARTS;
+        let width = handle_diameter(content.width(), content.height());
         let offset = (self.handle_position * f64::from(content.width() - width)).round() as i64;
         let x = content.x().checked_add(offset).ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidGeometry, "switch: geometry: overflow"))?;
-        PixelRect::new(x, content.y(), width, content.height())
+        let y = content.y() + i64::from((content.height() - width) / 2);
+        PixelRect::new(x, y, width, width)
             .map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::InvalidGeometry, format!("switch: geometry: {e:?}")))
     }
 }

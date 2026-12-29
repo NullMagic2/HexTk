@@ -481,6 +481,8 @@ pub struct Theme {
 }
 
 impl Theme {
+    pub(crate) const PROGRESS_SAPPHIRE: ThemeColor = ThemeColor::from_hex(0x255ac3);
+
     pub fn light() -> Self { Self::build(ThemeVariant::Light, ThemePalette::light(), AccentColor::BLUE, ThemeTypography::default(), ThemeMetrics::regular()) }
     pub fn dark() -> Self { Self::build(ThemeVariant::Dark, ThemePalette::dark(), AccentColor::BLUE, ThemeTypography::default(), ThemeMetrics::regular()) }
     pub fn for_variant(variant: ThemeVariant) -> Self { match variant { ThemeVariant::Light => Self::light(), ThemeVariant::Dark => Self::dark() } }
@@ -520,7 +522,28 @@ impl Theme {
     // even when no StyleEngine has been attached to the screen.
     pub(crate) fn with_button_defaults(&self, css: &str) -> String {
         format!("@define-color button_face {};\n@define-color border_default {};\n{css}",
-            self.button_face(), self.palette.borders.default)
+            self.button_face(), self.palette.borders.default) + &self.link_button_css()
+    }
+
+    fn link_button_css(&self) -> String {
+        let ink = |color| ensure_contrast_against(color, self.palette.surfaces.window, self.variant, 4.5);
+        let base = self.resolved_accent.base;
+        let normal = ink(if self.variant.is_dark() { base.mix(ThemeColor::WHITE, 0.42) }
+                        else { self.resolved_accent.active });
+        let visited = ink(normal.mix(AccentColor::VIOLET.base(), 0.68));
+        let hover = ink(normal.mix(self.palette.text.primary, 0.25));
+        let pressed = ink(normal.mix(self.palette.text.primary, 0.52));
+        let disabled = self.palette.text.disabled;
+        let focus = self.palette.borders.focus_ring;
+        format!(r#"
+button.link.flat {{ background-color: transparent; background-image: none; border: 1px solid transparent; box-shadow: none; padding: 3px 6px; min-width: 0; min-height: 20px; }}
+button.link.flat:focus {{ border-color: {focus}; }}
+button.link, button.link label, button.link image {{ color: {normal}; }}
+button.link:visited, button.link:visited label, button.link:visited image {{ color: {visited}; }}
+button.link:hover, button.link:hover label, button.link:hover image {{ color: {hover}; }}
+button.link:active, button.link:active label, button.link:active image {{ color: {pressed}; }}
+button.link:disabled, button.link:disabled label, button.link:disabled image {{ color: {disabled}; }}
+"#)
     }
 
     /// Canonical table of all CSS `@define-color` token names and resolved colors.
@@ -555,13 +578,22 @@ impl Theme {
         let (item_r, check_r, pill_r) = ((r - 2).max(0), (r / 2).clamp(0, 6), if r == 0 { 0 } else { 999 });
         let (bw, fw, fo) = (m.border_width.round() as i32, m.focus_ring_width.round() as i32, m.focus_ring_offset.round() as i32);
         let (pad_v, pad_h) = (m.control_padding_v(), m.control_padding_h());
-        let (menu_pad, min_h, min_w, row_min_h) = ((pad_v - 1).max(2), m.css_content_min_height(), m.css_content_min_width(), m.effective_hit_target());
+        let (min_h, min_w, row_min_h) = (m.css_content_min_height(), m.css_content_min_width(), m.effective_hit_target());
         // Inset the row paint without shrinking its clickable band.
         let list_gap = m.row_spacing() / 4;
         let list_edge = m.row_spacing() / 2;
         let list_pad = pad_h + pad_v;
         let (font_family, mono_family) = (escape_css_string(&ty.font_family), escape_css_string(&ty.mono_family));
         let (base_pt, title_pt, dim_pt) = (format_css_num(ty.base_size_pt), format_css_num(ty.title_size_pt), format_css_num((ty.base_size_pt * 0.88).max(6.0)));
+        let spin_top = self.button_face().mix(ThemeColor::WHITE, if self.variant.is_dark() { 0.06 } else { 0.55 });
+        let spin_bottom = self.button_face().mix(ThemeColor::BLACK, 0.025);
+        let track = if self.variant.is_dark() { "#252b39, #414a5e 46%, #4e576c" } else { "#b6c2d2, #cbd2de 46%, #e2e8f1" };
+        let progress_fill = if self.variant.is_dark() && self.accent == AccentColor::BLUE {
+            Self::PROGRESS_SAPPHIRE.to_css()
+        } else {
+            "@accent".to_owned()
+        };
+        let lock_pt = format_css_num(ty.base_size_pt + 1.0);
         let on_destructive = readable_foreground(self.palette.status.destructive).to_css();
 
         let mut css = String::with_capacity(4864);
@@ -594,6 +626,10 @@ treeview {{ background-color: @surface_card; color: @text_primary; }}
 dialog.message, messagedialog {{ background-color: @surface_elevated; background-image: none; color: @text_primary; border: {bw}px solid @border_default; border-radius: {dialog_r}px; }}
 button, combobox button {{ background-color: @button_face; background-image: none; color: @text_primary; border: {bw}px solid @border_default; border-radius: {r}px; padding: {pad_v}px {pad_h}px; min-height: {min_h}px; min-width: {min_w}px; outline-color: @focus_ring; outline-width: {fw}px; outline-offset: {fo}px; }}
 button label {{ color: @text_primary; }}
+button.lock {{ min-width: 134px; min-height: 30px; }}
+button.lock label {{ font-weight: bold; font-size: {lock_pt}pt; }}
+button.lock image {{ color: @text_primary; }}
+button.lock:disabled image {{ color: @text_disabled; }}
 button:hover, combobox button:hover {{ background-color: @accent_soft_hover; border-color: @accent_hover; }}
 button:active {{ background-color: @accent_soft; border-color: @accent_active; color: @on_accent_soft; }}
 button:checked {{ background-color: @accent_soft; border-color: @accent; color: @on_accent_soft; }}
@@ -602,6 +638,8 @@ button:disabled label {{ background-color: transparent; color: @text_disabled; }
 button:disabled {{ background-color: @surface_window; background-image: none; border-color: @border_subtle; color: @text_disabled; }}
 button.flat {{ background-color: transparent; background-image: none; border-color: transparent; }}
 button.flat:hover {{ background-color: @accent_soft_hover; border-color: transparent; }}
+toolbutton.radio-tool button.flat:checked:hover {{ border-color: @accent_hover; }}
+toolbutton.radio-tool button.flat:focus {{ border-color: @focus_ring; }}
 button.suggested-action {{ background-color: @accent; background-image: none; border-color: @accent_active; color: @on_accent; }}
 button.suggested-action label {{ color: @on_accent; }}
 button.suggested-action:hover {{ background-color: @accent_hover; border-color: @accent; }}
@@ -612,19 +650,34 @@ button.warning-action, .warning {{ background-color: @status_warning_bg; backgro
 button.warning-action label {{ color: @status_warning; }}
 button.destructive-action {{ background-color: @status_destructive; background-image: none; border-color: @status_destructive; color: {on_destructive}; }}
 button.destructive-action label {{ color: {on_destructive}; }}
-button:focus, button.suggested-action:focus, button.warning-action:focus, button.destructive-action:focus, entry:focus, spinbutton:focus, textview:focus, combobox button:focus {{ border-color: @focus_ring; outline-color: @focus_ring; outline-style: solid; outline-width: {fw}px; outline-offset: {fo}px; }}
+button:focus, button.suggested-action:focus, button.warning-action:focus, button.destructive-action:focus, spinbutton:focus, combobox button:focus {{ border-color: @focus_ring; outline-color: @focus_ring; outline-style: solid; outline-width: {fw}px; outline-offset: {fo}px; }}
 .destructive {{ background-color: @status_destructive_bg; border-color: @status_destructive; color: @status_destructive; }}
 .success {{ background-color: @status_success_bg; border-color: @status_success; color: @status_success; }}
-entry, spinbutton, textview, text {{ background-color: @surface_inset; background-image: none; color: @text_primary; caret-color: @accent; border: {bw}px solid @border_default; border-radius: {r}px; padding: {pad_v}px {pad_h}px; min-height: {min_h}px; }}
-entry:disabled, spinbutton:disabled, textview:disabled {{ background-color: @surface_window; border-color: @border_subtle; color: @text_disabled; }}
+spinbutton, text {{ background-color: @surface_inset; background-image: none; color: @text_primary; caret-color: @accent; border: {bw}px solid @border_default; border-radius: {r}px; padding: {pad_v}px {pad_h}px; min-height: {min_h}px; }}
+spinbutton.horizontal {{ border-radius: {pill_r}px; padding: 5px; }}
+spinbutton.horizontal button {{ background-image: linear-gradient(to bottom, {spin_top}, {spin_bottom}); border-radius: {pill_r}px; min-width: 16px; min-height: 16px; padding: 7px; }}
+spinbutton.horizontal button:hover, spinbutton.horizontal button:active, spinbutton.horizontal button:disabled {{ background-image: none; }}
+spinbutton:disabled {{ background-color: @surface_window; border-color: @border_subtle; color: @text_disabled; }}
 entry selection, textview selection, text selection, label selection {{ background-color: @accent_soft; color: @on_accent_soft; }}
-menu, popover, tooltip {{ background-color: @surface_popup; color: @text_primary; border: {bw}px solid @border_default; border-radius: {card_r}px; padding: {menu_pad}px; }}
-menuitem {{ background-color: transparent; color: @text_primary; border-radius: {item_r}px; padding: {pad_v}px {pad_h}px; min-height: {min_h}px; }}
-menuitem:hover, menuitem:selected {{ background-color: @accent_soft; color: @on_accent_soft; }}
+menu, popover, tooltip {{ background-color: @surface_popup; color: @text_primary; border: {bw}px solid @border_default; border-radius: {r}px; padding: 6px; }}
+menu {{ min-width: 144px; }}
+popover.menu {{ margin: 2px 12px; }}
+popover.menu stack {{ background-color: transparent; }}
+menuitem, modelbutton {{ background-color: transparent; color: @text_primary; border-radius: {item_r}px; padding: 4px 10px; min-height: 24px; }}
+menuitem:hover, menuitem:selected, modelbutton:hover, modelbutton:focus, modelbutton:active {{ background-color: @accent_soft; color: @on_accent_soft; }}
+modelbutton:hover label, modelbutton:focus label, modelbutton:active label {{ color: @on_accent_soft; }}
+modelbutton arrow {{ min-width: 12px; min-height: 12px; margin: 0 3px; color: @text_primary; }}
+modelbutton:disabled {{ background-color: transparent; }}
+modelbutton:disabled label, modelbutton:disabled arrow {{ color: @text_disabled; }}
 menuitem accelerator {{ color: @text_secondary; }}
-menuitem:disabled, menuitem:disabled label, menuitem:disabled accelerator {{ color: @text_disabled; }}
-menubar {{ background-color: @surface_panel; color: @text_primary; border-bottom: {bw}px solid @border_divider; }}
-separator, menu separator {{ background-color: @border_divider; min-height: 1px; min-width: 1px; }}
+menuitem arrow {{ min-width: 12px; min-height: 12px; margin-left: 8px; color: @text_primary; }}
+menuitem arrow.left {{ margin-left: 0; margin-right: 8px; }}
+menuitem:disabled, menuitem:disabled label, menuitem:disabled accelerator, menuitem:disabled arrow {{ color: @text_disabled; }}
+menubar {{ background-color: @surface_panel; color: @text_primary; border-bottom: {bw}px solid @border_divider; padding: 4px 12px 0px 12px; min-height: 36px; }}
+menubar > menuitem {{ background-color: transparent; color: @text_primary; border: {bw}px solid transparent; border-bottom-width: 0px; border-radius: {item_r}px {item_r}px 0px 0px; padding: 5px 12px; min-height: 26px; margin: 0px 1px; }}
+menubar > menuitem:hover {{ background-color: @accent_soft_hover; color: @text_primary; border-color: transparent; border-radius: {item_r}px; }}
+menubar > menuitem:selected {{ background-color: @accent_soft; color: @on_accent_soft; border-color: @accent; border-bottom-width: 0px; border-radius: {item_r}px {item_r}px 0px 0px; }}
+separator, menu separator {{ background-color: @border_divider; min-height: 1px; min-width: 1px; margin: 4px 6px; }}
 calendar, .calendar {{ background-color: @surface_popup; color: @text_primary; border: {bw}px solid @border_default; border-radius: {card_r}px; padding: 8px; }}
 calendar.header {{ background-color: transparent; border-width: 0px; color: @text_primary; font-weight: bold; }}
 calendar.button {{ background-color: transparent; border-width: 0px; border-radius: {item_r}px; color: @text_primary; }}
@@ -636,8 +689,12 @@ calendar:indeterminate {{ color: @text_muted; }}
 calendar:focus {{ outline-color: @focus_ring; outline-style: solid; outline-width: {fw}px; }}
 calendar:disabled {{ background-color: @surface_window; border-color: @border_subtle; color: @text_disabled; }}
 .calendar label.calendar-reached {{ border-color: @focus_ring; }}
-scale trough, progressbar trough {{ background-color: @surface_inset; border: {bw}px solid @border_subtle; border-radius: {pill_r}px; min-height: 8px; min-width: 8px; }}
-scale highlight, progressbar progress {{ background-color: @accent; border-radius: {pill_r}px; }}
+scale trough {{ background-color: @surface_inset; border: {bw}px solid @border_subtle; border-radius: {pill_r}px; min-height: 8px; min-width: 8px; }}
+progressbar trough {{ background-color: @border_default; background-image: linear-gradient(to bottom, {track}); border-radius: {pill_r}px; }}
+progressbar.horizontal trough, progressbar.horizontal progress {{ min-height: 25px; }}
+progressbar.vertical trough, progressbar.vertical progress {{ min-width: 25px; }}
+scale highlight {{ background-color: @accent; border-radius: {pill_r}px; }}
+progressbar progress {{ background-color: {progress_fill}; border-radius: {pill_r}px; }}
 scale slider {{ background-color: @surface_card; border: {bw}px solid @accent; border-radius: {pill_r}px; min-width: 18px; min-height: 18px; }}
 scale slider:hover, scale:focus slider {{ background-color: @accent_hover; border-color: @focus_ring; }}
 switch {{ background-color: @border_strong; border-radius: {pill_r}px; padding: 2px; }}
@@ -647,14 +704,15 @@ check, radio {{ background-color: @surface_inset; border: {bw}px solid @border_s
 check {{ border-radius: {check_r}px; }}
 radio {{ border-radius: 999px; }}
 check:checked, radio:checked {{ background-color: @accent; border-color: @accent; color: @on_accent; }}
-scrollbar {{ background-color: @surface_window; }}
-scrollbar button {{ min-width: 12px; min-height: 12px; padding: 1px; border-width: 0px; border-radius: 0px; background-color: transparent; }}
-scrollbar slider {{ background-color: @border_strong; border-radius: {check_r}px; min-width: 8px; min-height: 8px; }}
-scrollbar:hover slider {{ background-color: @accent; }}
-notebook > header {{ background-color: @surface_canvas; border-bottom: {bw}px solid @border_divider; }}
-notebook tab {{ background-color: transparent; color: @text_secondary; padding: {pad_v}px {pad_h}px; border-bottom: 2px solid transparent; }}
-notebook tab:hover {{ background-color: @accent_soft_hover; }}
-notebook tab:checked {{ background-color: @surface_card; color: @text_primary; border-bottom-color: @accent; }}
+modelbutton check:checked, modelbutton radio:checked {{ border-width: 0; padding: {bw}px; }}
+menuitem:disabled radio, modelbutton:disabled radio, modelbutton:disabled check {{ border-color: @border_subtle; }}
+menuitem:disabled radio:checked, modelbutton:disabled radio:checked, modelbutton:disabled check:checked {{ background-color: @text_disabled; border-color: @text_disabled; }}
+notebook > header {{ background-color: transparent; border-width: 0px; padding: 0px; }}
+notebook > stack {{ background-color: @surface_card; color: @text_primary; border: {bw}px solid @border_default; border-radius: {r}px; }}
+notebook tab {{ background-color: @surface_panel; color: @text_primary; border-radius: 3px 3px 0px 0px; padding: 8px 18px; border-width: 0px; }}
+notebook tab label {{ color: @text_primary; }}
+notebook tab:hover {{ background-color: @accent_soft_hover; color: @text_primary; }}
+notebook tab:checked, notebook tab:checked label {{ background-color: @surface_card; color: @text_primary; font-weight: bold; }}
 headerbar, .titlebar {{ background-color: @surface_elevated; background-image: none; color: @text_primary; border-bottom: {bw}px solid @border_divider; }}
 headerbar:backdrop, .titlebar:backdrop {{ background-color: @surface_window; color: @text_muted; }}
 button.titlebutton {{ min-width: 24px; min-height: 24px; padding: 4px; border-radius: {pill_r}px; background-color: transparent; border-color: transparent; }}
@@ -677,6 +735,7 @@ button.titlebutton:hover {{ background-color: @accent_soft_hover; border-color: 
             "#41659f".to_owned()
         };
         css.push_str(&crate::toggle_style::toggle_button_css(is_dark, &toggle_accent));
+        css.push_str(&self.link_button_css());
         let default_palette = if is_dark { ThemePalette::dark() } else { ThemePalette::light() };
         if self.palette.text.primary != default_palette.text.primary {
             let _ = writeln!(
@@ -752,6 +811,36 @@ button.titlebutton:hover {{ background-color: @accent_soft_hover; border-color: 
             ("#d1e4ff".to_owned(), "#173f74".to_owned())
         };
         let preview_surface = if custom_surface || is_dark { self.palette.surfaces.card } else { ThemeColor::WHITE };
+        let (rail, thumb, thumb_hover, thumb_active) = if is_dark {
+            (0x171d2c, 0x929cb6, 0xb5c1d8, 0x88b0eb)
+        } else {
+            (0xf5f6f9, 0x8d94a2, 0x656f81, 0x3565a2)
+        };
+        let rail = if custom_surface { preview_surface } else { ThemeColor::from_hex(rail) };
+        let thumb = if custom_border { self.palette.borders.strong } else { ThemeColor::from_hex(thumb) };
+        let thumb_hover = if custom_border { thumb.mix(self.palette.text.primary, 0.35) } else { ThemeColor::from_hex(thumb_hover) };
+        let thumb_active = if custom_accent { self.resolved_accent.base } else { ThemeColor::from_hex(thumb_active) };
+        let hover_ms = chrome_style.metrics.effective_transition_ms();
+        let muted_arrow = rail.mix(self.palette.text.primary, 0.34).to_css();
+        let (rail, thumb, thumb_hover, thumb_active) = (rail.to_css(), thumb.to_css(), thumb_hover.to_css(), thumb_active.to_css());
+        let _ = write!(css, r#"
+scrollbar {{ background-color: transparent; }}
+scrollbar contents {{ background-color: {rail}; border-radius: {item_r}px; }}
+scrollbar button {{ min-width: 12px; min-height: 12px; padding: 3px; border-width: 0px; border-radius: {item_r}px; background-color: transparent; color: @text_primary; }}
+scrollbar button:hover {{ background-color: {tree_sel_bg}; color: {tree_sel_fg}; }}
+scrollbar button:active {{ background-color: {thumb_active}; color: {tree_bg}; }}
+scrollbar button:disabled {{ background-color: transparent; color: {muted_arrow}; }}
+scrollbar.vertical trough {{ min-width: 18px; }}
+scrollbar.horizontal trough {{ min-height: 18px; }}
+scrollbar slider {{ background-color: {thumb}; border-radius: {pill_r}px; min-width: 8px; min-height: 8px; transition: background-color {hover_ms}ms ease-out, min-width {hover_ms}ms ease-out, min-height {hover_ms}ms ease-out; }}
+scrollbar.horizontal slider {{ min-width: 26px; }}
+scrollbar.vertical slider {{ min-height: 26px; }}
+scrollbar slider:hover {{ background-color: {thumb_hover}; }}
+scrollbar.vertical slider:hover, scrollbar.vertical slider:active {{ min-width: 10px; }}
+scrollbar.horizontal slider:hover, scrollbar.horizontal slider:active {{ min-height: 10px; }}
+scrollbar slider:active {{ background-color: {thumb_active}; }}
+scrollbar slider:disabled {{ background-color: {muted_arrow}; }}
+"#);
         let list_tint = preview_surface.mix(self.resolved_accent.soft, if is_dark { 0.34 } else { 0.53 }).to_css();
         let list_selection = self.resolved_accent.soft.mix(self.resolved_accent.base, if is_dark { 0.28 } else { 0.12 }).to_css();
         let (tree_hdr_bg, tree_hdr_grad, tree_hdr_sep, tree_hdr_bot, tree_hdr_hover, tree_hdr_active) = if is_dark {
@@ -787,53 +876,58 @@ button.titlebutton:hover {{ background-color: @accent_soft_hover; border-color: 
                 active,
             )
         };
-        let search_placeholder = if is_dark {
+        let field_placeholder = if is_dark {
             self.palette.text.muted.to_css()
         } else if self.palette.text.muted != default_palette.text.muted {
             self.palette.text.muted.to_css()
         } else {
             "#7c8696".to_owned()
         };
-        let search_bg = if self.palette.surfaces.inset != default_palette.surfaces.inset || is_dark {
+        let field_bg = if self.palette.surfaces.inset != default_palette.surfaces.inset || is_dark {
             self.palette.surfaces.inset.to_css()
         } else {
             "#ffffff".to_owned()
         };
-        let search_fg = if custom_text || is_dark {
+        let field_fg = if custom_text || is_dark {
             self.palette.text.primary.to_css()
         } else {
             "#19263c".to_owned()
         };
-        let search_border = if custom_border || is_dark {
+        let field_border = if custom_border || is_dark {
             self.palette.borders.default.to_css()
         } else {
             "#abb6c8".to_owned()
         };
-        let search_focus = if custom_accent || is_dark {
+        let field_focus = if custom_accent || is_dark {
             self.palette.borders.focus_ring.to_css()
         } else {
             "#386ace".to_owned()
         };
-        let search_dis_bg = if self.palette.surfaces.window != default_palette.surfaces.window || is_dark {
+        let field_dis_bg = if self.palette.surfaces.window != default_palette.surfaces.window || is_dark {
             self.palette.surfaces.window.to_css()
         } else {
             "#e5e8ec".to_owned()
         };
-        let search_dis_border = if self.palette.borders.subtle != default_palette.borders.subtle || is_dark {
+        let field_dis_border = if self.palette.borders.subtle != default_palette.borders.subtle || is_dark {
             self.palette.borders.subtle.to_css()
         } else {
             "#cbd1d9".to_owned()
         };
-        let search_dis_fg = if self.palette.text.disabled != default_palette.text.disabled || is_dark {
+        let field_dis_fg = if self.palette.text.disabled != default_palette.text.disabled || is_dark {
             self.palette.text.disabled.to_css()
         } else {
             "#828b98".to_owned()
         };
+        // Reserve the focus border inside the field so text and icons stay put.
+        let field_height = min_h.max((24.0 * m.effective_spacing_factor()).round() as i32);
+        let extra = (fw - bw).clamp(0, pad_v.min(pad_h));
+        let (focus_border, focus_v, focus_h) = (bw + extra, pad_v - extra, pad_h - extra);
+        let readonly_bg = self.palette.surfaces.inset.mix(self.palette.borders.default, 0.25).to_css();
         let search_radius = if m.corner_radius <= 0.0 { 0 } else { 11 };
         let search_font_px = (16.0 * (ty.base_size_pt / 10.5)).round().max(12.0) as i32;
         let _ = write!(
             css,
-            "@define-color placeholder_text_color {search_placeholder};\n\
+            "@define-color placeholder_text_color {field_placeholder};\n\
              frame, frame border {{ background-color: transparent; border-width: 0px; padding: 0px; }}\n\
              label.frame-caption {{ font-family: Ubuntu, Cantarell, \"Noto Sans\", sans-serif; font-size: 14px; font-weight: 500; color: {caption_fg}; background-color: transparent; }}\n\
              radiobutton, checkbutton {{ background-color: transparent; background-image: none; border-width: 0px; padding: 0px; min-height: 0px; min-width: 0px; }}\n\
@@ -841,16 +935,25 @@ button.titlebutton:hover {{ background-color: @accent_soft_hover; border-color: 
              radiobutton label, checkbutton label {{ font-family: Ubuntu, Cantarell, \"Noto Sans\", sans-serif; font-size: 14px; font-weight: 400; color: {radio_fg}; background-color: transparent; }}\n\
              radiobutton:disabled label {{ color: {radio_dis}; }}\n\
              checkbutton:disabled label {{ color: {check_dis}; }}\n\
+             entry {{ background-color: {field_bg}; background-image: none; color: {field_fg}; caret-color: {field_focus}; border: {bw}px solid {field_border}; border-radius: {r}px; padding: {pad_v}px {pad_h}px; min-height: {field_height}px; outline-width: 0px; outline-style: none; }}\n\
+             entry.read-only {{ background-color: {readonly_bg}; }}\n\
+             entry:focus {{ border: {focus_border}px solid {field_focus}; padding: {focus_v}px {focus_h}px; }}\n\
+             entry:disabled {{ background-color: {field_dis_bg}; color: {field_dis_fg}; border: {bw}px solid {field_dis_border}; padding: {pad_v}px {pad_h}px; }}\n\
              entry.combo-entry {{ background-color: transparent; background-image: none; border-width: 0px; border-radius: 0px; padding: 0px 12px; min-height: 0px; font-family: Ubuntu, Cantarell, \"Noto Sans\", sans-serif; font-size: 14px; font-weight: 400; color: {entry_fg}; }}\n\
              entry.combo-entry:focus {{ border-width: 0px; outline-width: 0px; }}\n\
              entry.combo-entry:disabled {{ background-color: transparent; border-width: 0px; color: {radio_dis}; }}\n\
-             entry.search {{ background-color: {search_bg}; background-image: none; color: {search_fg}; caret-color: {search_focus}; font-size: {search_font_px}px; border: 1px solid {search_border}; border-radius: {search_radius}px; padding: 8px 14px; min-height: 28px; outline-width: 0px; outline-style: none; }}\n\
-             entry.search:focus {{ border: 2px solid {search_focus}; padding: 7px 13px; outline-width: 0px; outline-style: none; }}\n\
-             entry.search:disabled {{ background-color: {search_dis_bg}; color: {search_dis_fg}; border: 1px solid {search_dis_border}; outline-width: 0px; outline-style: none; }}\n\
+             entry.search {{ font-size: {search_font_px}px; border: 1px solid {field_border}; border-radius: {search_radius}px; padding: 8px 14px; min-height: 28px; }}\n\
+             entry.search:focus {{ border: 2px solid {field_focus}; padding: 7px 13px; outline-width: 0px; outline-style: none; }}\n\
+             entry.search:disabled {{ border: 1px solid {field_dis_border}; }}\n\
              entry.search image.left {{ margin-right: 8px; padding: 2px; background-color: transparent; border-width: 0px; }}\n\
              entry.search image.right {{ margin-left: 8px; padding: 2px; background-color: transparent; border-width: 0px; }}\n\
              scrolledwindow.frame, paned.frame {{ background-color: {tree_bg}; border: 1px solid {tree_frame_border}; border-radius: 0px; }}\n\
-             paned > separator {{ background-color: {tree_frame_border}; min-width: 1px; min-height: 1px; }}\n\
+             scrolledwindow.text-editor {{ background-color: @surface_inset; border: 1px solid {tree_frame_border}; border-radius: {r}px; padding: 4px; }}\n\
+             textview, textview text {{ background-color: @surface_inset; color: @text_primary; caret-color: @accent; border-width: 0px; outline-width: 0px; padding: 0px; }}\n\
+             textview:disabled, textview:disabled text {{ background-color: @surface_window; color: @text_disabled; }}\n\
+             scrolledwindow.rounded-list {{ border-radius: {r}px; padding: 4px; }}\n\
+             treeview.rounded-list:selected {{ background-color: {tree_sel_bg}; border-radius: {item_r}px; margin: 1px 0px; }}\n\
+             paned > separator {{ background-color: {tree_frame_border}; min-width: 1px; min-height: 1px; margin: 0; }}\n\
              paned > separator:hover, paned > separator:selected {{ background-color: @accent; }}\n\
              paned.file-browser {{ background-color: {tree_bg}; border-bottom: 1px solid {tree_frame_border}; }}\n\
              image.thumbnail {{ border-radius: {r}px; }}\n\

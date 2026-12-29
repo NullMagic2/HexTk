@@ -257,6 +257,7 @@ impl SpinButton {
             Rc::new(SpinWidgetClass { parent, spin: class_link })
         })?;
         entry.widget().set_constructed_type("GtkSpinButton", "spinbutton");
+        entry.set_alignment(0.5);
         let spin = Self {
             inner: Rc::new(Inner {
                 entry,
@@ -664,12 +665,6 @@ impl SpinButton {
         self.live()?;
         if self.inner.orientation.replace(orientation) == orientation { return Ok(()); }
         self.synchronize_orientation_style();
-        let entry = self.entry();
-        match (orientation, entry.alignment()) {
-            (BoxOrientation::Vertical, a) if a == 0.0 => entry.set_alignment(0.5),
-            (BoxOrientation::Horizontal, a) if a == 0.5 => entry.set_alignment(0.0),
-            _ => {}
-        }
         self.widget().notify_property("orientation");
         Ok(self.widget().queue_resize()?)
     }
@@ -726,8 +721,8 @@ impl SpinButton {
     }
 
     pub(crate) fn panel_state(&self, panel: SpinButtonPanel) -> WidgetPathState {
-        let hover = WidgetPathState::ACTIVE.bits() | WidgetPathState::PRELIGHT.bits() | WidgetPathState::DROP_ACTIVE.bits();
-        let mut bits = self.widget().get_state_flags().bits() & !hover;
+        let local = WidgetPathState::FOCUSED.bits() | WidgetPathState::ACTIVE.bits() | WidgetPathState::PRELIGHT.bits() | WidgetPathState::DROP_ACTIVE.bits();
+        let mut bits = self.widget().get_state_flags().bits() & !local;
         let p = &self.inner.panels;
         if bits & WidgetPathState::INSENSITIVE.bits() != 0 || self.panel_at_limit(panel) || !self.entry().editable().get_editable() {
             bits |= WidgetPathState::INSENSITIVE.bits();
@@ -762,10 +757,12 @@ impl SpinButton {
             Ok(GdkRectangle { x: spin_pixel(x)?, y: spin_pixel(y)?, width: spin_pixel(w.max(0))?, height: spin_pixel(h.max(0))? })
         };
         if self.orientation() == BoxOrientation::Horizontal {
-            let panels = down[0] + up[0];
-            let tw = w - panels;
-            let (tx, dx) = if self.widget().direction() == WidgetLayoutDirection::RightToLeft { (x + panels, x) } else { (x, x + tw.max(0)) };
-            Ok((rect(tx, y, tw, h)?, [rect(dx, y, down[0], h)?, rect(dx + down[0], y, up[0], h)?]))
+            // Use the same bookends for painting, input windows and the editable area.
+            let side = down[0].max(up[0]).min(h).min(w / 2).max(0);
+            let cy = y + (h - side) / 2;
+            let mut ends = [rect(x, cy, side, side)?, rect(x + w - side, cy, side, side)?];
+            if self.widget().direction() == WidgetLayoutDirection::RightToLeft { ends.reverse(); }
+            Ok((rect(x + side, y, w - 2 * side, h)?, ends))
         } else {
             let th = h - up[1] - down[1];
             Ok((rect(x, y + up[1], w, th)?, [rect(x, y + up[1] + th.max(0), w, down[1])?, rect(x, y, w, up[1])?]))
@@ -920,7 +917,6 @@ impl SpinButton {
             self.arm_timer(SPIN_TIMEOUT_INITIAL_MS);
         }
         self.keep(self.spin(SpinType::UserDefined, panel.sign() * step));
-        self.redraw();
     }
 
     fn arm_timer(&self, ms: u64) {
@@ -974,13 +970,10 @@ impl SpinButton {
 
     fn panel_motion(&self, event: &GdkEvent) -> Option<bool> {
         if self.inner.panels.button.get() != 0 { return Some(false); }
-        match self.event_panel(event) {
-            Some(p) => { self.inner.panels.in_child.set(Some(p)); self.redraw(); Some(false) }
-            None => {
-                if self.inner.panels.in_child.take().is_some() { self.redraw(); }
-                self.inner.panels.swipe.borrow().as_ref().map(|s| s.is_recognized()).filter(|r| *r)
-            }
-        }
+        let panel = self.event_panel(event);
+        if self.inner.panels.in_child.replace(panel) != panel { self.redraw(); }
+        if panel.is_some() { return Some(false); }
+        self.inner.panels.swipe.borrow().as_ref().map(|s| s.is_recognized()).filter(|r| *r)
     }
 
     fn panel_crossing(&self, event: &GdkEvent, entered: bool) {
@@ -999,6 +992,15 @@ impl SpinButton {
     fn key_binding(&self, event: &GdkEvent) -> Option<(RangeAction, bool)> {
         let kv = event.get_keyval()?;
         let mods = event.get_state().unwrap_or(0) & SPIN_BINDING_MODIFIERS;
+        // Handle printable step keys before Entry can insert them. A main-keyboard
+        // plus often carries Shift, even though its translated keyval is already '+'.
+        if mods == 0 || mods == crate::accelerator::ACCEL_SHIFT {
+            match kv {
+                0x2b | 0xffab => return Some((RangeAction::StepUp, true)),   // plus, KP_Add
+                0x2d | 0xffad => return Some((RangeAction::StepDown, true)), // minus, KP_Subtract
+                _ => {}
+            }
+        }
         SPIN_KEY_BINDINGS.iter().find(|(n, req, _)| crate::keysym::keyval_from_name(n) == kv && *req == mods)
             .map(|(n, _, a)| (*a, matches!(*n, "Home" | "End")))
     }
@@ -1012,7 +1014,7 @@ impl SpinButton {
         for panel in SpinButtonPanel::ALL {
             let Some(outer) = outers[panel.index()] else { continue; };
             let css = self.panel_style(panel)?;
-            paint_css_gadget_box(&draw.context, outer, &css)?;
+            crate::css_paint::paint_css_box_in_allocation(&css, &draw.context, outer)?;
             let bb = css.margin.inner_rectangle(outer);
             let content = inset(inset(bb, uniform_padding(css.border_width)), css.padding);
             let (Some(area), Some(content)) = (pixel_rect(bb), pixel_rect(content)) else { continue; };

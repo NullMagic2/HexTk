@@ -1057,10 +1057,11 @@ impl LabelRender {
         context.paint_vector_fills_with_compositing(&fills, mode).map_err(stage("vector paint"))
     }
 
-    fn draw(&self, draw: &WidgetDraw) -> Result<(), ToolkitError> {
+    fn draw(&self, draw: &WidgetDraw, ink: Option<ProfiledColor>) -> Result<(), ToolkitError> {
         let bounds = self.bounds()?;
         if bounds.is_empty() || draw.context.clip.intersection(bounds).is_none() { return Ok(()); }
-        let css = self.style.computed();
+        let mut css = self.style.computed();
+        if let Some(color) = ink { css.color = color; }
         css.check_uniform_border_paint().map_err(stage("border colors"))?;
         let palette = WidgetPaintPalette { background: css.background, border: css.border, text: css.color };
         let style = WidgetPaintStyle {
@@ -1845,7 +1846,7 @@ impl WidgetClass for LabelWidgetClass {
     fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         self.label()
             .ok_or_else(|| ToolkitError::new(ErrorDomain::Label, ErrorKind::Stale, "label render: stale"))
-            .and_then(|l| l.render_with(|r| r.draw(draw)))
+            .and_then(|l| l.render_with(|r| r.draw(draw, None)))
             .map(|()| false)
             .map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::InvalidText, format!("widget class: label render: {:?}", Box::new(e))))
     }
@@ -1856,6 +1857,12 @@ impl Label {
         let result = LabelRender::new(self.clone()).and_then(|r| op(&r));
         if let Err(err) = &result { self.inner.render_error.replace(Some(err.clone())); }
         result
+    }
+
+    /// Paint an allocated caption in a composite control without changing its style or layout.
+    pub(crate) fn draw_caption(&self, context: &WidgetDrawContext, ink: ProfiledColor) -> Result<(), ToolkitError> {
+        let draw = WidgetDraw { widget: self.widget().clone(), context: context.clone() };
+        self.render_with(|r| r.draw(&draw, Some(ink)))
     }
 
     pub(crate) fn rendered_text_width(&self) -> Result<u32, ToolkitError> {

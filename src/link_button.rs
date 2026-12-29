@@ -1,6 +1,13 @@
 //! Hyperlink button (`LinkButton`) wrapping `Button` with URI, visited state, and URI launcher.
 
+use crate::accessibility::AccessibleRole;
 use crate::error::ToolkitError;
+use crate::icon_set::IconSize;
+use crate::image::{ButtonSymbol, Image};
+use crate::text_attributes::{TextAttributeKey, TextTagStyle, TextUnderline};
+use crate::text_layout::TextEllipsizeMode;
+use crate::widget::{ButtonImagePosition, Label, LabelAttribute, LabelAttributes};
+use crate::widget_object::OwnedWidget;
 use crate::signal::{HandledSignal, HandlerId};
 use crate::uri_launcher::UriLaunchFuture;
 use crate::widget::{Button, ButtonRelief, WidgetError, WidgetState, WidgetStateFlags};
@@ -10,6 +17,18 @@ use std::sync::Arc;
 
 const LINK_BUTTON_DRAG_TARGETS: [&str; 2] = ["text/uri-list", "_NETSCAPE_URL"];
 const LINK_BUTTON_DRAG_LINE_END: &str = "\r\n";
+
+// Apply to every caption rebuilt by Button, including after a label or image change.
+// Keep URI text literal and let the label's font metrics place the underline.
+pub(crate) fn style_caption(label: &Label) -> Result<(), WidgetError> {
+    let mut style = TextTagStyle::default();
+    style.values.underline = TextUnderline::Single;
+    style.set_enabled(TextAttributeKey::Underline, true);
+    label.set_ellipsize(TextEllipsizeMode::End)?;
+    label.set_attributes(Some(&LabelAttributes::new(&[LabelAttribute {
+        start_byte: 0, end_byte: label.text().len(), style,
+    }])))
+}
 
 #[doc(hidden)]
 pub struct Inner {
@@ -40,7 +59,7 @@ impl LinkButton {
     pub fn new_with_label(uri: &str, label: Option<&str>) -> Result<Self, ToolkitError> {
         let link = Self {
             inner: Rc::new(Inner {
-                button: Button::new(label.unwrap_or(uri).to_owned()),
+                button: Button::new_empty(),
                 uri: RefCell::new(Arc::from(uri)),
                 visited: Cell::new(false),
                 launch: RefCell::new(None),
@@ -53,6 +72,22 @@ impl LinkButton {
         link.button().set_relief(ButtonRelief::None)?;
         link.widget().set_state_flags(WidgetStateFlags::LINK, false)?;
         link.widget().get_style_context()?.add_class("link")?;
+        let button = link.button();
+        button.set_image_position(ButtonImagePosition::Right)?;
+        button.set_image_spacing(7);
+        button.set_always_show_image(true)?;
+        button.use_link_caption(label.unwrap_or(uri))?;
+        let icon = Image::new_from_icon_name(Some("external-link-symbolic"), IconSize::BUTTON, Rc::new(ButtonSymbol))?;
+        icon.set_pixel_size(14)?;
+        button.set_image(Some(&icon))?;
+
+        link.widget().style_class().set_accessible_role(AccessibleRole::LINK);
+        let accessible = link.widget().get_accessible()?;
+        accessible.set_role(AccessibleRole::LINK);
+        accessible.set_name(Some(&button.label()));
+        button.connect_label_changed(move |change| accessible.set_name(Some(&change.current)))?;
+        let weak = link.downgrade();
+        link.widget().set_owned_body_capture(move || weak.upgrade().map(OwnedWidget::new))?;
         let weak = link.downgrade();
         let handler = link.button().connect_clicked(move |_| {
             if let Some(link) = weak.upgrade() { let _ = link.activate_link(); }

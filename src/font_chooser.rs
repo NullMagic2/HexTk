@@ -18,9 +18,9 @@ use crate::event_controller::{EventController, EventControllerClass};
 use crate::font::{Font, FontNameLanguage};
 use crate::frame::FrameShadowType;
 use crate::gdk_event::{GdkEvent, GdkEventType, GDK_BUTTON_SECONDARY};
-use crate::grid::{Grid, GridAttachment};
-use crate::icon_set::IconSize;
-use crate::image::Image;
+use crate::label_decoration::SectionHeading;
+mod columns;
+use columns::Columns;
 use crate::radio_button::RadioButton;
 use crate::scale::{Scale, ScalePosition};
 use crate::scrolled_window::{ScrolledWindow, ScrolledWindowPolicies, ScrolledWindowPolicy};
@@ -28,7 +28,6 @@ use crate::search_entry::SearchEntry;
 use crate::settings::Settings;
 use crate::signal::{HandlerId, Signal};
 use crate::spin_button::SpinButton;
-use crate::stack::Stack;
 use crate::system_fonts::{SystemFontIndex, DEFAULT_SANS_FAMILY};
 use crate::text_attributes::{
     append_font_features, canonical_language, TextAttributeFontProvider, TextAttributeKey,
@@ -55,7 +54,7 @@ use crate::widget_object::{
 };
 use crate::window::Window;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Deref;
 use std::rc::Rc;
@@ -293,7 +292,7 @@ pub type FontFilter = Rc<dyn Fn(&FontFamily, &FontFace) -> bool>;
 struct ChooserState {
     custom_map: Option<FontMap>, description: TextFontDescriptionValue,
     font_iter: Option<usize>, selected: Option<usize>, visible: Vec<usize>,
-    listed: Option<(FontMap, FontChooserLevel, Vec<usize>)>,
+    listed: Option<FontMap>, families: Vec<usize>, styles: Vec<usize>,
     language: Option<String>, level: FontChooserLevel, show_preview_entry: bool,
     features: String, features_for: Option<(usize, bool, Option<String>)>, has_tweak: bool,
 }
@@ -308,9 +307,9 @@ struct FeatureGroup { body: WidgetBox, radio: bool, items: Vec<FeatureItem> }
 
 #[doc(hidden)]
 pub struct FontChooserInner {
-    body: WidgetBox, stack: Stack, search: SearchEntry, list: TreeView, list_stack: Stack,
-    preview_entry: Entry, preview_buffer: EditableBuffer, preview: DrawingArea,
-    size: Scale, size_spin: SpinButton, font_name: Label, tweak_entry: Entry,
+    body: WidgetBox, page: WidgetBox, tweak_scroller: ScrolledWindow, search: SearchEntry, columns: Columns,
+    preview_entry: Entry, preview_buffer: EditableBuffer, preview_heading: SectionHeading,
+    font_name: Label, tweak_entry: Entry,
     tweak_preview: DrawingArea, size_label: Label, tweak_size: Scale, tweak_spin: SpinButton,
     feature_groups: Vec<FeatureGroup>, tweak_action: WidgetActionGroup,
     default_map: FontMap, policy: FontPreviewPolicy,
@@ -438,57 +437,28 @@ impl FontChooser {
         body.widget().set_constructed_type("GtkFontChooserWidget", "fontchooser");
         let origin = std::time::Instant::now();
         let search = SearchEntry::new(move || u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)).map_err(body_err)?;
-        search.entry().set_placeholder_text(Some("Search font name")).map_err(body_err)?;
+        search.entry().set_placeholder_text(Some("Search fonts")).map_err(body_err)?;
         search.entry().set_activates_default(true);
         search.widget().set_expand(WidgetLayoutAxis::Horizontal, true).map_err(body_err)?;
-        let list = TreeView::new().map_err(body_err)?;
-        let ren = CellRendererText::new();
-        ren.renderer().set_padding(20, 10).map_err(body_err)?;
-        let col = TreeViewColumn::new_with_attributes("", &ren.renderer(), &[("text", 0), ("font", 1)]).map_err(body_err)?;
-        col.set_sizing(TreeColumnSizing::Fixed).map_err(body_err)?;
-        list.append_column(&col).map_err(body_err)?;
-        list.set_fixed_height_mode(true).map_err(body_err)?;
-        list.set_headers_visible(false).map_err(body_err)?;
-        list.set_enable_search(false);
         let policies = ScrolledWindowPolicies { horizontal: ScrolledWindowPolicy::Never, vertical: ScrolledWindowPolicy::Automatic };
-        let scroller = ScrolledWindow::new().map_err(body_err)?;
-        scroller.set_shadow_type(FrameShadowType::In).map_err(body_err)?;
-        scroller.widget().set_size_request(400, 300);
-        scroller.set_policies(policies).map_err(body_err)?;
-        scroller.set_child(Some(OwnedWidget::new(list.clone()))).map_err(body_err)?;
-        let empty = Grid::new();
-        let empty_icon = Image::new();
-        empty_icon.set_from_icon_name(Some("edit-find-symbolic"), IconSize::BUTTON).map_err(body_err)?;
-        empty_icon.set_pixel_size(72).map_err(body_err)?;
-        let empty_lbl = Label::new("");
-        empty_lbl.set_markup("<b><big>No Fonts Found</big></b>")?;
-        for (r, obj) in [OwnedWidget::new(empty_icon), OwnedWidget::new(empty_lbl)].into_iter().enumerate() {
-            let w = obj.widget_state();
-            w.get_style_context().map_err(body_err)?.add_class("dim-label").map_err(body_err)?;
-            w.set_visible(true)?;
-            empty.attach_object(obj, GridAttachment::new(0, r as i32, 1, 1).map_err(body_err)?).map_err(body_err)?;
-        }
-        for ax in [WidgetLayoutAxis::Horizontal, WidgetLayoutAxis::Vertical] { empty.widget().set_alignment(ax, WidgetAlignment::Center); }
-        let list_stack = Stack::new();
-        list_stack.add_named(OwnedWidget::new(scroller.clone()), "list".into()).map_err(body_err)?;
-        list_stack.add_named(OwnedWidget::new(empty.clone()), "empty".into()).map_err(body_err)?;
-        list_stack.widget().set_expand(WidgetLayoutAxis::Vertical, true).map_err(body_err)?;
         let preview_buffer = EditableBuffer::new(DEF_PREVIEW).map_err(body_err)?;
         let preview_entry = Entry::new_with_buffer(&preview_buffer).map_err(body_err)?;
         preview_entry.widget().set_expand(WidgetLayoutAxis::Horizontal, true).map_err(body_err)?;
-        let preview = DrawingArea::new();
+        preview_entry.set_alignment(0.5);
+        preview_entry.widget().set_size_request(-1, 64);
+        let preview_heading = SectionHeading::new("Preview");
+        preview_heading.set_mnemonic_widget(Some(&preview_entry.widget()))?;
         let slider_adj = Adjustment::new(DEF_SIZE, f64::from(SLIDER_SIZES[0]), f64::from(*SLIDER_SIZES.last().unwrap()), 1.0, 10.0, 0.0).map_err(body_err)?;
         let spin_adj = Adjustment::new(DEF_SIZE, MIN_SIZE, MAX_SIZE, 1.0, 10.0, 0.0).map_err(body_err)?;
-        let (size, size_spin) = size_controls(&slider_adj, &spin_adj)?;
-        let grid = Grid::new();
-        grid.set_row_spacing(6); grid.set_column_spacing(6);
-        for (obj, l, t, w) in [
-            (OwnedWidget::new(search.clone()), 0, 0, 2), (OwnedWidget::new(list_stack.clone()), 0, 1, 2),
-            (OwnedWidget::new(preview_entry.clone()), 0, 2, 2), (OwnedWidget::new(preview.clone()), 0, 3, 2),
-            (OwnedWidget::new(size.clone()), 0, 4, 1), (OwnedWidget::new(size_spin.clone()), 1, 4, 1),
+        let columns = Columns::new(&spin_adj)?;
+        let page = WidgetBox::new(BoxOrientation::Vertical, 12);
+        for (child, expand) in [
+            (OwnedWidget::new(search.clone()), false), (OwnedWidget::new(columns.row.clone()), true),
+            (OwnedWidget::new(columns.empty.clone()), true),
+            (OwnedWidget::new(preview_heading.clone()), false), (OwnedWidget::new(preview_entry.clone()), false),
         ] {
-            obj.widget_state().set_visible(true)?;
-            grid.attach_object(obj, GridAttachment::new(l, t, w, 1).map_err(body_err)?).map_err(body_err)?;
+            child.widget_state().show()?;
+            page.pack_start(child, expand, true, 0)?;
         }
         let font_name = Label::new(""); font_name.set_xalign(0.0);
         let tweak_entry = Entry::new(DEF_PREVIEW).map_err(body_err)?;
@@ -516,13 +486,12 @@ impl FontChooser {
         let tweak_scroller = ScrolledWindow::new().map_err(body_err)?;
         tweak_scroller.set_policies(policies).map_err(body_err)?;
         tweak_scroller.set_child(Some(OwnedWidget::new(tweaks.clone()))).map_err(body_err)?;
-        let stack = Stack::new();
-        stack.add_named(OwnedWidget::new(grid.clone()), "list".into()).map_err(body_err)?;
-        stack.add_named(OwnedWidget::new(tweak_scroller.clone()), "tweaks".into()).map_err(body_err)?;
-        body.pack_start(OwnedWidget::new(stack.clone()), true, true, 0).map_err(body_err)?;
-        for w in [list.widget(), scroller.widget(), empty.widget(), list_stack.widget(), grid.widget(), size_row.widget(), feature_box.widget(), tweaks.widget(), tweak_scroller.widget(), stack.widget()] {
-            w.set_visible(true)?;
+        body.pack_start(OwnedWidget::new(page.clone()), true, true, 0)?;
+        body.pack_start(OwnedWidget::new(tweak_scroller.clone()), true, true, 0)?;
+        for w in [page.widget(), size_row.widget(), feature_box.widget(), tweaks.widget()] {
+            w.show()?;
         }
+        tweak_scroller.widget().set_no_show_all(true)?;
         let named = TextFontDescriptionValue::from_string(DEF_CHOOSER_FONT)?;
         let mut desc = match map.faces().first() {
             Some(_) if map.find_chooser_font(&named)?.is_some() => named,
@@ -535,12 +504,11 @@ impl FontChooser {
         )?, true);
         let font_iter = map.find_chooser_font(&desc)?;
         let ch = Self(Rc::new(FontChooserInner {
-            body, stack, search, list, list_stack, preview_entry, preview_buffer, preview,
-            size, size_spin, font_name, tweak_entry, tweak_preview, size_label, tweak_size, tweak_spin,
+            body, page, tweak_scroller, search, columns, preview_entry, preview_buffer, preview_heading, font_name, tweak_entry, tweak_preview, size_label, tweak_size, tweak_spin,
             feature_groups, tweak_action: WidgetActionGroup::new(), default_map: map, policy,
             state: RefCell::new(ChooserState {
                 custom_map: None, description: desc, font_iter, selected: None, visible: Vec::new(),
-                listed: None, language: Some("und".into()), level: FontChooserLevel::DEFAULT,
+                listed: None, families: Vec::new(), styles: Vec::new(), language: Some("und".into()), level: FontChooserLevel::DEFAULT,
                 show_preview_entry: true, features: String::new(), features_for: None, has_tweak: false,
             }),
             filter: RefCell::new(None), syncing: Cell::new(false), rebuild_pending: Cell::new(false),
@@ -585,7 +553,7 @@ impl FontChooser {
                 if let Some(c) = w.upgrade().filter(|c| !c.0.syncing.get()) { let _ = c.size_changed(ch.value); }
             });
         }
-        let (w3, w4, w5, w6) = (self.downgrade(), self.downgrade(), self.downgrade(), self.downgrade());
+        let (w3, w4) = (self.downgrade(), self.downgrade());
         self.0.search.connect_search_changed(move |_| { if let Some(c) = w3.upgrade() { let _ = c.rebuild(); } });
         self.0.search.connect_stop_search(move |_| {
             if let Some(c) = w4.upgrade() {
@@ -593,17 +561,9 @@ impl FontChooser {
                 else { let _ = c.0.search.entry().set_text(""); }
             }
         });
-        self.0.list.get_selection().connect_changed(move |ch| {
-            if let Some(c) = w5.upgrade().filter(|c| !c.0.syncing.get()) {
-                if let Some(row) = ch.selected.first().and_then(|p| p.indices().first()).and_then(|r| usize::try_from(*r).ok()) {
-                    if let Some(idx) = c.0.state.borrow().visible.get(row).copied() {
-                        if let Ok(v) = c.effective_map().faces()[idx].desc_val() { let _ = c.apply_description(v, false, true); }
-                    }
-                }
-            }
-        });
-        self.0.list.connect_row_activated(move |_| { if let Some(c) = w6.upgrade() { let _ = c.activate_font(); } });
-        for area in [&self.0.preview, &self.0.tweak_preview] {
+        self.connect_columns();
+        {
+            let area = &self.0.tweak_preview;
             let w = self.downgrade();
             area.connect_draw(move |_, canvas| {
                 let Some(c) = w.upgrade() else { return Ok(DrawingAreaDrawControl::Continue); };
@@ -657,14 +617,18 @@ impl FontChooser {
 
     fn set_tweak_page(&self, v: bool) -> Result<(), ToolkitError> {
         self.live()?;
-        let (page, entry) = if v { ("tweaks", &self.0.tweak_entry) } else { ("list", self.0.search.entry()) };
-        self.0.stack.set_visible_child_name(page).map_err(body_err)?;
+        let entry = if v { &self.0.tweak_entry } else { self.0.search.entry() };
+        self.0.page.widget().set_no_show_all(v)?;
+        self.0.page.widget().set_visible(!v)?;
+        self.0.tweak_scroller.widget().set_visible(v)?;
         entry.grab_focus_without_selecting().map_err(body_err)?;
         self.0.tweak_action.set_state(TWEAK_ACTION, WidgetActionState::new(v)).map_err(body_err)
     }
     fn map_reset(&self) -> Result<(), ToolkitError> {
         self.0.search.entry().set_text("").map_err(body_err)?;
-        self.0.stack.set_visible_child_name("list").map_err(body_err)?;
+        self.0.page.widget().set_no_show_all(false)?;
+        self.0.page.widget().show()?;
+        self.0.tweak_scroller.widget().hide()?;
         self.0.tweak_action.set_state(TWEAK_ACTION, WidgetActionState::new(false)).map_err(body_err)
     }
     fn size_changed(&self, v: f64) -> Result<(), ToolkitError> {
@@ -755,7 +719,7 @@ impl FontChooser {
 
     fn preview_changed(&self) -> Result<(), ToolkitError> {
         self.live()?;
-        self.0.preview.queue_draw(); self.0.tweak_preview.queue_draw();
+        self.0.tweak_preview.queue_draw();
         self.notify(&[FontChooserProperty::PreviewText]);
         Ok(())
     }
@@ -766,7 +730,7 @@ impl FontChooser {
         self.0.state.borrow_mut().language = lang;
         self.notify(&[FontChooserProperty::Language]);
         self.live()?;
-        self.0.preview.queue_draw(); self.0.tweak_preview.queue_draw();
+        self.0.tweak_preview.queue_draw();
         Ok(())
     }
     fn set_level(&self, level: FontChooserLevel) -> Result<(), ToolkitError> {
@@ -803,7 +767,7 @@ impl FontChooser {
         style.set_property("font-features", TextTagValue::Text(Some(feats)))?;
         let attrs = LabelAttributes::new(&[LabelAttribute { start_byte: 0, end_byte: usize::MAX, style }]);
         for e in [&self.0.preview_entry, &self.0.tweak_entry] { e.set_attributes(Some(&attrs)).map_err(body_err)?; }
-        self.0.preview.queue_draw(); self.0.tweak_preview.queue_draw();
+        self.0.tweak_preview.queue_draw();
         Ok(())
     }
 
@@ -840,7 +804,10 @@ impl FontChooser {
                 self.live()?;
                 if self.0.state.borrow().show_preview_entry == show { return Ok(()); }
                 self.0.state.borrow_mut().show_preview_entry = show;
-                self.0.preview_entry.widget().set_visible(show)?;
+                for w in [self.0.preview_heading.widget(), self.0.preview_entry.widget()] {
+                    w.set_no_show_all(!show)?;
+                    w.set_visible(show)?;
+                }
                 self.notify(&[P::ShowPreviewEntry]);
                 Ok(())
             }
@@ -872,43 +839,10 @@ impl FontChooser {
 
     fn rebuild_once(&self) -> Result<(), ToolkitError> {
         let map = self.effective_map();
-        self.0.list.widget().set_font_map(Some(&map)).map_err(body_err)?;
         let (level, desc) = (self.level(), self.font_desc());
-        let filter = self.0.filter.borrow().clone();
-        let search = self.0.search.entry().editable().text().to_lowercase();
-        let (mut visible, mut fams) = (Vec::new(), HashSet::new());
-        for (i, face) in map.faces().iter().enumerate() {
-            if !filter.as_ref().is_none_or(|f| f(&face.family, face)) { continue; }
-            if !level.contains(FontChooserLevel::STYLE) && !fams.insert(face.family.name.as_str()) { continue; }
-            let title = Self::row_title(face, level).to_lowercase();
-            if search.split(' ').all(|t| title.contains(t)) { visible.push(i); }
-        }
-        let unchanged = self.0.state.borrow().listed.as_ref().is_some_and(|(m, l, r)| m.same_map(&map) && *l == level && *r == visible);
-        if !unchanged {
-            let model = ColumnListStore::new(&[ColumnType::String, ColumnType::String]).map_err(body_err)?;
-            for &i in &visible {
-                let face = &map.faces()[i];
-                model.insert_with_values(-1, &[
-                    (0, ColumnValue::String(Some(Self::row_title(face, level)))),
-                    (1, ColumnValue::String(Some(face.desc_val()?.to_description_string()))),
-                ]).map_err(body_err)?;
-            }
-            self.0.list.set_model(Some(model.model())).map_err(body_err)?;
-            self.0.state.borrow_mut().listed = Some((map.clone(), level, visible.clone()));
-        }
-        let selected = self.0.state.borrow().font_iter.filter(|i| visible.contains(i));
-        match selected.and_then(|i| visible.iter().position(|&r| r == i)) {
-            Some(r) => self.0.list.set_cursor(&TreePath::from_indices(&[r as i32]).map_err(body_err)?, None, false).map_err(body_err)?,
-            None => self.0.list.get_selection().unselect_all().map_err(body_err)?,
-        }
-        self.0.list_stack.set_visible_child_name(if visible.is_empty() { "empty" } else { "list" }).map_err(body_err)?;
-        let sel_changed = {
-            let mut st = self.0.state.borrow_mut();
-            let ch = st.selected != selected;
-            st.visible = visible; st.selected = selected; ch
-        };
+        let sel_changed = self.refresh_columns(&map, level, &desc)?;
         let show_sz = level.contains(FontChooserLevel::SIZE);
-        for w in [self.0.size.widget(), self.0.size_spin.widget(), self.0.size_label.widget().clone(), self.0.tweak_size.widget(), self.0.tweak_spin.widget()] {
+        for w in [self.0.size_label.widget().clone(), self.0.tweak_size.widget(), self.0.tweak_spin.widget()] {
             w.set_visible(show_sz)?;
         }
         let retained = self.retained_face();
@@ -916,11 +850,11 @@ impl FontChooser {
         self.0.tweak_action.set_enabled(TWEAK_ACTION, has_tweak).map_err(body_err)?;
         self.0.font_name.set_text(retained.as_ref().map(|f| Self::row_title(f, level)).unwrap_or_default())?;
         let pts = f64::from(desc.size) / f64::from(TEXT_FONT_SCALE);
-        self.0.size_spin.adjustment().set_value(pts).map_err(body_err)?;
-        self.0.size.adjustment().set_value(pts.clamp(f64::from(SLIDER_SIZES[0]), f64::from(*SLIDER_SIZES.last().unwrap()))).map_err(body_err)?;
+        self.0.tweak_spin.adjustment().set_value(pts).map_err(body_err)?;
+        self.0.tweak_size.adjustment().set_value(pts.clamp(f64::from(SLIDER_SIZES[0]), f64::from(*SLIDER_SIZES.last().unwrap()))).map_err(body_err)?;
         if let Some(f) = &retained {
             let h = self.line_height(&f.font(), pts, desc.absolute_size);
-            for a in [&self.0.preview, &self.0.tweak_preview] { a.widget().set_size_request(-1, h); }
+            self.0.tweak_preview.widget().set_size_request(-1, h);
         }
         self.update_preview_attrs()?;
         self.0.catalog_changed.emit(&());
@@ -1202,13 +1136,55 @@ impl FontChooserDialog {
     }
     pub fn with_chooser(title: Option<&str>, chooser: FontChooser) -> Result<Self, ToolkitError> {
         let settings = chooser.widget().bound_settings()?;
-        let dialog = DialogWindow::with_preferences(title, None, None, settings.as_ref()).map_err(body_err)?;
-        dialog.window().widget().set_constructed_type("GtkFontChooserDialog", "window");
-        let cancel = dialog.add_button("_Cancel", ResponseId::CANCEL).map_err(body_err)?;
-        dialog.add_button("_Select", ResponseId::OK).map_err(body_err)?;
-        dialog.get_content_area().pack_start(OwnedWidget::new(chooser.clone()), true, true, 0).map_err(body_err)?;
+        let title = Some(title.unwrap_or("Choose font"));
+        let dialog = DialogWindow::with_preferences(title, Some(false), None, settings.as_ref()).map_err(body_err)?;
+        let window = dialog.window();
+        window.widget().set_constructed_type("GtkFontChooserDialog", "window");
+        window.request_initial_hints(Some(crate::gdk_window::GdkWindowTypeHint::Dialog), None);
+        window.install_base_header_bar(title, true)?;
+        window.set_default_size(664, 558);
+        let body = dialog.get_vbox().widget();
+        body.set_margin_top(16); body.set_margin_bottom(16);
+        body.set_margin_start(16); body.set_margin_end(16);
+        dialog.get_vbox().set_spacing(14);
+        let select = dialog.add_button("_Select", ResponseId::OK)?;
+        let cancel = dialog.add_button("_Cancel", ResponseId::CANCEL)?;
+        for b in [&select, &cancel] { b.widget().set_size_request(108, 36); }
+        select.widget().set_sensitive(chooser.selected_face().is_some())?;
+        let (owner, action) = (chooser.downgrade(), select.downgrade());
+        chooser.0.catalog_changed.connect(move |_| {
+            if let (Some(c), Some(b)) = (owner.upgrade(), action.upgrade()) {
+                let _ = b.widget().set_sensitive(c.selected_face().is_some());
+            }
+        });
+        let content = dialog.get_content_area();
+        content.set_spacing(16);
+        content.pack_start(OwnedWidget::new(chooser.clone()), true, true, 0)?;
+        let rule = crate::separator::Separator::new(BoxOrientation::Horizontal);
+        rule.widget().show()?;
+        content.pack_start(OwnedWidget::new(rule), false, true, 0)?;
         chooser.widget().set_visible(true)?;
         dialog.set_default_response(ResponseId::OK).map_err(body_err)?;
+        // One snapshot per presentation, including when a FontButton reuses its dialog.
+        let original = Rc::new(RefCell::new(None));
+        let (snapshot, owner) = (original.clone(), chooser.downgrade());
+        window.widget().connect_changed(move |change| {
+            if let WidgetChange::Visible(v) = change {
+                if v.current {
+                    *snapshot.borrow_mut() = owner.upgrade().map(|c| c.0.state.borrow().description.clone());
+                }
+            }
+        })?;
+        let owner = chooser.downgrade();
+        dialog.connect_response(move |(_, response)| {
+            let saved = original.take();
+            if matches!(*response, ResponseId::CANCEL | ResponseId::DELETE_EVENT | ResponseId::CLOSE) {
+                if let (Some(c), Some(desc)) = (owner.upgrade(), saved) {
+                    let _ = c.search_entry().entry().set_text("");
+                    let _ = c.apply_description(desc, true, false);
+                }
+            }
+        });
         let (wc, wd) = (cancel.downgrade(), dialog.downgrade());
         chooser.0.cancel_requested.connect(move |_| { if let Some(b) = wc.upgrade() { let _ = b.activate(); } });
         chooser.connect_font_activated(move |_| { if let Some(d) = wd.upgrade() { let _ = d.response(ResponseId::OK); } });

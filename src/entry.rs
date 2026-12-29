@@ -941,7 +941,7 @@ impl Entry {
             drop(self.inner.preedit.take());
         }
         let style = self.editable_style_context()?;
-        if editable { style.add_class(ENTRY_READ_ONLY_STYLE_CLASS).map_err(|_| err(ErrorKind::Style, "entry: style"))?; }
+        if !editable { style.add_class(ENTRY_READ_ONLY_STYLE_CLASS).map_err(|_| err(ErrorKind::Style, "entry: style"))?; }
         else { style.remove_class(ENTRY_READ_ONLY_STYLE_CLASS); }
         let event = model.commit_editable(editable)?;
         let focus = if editable && self.widget().has_focus() { self.input_method_effect(|c| c.focus_in()) } else { Ok(()) };

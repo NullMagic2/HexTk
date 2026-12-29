@@ -176,11 +176,15 @@ impl Shadow {
         }
     }
 
-    pub(super) fn retry(&mut self, wl: &WaylandClientLib, shm: *mut WlProxy) {
+    pub(super) fn retry(&mut self, wl: &WaylandClientLib, shm: *mut WlProxy) -> bool {
         let scale = self.drawn.map_or(1, |(drawn, _)| drawn.2);
+        let mut committed = false;
         for side in &mut self.sides {
-            let _ = side.shm.retry_pending(wl, shm, side.surface, scale);
+            if side.shm.retry_pending(wl, shm, side.surface, scale).unwrap_or(false) {
+                committed = true;
+            }
         }
+        committed
     }
 
     pub(super) fn destroy(mut self, wl: &WaylandClientLib) {

@@ -373,18 +373,23 @@ impl GdkFrameClock {
 
 pub(crate) struct GdkFrameClockIdle(Rc<FrameClockIdleInner>);
 
+enum ScheduledFrame {
+    Source(crate::context::MainLoop, crate::context::MainSourceId),
+    Task(crate::context::TaskId),
+}
+
 struct FrameClockIdleInner {
     clock: WeakGdkFrameClock,
     context: crate::context::WeakMainContext,
     handler: Cell<Option<HandlerId>>,
-    task: Cell<Option<crate::context::TaskId>>,
+    scheduled: RefCell<Option<ScheduledFrame>>,
 }
 
 impl GdkFrameClockIdle {
     pub(crate) fn attach(clock: &GdkFrameClock, context: &crate::context::MainContext) -> Self {
         let inner = Rc::new(FrameClockIdleInner {
             clock: clock.downgrade(), context: context.downgrade(),
-            handler: Cell::new(None), task: Cell::new(None),
+            handler: Cell::new(None), scheduled: RefCell::new(None),
         });
         let weak = Rc::downgrade(&inner);
         let h = clock.connect_schedule(move |d| { if let Some(i) = weak.upgrade() { i.arm(*d); } });
@@ -399,30 +404,55 @@ impl GdkFrameClockIdle {
 }
 
 impl FrameClockIdleInner {
+    fn cancel_scheduled(&self, ctx: Option<&crate::context::MainContext>) {
+        match self.scheduled.borrow_mut().take() {
+            Some(ScheduledFrame::Source(main_loop, id)) => { main_loop.source_remove(id); }
+            Some(ScheduledFrame::Task(t)) => if let Some(ctx) = ctx { ctx.cancel(t); }
+            None => {}
+        }
+    }
+
     fn arm(self: &Rc<Self>, deadline: Option<i64>) {
         let Some(ctx) = self.context.upgrade() else { return; };
-        if let Some(t) = self.task.take() { ctx.cancel(t); }
+        self.cancel_scheduled(Some(&ctx));
         let (Some(deadline), Some(clock)) = (deadline, self.clock.upgrade()) else { return; };
         let wait = clock.observe_monotonic_time().map_or(0, |now| deadline.saturating_sub(now));
         let due = Instant::now().checked_add(Duration::from_micros(u64::try_from(wait).unwrap_or(0))).unwrap_or_else(Instant::now);
-        let timer = ctx.deadline(due);
         let weak = Rc::downgrade(self);
+        // Schedule at DEFAULT_IDLE_PRIORITY on the default MainLoop so overrunning frames
+        // never starve input (priority 0) or idle_add UI actions (priority 200).
+        if let Some(main_loop) = ctx.default_main_loop() {
+            let weak_source = weak.clone();
+            if let Ok(id) = main_loop.schedule_at(crate::context::DEFAULT_IDLE_PRIORITY, due, move || {
+                let Some(i) = weak_source.upgrade() else { return; };
+                i.scheduled.borrow_mut().take();
+                if let Some(c) = i.clock.upgrade() {
+                    let now = c.observe_monotonic_time().unwrap_or(deadline);
+                    let _ = c.drive_at(now.max(deadline));
+                }
+            }) {
+                self.scheduled.replace(Some(ScheduledFrame::Source(main_loop, id)));
+                return;
+            }
+        }
+        let timer = ctx.deadline(due);
         let task = ctx.spawn_local(async move {
             timer.await;
             let Some(i) = weak.upgrade() else { return; };
-            i.task.set(None);
+            i.scheduled.borrow_mut().take();
             if let Some(c) = i.clock.upgrade() {
                 let now = c.observe_monotonic_time().unwrap_or(deadline);
                 let _ = c.drive_at(now.max(deadline));
             }
         });
-        self.task.set(Some(task));
+        self.scheduled.replace(Some(ScheduledFrame::Task(task)));
     }
 }
 
 impl Drop for FrameClockIdleInner {
     fn drop(&mut self) {
         if let (Some(h), Some(c)) = (self.handler.take(), self.clock.upgrade()) { c.disconnect(h); }
-        if let (Some(t), Some(ctx)) = (self.task.take(), self.context.upgrade()) { ctx.cancel(t); }
+        let ctx = self.context.upgrade();
+        self.cancel_scheduled(ctx.as_ref());
     }
 }

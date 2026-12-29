@@ -4,6 +4,10 @@
 //! shapes text spans with explicit services or ones derived from the inherited text environment.
 //! Realized views own a widget window with text and border child windows holding the children;
 //! bidi feeds Pango-style cursor geometry; GtkScrollable adjustments scroll the text window.
+//!
+//! Text wraps at words by default, breaking long tokens at character boundaries.
+//! Use `set_wrap_mode(TextAttributeWrap::None)` for unwrapped text. Add the view to
+//! a `ScrolledWindow` for automatic bars, or set each axis to `Always` with `set_policies`.
 
 use crate::adjustment::Adjustment;
 use crate::alignment::Alignment;
@@ -327,7 +331,7 @@ struct TextViewNativeWindow { kind: TextViewWindowType, outer: GdkWindow, bin: G
 
 struct State {
     buffer: Option<BufferBinding>, attributes: TextAttributesValues,
-    margins: [i32; 4], borders: [i32; 4],
+    margins: [i32; 2], borders: [i32; 4],
     accepts_tab: bool, cursor_visible: bool, overwrite: bool, monospace: bool,
     im_module: Option<String>, populate_all: bool,
 }
@@ -352,6 +356,7 @@ pub struct Inner {
     selection_clipboard: RefCell<Option<TextViewSelectionClipboard>>, realized_primary: Cell<bool>,
     clipboard_tasks: RefCell<Vec<TextViewClipboardTask>>, clipboard_completed: Signal<TextViewClipboardCompletion>,
     lifecycle_handler: Cell<Option<HandlerId>>, viewport_only: Cell<bool>, layout_epoch: Cell<u64>,
+    dirty_offset: Cell<Option<usize>>,
     paragraph_cache: RefCell<ParagraphCache>, last_frame: RefCell<Option<TextFrame>>,
     gpu_frame: RefCell<Option<GpuTextFrame>>, rows_tick: Cell<bool>, text_window_size: Cell<(i32, i32)>,
     first_validated: Cell<bool>, blink: RefCell<Option<crate::cursor_blink::CursorBlink>>,
@@ -442,8 +447,8 @@ macro_rules! clamped_prop_accessors {
 clamped_prop_accessors! {
     get_top_margin, set_top_margin => "top-margin", margins[0];
     get_bottom_margin, set_bottom_margin => "bottom-margin", margins[1];
-    get_left_margin, set_left_margin => "left-margin", margins[2];
-    get_right_margin, set_right_margin => "right-margin", margins[3];
+    get_left_margin, set_left_margin => "left-margin", attributes.left_margin;
+    get_right_margin, set_right_margin => "right-margin", attributes.right_margin;
     get_pixels_above_lines, set_pixels_above_lines => "pixels-above-lines", attributes.pixels_above_lines;
     get_pixels_below_lines, set_pixels_below_lines => "pixels-below-lines", attributes.pixels_below_lines;
     get_pixels_inside_wrap, set_pixels_inside_wrap => "pixels-inside-wrap", attributes.pixels_inside_wrap;
@@ -504,7 +509,13 @@ impl TextView {
             widget, child_owner, alignment, context, class, actions, display,
             children: RefCell::new(Vec::new()), im_handlers: RefCell::new(Vec::new()), im_cursor_updating: Cell::new(false),
             state: RefCell::new(State {
-                buffer: None, attributes: TextAttributesValues::default(), margins: [0; 4], borders: [0; 4],
+                buffer: None,
+                attributes: TextAttributesValues {
+                    wrap_mode: TextAttributeWrap::WordCharacter,
+                    left_margin: 12, right_margin: 12,
+                    ..TextAttributesValues::default()
+                },
+                margins: [10, 10], borders: [0; 4],
                 accepts_tab: true, cursor_visible: true, overwrite: false, monospace: false, im_module: None, populate_all: false,
             }),
             insert: ActionSignal::new(), move_viewport: ActionSignal::new(), move_cursor: ActionSignal::new(),
@@ -515,7 +526,7 @@ impl TextView {
             render_services: RefCell::new(None), derived_services: RefCell::new(None), styled_layout: RefCell::new(None), clipboard_services: RefCell::new(None),
             selection_clipboard: RefCell::new(None), realized_primary: Cell::new(false), clipboard_tasks: RefCell::new(Vec::new()),
             clipboard_completed: Signal::new(), lifecycle_handler: Cell::new(None), viewport_only: Cell::new(false),
-            layout_epoch: Cell::new(0), paragraph_cache: RefCell::default(), last_frame: RefCell::new(None),
+            layout_epoch: Cell::new(0), dirty_offset: Cell::new(None), paragraph_cache: RefCell::default(), last_frame: RefCell::new(None),
             gpu_frame: RefCell::new(None), rows_tick: Cell::new(false), text_window_size: Cell::new((TEXT_WINDOW_INITIAL_SIZE, TEXT_WINDOW_INITIAL_SIZE)),
             first_validated: Cell::new(false), blink: RefCell::new(None), blink_explicit: Cell::new(false),
             blink_settings_handler: Cell::new(None), popup_cancel: RefCell::new(Rc::new(Cell::new(false))),
@@ -806,6 +817,7 @@ impl TextView {
 
     fn invalidate_layout(&self) {
         self.0.layout_epoch.set(self.0.layout_epoch.get() + 1);
+        self.0.dirty_offset.set(Some(0));
         *self.0.paragraph_cache.borrow_mut() = ParagraphCache::default();
         self.0.derived_services.take();
         self.0.last_frame.take();
@@ -858,7 +870,25 @@ impl TextView {
             Kind::MarkMoved { after, .. } if sel_mark(after) => true,
             Kind::MarkMoved { before, after } if !before.visible && !after.visible => return Ok(()),
             Kind::MarkCreated(_) | Kind::MarkDeleted(_) | Kind::MarkMoved { .. } | Kind::MarkVisibilityChanged(_) => false,
-            _ => { self.0.layout_epoch.set(self.0.layout_epoch.get() + 1); false }
+            Kind::TextEdited { range, .. } => {
+                let cur = self.0.dirty_offset.get();
+                self.0.dirty_offset.set(Some(cur.map_or(range.start, |o| o.min(range.start))));
+                self.0.layout_epoch.set(self.0.layout_epoch.get() + 1);
+                false
+            }
+            Kind::TagsChanged => {
+                if let Some(off) = change.before.first_tag_diff(&change.after) {
+                    let cur = self.0.dirty_offset.get();
+                    self.0.dirty_offset.set(Some(cur.map_or(off, |o| o.min(off))));
+                }
+                self.0.layout_epoch.set(self.0.layout_epoch.get() + 1);
+                false
+            }
+            _ => {
+                self.0.dirty_offset.set(Some(0));
+                self.0.layout_epoch.set(self.0.layout_epoch.get() + 1);
+                false
+            }
         };
         if selection_changed && self.0.last_frame.borrow().is_none() {
             self.queue_selection_draw(change.before.selection_bounds(), change.after.selection_bounds())?;
@@ -930,8 +960,8 @@ impl TextView {
                     ("pixels-inside-wrap", V::Number(v)) => replace_if_changed(&mut a.pixels_inside_wrap, pixels(v)?),
                     ("top-margin", V::Number(v)) => replace_if_changed(&mut s.margins[0], pixels(v)?),
                     ("bottom-margin", V::Number(v)) => replace_if_changed(&mut s.margins[1], pixels(v)?),
-                    ("left-margin", V::Number(v)) => { a.left_margin = pixels(v)?; replace_if_changed(&mut s.margins[2], v) }
-                    ("right-margin", V::Number(v)) => { a.right_margin = pixels(v)?; replace_if_changed(&mut s.margins[3], v) }
+                    ("left-margin", V::Number(v)) => replace_if_changed(&mut a.left_margin, pixels(v)?),
+                    ("right-margin", V::Number(v)) => replace_if_changed(&mut a.right_margin, pixels(v)?),
                     _ => return Err(ToolkitError::new(ErrorDomain::Text, ErrorKind::InvalidProperty, "text view: invalid property")),
                 }
             }
@@ -954,6 +984,8 @@ impl TextView {
     pub fn get_monospace(&self) -> bool { self.0.state.borrow().monospace }
     pub fn set_monospace(&self, v: bool) -> Result<(), ToolkitError> { self.set_property("monospace", TextViewPropertyValue::Bool(v)) }
     pub fn get_wrap_mode(&self) -> TextAttributeWrap { self.0.state.borrow().attributes.wrap_mode }
+    /// Switch between word wrapping with character fallback (the default),
+    /// word-only, character-only and unwrapped layout without changing the buffer.
     pub fn set_wrap_mode(&self, v: TextAttributeWrap) -> Result<(), ToolkitError> { self.set_property("wrap-mode", TextViewPropertyValue::Wrap(v)) }
     pub fn set_justification(&self, v: TextJustification) -> Result<(), ToolkitError> { self.set_property("justification", TextViewPropertyValue::Justification(v)) }
     pub fn get_tabs(&self) -> Option<TextTabArray> { self.0.state.borrow().attributes.tabs.clone() }
@@ -1967,6 +1999,7 @@ impl StyledParagraph<'_> {
     }
 }
 
+#[derive(PartialEq, Eq)]
 struct StyledParagraphRange {
     start: usize, end: usize,
     strong: Option<crate::text_bidi::TextBidiDirection>,
@@ -2372,11 +2405,12 @@ impl TextView {
             bidi, shaping_levels, offset: start, services,
         };
         let indent = f64::from(paragraph_values.indent);
+        // Include the insertion caret in the fitting decision, just as in update_adjustments.
         let line_geometry = |first: bool| {
             let inset = if first { indent.max(0.0) } else { (-indent).max(0.0) };
             (
                 f64::from(paragraph_values.left_margin) + if paragraph_rtl { 0.0 } else { inset },
-                (width - f64::from(paragraph_values.left_margin) - f64::from(paragraph_values.right_margin) - inset).max(0.0),
+                (width - TEXT_VIEW_SPACE_FOR_CURSOR - f64::from(paragraph_values.left_margin) - f64::from(paragraph_values.right_margin) - inset).max(0.0),
             )
         };
         let tab_offset = |first: bool| {
@@ -2583,13 +2617,16 @@ impl TextView {
             changed
         };
         let overscan = if fixed_rows { f64::from(height).min(1024.0) * 0.5 } else { 0.0 };
-        let (shape_top, shape_bottom) = ((top - overscan).max(0.0), bottom + overscan);
+        // Keep the top margin in the cached viewport, including negative buffer coordinates.
+        let (shape_top, shape_bottom) = (top - overscan, bottom + overscan);
         let cursor_paragraph = image.iter_at_mark(image.insert_mark()).map_err(source)?.get_line(&image).map_err(source)?;
+        let dirty_offset = self.0.dirty_offset.take();
         let prev_layout = self.0.styled_layout.take()
-            .filter(|l| l.buffer.same_buffer(&buffer) && l.text_generation == text_generation);
+            .filter(|l| l.buffer.same_buffer(&buffer));
 
         if fixed_rows && objects.is_empty() && !scope_changed
             && let Some(prev) = prev_layout.as_ref()
+            && prev.text_generation == text_generation
             && prev.epoch == epoch && prev.widget_direction == widget_direction
             && Rc::ptr_eq(&prev.tag_table, &tag_table)
             && let Some(row_h) = prev.uniform_row_height
@@ -2679,18 +2716,33 @@ impl TextView {
             return self.layout_rows_full(
                 width, first, height, shape_top, shape_bottom, fixed_rows, cursor_paragraph,
                 widget_direction, &base, services, buffer, image, tag_table, selection, epoch,
-                text_generation, Some((paragraphs, has_rtl_paragraph, maximum_width)),
+                text_generation, Some((paragraphs, has_rtl_paragraph, maximum_width)), None,
             );
         }
-        let reused = prev_layout.map(|l| (
-            l.paragraphs.clone(),
-            l.has_rtl_paragraph,
-            if fixed_rows && l.epoch == epoch { l.width } else { 0.0 },
-        ));
+        let reused = prev_layout.as_ref()
+            .filter(|l| l.text_generation == text_generation)
+            .map(|l| (
+                l.paragraphs.clone(),
+                l.has_rtl_paragraph,
+                if fixed_rows && l.epoch == epoch { l.width } else { 0.0 },
+            ));
+        let prefix = (!fixed_rows && objects.is_empty() && !scope_changed)
+            .then_some(prev_layout)
+            .flatten()
+            .filter(|l| {
+                (dirty_offset.is_some() || (l.text_generation == text_generation && l.epoch == epoch))
+                    && l.viewport.0 == width
+                    && l.widget_direction == widget_direction
+                    && Rc::ptr_eq(&l.tag_table, &tag_table)
+                    && l.shaped == (0..l.paragraphs.len())
+                    && l.embedded.is_empty()
+                    && l.row_tokens.len() == l.paragraphs.len()
+            })
+            .map(|l| (l, dirty_offset.unwrap_or(usize::MAX)));
         self.layout_rows_full(
             width, first, height, shape_top, shape_bottom, fixed_rows, cursor_paragraph,
             widget_direction, &base, services, buffer, image, tag_table, selection, epoch,
-            text_generation, reused,
+            text_generation, reused, prefix,
         )
     }
 
@@ -2714,6 +2766,7 @@ impl TextView {
         epoch: u64,
         text_generation: u64,
         reused: Option<(Rc<Vec<StyledParagraphRange>>, bool, f64)>,
+        prefix: Option<(Rc<TextViewStyledLayout>, usize)>,
     ) -> Result<Rc<TextViewStyledLayout>, ToolkitError> {
         let objects = image.embedded_objects();
         let (paragraphs, has_rtl_paragraph, seen_width) = match reused {
@@ -2728,7 +2781,54 @@ impl TextView {
         let (mut y, mut maximum_width) = (0.0, seen_width);
         let mut shaped = if fixed_rows { 0..0 } else { 0..paragraphs.len() };
         let mut row_tokens = Vec::new();
-        for (paragraph, range) in paragraphs.iter().enumerate() {
+        let mut start_paragraph = 0;
+        if let Some((prev, dirty)) = prefix {
+            let sel_touches = |s: crate::editable::TextSelection, r: &StyledParagraphRange| {
+                !s.is_empty() && s.start < r.end && s.end > r.start
+            };
+            let keep = paragraphs.iter().zip(prev.paragraphs.iter()).enumerate()
+                .take_while(|&(p, (cur, old))| {
+                    cur == old
+                        && cur.end < dirty
+                        && (cur.strong.is_some() || (p != prev.cursor_paragraph && p != cursor_paragraph))
+                        && !sel_touches(prev.selection, cur)
+                        && !sel_touches(selection, cur)
+                })
+                .count();
+            if keep > 0 {
+                let (mut lc, mut sc, mut cc, mut tc) = (0, 0, 0, 0);
+                for (_, r) in &prev.row_tokens[..keep] {
+                    lc += r.lines.len();
+                    sc += r.spans.len();
+                    cc += r.clusters.len();
+                    tc += r.tab_spans.len();
+                }
+                y = prev.row_tokens[keep - 1].1.next_y;
+                match Rc::try_unwrap(prev) {
+                    Ok(mut owned) => {
+                        owned.lines.truncate(lc);
+                        owned.spans.truncate(sc);
+                        owned.clusters.truncate(cc);
+                        owned.tab_spans.truncate(tc);
+                        owned.row_tokens.truncate(keep);
+                        out.lines = owned.lines;
+                        out.spans = owned.spans;
+                        out.clusters = owned.clusters;
+                        out.tab_spans = owned.tab_spans;
+                        row_tokens = owned.row_tokens;
+                    }
+                    Err(shared) => {
+                        out.lines.extend_from_slice(&shared.lines[..lc]);
+                        out.spans.extend_from_slice(&shared.spans[..sc]);
+                        out.clusters.extend_from_slice(&shared.clusters[..cc]);
+                        out.tab_spans.extend_from_slice(&shared.tab_spans[..tc]);
+                        row_tokens.extend_from_slice(&shared.row_tokens[..keep]);
+                    }
+                }
+                start_paragraph = keep;
+            }
+        }
+        for (paragraph, range) in paragraphs.iter().enumerate().skip(start_paragraph) {
             let (start, end) = (range.start, range.end);
             let placeholder = fixed_rows && paragraph > 0
                 && (y + out.lines[0].height * 2.0 < shape_top || y > shape_bottom + out.lines[0].height);
@@ -3138,7 +3238,7 @@ impl TextViewStyledLayout {
         if !selection.is_empty() {
             let color = services.selection_background;
             if let Some(ctx) = gpu {
-                paint_gpu_fills(ctx, std::mem::take(&mut fills))?;
+                paint_view_fills(ctx, std::mem::take(&mut fills))?;
                 let pixel = color.convert(crate::color::RgbProfile::Srgb).color.to_pixel();
                 self.for_each_selection_rect(view, selection, rows.clone(), |[x, y, w, h]| {
                     let rect = crate::geometry::PixelRect::new(
@@ -3487,8 +3587,10 @@ impl TextView {
         self.render_rows_scaled(width, height, 0, crate::scaling::ScaleFactor::default(), width, height, services)
     }
 
-    fn draw_gpu_viewport(&self, context: &crate::widget::WidgetDrawContext, bounds: crate::geometry::PixelRect) -> Result<bool, ToolkitError> {
-        if !context.records_gpu_commands() || !self.0.viewport_only.get() || !self.0.children.borrow().is_empty() {
+    fn draw_text_viewport(&self, context: &crate::widget::WidgetDrawContext, bounds: crate::geometry::PixelRect) -> Result<bool, ToolkitError> {
+        let viewport = self.0.viewport_only.get();
+        if !self.0.children.borrow().is_empty() || (viewport && !context.records_gpu_commands())
+            || (!viewport && self.0.render_services.borrow().is_some()) {
             return Ok(false);
         }
         let services = self.render_services()?;
@@ -3496,6 +3598,12 @@ impl TextView {
         let layout = self.layout_rows(f64::from(bounds.width()), 0, bounds.height(), Some(services.clone()))?;
         if layout.embedded.iter().any(|p| p.measure.pixels.is_some()) { return Ok(false); }
         self.0.last_frame.take();
+        // The regular widget already has a background. Paint the glyph masks onto
+        // it directly to avoid blending a transparent text image a second time.
+        if !viewport {
+            self.paint_text_band(context, bounds, &layout, &services, crate::surface::RgbaPixel::TRANSPARENT)?;
+            return Ok(true);
+        }
         let background = self.viewport_background()?;
         let origin @ (_, top) = self.scroll_origin();
         let scale = context.device_scale();
@@ -3538,10 +3646,10 @@ impl TextView {
                 let mut strip = context.clone();
                 for &(first, count) in bands {
                     strip.clip = crate::geometry::PixelRect::new(bounds.x(), bounds.y() + i64::from(first), bounds.width(), count).map_err(source)?;
-                    self.paint_gpu_band(&strip, bounds, &layout, &services, background)?;
+                    self.paint_text_band(&strip, bounds, &layout, &services, background)?;
                 }
             } else {
-                self.paint_gpu_band(context, bounds, &layout, &services, background)?;
+                self.paint_text_band(context, bounds, &layout, &services, background)?;
             }
             let ink_width = context.text_ink_width(prev_w, background);
             if self.0.rows_tick.get() && context.clip != bounds && strips.is_none() {
@@ -3550,13 +3658,13 @@ impl TextView {
                 self.0.gpu_frame.replace(Some(GpuTextFrame { ink_width, bounds, background, origin, stamp, rows }));
             }
         } else {
-            self.paint_gpu_band(context, bounds, &layout, &services, background)?;
+            self.paint_text_band(context, bounds, &layout, &services, background)?;
         }
         Ok(true)
     }
 
-    fn paint_gpu_band(&self, context: &crate::widget::WidgetDrawContext, bounds: crate::geometry::PixelRect, layout: &TextViewStyledLayout, services: &Rc<TextViewRenderServices>, background: crate::surface::RgbaPixel) -> Result<(), ToolkitError> {
-        context.fill(bounds, background).map_err(source)?;
+    fn paint_text_band(&self, context: &crate::widget::WidgetDrawContext, bounds: crate::geometry::PixelRect, layout: &TextViewStyledLayout, services: &Rc<TextViewRenderServices>, background: crate::surface::RgbaPixel) -> Result<(), ToolkitError> {
+        if background.alpha != 0 { context.fill(bounds, background).map_err(source)?; }
         let local = context.translated(bounds.x(), bounds.y()).map_err(source)?;
         let (x, y) = self.scroll_origin();
         let buffer = local.translated(-i64::from(x), -i64::from(y)).map_err(source)?;
@@ -3566,13 +3674,13 @@ impl TextView {
         let visible = (top - margin, top + f64::from(clip.height()) + margin);
         let mut below = Vec::new();
         self.0.class.draw_layer(self, TextViewLayer::Below, layout, &mut below)?;
-        paint_gpu_fills(&local, below)?;
+        paint_view_fills(&local, below)?;
         let mut text = layout.paint_fills(self, services, Some(visible), Some(&buffer))?;
         self.0.class.draw_layer(self, TextViewLayer::AboveText, layout, &mut text)?;
         let mut above = Vec::new();
         self.0.class.draw_layer(self, TextViewLayer::Above, layout, &mut above)?;
-        paint_gpu_fills(&buffer, text)?;
-        paint_gpu_fills(&local, above)
+        paint_view_fills(&buffer, text)?;
+        paint_view_fills(&local, above)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3659,7 +3767,7 @@ impl TextView {
     }
 }
 
-fn paint_gpu_fills(ctx: &crate::widget::WidgetDrawContext, fills: Vec<crate::vector_render::VectorFill>) -> Result<(), ToolkitError> {
+fn paint_view_fills(ctx: &crate::widget::WidgetDrawContext, fills: Vec<crate::vector_render::VectorFill>) -> Result<(), ToolkitError> {
     let items: Vec<_> = fills.into_iter().map(crate::vector_render::VectorFill::unclipped).collect();
     for batch in items.chunks(crate::vector_render::MAX_VECTOR_FILL_JOBS) {
         if !batch.iter().all(|i| i.fill.path.glyph_origin.is_some()) || !ctx.paint_text_masks(&[], batch).map_err(source)? {
@@ -3737,7 +3845,7 @@ impl crate::widget::WidgetClass for TextViewDisplayClass {
         let _ = (|| -> Result<(), ToolkitError> {
             let (w, h) = (r.width as u32, r.height as u32);
             let bounds = crate::geometry::PixelRect::new(i64::from(r.x), i64::from(r.y), w, h).map_err(source)?;
-            if view.draw_gpu_viewport(&draw.context, bounds)? { return Ok(()); }
+            if view.draw_text_viewport(&draw.context, bounds)? { return Ok(()); }
             let frame = if let Some((scale, phys)) = draw.context.direct_physical_target(bounds).map_err(source)?
                 .filter(|(s, _)| *s != crate::scaling::ScaleFactor::default())
             {
@@ -4933,6 +5041,7 @@ fn clicking_another_text_field_preserves_the_insertion_point() {
 fn editor_width_change_only_reuses_width_independent_layout() {
     let view = TextView::new().unwrap();
     view.set_monospace(true).unwrap();
+    view.set_wrap_mode(TextAttributeWrap::None).unwrap();
     view.set_viewport_only(true);
     view.get_buffer().set_text("some long source code here").unwrap();
     let wide = view.styled_layout(640.0).unwrap();
@@ -5027,7 +5136,7 @@ fn wide_gpu_selection_and_caret_after_buffer_restore_use_solid_rects() {
     for (end, anchor) in [(45, 2), (2, 45)] {
         buffer.select_range(buffer.iter_at_offset(end).unwrap(), buffer.iter_at_offset(anchor).unwrap()).unwrap();
         list.borrow_mut().ops.clear();
-        assert!(view.draw_gpu_viewport(&ctx, bounds).unwrap());
+        assert!(view.draw_text_viewport(&ctx, bounds).unwrap());
         let ops = &list.borrow().ops;
         assert!(ops.iter().any(|op| matches!(op, GpuDrawOp::GlyphQuad { .. })));
         assert!(!ops.iter().any(|op| matches!(op, GpuDrawOp::ImageQuad { .. })));
@@ -5040,7 +5149,7 @@ fn wide_gpu_selection_and_caret_after_buffer_restore_use_solid_rects() {
     view.widget().send_focus_change(&focus, true);
     buffer.place_cursor(buffer.iter_at_offset(1).unwrap()).unwrap();
     list.borrow_mut().ops.clear();
-    assert!(view.draw_gpu_viewport(&ctx, bounds).unwrap());
+    assert!(view.draw_text_viewport(&ctx, bounds).unwrap());
     let ops = &list.borrow().ops;
     assert!(!ops.iter().any(|op| matches!(op, GpuDrawOp::ImageQuad { .. })));
     assert!(ops.iter().any(|op| matches!(op,
@@ -5051,6 +5160,7 @@ fn wide_gpu_selection_and_caret_after_buffer_restore_use_solid_rects() {
 #[test]
 fn horizontal_scroll_only_damages_occupied_rows() {
     let view = TextView::new().unwrap();
+    view.set_wrap_mode(TextAttributeWrap::None).unwrap();
     view.set_viewport_only(true);
     view.get_buffer().set_text(&"abc".repeat(200)).unwrap();
     let layout = view.layout_rows(480.0, 0, 400, None).unwrap();
@@ -5065,6 +5175,7 @@ fn horizontal_scroll_only_damages_occupied_rows() {
 fn editing_one_line_keeps_the_rows_above_and_below() {
     let view = TextView::new().unwrap();
     view.set_monospace(true).unwrap();
+    view.set_wrap_mode(TextAttributeWrap::None).unwrap();
     view.set_viewport_only(true);
     let buffer = view.get_buffer();
     buffer.set_text("first\nsecond\nthird").unwrap();

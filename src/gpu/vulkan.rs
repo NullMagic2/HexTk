@@ -1780,6 +1780,26 @@ impl VulkanWindow {
         height: u32,
         alpha: bool,
     ) -> Result<(), GpuError> {
+        self.blit_rgba_and_present_inner(swap_image, image_index, width, height, alpha, true)
+    }
+
+    fn re_present_retained_rgba(&mut self, width: u32, height: u32, alpha: bool) -> Result<(), GpuError> {
+        self.recreate_swapchain(width, height, alpha)?;
+        self.wait_previous_frame();
+        let (next_idx, next_img) = self.acquire_swap_image(width, height, alpha)?;
+        self.begin_one_time_command();
+        self.blit_rgba_and_present_inner(next_img, next_idx, width, height, alpha, false)
+    }
+
+    fn blit_rgba_and_present_inner(
+        &mut self,
+        swap_image: VkImage,
+        image_index: u32,
+        width: u32,
+        height: u32,
+        alpha: bool,
+        retry_out_of_date: bool,
+    ) -> Result<(), GpuError> {
         let subres = VkImageSubresourceRange {
             aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
             base_mip_level: 0,
@@ -1897,7 +1917,12 @@ impl VulkanWindow {
             };
             self.damage[image_index as usize].presented();
             let pres = (self.fns.queue_present)(self.queue, &present);
-            if pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR {
+            if pres == VK_ERROR_OUT_OF_DATE_KHR {
+                if retry_out_of_date {
+                    return self.re_present_retained_rgba(width, height, alpha);
+                }
+                let _ = self.recreate_swapchain(width, height, alpha);
+            } else if pres == VK_SUBOPTIMAL_KHR {
                 let _ = self.recreate_swapchain(width, height, alpha);
             } else if pres != VK_SUCCESS {
                 return Err(GpuError(format!("vkQueuePresentKHR failed ({pres})")));
@@ -2510,7 +2535,9 @@ impl VulkanWindow {
                 p_results: ptr::null_mut(),
             };
             let pres = (self.fns.queue_present)(self.queue, &present);
-            if pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR {
+            if pres == VK_ERROR_OUT_OF_DATE_KHR {
+                return self.re_present_retained_rgba(width, height, alpha);
+            } else if pres == VK_SUBOPTIMAL_KHR {
                 let _ = self.recreate_swapchain(width, height, alpha);
             } else if pres != VK_SUCCESS {
                 return Err(GpuError(format!("vkQueuePresentKHR failed ({pres})")));

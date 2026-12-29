@@ -173,15 +173,30 @@ impl WidgetState {
     pub fn show(&self) -> Result<(), WidgetError> { self.change_visibility(true) }
     pub fn hide(&self) -> Result<(), WidgetError> { self.change_visibility(false) }
 
+    // A window hosts popovers above its content. They do not reserve space in
+    // its layout. Native windows expose the underlying area when unmapped.
+    fn queue_visibility_change(&self, showing: bool) -> Result<(), WidgetError> {
+        let Some(parent) = self.checked_container_parent()? else { return Ok(()); };
+        if let Some(win) = parent.inner.window_body.borrow().as_ref().and_then(|w| w.upgrade())
+            && win.has_popover(self)
+        {
+            if !showing && parent.in_raster_toplevel() {
+                let r = self.clip();
+                parent.queue_draw_area(r.x, r.y, r.width, r.height)?;
+            }
+            return Ok(());
+        }
+        parent.queue_resize()?;
+        if showing && self.expansion_affects_parent() { parent.queue_compute_expand()?; }
+        Ok(())
+    }
+
     fn change_visibility(&self, visible: bool) -> Result<(), WidgetError> {
         self.ensure_live()?;
         if self.is_visible() == visible { return Ok(()); }
         let _body = self.inner.navigation.bodies.borrow().iter().find_map(WeakOwnedWidget::upgrade);
         if visible {
-            if let Some(parent) = self.checked_container_parent()? {
-                parent.queue_resize()?;
-                if self.expansion_affects_parent() { parent.queue_compute_expand()?; }
-            }
+            self.queue_visibility_change(true)?;
         } else {
             self.clear_window_focus_and_default()?;
             if self.expansion_affects_parent() { self.queue_compute_expand()?; }
@@ -197,7 +212,7 @@ impl WidgetState {
         self.notify_property("visible");
         if self.is_destroyed() { return Ok(()); }
         if !visible {
-            if let Some(parent) = self.checked_container_parent()? { parent.queue_resize()?; }
+            self.queue_visibility_change(false)?;
             self.queue_layout_request(false)?;
         }
         self.synchronize_tick_clock()?;

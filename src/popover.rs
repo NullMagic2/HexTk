@@ -380,6 +380,7 @@ impl WidgetObject for Popover {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct FrameStyle {
+    menu: bool,
     margin: CssInsets,
     border: CssInsets,
     frame: CssInsets,
@@ -388,12 +389,8 @@ struct FrameStyle {
 
 impl FrameStyle {
     fn capture(widget: &WidgetState) -> Result<(Self, CssComputedStyle), ToolkitError> {
-        let css = widget
-            .get_style_context()
-            .map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Style, format!("widget class: style: {:?}", Box::new(e))))?
-            .capture()
-            .map_err(style_err)?
-            .computed();
+        let context = widget.get_style_context()?;
+        let css = context.capture().map_err(style_err)?.computed();
         let px = |v: f64| if v.is_finite() && v > 0.0 { v.round() as i32 } else { 0 };
         let pad = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
         let bw = &css.border_widths;
@@ -405,7 +402,7 @@ impl FrameStyle {
             bottom: border.bottom.saturating_add(pad(css.padding.bottom)),
         };
         let radius = px(css.border_radii.top_left.x.resolve(POPOVER_RADIUS_REFERENCE));
-        Ok((Self { margin: css.margin, border, frame, radius }, css))
+        Ok((Self { menu: context.has_class("menu"), margin: css.margin, border, frame, radius }, css))
     }
 
     fn axis_extras(&self, axis: WidgetLayoutAxis, pos: PopoverPosition) -> (i32, i32) {
@@ -413,12 +410,12 @@ impl FrameStyle {
             WidgetLayoutAxis::Horizontal => (self.frame.left + self.frame.right, self.margin.left + self.margin.right, !vertical_position(pos)),
             WidgetLayoutAxis::Vertical => (self.frame.top + self.frame.bottom, self.margin.top + self.margin.bottom, vertical_position(pos)),
         };
-        (frame, margin + if tail { POPOVER_TAIL_HEIGHT } else { 0 })
+        (frame, margin + if tail && !self.menu { POPOVER_TAIL_HEIGHT } else { 0 })
     }
 
     fn minimal_size(&self, axis: WidgetLayoutAxis, preferred: PopoverPosition) -> i32 {
         let across = vertical_position(preferred) == (axis == WidgetLayoutAxis::Horizontal);
-        2 * self.radius + if across { POPOVER_TAIL_GAP_WIDTH } else { 0 }
+        2 * self.radius + if across && !self.menu { POPOVER_TAIL_GAP_WIDTH } else { 0 }
     }
 
     fn rect(&self, width: i32, height: i32, pos: PopoverPosition) -> GdkRectangle {
@@ -428,6 +425,7 @@ impl FrameStyle {
             width: width - self.margin.left - self.margin.right,
             height: height - self.margin.top - self.margin.bottom,
         };
+        if self.menu { return r; }
         match pos {
             PopoverPosition::Top => r.height -= POPOVER_TAIL_HEIGHT,
             PopoverPosition::Bottom => { r.y += POPOVER_TAIL_HEIGHT; r.height -= POPOVER_TAIL_HEIGHT; }
@@ -1407,11 +1405,13 @@ impl Popover {
         };
         self.set_final_position(chosen);
         self.update_child_visible()?;
-        window.set_popover_position(&widget, chosen, pointing);
+        let anchor_changed = window.set_popover_position(&widget, chosen, pointing);
         let rect = window.popover_rect(&widget).map_err(placement_err)?;
         let unchanged = widget.allocation() == rect;
         widget.size_allocate(rect).map_err(placement_err)?;
-        if unchanged {
+        // Allocation handles geometry changes. Only a moving tail can change
+        // the frame when the popover itself stays in the same rectangle.
+        if unchanged && anchor_changed && !widget.get_style_context()?.has_class("menu") {
             self.update_shape().map_err(placement_err)?;
             widget.queue_draw()?;
         }
@@ -1443,13 +1443,18 @@ impl Popover {
 
     fn frame_geometry(&self, style: &FrameStyle, w: i32, h: i32) -> (GdkRectangle, Option<Tail>) {
         let pos = self.effective_final_position();
-        (style.rect(w, h, pos), self.pointing_in_popover().map(|p| style.tail(w, h, p, pos)))
+        let rect = style.rect(w, h, pos);
+        let tail = if style.menu { None } else { self.pointing_in_popover().map(|p| style.tail(w, h, p, pos)) };
+        (rect, tail)
     }
 
     fn draw_frame(&self, draw: &WidgetDraw) -> Result<(), ToolkitError> {
         let w = self.widget();
         let a = w.allocation();
         let (style, css) = FrameStyle::capture(&w)?;
+        if style.menu {
+            return crate::container::draw_css_style_box(css, &draw.context, a);
+        }
         let (rect, tail) = self.frame_geometry(&style, a.width, a.height);
         let off = (a.x, a.y);
         let clip = VectorClipRect::from_rect(draw.context.clip).map_err(style_err)?;

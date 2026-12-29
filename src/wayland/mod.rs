@@ -534,6 +534,7 @@ struct WlSurfaceRole {
     layer_output: *mut WlProxy,
     grabbed: bool,
     layer_parent: Option<u32>,
+    popup_parent: Option<u32>,
     configured: bool,
     unmapping: bool,
     pending_w: i32, pending_h: i32,
@@ -550,7 +551,7 @@ impl WlSurfaceRole {
         Self {
             wl_surface, xdg_surface: ptr::null_mut(), xdg_toplevel: ptr::null_mut(),
             xdg_popup: ptr::null_mut(), decoration: ptr::null_mut(), layer_surface: ptr::null_mut(),
-            exclusive: 0, layer_output: ptr::null_mut(), grabbed: false, layer_parent: None,
+            exclusive: 0, layer_output: ptr::null_mut(), grabbed: false, layer_parent: None, popup_parent: None,
             configured: false, unmapping: false, pending_w: 0, pending_h: 0,
             activated: false, maximized: false, fullscreen: false, shm: ShmSurface::default(),
             shadow: None, scale, title: CString::default(), app_id: CString::default(),
@@ -928,7 +929,9 @@ impl WaylandState {
 
     fn root_origin(&self, surface: u32) -> (i32, i32) {
         self.windows.get(&surface)
-            .filter(|e| e.role.as_ref().is_some_and(|r| !r.layer_surface.is_null() || r.layer_parent.is_some()))
+            .filter(|e| e.role.as_ref().is_some_and(|r| {
+                !r.layer_surface.is_null() || !r.xdg_popup.is_null() || r.layer_parent.is_some()
+            }))
             .map_or((0, 0), |e| (i32::from(e.geometry.x), i32::from(e.geometry.y)))
     }
 
@@ -1167,8 +1170,13 @@ impl WaylandState {
     fn place_popup(&self, win_id: u32) {
         let place = self.windows.get(&win_id).and_then(|e| {
             let role = e.role.as_ref()?;
-            let panel = self.windows.get(&role.layer_parent?)?.geometry;
-            (role.configured && !role.xdg_popup.is_null()).then_some((role.xdg_popup, e.geometry, (panel.x, panel.y)))
+            let parent = role.popup_parent.or(role.layer_parent)?;
+            let (ox, oy) = self.root_origin(parent);
+            let origin = (
+                ox.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                oy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            );
+            (role.configured && !role.xdg_popup.is_null()).then_some((role.xdg_popup, e.geometry, origin))
         });
         let Some((popup, geometry, origin)) = place else { return };
         if unsafe { (self.wl.proxy_get_version)(popup) } < 3 { return; }
@@ -1207,29 +1215,38 @@ impl WaylandState {
             unsafe { self.wl.call_destroy(wl_surface, 0) };
             return Err(err_unsupported("xdg_wm_base.get_xdg_surface failed"));
         }
-        let (mut xdg_toplevel, mut xdg_popup, mut decoration, mut popup_panel) =
-            (ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), None);
+        let (mut xdg_toplevel, mut xdg_popup, mut decoration, mut popup_panel, mut popup_parent) =
+            (ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), None, None);
         if is_popup {
+            let resolve_surface = |pid: u32| self.surface_ancestor_and_offset(pid).map_or(pid, |a| a.0);
             let layer_of = |pid: u32| {
-                let w = self.windows.get(&pid)?;
+                let sid = resolve_surface(pid);
+                let w = self.windows.get(&sid)?;
                 let r = w.role.as_ref().filter(|r| !r.layer_surface.is_null())?;
-                Some((r.layer_surface, w.geometry, pid))
+                Some((r.layer_surface, w.geometry, sid))
             };
-            let transient = self.windows.get(&win_id).and_then(|e| e.transient_for);
+            let transient = self.windows.get(&win_id).and_then(|e| e.transient_for).map(resolve_surface);
             let parent_layer = transient.or(self.pointer_surface_win).and_then(layer_of);
             let parent_xdg = match parent_layer {
-                Some((_, g, _)) => Some((ptr::null_mut(), (g.x, g.y))),
+                Some((_, g, sid)) => Some((ptr::null_mut(), sid, (g.x, g.y))),
                 None => transient.or(self.keyboard_focus_win).or(self.pointer_surface_win)
-                    .and_then(|pid| self.windows.get(&pid))
-                    .and_then(|w| Some((w.role.as_ref()?, w.geometry)))
-                    .filter(|(r, _)| !r.xdg_surface.is_null())
-                    .map(|(r, g)| (r.xdg_surface, if !r.xdg_popup.is_null() { (g.x, g.y) } else { (0, 0) }))
-                    .or_else(|| self.windows.values().find_map(|w| {
-                        w.role.as_ref().filter(|r| !r.xdg_toplevel.is_null()).map(|r| (r.xdg_surface, (0, 0)))
+                    .map(resolve_surface)
+                    .and_then(|pid| Some((pid, self.windows.get(&pid)?.role.as_ref()?)))
+                    .filter(|(_, r)| !r.xdg_surface.is_null())
+                    .map(|(pid, r)| {
+                        let (ox, oy) = self.root_origin(pid);
+                        let origin = (
+                            ox.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                            oy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                        );
+                        (r.xdg_surface, pid, origin)
+                    })
+                    .or_else(|| self.windows.iter().find_map(|(&pid, w)| {
+                        w.role.as_ref().filter(|r| !r.xdg_toplevel.is_null()).map(|r| (r.xdg_surface, pid, (0, 0)))
                     })),
             };
             popup_panel = parent_layer.map(|(_, _, id)| id);
-            if let Some((parent_xdg, origin)) = parent_xdg {
+            if let Some((parent_xdg, parent_id, origin)) = parent_xdg {
                 let pos = self.popup_positioner(geom, origin);
                 if !pos.is_null() {
                     unsafe {
@@ -1240,6 +1257,9 @@ impl WaylandState {
                         if let Some((layer, _, _)) = parent_layer.filter(|_| !xdg_popup.is_null()) {
                             self.wl.call(layer, 5, &mut [WlArgument::obj(xdg_popup.cast())]);
                         }
+                    }
+                    if !xdg_popup.is_null() {
+                        popup_parent = Some(parent_id);
                     }
                 }
             }
@@ -1275,6 +1295,7 @@ impl WaylandState {
             role.xdg_popup = xdg_popup;
             role.decoration = decoration;
             role.layer_parent = popup_panel;
+            role.popup_parent = popup_parent;
             entry.role = Some(role);
         }
         if self.windows.get(&win_id).is_some_and(|w| w.transient_for.is_some()) {
@@ -1505,7 +1526,7 @@ impl WaylandState {
     fn close_popups(&mut self, parent: u32) {
         while let Some(popup) = self.windows.iter()
             .find(|&(&id, e)| id != parent && e.role.as_ref().is_some_and(|r| !r.xdg_popup.is_null()
-                && (r.layer_parent == Some(parent) || e.transient_for == Some(parent))))
+                && (r.layer_parent == Some(parent) || r.popup_parent == Some(parent) || e.transient_for == Some(parent))))
             .map(|(&id, _)| id)
         {
             self.close_popups(popup);
@@ -2180,9 +2201,9 @@ unsafe extern "C" fn xdg_popup_dispatcher(
     match opcode {
         0 => {
             let (x, y, w, h) = unsafe { ((*args.add(0)).i, (*args.add(1)).i, (*args.add(2)).i, (*args.add(3)).i) };
-            let origin = state.windows.get(&win_id).and_then(|e| e.role.as_ref()?.layer_parent)
-                .and_then(|p| state.windows.get(&p))
-                .map_or((0, 0), |p| (i32::from(p.geometry.x), i32::from(p.geometry.y)));
+            let origin = state.windows.get(&win_id)
+                .and_then(|e| e.role.as_ref().and_then(|r| r.popup_parent.or(r.layer_parent)))
+                .map_or((0, 0), |p| state.root_origin(p));
             if let Some(entry) = state.windows.get_mut(&win_id) && let Some(role) = entry.role.as_mut() {
                 let scale = role.scale.max(1);
                 entry.geometry.x = (x * scale + origin.0).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
@@ -2887,12 +2908,20 @@ impl WaylandConnection {
             self.state.push_event(X11EventKind::Input(event));
         }
         if self.state.surfaces.in_frame() { return; }
+        let mut committed = false;
         let state = &mut *self.state;
         for (&id, entry) in &mut state.windows {
             if let Some(role) = &mut entry.role && entry.mapped && role.configured && !state.surfaces.is_gpu_bound(id) {
-                let _ = role.shm.retry_pending(&state.wl, state.shm, role.wl_surface, role.scale);
-                if let Some(shadow) = role.shadow.as_mut() { shadow.retry(&state.wl, state.shm); }
+                if role.shm.retry_pending(&state.wl, state.shm, role.wl_surface, role.scale).unwrap_or(false) {
+                    committed = true;
+                }
+                if let Some(shadow) = role.shadow.as_mut() && shadow.retry(&state.wl, state.shm) {
+                    committed = true;
+                }
             }
+        }
+        if committed && !state.display.is_null() {
+            unsafe { let _ = (state.wl.display_flush)(state.display); }
         }
     }
 
@@ -3524,7 +3553,12 @@ impl WaylandConnection {
                 Ok(C::Sent(self.state.next_request(10)))
             }
             CO::Move { x, y } => {
-                if let Some(entry) = self.state.windows.get_mut(&id) { (entry.geometry.x, entry.geometry.y) = (x, y); }
+                let mut moved = false;
+                if let Some(entry) = self.state.windows.get_mut(&id) {
+                    moved = entry.geometry.x != x || entry.geometry.y != y;
+                    (entry.geometry.x, entry.geometry.y) = (x, y);
+                }
+                if moved { self.state.place_popup(id); }
                 Ok(C::Sent(self.state.next_request(12)))
             }
             CO::Resize { width, height } => {

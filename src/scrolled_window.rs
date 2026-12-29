@@ -29,7 +29,7 @@ use crate::gesture::{
 };
 use crate::identity::OwnerId;
 use crate::layout::MAX_PIXEL_COUNT;
-use crate::range::RangeTextDirection;
+use crate::range::{RangeAction, RangeTextDirection};
 use crate::scrollbar::{Scrollbar, ScrollbarChangeKind};
 use crate::settings::{DEFAULT_OVERLAY_SCROLLING, OVERLAY_SCROLLING_SETTING, Settings};
 use crate::signal::{HandlerId, Signal};
@@ -206,6 +206,7 @@ pub struct Inner {
     scrollbars: [Scrollbar; 2],
     state: RefCell<State>,
     scroll_visibility: Cell<ScrolledWindowVisibility>,
+    allocating: Cell<bool>,
     animation_clock: RefCell<Option<GdkFrameClock>>,
     edge_reached: Signal<ScrolledWindowEdge>,
     kinetic: KineticState,
@@ -277,6 +278,7 @@ impl ScrolledWindow {
                     shadow: FrameShadowType::None, allocation: None,
                 }),
                 scroll_visibility: Cell::new(ScrolledWindowVisibility::default()),
+                allocating: Cell::new(false),
                 animation_clock: RefCell::new(None),
                 edge_reached: Signal::new(),
                 kinetic: KineticState::default(),
@@ -403,7 +405,7 @@ impl ScrolledWindow {
         let mut after = before;
         if idx == 0 { after.horizontal = visible; } else { after.vertical = visible; }
         self.inner.scroll_visibility.set(after);
-        if before != after { let _ = self.widget().queue_resize(); }
+        if before != after && !self.inner.allocating.get() { let _ = self.widget().queue_resize(); }
     }
 
     fn adjustment_changed(&self, idx: usize) {
@@ -521,6 +523,9 @@ impl ScrolledWindow {
         };
         self.inner.child.replace(Some(BinChild { widget, auto_viewport, handler }));
         tr.publish_now()?;
+        if st.has_style_type("GtkTextView") {
+            self.widget().get_style_context()?.add_class("text-editor")?;
+        }
         self.update_use_indicators();
         if st.is_visible() { self.widget().queue_resize()?; }
         self.internal_changed(ScrolledWindowBody::Child, false, false);
@@ -534,6 +539,9 @@ impl ScrolledWindow {
         if comp.focus_child().is_some_and(|f| f.shares_object_with(&child)) { comp.set_focus_child(None)?; }
         let tr = (!st.is_destroyed()).then(|| st.prepare_parent_transition(None)).transpose()?;
         let Some(bin) = self.inner.child.borrow_mut().take() else { return Ok(()); };
+        if st.has_style_type("GtkTextView") && let Some(ctx) = self.widget().retained_style_context() {
+            ctx.remove_class("text-editor");
+        }
         st.disconnect_changed(bin.handler);
         st.release_container_parent(self.inner.owner);
         if let Some(tr) = tr { tr.publish_now()?; }
@@ -583,7 +591,10 @@ impl ScrolledWindow {
     }
 
     fn reserves_scrollbar_space(&self) -> bool {
-        self.child().is_some_and(|c| c.widget_state().has_style_type("GtkTreeView"))
+        self.child().is_some_and(|c| {
+            let child = c.widget_state();
+            child.has_style_type("GtkTreeView") || child.has_style_type("GtkTextView")
+        })
     }
 
     pub fn use_overlay_indicators(&self) -> bool {
@@ -876,6 +887,18 @@ impl WidgetClass for ScrolledWindowWidgetClass {
         if let Some(o) = self.owner() { o.retain(o.set_direction(w.direction())); }
         let _ = w.queue_resize();
     }
+    fn key_press_event(&self, ev: &WidgetEvent) -> bool {
+        if ev.widget.key_event_default(ev) { return true; }
+        let Some(o) = self.owner() else { return false; };
+        let Some(action) = crate::scrollbar::navigation_action(ev) else { return false; };
+        let idx = match action {
+            RangeAction::StepLeft | RangeAction::StepRight => 0,
+            RangeAction::StepUp | RangeAction::StepDown => 1,
+            _ => usize::from(o.can_scroll_axis(1)),
+        };
+        o.can_scroll_axis(idx) && o.inner.scrollbars[idx].range().move_slider(action).is_ok()
+    }
+
     fn scroll_event(&self, ev: &WidgetEvent) -> bool {
         let Some(o) = self.owner() else { return false };
         let handled = o.scroll_event_class(&ev.event).unwrap_or_else(|_| { let _ = o.cancel_kinetic_scrolling(); false });
@@ -1025,6 +1048,8 @@ impl ScrolledWindow {
     }
 
     fn allocate_class(&self, alloc: GdkRectangle) -> Result<(), ToolkitError> {
+        let was_allocating = self.inner.allocating.replace(true);
+        let result = (|| {
         let content = pixel_rectangle(CssBoxExtents::of(&self.widget())?.content_box(GdkRectangle { x: 0, y: 0, ..alloc }))?;
         let (hbar, vbar, spacing) = self.bar_requisitions()?;
         let bars = BarMetrics { height: hbar[1], width: vbar[0], spacing };
@@ -1036,6 +1061,16 @@ impl ScrolledWindow {
         let mut rel;
         if let Some(child) = &child {
             vis = self.guess_visibility(child, content, bars, vis)?;
+            let adj_overflow = |idx: usize| {
+                let n = self.axis(idx).snapshot();
+                n.page_size > 0.0 && n.upper - n.lower > n.page_size
+            };
+            if state.policies.horizontal == ScrolledWindowPolicy::Automatic && !vis.horizontal && cur.horizontal && adj_overflow(0) {
+                vis.horizontal = true;
+            }
+            if state.policies.vertical == ScrolledWindowPolicy::Automatic && !vis.vertical && cur.vertical && adj_overflow(1) {
+                vis.vertical = true;
+            }
             self.inner.scroll_visibility.set(vis);
             let mut count = 0;
             loop {
@@ -1098,6 +1133,9 @@ impl ScrolledWindow {
         };
         self.update(true, |s| { s.allocation = Some(layout); true });
         self.check_attach_pan_gesture()
+        })();
+        self.inner.allocating.set(was_allocating);
+        result
     }
 
     fn node_style(&self, name: &str, classes: &[&str]) -> Result<CssComputedStyle, ToolkitError> {
@@ -1889,9 +1927,13 @@ impl ScrolledWindow {
         }
     }
 
+    fn can_scroll_axis(&self, idx: usize) -> bool {
+        let n = self.axis(idx).snapshot();
+        n.upper - n.lower > n.page_size && self.may_kinetic_scroll(idx)
+    }
+
     fn scroll_unit(&self, idx: usize) -> f64 {
-        let page = self.axis(idx).snapshot().page_size;
-        page.powf(2.0 / 3.0).min(page / 2.0)
+        crate::range_input::scrollbar_unit(self.axis(idx).snapshot())
     }
 
     fn wheel_delta(&self, idx: usize, dir: GdkScrollDirection) -> f64 {
@@ -1924,7 +1966,8 @@ impl ScrolledWindow {
     }
 
     fn scroll_event_class(&self, ev: &GdkEvent) -> Result<bool, ToolkitError> {
-        let shifted = ev.get_state().unwrap_or(0) & 1 != 0;
+        let shifted = ev.get_state().unwrap_or(0) & crate::accelerator::ACCEL_SHIFT != 0;
+        let horizontal_only = !self.can_scroll_axis(1) && self.can_scroll_axis(0);
         self.invalidate_overshoot()?;
         let (mut handled, mut start_dec) = (false, false);
         if let Some(delta) = ev.get_scroll_deltas() {
@@ -1933,7 +1976,8 @@ impl ScrolledWindow {
                 self.inner.kinetic.scroll_device.replace(dev);
                 self.inner.kinetic.scroll_history.borrow_mut().clear();
             }
-            let d = if shifted { [delta.y, delta.x] } else { [delta.x, delta.y] };
+            let horizontal = shifted || (delta.x == 0.0 && horizontal_only);
+            let d = if horizontal { [delta.y, delta.x] } else { [delta.x, delta.y] };
             self.scroll_history_push(d, ev.get_time());
             for (i, d) in d.into_iter().enumerate() {
                 if d != 0.0 && self.may_kinetic_scroll(i) {
@@ -1944,9 +1988,9 @@ impl ScrolledWindow {
             }
             if ev.is_scroll_stop_event() { handled = true; start_dec = true; }
         } else if let Some(dir) = ev.get_scroll_direction() {
-            let vert = matches!((shifted, dir), (false, GdkScrollDirection::Up | GdkScrollDirection::Down) | (true, GdkScrollDirection::Left | GdkScrollDirection::Right));
-            let idx = usize::from(vert);
-            if self.may_kinetic_scroll(idx) {
+            let vertical = matches!(dir, GdkScrollDirection::Up | GdkScrollDirection::Down);
+            let idx = usize::from(if shifted { !vertical } else { vertical && !horizontal_only });
+            if self.can_scroll_axis(idx) {
                 let adj = self.axis(idx);
                 let n = adj.snapshot();
                 let hi = n.upper - n.page_size;
