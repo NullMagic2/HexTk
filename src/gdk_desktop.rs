@@ -3709,7 +3709,9 @@ impl GdkNativeDisplay {
             Ok(SettingValue::Text(None)) => return,
             _ => { identity.cursor_defaults.replace(Some(Err(bad()))); return; }
         };
-        if let Some(Ok(search)) = self.0.cursor_theme_search.borrow().clone() {
+        // Drop the RefCell read guard before a desktop theme change replaces the search.
+        let current_search = self.0.cursor_theme_search.borrow().clone();
+        if let Some(Ok(search)) = current_search {
             if search.theme.as_deref() != Some(std::ffi::OsStr::new(&theme)) {
                 self.0.cursor_theme_epoch.set(OwnerId::new());
                 self.0.cursor_theme_search.replace(Some(search.with_theme(&theme).map(Rc::new).map_err(Rc::new)));
