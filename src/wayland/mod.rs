@@ -743,6 +743,20 @@ impl WaylandState {
         let s = f64::from(self.pointer_surface_win.map_or(1, |id| self.surface_scale(id)));
         ((self.pointer_x * s).round() as i32, (self.pointer_y * s).round() as i32)
     }
+    fn query_pointer(&mut self, window: X11PeerWindow) -> X11PointerObservation {
+        // Wayland reports surface coordinates. A synthetic crossing needs the
+        // same window-local coordinates as a native motion on the child.
+        let (px, py) = self.pointer_pixels();
+        let (ox, oy) = self.pointer_surface_win.map_or((0, 0), |w| self.root_origin(w));
+        let (rx, ry) = (px + ox, py + oy);
+        let (wx, wy) = self.window_origin(window.id());
+        let child = if window.id() == ROOT_WINDOW_ID {
+            self.pointer_surface_win
+        } else {
+            self.nested_in(self.pointer_hover_win).windows(2).find(|pair| pair[1] == window.id()).map(|pair| pair[0])
+        };
+        self.pointer_obs(window, child, (rx as i16, ry as i16), ((rx - wx) as i16, (ry - wy) as i16))
+    }
     fn current_modifiers(&self) -> u16 { self.keyboard_mods_mask | self.pointer_buttons_mask }
     fn insert_custom_cursor(&mut self, image: &X11CursorImage) -> u32 {
         let id = self.next_cursor_id;
@@ -946,6 +960,12 @@ impl WaylandState {
                 !r.layer_surface.is_null() || !r.xdg_popup.is_null() || r.layer_parent.is_some()
             }))
             .map_or((0, 0), |e| (i32::from(e.geometry.x), i32::from(e.geometry.y)))
+    }
+
+    fn window_origin(&self, win: u32) -> (i32, i32) {
+        let (surface, x, y) = self.surface_ancestor_and_offset(win).unwrap_or((win, 0, 0));
+        let (ox, oy) = self.root_origin(surface);
+        (x + ox, y + oy)
     }
 
     fn surface_ancestor_and_offset(&self, mut win_id: u32) -> Option<(u32, i32, i32)> {
@@ -3495,13 +3515,8 @@ impl WaylandConnection {
             DO::RootTree { .. } => Ok(D::Tree(self.state.tree_obs(root, ROOT_WINDOW_ID))),
             DO::PeerTree { window } => Ok(D::Tree(self.state.tree_obs(window, window.id()))),
             DO::PeerAttributes { window } => Ok(D::Attributes(self.state.attributes_obs(window, window.id()))),
-            DO::RootPointer { .. } | DO::PeerPointer { .. } => {
-                let (px, py) = self.state.pointer_pixels();
-                let (ox, oy) = self.state.pointer_surface_win.map_or((0, 0), |w| self.state.root_origin(w));
-                let pos = ((px + ox) as i16, (py + oy) as i16);
-                let child = self.state.pointer_surface_win;
-                Ok(D::Pointer(self.state.pointer_obs(root, child, pos, pos)))
-            }
+            DO::RootPointer { .. } => Ok(D::Pointer(self.state.query_pointer(root))),
+            DO::PeerPointer { window } => Ok(D::Pointer(self.state.query_pointer(window))),
             DO::PointerWindowSnapshot { .. } => {
                 let (px, py) = self.state.pointer_pixels();
                 let (ox, oy) = self.state.pointer_surface_win.map_or((0, 0), |w| self.state.root_origin(w));
@@ -3677,21 +3692,11 @@ impl WaylandConnection {
             }
             CO::Tree => Ok(C::Tree(self.state.tree_obs(peer, id))),
             CO::Attributes => Ok(C::Attributes(self.state.attributes_obs(peer, id))),
-            CO::Pointer => {
-                let (_, ox, oy) = self.state.surface_ancestor_and_offset(id).unwrap_or((id, 0, 0));
-                let (rx, ry) = self.state.pointer_pixels();
-                let child = self.state.pointer_hover_win;
-                Ok(C::Pointer(self.state.pointer_obs(peer, child, (rx as i16, ry as i16), ((rx - ox) as i16, (ry - oy) as i16))))
-            }
+            CO::Pointer => Ok(C::Pointer(self.state.query_pointer(peer))),
             CO::Translate { destination, x, y } => {
                 let dst_id = destination.map_or(ROOT_WINDOW_ID, X11PeerWindow::id);
-                let root_xy = |state: &WaylandState, win: u32| {
-                    let (surface, x, y) = state.surface_ancestor_and_offset(win).unwrap_or((win, 0, 0));
-                    let (ox, oy) = state.root_origin(surface);
-                    (x + ox, y + oy)
-                };
-                let (sx, sy) = root_xy(&self.state, id);
-                let (dx, dy) = if dst_id == ROOT_WINDOW_ID { (0, 0) } else { root_xy(&self.state, dst_id) };
+                let (sx, sy) = self.state.window_origin(id);
+                let (dx, dy) = self.state.window_origin(dst_id);
                 Ok(C::Coordinates(X11CoordinateObservation {
                     source: peer, destination: X11PeerWindow::from_parts(owner, dst_id),
                     request: self.state.next_request(40), child: None, same_screen: true,

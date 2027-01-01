@@ -33,6 +33,39 @@ fn check(name: &str, native: &GdkWindow, before: NativeFrameCounts, animated: bo
 }
 
 #[test]
+#[ignore = "requires an isolated X11 or Wayland display with a stationary pointer"]
+fn text_view_pointer_is_relative_to_the_text_window() -> Result {
+    use hex_toolkit::{TextView, text_view::TextViewWindowType};
+
+    let runtime = ApplicationRuntime::with_display_manager(&GdkNativeDisplayManager::new());
+    let init = GtkInitialization::new(&runtime);
+    let mut argv = vec!["pointer".into()];
+    let timeout = Duration::from_secs(5);
+    assert!(runtime.context().wait_future(init.init_check(&mut argv), timeout)?);
+    let win = Window::with_environment(&runtime.window_environment())?;
+    win.set_default_size(400, 240);
+    let view = TextView::new()?;
+    view.set_border_window_size(TextViewWindowType::Left, 30)?;
+    view.set_border_window_size(TextViewWindowType::Top, 16)?;
+    win.set_child(Some(&OwnedWidget::new(view.clone())))?;
+    win.widget().show_all()?;
+    pump(&runtime, 350)?;
+    let widget = view.get_window(TextViewWindowType::Widget).unwrap();
+    let text = view.get_window(TextViewWindowType::Text).unwrap();
+    let outer = runtime.context().wait_future(widget.get_pointer(), timeout)??;
+    let inner = runtime.context().wait_future(text.get_pointer(), timeout)??;
+    assert_eq!((inner.root_x, inner.root_y), (outer.root_x, outer.root_y));
+    assert_eq!((outer.x - inner.x, outer.y - inner.y), (30., 16.));
+    assert_eq!(text.get_cursor()?.unwrap().name(), Some("text"));
+    view.widget().set_sensitive(false)?;
+    assert!(text.get_cursor()?.is_none());
+    view.widget().set_sensitive(true)?;
+    assert_eq!(text.get_cursor()?.unwrap().name(), Some("text"));
+    win.widget().destroy();
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires an isolated X11 or Wayland display"]
 fn native_presentation() -> Result {
     let runtime = ApplicationRuntime::with_display_manager(&GdkNativeDisplayManager::new());

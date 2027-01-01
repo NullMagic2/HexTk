@@ -1021,6 +1021,9 @@ scrollbar slider:disabled {{ background-color: {muted_arrow}; }}
              scrolledwindow.frame, paned.frame {{ background-color: {tree_bg}; border: 1px solid {tree_frame_border}; border-radius: 0px; }}\n\
              scrolledwindow.text-editor {{ background-color: @surface_inset; border: 1px solid {tree_frame_border}; border-radius: {r}px; padding: 4px; }}\n\
              textview, textview text {{ background-color: @surface_inset; color: @text_primary; caret-color: @accent; border-width: 0px; outline-width: 0px; padding: 0px; }}\n\
+             textview link {{ color: @accent; }}\n\
+             textview table th {{ background-color: @accent_soft; }}\n\
+             textview table th, textview table td {{ padding: 2px 8px; }}\n\
              textview:disabled, textview:disabled text {{ background-color: @surface_window; color: @text_disabled; }}\n\
              scrolledwindow.rounded-list {{ border-radius: {r}px; padding: 4px; }}\n\
              treeview.rounded-list:selected {{ background-color: {tree_sel_bg}; border-radius: {item_r}px; margin: 1px 0px; }}\n\

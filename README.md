@@ -349,6 +349,66 @@ to each view, including read-only views, and leaves the buffer unchanged.
 Use `get_zoom()`, `set_zoom(percent)` and the `zoom` property notification
 to synchronize related views such as a line number gutter.
 
+### Markdown in TextView
+
+Plain text is the default. Call `view.set_markdown(true)?` to enable headings,
+bold, italics, display-only links and pipe tables. Call `view.set_markdown(false)?`
+to return to the source view. The view remembers the options. Two views can
+share the same buffer and use different formatting. Editing, selection offsets,
+copying and saving still use the original Markdown.
+
+For a subset, start with `MarkdownOptions::none()`. Setting options also enables
+Markdown. Start with `MarkdownOptions::default()` to adjust just one feature.
+
+```rust
+use hex_toolkit::{LinkMode, MarkdownOptions, MarkerMode, TextView};
+
+let view = TextView::new()?;
+view.widget().get_style_context()?.add_class("notes")?;
+view.set_markdown_options(
+    MarkdownOptions::none()
+        .headings(1..=3)
+        .bold(true)
+        .italic(true)
+        .tables(true)
+        .links(LinkMode::DisplayOnly)
+        .markers(MarkerMode::ShowOnActiveLine),
+)?;
+```
+
+The default marker mode reveals syntax on the insertion line in editable
+views. Use `MarkerMode::Hidden` for a preview or `MarkerMode::Visible` to
+keep syntax on every line. Use `LinkMode::Disabled` to leave links as source.
+Links never fetch or open a URL.
+
+Style individual elements in your HexTk stylesheet. These selectors apply
+only to views with the `notes` class.
+
+```css
+textview.notes heading.h1 { font-size: 24px; font-weight: 700; }
+textview.notes heading.h2 { font-size: 19px; }
+textview.notes strong { font-weight: 600; }
+textview.notes emphasis { font-style: italic; }
+textview.notes link { color: #2268bd; }
+textview.notes table th { background-color: #dae5f6; }
+textview.notes table td { padding: 4px 8px; }
+```
+
+To load these rules on one view, save them as `notes.css` next to the Rust
+source and attach a provider to the view.
+
+```rust
+let css = hex_toolkit::css::CssProvider::new();
+css.load_from_data(include_str!("notes.css"), 800)?;
+view.widget().get_style_context()?.add_css_provider(&css, 800);
+```
+
+Heading classes run from `.h1` to `.h6`. Text styles support foreground and
+background colors, font family, size, weight and style. Headings and table
+rows also support padding. Tables use single-line rows with shared column
+stops and horizontal insets. Long rows can extend past the viewport. The
+formatter leaves unsupported syntax, including HTML tags, in the source.
+
 ## HexTk-Wayland
 
 The base toolkit includes native Wayland and X11 window backends. The independent

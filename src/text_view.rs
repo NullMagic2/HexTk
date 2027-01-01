@@ -9,6 +9,9 @@
 //! Use `set_wrap_mode(TextAttributeWrap::None)` for unwrapped text. Add the view to
 //! a `ScrolledWindow` for automatic bars, or set each axis to `Always` with `set_policies`.
 
+mod markdown;
+pub use markdown::{LinkMode, MarkdownOptions, MarkerMode};
+
 use crate::adjustment::Adjustment;
 use crate::alignment::Alignment;
 use crate::clipboard::Clipboard;
@@ -229,6 +232,18 @@ impl Drop for TextViewChild { fn drop(&mut self) { self.detach(); } }
 struct TextViewWidgetClass(RefCell<WeakTextView>);
 
 impl TextViewWidgetClass {
+    fn pointer_crossing(event: &crate::widget::WidgetEvent) -> bool {
+        use crate::gdk_event::{GdkEventPayload, GdkNotifyType};
+        // The widget and the clipping window receive virtual crossings on the
+        // way to each text or border bin. Only the direct crossing is a hover.
+        if matches!(event.event.payload(), GdkEventPayload::Crossing { detail, .. }
+            if *detail == GdkNotifyType::Virtual as u32 || *detail == GdkNotifyType::NonlinearVirtual as u32)
+        {
+            return false;
+        }
+        event.widget.button_event_default(event)
+    }
+
     fn measure(&self, axis: WidgetLayoutAxis, for_size: i32) -> crate::widget_layout::WidgetAxisSize {
         let Some(view) = self.0.borrow().upgrade() else {
             return crate::widget_layout::WidgetAxisSize { minimum: 0, natural: 0 };
@@ -251,11 +266,11 @@ impl TextViewWidgetClass {
 }
 
 impl crate::widget::WidgetClass for TextViewWidgetClass {
+    fn enter_notify_event(&self, event: &crate::widget::WidgetEvent) -> bool { Self::pointer_crossing(event) }
+    fn leave_notify_event(&self, event: &crate::widget::WidgetEvent) -> bool { Self::pointer_crossing(event) }
+
     fn queue_focus_draw(&self, widget: &WidgetState) -> Result<(), WidgetError> {
-        if let Some(view) = self.0.borrow().upgrade()
-            && !view.0.class.focus_affects_layers()
-            && view.queue_gpu_caret_draw()
-        { return Ok(()); }
+        if let Some(view) = self.0.borrow().upgrade() && view.queue_caret_draw() { return Ok(()); }
         widget.queue_draw()
     }
     fn retire_signal_handlers(&self, _: &WidgetState) {
@@ -290,7 +305,10 @@ impl crate::widget::WidgetClass for TextViewWidgetClass {
         Box::pin(widget.unmap_container_default())
     }
     fn style_updated(&self, _widget: &WidgetState) {
-        if let Some(view) = self.0.borrow().upgrade() { view.0.derived_services.take(); }
+        if let Some(view) = self.0.borrow().upgrade() {
+            view.0.derived_services.take();
+            view.update_markdown_style();
+        }
     }
     fn state_flags_changed(&self, change: &crate::widget::WidgetStateFlagsChange) {
         if let Some(view) = self.0.borrow().upgrade() {
@@ -308,8 +326,12 @@ impl crate::widget::WidgetClass for TextViewWidgetClass {
     }
     fn size_allocate(&self, widget: &WidgetState, allocation: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
         let Some(view) = self.0.borrow().upgrade() else { return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget class: stale operation")); };
+        let previous = widget.allocation();
         widget.size_allocate_default(allocation)?;
-        view.configure_natives().map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Native, format!("widget class: native: {:?}", Box::new(e))))?;
+        // A text-only edit can change the preferred size without moving the native windows.
+        if previous != allocation || view.0.pending_edit_rows.borrow().is_none() {
+            view.configure_natives().map_err(|e| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Native, format!("widget class: native: {:?}", Box::new(e))))?;
+        }
         let failed = |_| ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget class: invalid request");
         let text = view.window_area(TextViewWindowType::Text).map_err(failed)?;
         view.0.alignment.widget().size_allocate_with_baseline(GdkRectangle { x: 0, y: 0, ..text }, -1)?;
@@ -361,6 +383,9 @@ pub struct Inner {
     clipboard_tasks: RefCell<Vec<TextViewClipboardTask>>, clipboard_completed: Signal<TextViewClipboardCompletion>,
     lifecycle_handler: Cell<Option<HandlerId>>, viewport_only: Cell<bool>, layout_epoch: Cell<u64>,
     dirty_offset: Cell<Option<usize>>,
+    markdown_options: Cell<MarkdownOptions>,
+    markdown: RefCell<Option<Box<markdown::Markdown>>>,
+    pending_edit_rows: RefCell<Option<Vec<TextFrameRow>>>,
     paragraph_cache: RefCell<ParagraphCache>, last_frame: RefCell<Option<TextFrame>>,
     gpu_frame: RefCell<Option<GpuTextFrame>>, rows_tick: Cell<bool>, text_window_size: Cell<(i32, i32)>,
     first_validated: Cell<bool>, blink: RefCell<Option<crate::cursor_blink::CursorBlink>>,
@@ -531,7 +556,8 @@ impl TextView {
             render_services: RefCell::new(None), derived_services: RefCell::new(None), styled_layout: RefCell::new(None), clipboard_services: RefCell::new(None),
             selection_clipboard: RefCell::new(None), realized_primary: Cell::new(false), clipboard_tasks: RefCell::new(Vec::new()),
             clipboard_completed: Signal::new(), lifecycle_handler: Cell::new(None), viewport_only: Cell::new(false),
-            layout_epoch: Cell::new(0), dirty_offset: Cell::new(None), paragraph_cache: RefCell::default(), last_frame: RefCell::new(None),
+            markdown_options: Cell::default(), markdown: RefCell::default(),
+            layout_epoch: Cell::new(0), dirty_offset: Cell::new(None), pending_edit_rows: RefCell::default(), paragraph_cache: RefCell::default(), last_frame: RefCell::new(None),
             gpu_frame: RefCell::new(None), rows_tick: Cell::new(false), text_window_size: Cell::new((TEXT_WINDOW_INITIAL_SIZE, TEXT_WINDOW_INITIAL_SIZE)),
             first_validated: Cell::new(false), blink: RefCell::new(None), blink_explicit: Cell::new(false),
             blink_settings_handler: Cell::new(None), popup_cancel: RefCell::new(Rc::new(Cell::new(false))),
@@ -778,8 +804,11 @@ impl TextView {
                 }
             }
         }
-        self.0.display.queue_draw()?;
-        self.widget().queue_draw()?;
+        if self.0.children.borrow().is_empty() {
+            self.0.display.queue_draw()?;
+        } else {
+            self.widget().queue_draw()?;
+        }
         Ok(())
     }
 
@@ -817,13 +846,14 @@ impl TextView {
     }
 
     pub fn set_viewport_only(&self, enabled: bool) {
-        self.0.viewport_only.set(enabled);
+        if self.0.viewport_only.replace(enabled) == enabled { return; }
         self.invalidate_layout();
     }
 
     fn invalidate_layout(&self) {
         self.0.layout_epoch.set(self.0.layout_epoch.get() + 1);
         self.0.dirty_offset.set(Some(0));
+        self.0.pending_edit_rows.take();
         *self.0.paragraph_cache.borrow_mut() = ParagraphCache::default();
         self.0.derived_services.take();
         self.0.last_frame.take();
@@ -850,6 +880,7 @@ impl TextView {
             let handler = buffer.connect_committed(move |c| { if let Some(v) = weak.upgrade() { let _ = v.buffer_committed(c); } });
             BufferBinding { buffer, handler }
         });
+        if let Some(md) = self.0.markdown.borrow_mut().as_mut() { md.generation = None; }
         let retired = std::mem::replace(&mut self.0.state.borrow_mut().buffer, binding);
         self.cancel_clipboard_requests();
         self.cancel_popup_request();
@@ -865,41 +896,53 @@ impl TextView {
 
     fn buffer_committed(&self, change: &crate::text_buffer::TextBufferChange) -> Result<(), ToolkitError> {
         use crate::text_buffer::TextBufferChangeKind as Kind;
-        if !self.0.viewport_only.get() || !self.0.children.borrow().is_empty() { return self.synchronize(); }
+        let viewport = self.0.viewport_only.get();
+        if !self.0.children.borrow().is_empty() || (!viewport && !self.0.class.scrolls_with_text()) {
+            return self.synchronize();
+        }
         let sel_mark = |m: &crate::text_buffer::TextMarkSnapshot| {
             m.handle == change.after.insert_mark() || m.handle == change.after.selection_bound_mark()
         };
-        let selection_changed = match &change.kind {
+        let selection_changed = matches!(&change.kind, Kind::SelectionChanged)
+            || matches!(&change.kind, Kind::MarkMoved { after, .. } if sel_mark(after));
+        let markers = selection_changed && self.markers_changed(change);
+        match &change.kind {
             Kind::ModifiedChanged => return Ok(()),
             Kind::MarkCreated(m) | Kind::MarkDeleted(m) if !m.visible && !sel_mark(m) => return Ok(()),
-            Kind::SelectionChanged => true,
-            Kind::MarkMoved { after, .. } if sel_mark(after) => true,
-            Kind::MarkMoved { before, after } if !before.visible && !after.visible => return Ok(()),
-            Kind::MarkCreated(_) | Kind::MarkDeleted(_) | Kind::MarkMoved { .. } | Kind::MarkVisibilityChanged(_) => false,
-            Kind::TextEdited { range, .. } => {
-                let cur = self.0.dirty_offset.get();
-                self.0.dirty_offset.set(Some(cur.map_or(range.start, |o| o.min(range.start))));
-                self.0.layout_epoch.set(self.0.layout_epoch.get() + 1);
-                false
-            }
-            Kind::TagsChanged => {
-                if let Some(off) = change.before.first_tag_diff(&change.after) {
-                    let cur = self.0.dirty_offset.get();
-                    self.0.dirty_offset.set(Some(cur.map_or(off, |o| o.min(off))));
+            Kind::MarkMoved { before, after } if !selection_changed && !before.visible && !after.visible => return Ok(()),
+            _ if selection_changed && !markers => {
+                if self.0.last_frame.borrow().is_some() {
+                    self.queue_rows_draw()?;
+                } else if self.0.pending_edit_rows.borrow().is_none() {
+                    self.queue_selection_draw(change.before.selection_bounds(), change.after.selection_bounds())?;
                 }
-                self.0.layout_epoch.set(self.0.layout_epoch.get() + 1);
-                false
             }
-            _ => {
-                self.0.dirty_offset.set(Some(0));
+            kind if markers || matches!(kind, Kind::TextEdited { .. } | Kind::TagsChanged | Kind::TagTableChanged) => {
+                let offset = match &change.kind {
+                    Kind::TextEdited { range, .. } => range.start,
+                    Kind::TagsChanged => change.before.first_tag_diff(&change.after).unwrap_or(0),
+                    _ => 0,
+                };
+                let dirty = &self.0.dirty_offset;
+                dirty.set(Some(dirty.get().map_or(offset, |old| old.min(offset))));
                 self.0.layout_epoch.set(self.0.layout_epoch.get() + 1);
-                false
+                if viewport {
+                    self.queue_rows_draw()?;
+                } else {
+                    // Keep only the visible rows before the first edit. Allocation compares
+                    // them with the final layout after wrapping and scrollbar changes.
+                    if self.0.pending_edit_rows.borrow().is_none() {
+                        let size = self.0.display.allocation();
+                        let rows = self.0.styled_layout.borrow().as_ref()
+                            .filter(|l| l.viewport.0 == f64::from(size.width) && l.text_generation == change.before.text_generation())
+                            .and_then(|l| self.snapshot_rows(l, &change.before, self.scroll_origin().1, size.height.max(0) as u32));
+                        if rows.is_none() { self.queue_text_draw()?; }
+                        self.0.pending_edit_rows.replace(rows);
+                    }
+                    self.0.display.queue_resize()?;
+                }
             }
-        };
-        if selection_changed && self.0.last_frame.borrow().is_none() {
-            self.queue_selection_draw(change.before.selection_bounds(), change.after.selection_bounds())?;
-        } else {
-            self.queue_rows_draw()?;
+            _ => self.queue_rows_draw()?,
         }
         self.refresh_cursor_blink()
     }
@@ -907,10 +950,8 @@ impl TextView {
     fn synchronize(&self) -> Result<(), ToolkitError> {
         self.prune_anchor_children()?;
         self.invalidate_layout();
-        self.widget().queue_resize()?;
-        self.widget().queue_draw()?;
         self.0.display.queue_resize()?;
-        self.0.display.queue_draw()?;
+        self.widget().queue_draw()?;
         self.refresh_cursor_blink()
     }
 
@@ -972,7 +1013,10 @@ impl TextView {
                 }
             }
         };
-        if changed { self.synchronize()?; self.notify(name); }
+        if changed {
+            if !matches!(name, "accepts-tab" | "overwrite") { self.synchronize()?; }
+            self.notify(name);
+        }
         Ok(())
     }
 
@@ -1002,7 +1046,8 @@ impl TextView {
         self.ensure_live()?;
         if !replace_if_changed(&mut self.0.state.borrow_mut().cursor_visible, value) { return Ok(()); }
         let presented = if !self.widget().is_destroyed() && self.widget().has_focus() {
-            self.refresh_cursor_blink().and_then(|()| self.widget().queue_draw().map_err(Into::into))
+            self.refresh_cursor_blink()?;
+            if self.get_buffer().has_selection() || self.queue_caret_draw() { Ok(()) } else { self.queue_rows_draw() }
         } else { Ok(()) };
         self.notify("cursor-visible");
         presented
@@ -1802,7 +1847,6 @@ impl TextViewStyledLayout {
         if image.text_generation() != self.text_generation { return false; }
         let selection = image.selection_bounds();
         if selection != self.selection && !(selection.is_empty() && self.selection.is_empty()) {
-            if !view.0.viewport_only.get() { return false; }
             if !selection.is_empty() && [selection.start, selection.end].into_iter().any(|cut| {
                 let Ok(idx) = self.display_line_index(cut) else { return true };
                 self.spans_on(idx..idx + 1).iter().any(|s| s.source.start < cut && cut < s.source.end && selection_needs_boxes(&s.values))
@@ -2350,12 +2394,21 @@ impl TextView {
             rows.append(out, start, paragraph);
             return Ok((rows.next_y, rows.extent, Some(rows)));
         }
-        let attributes = image.attribute_runs(
+        let mut attributes = image.attribute_runs(
             image.iter_at_offset(start as i64).map_err(source)?,
             image.iter_at_offset(end as i64).map_err(source)?,
             base,
         ).map_err(source)?;
-        let paragraph_values = values_at(start)?;
+        let mut paragraph_values = values_at(start)?;
+        let hidden_tags = attributes.iter().any(|run| run.values.invisible);
+        let pipes = if let Some(markdown) = self.0.markdown.borrow_mut().as_mut() {
+            markdown.format(self, image, paragraph, paragraph == cursor_paragraph, &mut paragraph_values, &mut attributes, width)?
+        } else { Vec::new() };
+        let is_tab = |pos: usize| match text.as_bytes()[bytes[pos]] {
+            b'\t' => true,
+            b'|' => pipes.binary_search(&pos).is_ok(),
+            _ => false,
+        };
         y += f64::from(paragraph_values.pixels_above_lines);
         let paragraph_direction = if paragraph == cursor_paragraph && range.strong.is_none() {
             Some(if services.keyboard_direction == crate::text_run::TextShapeDirection::RightToLeft {
@@ -2398,7 +2451,7 @@ impl TextView {
             Some(if paragraph_rtl { crate::text_bidi::TextBidiDirection::RightToLeft } else { crate::text_bidi::TextBidiDirection::LeftToRight }),
         ).map_err(source)?;
         let mixed = bidi.levels().iter().flatten().any(|l| (*l % 2 != 0) != paragraph_rtl);
-        if mixed && attributes.iter().any(|r| r.range.start < end && r.range.end > start && r.values.invisible) {
+        if mixed && hidden_tags {
             return Err(source("mixed-direction invisible text itemization is unfinished"));
         }
         let has_bidi_content = bidi.levels().iter().any(Option::is_some);
@@ -2423,7 +2476,7 @@ impl TextView {
             if paragraph_values.justification == TextJustification::Center { 0.0 }
             else if first { indent.max(0.0) } else { (-indent).max(0.0) }
         };
-        let tabs = if paragraph_text.contains('\t') {
+        let tabs = if !pipes.is_empty() || paragraph_text.contains('\t') {
             let mut dv = paragraph_values.clone();
             dv.invisible = false; dv.font_features = None; dv.letter_spacing = 0; dv.letter_spacing_active = false;
             let measured = self.shape_styled_part(TEXT_TAB_DEFAULT_SPACES, start, dv, services, None)?;
@@ -2446,8 +2499,8 @@ impl TextView {
                 }
                 pos += 1; continue;
             }
-            if text.as_bytes()[bytes[pos]] == b'\t' {
-                let vals = values_at(pos)?;
+            if is_tab(pos) {
+                let vals = attributes[attributes.partition_point(|r| r.range.end <= pos)].values.clone();
                 if !vals.invisible {
                     let tabs = tabs.as_ref().ok_or_else(invalid)?;
                     let mut pl = tabs.placement(line.width, tab_offset(line.start == start), line.tab_index).map_err(source)?;
@@ -2465,7 +2518,7 @@ impl TextView {
                 pos += 1; continue;
             }
             let mut token_end = pos + 1;
-            while token_end < end && !text[bytes[token_end]..].starts_with(['\t', '\u{2028}']) {
+            while token_end < end && !is_tab(token_end) && !text[bytes[token_end]..].starts_with('\u{2028}') {
                 if line_breaks.at(token_end - start).map_err(source)?.opportunity != crate::text_boundaries::TextLineBreak::Prohibited
                     && is_cursor_pos(token_end)?
                 {
@@ -2479,7 +2532,7 @@ impl TextView {
                 let (ps, pe) = (pos.max(run.range.start), token_end.min(run.range.end));
                 if run.values.invisible || !has_bidi_content { continue; }
                 let mut cuts = vec![ps, pe];
-                if !selection.is_empty() && (!self.0.viewport_only.get() || selection_needs_boxes(&run.values)) {
+                if !selection.is_empty() && selection_needs_boxes(&run.values) {
                     for b in [selection.start, selection.end] { if ps < b && b < pe { cuts.push(b); } }
                 }
                 let fo = objects.partition_point(|s| s.offset < ps);
@@ -2590,7 +2643,7 @@ impl TextView {
         let top = f64::from(self.scroll_origin().1) + f64::from(first);
         let bottom = top + f64::from(height);
         let base = self.base_attributes();
-        let fixed_rows = self.0.viewport_only.get() && self.get_monospace() && base.wrap_mode == TextAttributeWrap::None;
+        let fixed_rows = self.0.viewport_only.get() && !self.markdown_enabled() && self.get_monospace() && base.wrap_mode == TextAttributeWrap::None;
         if let Ok(layout) = self.layout_snapshot() {
             let (ow, ot, ob) = layout.viewport;
             if (ow == width || layout.width_independent) && (!fixed_rows || (ot <= top && bottom <= ob)) {
@@ -2732,7 +2785,7 @@ impl TextView {
                 l.has_rtl_paragraph,
                 if fixed_rows && l.epoch == epoch { l.width } else { 0.0 },
             ));
-        let prefix = (!fixed_rows && objects.is_empty() && !scope_changed)
+        let prefix = (!fixed_rows && !self.markdown_enabled() && objects.is_empty() && !scope_changed)
             .then_some(prev_layout)
             .flatten()
             .filter(|l| {
@@ -3221,6 +3274,21 @@ impl TextViewStyledLayout {
         Ok(())
     }
 
+    fn mark_rect(&self, view: &TextView, [x, y, _, height]: [f64; 4], rtl: bool, insertion: bool) -> [f64; 4] {
+        let (y, height) = if insertion {
+            let em = (self.caret_em * 0.9).round().clamp(1.0, height.max(1.0));
+            ((y + (height - em) * 0.5).round(), em)
+        } else { (y, height) };
+        let stem = (height * f64::from(crate::settings::DEFAULT_CURSOR_ASPECT_RATIO)).ceil().max(1.0);
+        let offset = if rtl { stem - (stem / 2.0).floor() } else { (stem / 2.0).floor() };
+        let mut left = x.round() - offset;
+        if insertion {
+            let (start, w) = (f64::from(view.scroll_origin().0), f64::from(view.0.text_window_size.get().0));
+            if w >= stem && (start..=start + w).contains(&x) { left = left.clamp(start, start + w - stem); }
+        }
+        [left, y, stem, height]
+    }
+
     fn paint_fills(
         &self, view: &TextView, services: &TextViewRenderServices,
         visible: Option<(f64, f64)>, gpu: Option<&crate::widget::WidgetDrawContext>,
@@ -3238,7 +3306,12 @@ impl TextViewStyledLayout {
         let spans = self.spans_on(rows.clone());
         for l in &self.lines[rows.clone()] {
             if let Some(c) = l.background {
-                fills.push(text_view_rectangle([l.margin_left, l.y, l.background_width, l.height], c, services.flatten)?);
+                let p = view.0.markdown.borrow().as_ref().map(|md| md.padding(l.paragraph)).unwrap_or_default();
+                fills.push(text_view_rectangle([
+                    l.margin_left - f64::from(p.left), l.y - f64::from(p.top),
+                    l.background_width + f64::from(p.left) + f64::from(p.right),
+                    l.height + f64::from(p.top) + f64::from(p.bottom),
+                ], c, services.flatten)?);
             }
         }
         if !selection.is_empty() {
@@ -3322,18 +3395,8 @@ impl TextViewStyledLayout {
             }
             for ([x, y, _, height], rtl, color) in cursors {
                 if height <= 0.0 { continue; }
-                let (y, height) = if insertion {
-                    let em = (self.caret_em * 0.9).round().clamp(1.0, height.max(1.0));
-                    ((y + (height - em) * 0.5).round(), em)
-                } else { (y, height) };
-                let stem = (height * f64::from(crate::settings::DEFAULT_CURSOR_ASPECT_RATIO)).ceil().max(1.0);
-                let offset = if rtl { stem - (stem / 2.0).floor() } else { (stem / 2.0).floor() };
-                let mut left = x.round() - offset;
-                if insertion {
-                    let (start, w) = (f64::from(view.scroll_origin().0), f64::from(view.0.text_window_size.get().0));
-                    if w >= stem && (start..=start + w).contains(&x) { left = left.clamp(start, start + w - stem); }
-                }
-                fills.push(text_view_rectangle([left, y, stem, height], color, services.flatten)?);
+                let rect = self.mark_rect(view, [x, y, 0.0, height], rtl, insertion);
+                fills.push(text_view_rectangle(rect, color, services.flatten)?);
             }
         }
         Ok(fills)
@@ -3462,8 +3525,11 @@ impl TextView {
     }
 
     fn frame_rows(&self, layout: &TextViewStyledLayout, top: i32, height: u32) -> Option<Vec<TextFrameRow>> {
+        self.snapshot_rows(layout, &layout.buffer.snapshot(), top, height)
+    }
+
+    fn snapshot_rows(&self, layout: &TextViewStyledLayout, image: &crate::text_buffer::TextBufferSnapshot, top: i32, height: u32) -> Option<Vec<TextFrameRow>> {
         let (top, bottom) = (f64::from(top), f64::from(top) + f64::from(height));
-        let image = layout.buffer.snapshot();
         let selection = image.selection_bounds();
         let tokens = &layout.row_tokens;
         let first = tokens.partition_point(|(_, r)| r.next_y <= top);
@@ -3487,7 +3553,7 @@ impl TextView {
             _ => return None,
         }
         if rows.last().is_some_and(|r| r.end < bottom) && expected.is_some_and(|n| n != layout.paragraphs.len()) { return None; }
-        let caret = self.cursor_phase_visible() && selection.is_empty() && self.widget().has_focus();
+        let caret = self.cursor_phase_visible_for(image);
         let first_p = leading.unwrap_or(0);
         for mark in image.marks().iter().filter(|m| m.visible) {
             let insertion = mark.handle == image.insert_mark();
@@ -3522,24 +3588,45 @@ impl TextView {
     }
 
     fn queue_selection_draw(&self, old: crate::editable::TextSelection, new: crate::editable::TextSelection) -> Result<(), ToolkitError> {
-        let (Ok(layout), Some(bin)) = (self.layout_snapshot(), self.get_window(TextViewWindowType::Text)) else {
+        let Ok(layout) = self.layout_snapshot() else {
+            if !self.0.viewport_only.get() { self.0.display.queue_resize()?; }
             return self.queue_text_draw();
         };
-        self.update_im_cursor_location(&layout)?;
+        if old != new { self.update_im_cursor_location(&layout)?; }
+        let (x, y) = self.scroll_origin();
+        let display = &self.0.display;
+        if old.is_empty() && new.is_empty() {
+            if old != new && !self.widget().has_focus() { return Ok(()); }
+            for pos in [old.start, new.start] {
+                let i = layout.display_line_index(pos)?;
+                let line = &layout.lines[i];
+                let (strong, weak) = layout.cursor_x(i, pos);
+                for (at, rtl) in [(strong, line.right_to_left), (weak, !line.right_to_left)] {
+                    let rect = layout.mark_rect(self, [at, line.y, 0.0, line.height], rtl, true);
+                    display.queue_draw_area((rect[0] as i32).saturating_sub(x), (rect[1] as i32).saturating_sub(y), rect[2] as i32, rect[3] as i32)?;
+                    if strong.round() == weak.round() { break; }
+                }
+                if old == new { break; }
+            }
+            return Ok(());
+        }
         let (a, b) = if old.start == new.start { (old.end, new.end) }
         else if old.end == new.end { (old.start, new.start) }
         else { (old.start.min(new.start), old.end.max(new.end)) };
-        let (first, last) = (&layout.lines[layout.display_line_index(a.min(b))?], &layout.lines[layout.display_line_index(a.max(b))?]);
-        let (y, height) = (f64::from(self.scroll_origin().1), f64::from(self.0.display.allocation().height.max(0)));
-        let band = |s: &TextViewDisplayLine, e: &TextViewDisplayLine| {
-            let t = (s.y - y).floor().clamp(0.0, height) as u32;
-            (t, ((e.y + e.height - y).ceil().clamp(0.0, height) as u32).saturating_sub(t))
-        };
-        if old.is_empty() && new.is_empty() && first.y + first.height < last.y {
-            self.damage_rows(&bin, &[band(first, first), band(last, last)])
-        } else {
-            self.damage_rows(&bin, &[band(first, last)])
+        let (i, j) = (layout.display_line_index(a.min(b))?, layout.display_line_index(a.max(b))?);
+        let (first, last) = (&layout.lines[i], &layout.lines[j]);
+        let top = (first.y - f64::from(y)).floor() as i32;
+        let bottom = (last.y + last.height - f64::from(y)).ceil() as i32;
+        let (mut left, mut right) = (0, display.allocated_width());
+        // A single LTR run needs only the changed clusters plus room for glyph overhang.
+        if i == j && !first.right_to_left && !layout.line_clusters(i).iter().any(|c| c.right_to_left) {
+            let (start, _) = layout.cursor_x(i, a.min(b));
+            let (end, _) = layout.cursor_x(i, a.max(b));
+            left = (start - first.height - f64::from(x)).floor() as i32;
+            right = (end + first.height - f64::from(x)).ceil() as i32;
         }
+        display.queue_draw_area(left, top, right.saturating_sub(left), bottom.saturating_sub(top))?;
+        Ok(())
     }
 
     fn damage_changed_rows(&self) -> Result<(), ToolkitError> {
@@ -3841,7 +3928,19 @@ impl crate::widget::WidgetClass for TextViewDisplayClass {
         view.0.first_validated.set(true);
         let failed = |_| ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget class: invalid request");
         let layout = view.styled_layout(f64::from(allocation.width)).map_err(failed)?;
-        view.update_adjustments(&layout).and_then(|()| view.flush_scroll()).map_err(failed)
+        view.update_adjustments(&layout).and_then(|()| view.flush_scroll()).map_err(failed)?;
+        if let Some(previous) = view.0.pending_edit_rows.take() {
+            let origin = view.scroll_origin();
+            let height = allocation.height.max(0) as u32;
+            if let Some(rows) = view.frame_rows(&layout, origin.1, height) {
+                for (y, h) in changed_bands(&previous, &rows, origin, origin, height) {
+                    widget.queue_draw_area(0, y as i32, allocation.width, h as i32)?;
+                }
+            } else {
+                widget.queue_draw()?;
+            }
+        }
+        Ok(())
     }
 
     fn draw(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
@@ -3980,7 +4079,6 @@ impl TextView {
                 scrolled = true;
             }
         }
-        if scrolled || !self.0.viewport_only.get() { self.queue_rows_draw()?; }
         Ok(scrolled)
     }
 
@@ -3989,11 +4087,14 @@ impl TextView {
         let buffer = self.get_buffer();
         let placement = buffer.mark(mark).map_err(source)?;
         let iter = buffer.iter_at_mark(mark).map_err(source)?;
+        if self.0.display.allocation().width > 0 && self.render_services().is_ok() {
+            self.cancel_pending_scroll();
+            return self.scroll_to_iter(iter, within_margin, use_align, xalign, yalign).map(drop);
+        }
         let private = buffer.create_mark(None, iter, placement.gravity).map_err(source)?;
         if let Some(r) = self.0.pending_scroll.replace(Some(TextViewPendingScroll {
             buffer, mark: private, within_margin, use_align, xalign, yalign,
         })) { r.release(); }
-        if self.0.display.allocation().width > 0 && self.render_services().is_ok() { self.flush_scroll()?; }
         Ok(())
     }
 
@@ -4041,12 +4142,6 @@ impl TextView {
 
     fn reveal_cursor(&self) -> Result<(), ToolkitError> {
         let buffer = self.get_buffer();
-        if self.0.viewport_only.get() && self.0.display.allocation().width > 0
-            && self.0.pending_scroll.borrow().is_none() && self.render_services().is_ok()
-        {
-            let iter = buffer.iter_at_mark(buffer.insert_mark()).map_err(source)?;
-            return self.scroll_to_iter(iter, 0.0, false, 0.0, 0.0).map(drop);
-        }
         self.scroll_mark_onscreen(buffer.insert_mark())
     }
 }
@@ -4811,8 +4906,9 @@ impl TextView {
         popup.popover.as_ref().ok_or_else(invalid)?.set_pointing_to(Some(r)).map_err(source)
     }
 
-    fn queue_gpu_caret_draw(&self) -> bool {
-        if !self.0.viewport_only.get() || self.0.last_frame.borrow().is_some() || !self.0.children.borrow().is_empty() { return false; }
+    fn queue_caret_draw(&self) -> bool {
+        if self.0.last_frame.borrow().is_some() || !self.0.children.borrow().is_empty() || self.0.class.focus_affects_layers() { return false; }
+        if self.0.pending_edit_rows.borrow().is_some() { return true; }
         let Some(buffer) = self.bound_buffer() else { return false };
         let offset = buffer.cursor_position();
         let caret = crate::editable::TextSelection { start: offset, end: offset };
@@ -4820,7 +4916,6 @@ impl TextView {
     }
 
     fn cursor_outside(&self, top: i32, height: u32) -> bool {
-        if !self.0.viewport_only.get() { return false; }
         let Ok(layout) = self.layout_snapshot() else { return false };
         let Ok(index) = layout.display_line_index(layout.buffer.cursor_position()) else { return false };
         let line = &layout.lines[index];
@@ -4832,7 +4927,7 @@ impl TextView {
         let weak = self.downgrade();
         move |_| {
             let Some(v) = weak.upgrade().filter(|v| !v.widget().is_destroyed()) else { return };
-            if v.queue_gpu_caret_draw() || v.cursor_outside(v.scroll_origin().1, v.0.text_window_size.get().1.max(0) as u32) {
+            if v.queue_caret_draw() || v.cursor_outside(v.scroll_origin().1, v.0.text_window_size.get().1.max(0) as u32) {
                 return;
             }
             let _ = v.queue_rows_draw();
@@ -4905,8 +5000,12 @@ impl TextView {
     }
 
     fn cursor_phase_visible(&self) -> bool {
+        self.bound_buffer().is_some_and(|b| self.cursor_phase_visible_for(&b.snapshot()))
+    }
+
+    fn cursor_phase_visible_for(&self, image: &crate::text_buffer::TextBufferSnapshot) -> bool {
         let Ok((_, caret)) = self.cursor_policy() else { return false };
-        let requested = self.0.state.borrow().buffer.as_ref().is_some_and(|b| self.insertion_cursor_requested(&b.buffer.snapshot(), caret));
+        let requested = self.insertion_cursor_requested(image, caret);
         requested && self.0.blink.borrow().as_ref().is_none_or(|b| b.snapshot().visible)
     }
 

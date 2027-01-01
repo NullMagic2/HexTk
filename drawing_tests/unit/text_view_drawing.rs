@@ -204,3 +204,67 @@ fn insertion_caret_has_solid_pixel_edges_at_each_position() {
         assert!(stem.maximum().x() >= stem.minimum().x() + 1.0);
     }
 }
+
+#[test]
+fn markdown_is_view_local_and_uses_css_and_source_offsets() {
+    let text = "# Café **bold**\n*étude* [site](https://example.org)\n#### plain\nFinal";
+    let buffer = TextBuffer::from_text(text).unwrap();
+    let plain = TextView::new_with_buffer(buffer.clone()).unwrap();
+    let view = TextView::new_with_buffer(buffer.clone()).unwrap();
+    let context = view.widget().get_style_context().unwrap();
+    context.add_class("notes").unwrap();
+    let css = crate::css::CssProvider::new();
+    css.load_from_data("textview.notes heading.h1 { font-size: 24px; color: #123456; }
+        textview.notes strong { font-weight: 600; }", 800).unwrap();
+    context.add_css_provider(&css, 800);
+    let opts = MarkdownOptions::none().headings(1..=3).bold(true).italic(true)
+        .links(LinkMode::DisplayOnly).markers(MarkerMode::Hidden);
+    view.set_markdown_options(opts).unwrap();
+    let layout = view.styled_layout(480.).unwrap();
+    let at = |n| layout.spans.iter().find(|s| s.source.start <= n && n < s.source.end).map(|s| &s.values);
+    assert!(at(0).is_none() && at(7).is_none());
+    assert_eq!(at(2).unwrap().font.as_ref().unwrap().size, 24 * crate::text_attributes::TEXT_FONT_SCALE);
+    assert!(at(2).unwrap().foreground.is_some());
+    assert_eq!(at(9).unwrap().font.as_ref().unwrap().weight, 600);
+    assert_eq!(at(17).unwrap().font.as_ref().unwrap().style, crate::text_attributes::TextFontStyle::Italic);
+    assert_eq!(at(25).unwrap().underline, crate::text_attributes::TextUnderline::Single);
+    assert!(at(33).is_none());
+    assert!(at(text.chars().count() - 14).is_some());
+    assert_eq!(plain.styled_layout(480.).unwrap().spans[0].source.start, 0);
+    view.set_markdown_options(opts).unwrap();
+    assert!(Rc::ptr_eq(&layout, &view.styled_layout(480.).unwrap()));
+    css.load_from_data("textview.notes heading.h1 { font-size: 32px; }", 800).unwrap();
+    let changed = view.styled_layout(480.).unwrap();
+    assert!(changed.lines[0].height > layout.lines[0].height);
+    view.set_markdown(false).unwrap();
+    assert_eq!(view.styled_layout(480.).unwrap().spans[0].source.start, 0);
+    assert_eq!(buffer.text(), text);
+}
+
+#[test]
+fn markdown_reveals_active_line_and_aligns_table_cells() {
+    let view = TextView::new().unwrap();
+    let buffer = view.get_buffer();
+    buffer.set_text("**one**\n*two*\n| Name | Value |\n| --- | --- |\n| 水 | 42 |\n").unwrap();
+    buffer.place_cursor(buffer.iter_at_offset(1).unwrap()).unwrap();
+    let css = crate::css::CssProvider::new();
+    css.load_from_data("textview table th { background-color: #dae5f6; }
+        textview table td { padding: 4px 8px; }", 800).unwrap();
+    view.widget().get_style_context().unwrap().add_css_provider(&css, 800);
+    view.set_markdown(true).unwrap();
+    let layout = view.styled_layout(320.).unwrap();
+    assert_eq!(layout.spans[0].source.start, 0);
+    assert!(layout.lines[2].background.is_some());
+    assert_eq!(layout.lines[4].margin_left, layout.lines[0].margin_left + 8.);
+    assert_eq!(layout.tab_spans.len(), 2);
+    let column = |row| layout.clusters.iter().find(|c| c.line == row && c.x > 150.).unwrap().x;
+    assert_eq!(column(2), column(4));
+    buffer.place_cursor(buffer.iter_at_line(1)).unwrap();
+    let edited = view.styled_layout(320.).unwrap();
+    assert_eq!(edited.spans[0].source.start, 2);
+    assert!(edited.spans.iter().any(|s| s.source.start == 8));
+    view.set_markdown_options(MarkdownOptions::none().bold(true).markers(MarkerMode::Hidden)).unwrap();
+    let limited = view.styled_layout(320.).unwrap();
+    assert!(limited.tab_spans.is_empty());
+    assert!(limited.spans.iter().any(|s| s.source.start == 8));
+}

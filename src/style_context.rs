@@ -993,7 +993,7 @@ impl StyleCapture {
         })
     }
 
-    fn font_properties(&self) -> Result<Vec<CssFontProperties>, ToolkitError> {
+    pub(crate) fn font_properties(&self) -> Result<Vec<CssFontProperties>, ToolkitError> {
         let mut inherited = TextFontDescription {
             family: self.style_inputs.first().map(|d| d.font.family.clone()),
             ..Default::default()

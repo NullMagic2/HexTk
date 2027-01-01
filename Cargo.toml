@@ -30,6 +30,7 @@ render-diagnostics = []
 optical-kerning = []
 
 [dependencies]
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 serde_json = "=1.0.145"
 libloading = "=0.8.9"
 

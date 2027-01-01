@@ -569,7 +569,7 @@ pub use adjustment::AdjustmentProperty;
 pub use box_layout::Orientable;
 pub use container::{Container, ContainerClass, ContainerEvent, ContainerResizeMode, WeakContainer};
 pub use im_context::{ImContext, ImContextClass, ImError};
-pub use text_view::{TextView, TextViewAction, TextViewClass};
+pub use text_view::{LinkMode, MarkdownOptions, MarkerMode, TextView, TextViewAction, TextViewClass};
 pub use tree_view::{TreeSelection, TreeView, TreeViewAction, WeakTreeView};
 
 pub use widget::{

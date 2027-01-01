@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn hover_crosses_each_text_or_border_bin_once() {
+    use crate::event_controller::EventControllerMotion;
+    use crate::gdk_event::{GdkEventPayload, GdkEventType::{EnterNotify, LeaveNotify, MotionNotify}, GdkNotifyType::*};
+
+    let view = TextView::new().unwrap();
+    let widget = view.widget();
+    widget.show().unwrap();
+    let motion = EventControllerMotion::new(&widget).unwrap();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let events = seen.clone();
+    motion.connect_enter(move |_| events.borrow_mut().push(EnterNotify));
+    let events = seen.clone();
+    motion.connect_leave(move |_| events.borrow_mut().push(LeaveNotify));
+    let events = seen.clone();
+    motion.connect_motion(move |_| events.borrow_mut().push(MotionNotify));
+    let cross = |kind, detail| {
+        let mut event = GdkEvent::new(kind);
+        event.set_payload(GdkEventPayload::Crossing {
+            pointer: Default::default(), subwindow: None, mode: 0, detail: detail as u32, focus: false,
+        }).unwrap();
+        widget.emit_event(&event, true);
+    };
+    // Enter through the widget and clip, move over text, then cross to a border.
+    for detail in [Virtual, Virtual, Ancestor] { cross(EnterNotify, detail); }
+    widget.emit_event(&GdkEvent::new(MotionNotify), true);
+    for detail in [Nonlinear, NonlinearVirtual] { cross(LeaveNotify, detail); }
+    for detail in [NonlinearVirtual, Nonlinear] { cross(EnterNotify, detail); }
+    for detail in [Ancestor, Virtual, Virtual] { cross(LeaveNotify, detail); }
+    assert_eq!(*seen.borrow(), [EnterNotify, MotionNotify, LeaveNotify, EnterNotify, LeaveNotify]);
+}
+
+#[test]
 fn blank_clicks_collapse_a_read_only_selection() {
     let view = TextView::new().unwrap();
     view.set_editable(false).unwrap();

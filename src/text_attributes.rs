@@ -536,6 +536,7 @@ pub(crate) struct TextTabDetail { pub(crate) alignment: TextTabAlignment, pub(cr
 pub struct TextTabArray { pub positions_in_pixels: bool, pub positions: Vec<i32>, details: Vec<TextTabDetail> }
 
 impl TextTabArray {
+    pub(crate) fn pixels(positions: Vec<i32>) -> Self { Self { positions_in_pixels: true, positions, details: Vec::new() } }
     pub(crate) fn detail(&self, index: usize) -> TextTabDetail { self.details.get(index).copied().unwrap_or_default() }
 }
 

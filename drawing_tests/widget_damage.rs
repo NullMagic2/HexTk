@@ -2437,3 +2437,70 @@ fn rd06_list_selection_preserves_signals_and_row_ownership() -> Result {
     assert!(list.select_row(Some(&a)).is_err());
     Ok(())
 }
+
+#[cfg(feature = "render-diagnostics")]
+#[test]
+fn text_view_damage() -> Result {
+    use hex_toolkit::gdk_event::{GdkEvent, GdkEventPayload, GdkEventType};
+    let view = TextView::new()?;
+    let buffer = view.get_buffer();
+    buffer.set_text("First row of words\nA second line of text\nThird line\nAnother longer row of text for reference\nAnd a fifth line")?;
+    buffer.place_cursor(buffer.iter_at_offset(1)?)?;
+    let host = WidgetBox::new(Horizontal, 0);
+    host.set_homogeneous(true)?;
+    let root = host.widget();
+    root.connect_draw(|e| { e.context.fill(e.context.clip, RgbaPixel::WHITE).unwrap(); false })?;
+    let scroll = ScrolledWindow::new()?;
+    scroll.add(OwnedWidget::new(view.clone()))?;
+    host.add(OwnedWidget::new(scroll.clone()))?;
+    let style = StyleEngine::new(Theme::light());
+    style.bind_context(&view.widget().get_style_context()?);
+    root.show_all()?;
+    map_visible(&OwnedWidget::new(host.clone()))?;
+    let dims = PixelDimensions::new(640, 320)?;
+    root.size_allocate(GdkRectangle { x: 0, y: 0, width: 640, height: 320 })?;
+    let clock = GdkFrameClock::new();
+    let pixels = Rc::new(RefCell::new(CpuSurface::new(dims, RgbaPixel::WHITE)?));
+    root.attach_frame_clock(&clock, Some(WidgetDrawContext::new(pixels.clone(), dims.bounds())))?;
+    let mut settle = frame_driver(&clock, &root);
+    let mut focus = GdkEvent::new(GdkEventType::FocusChange);
+    focus.set_payload(GdkEventPayload::Focus { in_: true })?;
+    view.widget().send_focus_change(&focus, true);
+    root.queue_draw()?;
+    settle()?;
+    let mut check = |max_pixels: u64, layout_allowed: bool| -> Result {
+        settle()?;
+        let counts = widget::RenderCounts::take();
+        assert!(counts.damaged_pixels <= max_pixels, "{counts:?}");
+        if !layout_allowed { assert_eq!(counts.allocations, 0, "{counts:?}"); }
+        compare_full(&root, &pixels, &mut settle)?;
+        reset_counts();
+        Ok(())
+    };
+    reset_counts();
+    buffer.set_modified(false);
+    view.scroll_to_iter(buffer.iter_at_line(1), 0., false, 0., 0.)?;
+    check(0, false)?;
+    buffer.place_cursor(buffer.iter_at_line_offset(2, 1))?;
+    check(256, false)?;
+    buffer.select_range(buffer.iter_at_line_offset(2, 4), buffer.iter_at_line_offset(2, 1))?;
+    check(8_000, false)?;
+    view.commit_text("test")?;
+    check(640 * 48, true)?;
+    view.set_cursor_visible(false)?;
+    check(256, false)?;
+    view.set_cursor_visible(true)?;
+    view.commit_text(&"words ".repeat(28))?;
+    check(640 * 200, true)?;
+    buffer.set_text("**Test** العربي abc\nSecond row\n*Third*")?;
+    view.set_markdown(true)?;
+    check(640 * 320 * 3, true)?;
+    buffer.place_cursor(buffer.iter_at_offset(2)?)?;
+    check(640 * 80, true)?;
+    for i in 3..16 {
+        buffer.place_cursor(buffer.iter_at_offset(i)?)?;
+        check(256, false)?;
+    }
+    root.destroy();
+    Ok(())
+}
