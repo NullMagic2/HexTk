@@ -4,7 +4,8 @@
 use crate::box_layout::BoxOrientation;
 use crate::cell_renderer::{
     CellActivation, CellEditable, CellLayout, CellPaint, CellRenderContext, CellRenderer,
-    CellRendererFlags, CellRendererId, CellRendererMode, CellRequestMode, CellRequisition,
+    CellRendererClass, CellRendererFlags, CellRendererId, CellRendererMode, CellRendererPixbuf,
+    CellRendererText, CellRequestMode, CellRequisition, CellValue,
 };
 use crate::color::{GdkRgba, ProfiledColor, RgbProfile};
 use crate::column_store::{ColumnIter, ColumnModel, ColumnSignalKind};
@@ -1297,7 +1298,7 @@ struct ViewInner {
     area: CellArea,
     context: CellAreaContext,
     state: RefCell<ViewState>,
-    render_context: RefCell<Option<Rc<CellRenderContext>>>,
+    render_context: RefCell<Option<CellRenderContext>>,
     widget_error: RefCell<Option<ToolkitError>>,
 }
 
@@ -1312,8 +1313,67 @@ impl Drop for MeasureGuard<'_> {
     fn drop(&mut self) { self.0.set(self.0.get() - 1); }
 }
 
+/// Displays one row from a column model. The containing control owns interaction.
 #[derive(Clone)]
 pub struct CellView(Rc<ViewInner>);
+
+// Keep the two lines in one expanding cell so both ellipsize before the metadata.
+struct Caption {
+    title: CellRenderer,
+    subtitle: CellRenderer,
+}
+
+impl CellRendererClass for Caption {
+    fn get_preferred_width(&self, _: &CellRenderer, ctx: &CellRenderContext) -> Result<CellRequisition, ToolkitError> {
+        let a = self.title.get_preferred_width(ctx)?;
+        let b = self.subtitle.get_preferred_width(ctx)?;
+        Ok(CellRequisition { minimum: a.minimum.max(b.minimum), natural: a.natural.max(b.natural) })
+    }
+
+    fn get_preferred_height(&self, _: &CellRenderer, ctx: &CellRenderContext) -> Result<CellRequisition, ToolkitError> {
+        let a = self.title.get_preferred_height(ctx)?;
+        let b = self.subtitle.get_preferred_height(ctx)?;
+        Ok(CellRequisition { minimum: a.minimum + b.minimum, natural: a.natural + b.natural })
+    }
+
+    fn render(&self, _: &CellRenderer, ctx: &CellRenderContext, a: &CellActivation) -> Result<CellPaint, ToolkitError> {
+        let rect = a.cell_area;
+        let mid = rect.height() / 2;
+        let top = PixelRect::new(rect.x(), rect.y(), rect.width(), mid)?;
+        let bottom = PixelRect::new(rect.x(), top.bottom(), rect.width(), rect.height() - mid)?;
+        let mut paint = self.title.render(ctx, top, top, a.flags)?;
+        let mut secondary = ctx.clone();
+        let fg = secondary.style.normal.text;
+        secondary.style.normal.text = ProfiledColor::new(fg.channels(), fg.alpha() * 0.74, fg.profile()).map_err(failure)?;
+        paint.clipped_fills.extend(self.subtitle.render(&secondary, bottom, bottom, a.flags)?.clipped_fills);
+        Ok(paint)
+    }
+
+    fn get_property(&self, name: &str) -> Result<Option<CellValue>, ToolkitError> {
+        match name {
+            "text" => self.title.get_property("text").map(Some),
+            "subtitle" => self.subtitle.get_property("text").map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn set_property(&self, _: &CellRenderer, name: &str, value: CellValue) -> Result<Option<Vec<&'static str>>, ToolkitError> {
+        let (line, key) = match name {
+            "text" => (&self.title, "text"),
+            "subtitle" => (&self.subtitle, "subtitle"),
+            _ => return Ok(None),
+        };
+        line.set_property("text", value)?;
+        Ok(Some(vec![key]))
+    }
+}
+
+fn row_label() -> Result<CellRenderer, ToolkitError> {
+    let text = CellRendererText::new().renderer();
+    text.set_padding(0, 0)?;
+    text.set_property("ellipsize", CellValue::I32(3))?;
+    Ok(text)
+}
 
 impl WidgetObject for CellView {
     fn widget_state(&self) -> WidgetState { self.widget() }
@@ -1365,11 +1425,7 @@ impl WidgetClass for CellViewWidgetClass {
 
     fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         let Some(view) = self.0.upgrade().map(CellView) else { return Ok(false) };
-        match (|| -> Result<(), ToolkitError> {
-            let host = view.render_context()?;
-            let paint = view.render(&host, gdk_bounds(view.widget().allocation())?)?;
-            draw.context.paint_vector_paints(&paint.clipped_fills).map_err(failure)
-        })() {
+        match gdk_bounds(view.widget().allocation()).and_then(|bounds| view.paint_row(&draw.context, bounds)) {
             Ok(()) => Ok(true),
             Err(err) => { view.0.widget_error.replace(Some(err)); Ok(false) }
         }
@@ -1381,6 +1437,71 @@ fn gdk_bounds(a: GdkRectangle) -> Result<PixelRect, ToolkitError> {
 }
 
 impl CellView {
+    /// A themed icon and a single label. Both columns are strings. The first row
+    /// is shown initially. The same area can be passed to ComboBox::new_with_area.
+    pub fn compact(model: &ColumnModel, text: usize, icon_name: usize) -> Result<Self, ToolkitError> {
+        let view = Self::new()?;
+        let area = view.area();
+        area.set_spacing(8);
+        let icon = CellRendererPixbuf::new();
+        icon.set_pixel_size(24)?;
+        icon.renderer().set_fixed_size(24, 24)?;
+        area.layout_pack_start(&icon.renderer(), false)?;
+        area.layout().add_attribute(&icon.renderer(), "icon-name", icon_name)?;
+        let label = row_label()?;
+        area.layout_pack_start(&label, true)?;
+        area.layout().add_attribute(&label, "text", text)?;
+        view.bind_first(model)
+    }
+
+    /// A thumbnail (Arc<ImagePixels>), two text lines and optional trailing text.
+    /// Column numbers are zero-based. Supply already decoded pixels.
+    pub fn detailed(model: &ColumnModel, title: usize, subtitle: usize, thumbnail: usize, metadata: Option<usize>) -> Result<Self, ToolkitError> {
+        let view = Self::new()?;
+        let area = view.area();
+        area.set_spacing(10);
+        let image = CellRendererPixbuf::new();
+        image.set_pixel_size(72)?;
+        image.renderer().set_padding(8, 6)?;
+        area.layout_pack_start(&image.renderer(), false)?;
+        area.layout().add_attribute(&image.renderer(), "pixbuf", thumbnail)?;
+        let caption = Caption { title: row_label()?, subtitle: row_label()? };
+        caption.title.set_property("weight", CellValue::I32(700))?;
+        caption.title.set_alignment(0., 1.)?;
+        caption.subtitle.set_property("scale", CellValue::F64(0.92))?;
+        caption.subtitle.set_alignment(0., 0.)?;
+        let text = CellRenderer::new(Rc::new(caption));
+        area.layout_pack_start(&text, true)?;
+        area.layout().add_attribute(&text, "text", title)?;
+        area.layout().add_attribute(&text, "subtitle", subtitle)?;
+        if let Some(column) = metadata {
+            let value = CellRendererText::new().renderer();
+            value.set_alignment(1., 0.5)?;
+            value.set_padding(8, 0)?;
+            area.layout_pack_end(&value, false)?;
+            area.layout().add_attribute(&value, "text", column)?;
+        }
+        view.bind_first(model)
+    }
+
+    fn bind_first(self, model: &ColumnModel) -> Result<Self, ToolkitError> {
+        self.set_model(Some(model))?;
+        let mut first = ColumnIter::invalid();
+        if model.get_iter_first(&mut first)? { self.0.state.borrow_mut().displayed = Some(first); }
+        Ok(self)
+    }
+
+    /// Show the shared object highlight without changing which row is displayed.
+    pub fn set_selected(&self, selected: bool) -> Result<(), ToolkitError> {
+        use crate::widget::WidgetStateFlags;
+        let w = self.widget();
+        if w.get_state_flags().contains(WidgetStateFlags::SELECTED) != selected {
+            if selected { w.set_state_flags(WidgetStateFlags::SELECTED, false)?; }
+            else { w.unset_state_flags(WidgetStateFlags::SELECTED)?; }
+        }
+        Ok(())
+    }
+
     pub fn new() -> Result<Self, ToolkitError> {
         Self::new_with_context(&CellAreaBox::new()?.area(), None)
     }
@@ -1419,13 +1540,16 @@ impl CellView {
     pub fn get_model(&self) -> Option<ColumnModel> { self.0.state.borrow().model.as_ref().map(|m| m.model.clone()) }
 
     pub fn set_render_context(&self, context: Option<CellRenderContext>) -> Result<(), ToolkitError> {
-        drop(self.0.render_context.replace(context.map(Rc::new)));
+        if context.is_none() && self.0.render_context.borrow().is_none() { return Ok(()); }
+        self.0.render_context.replace(context);
         self.queue_refresh()
     }
 
-    fn render_context(&self) -> Result<Rc<CellRenderContext>, ToolkitError> {
-        if let Some(host) = self.0.render_context.borrow().clone() { return Ok(host); }
-        CellRenderContext::for_widget(&self.widget()).map(Rc::new)
+    fn render_context(&self) -> Result<CellRenderContext, ToolkitError> {
+        match self.0.render_context.borrow().as_ref() {
+            Some(source) => Ok(self.host(source)),
+            None => CellRenderContext::for_widget(&self.widget()),
+        }
     }
 
     fn writable(&self) -> Result<(), ToolkitError> {
@@ -1435,12 +1559,16 @@ impl CellView {
     }
 
     fn queue_refresh(&self) -> Result<(), ToolkitError> {
-        self.widget().queue_resize()?;
-        self.widget().queue_draw()
+        self.widget().queue_resize_and_draw()
     }
 
     pub fn set_model(&self, model: Option<&ColumnModel>) -> Result<(), ToolkitError> {
         self.writable()?;
+        match (self.get_model(), model) {
+            (None, None) => return Ok(()),
+            (Some(current), Some(next)) if current.same_model(next) => return Ok(()),
+            _ => {}
+        }
         let mut binding = model.map(|m| ViewModel { model: m.clone(), handlers: Vec::new() });
         if let Some(b) = &mut binding {
             for kind in [
@@ -1448,11 +1576,26 @@ impl CellView {
                 ColumnSignalKind::RowHasChildToggled, ColumnSignalKind::RowInserted, ColumnSignalKind::RowsReordered,
             ] {
                 let weak = Rc::downgrade(&self.0);
-                let id = b.model.connect(kind, move |_| {
-                    if let Some(inner) = weak.upgrade() {
-                        let v = CellView(inner);
-                        v.context().reset();
-                        let _ = v.queue_refresh();
+                let id = b.model.connect(kind, move |event| {
+                    let Some(inner) = weak.upgrade() else { return };
+                    let view = CellView(inner);
+                    let (displayed, fit) = {
+                        let state = view.0.state.borrow();
+                        (state.displayed, state.fit_model)
+                    };
+                    // Iterators track row identity across insertions and reorders.
+                    let affected = displayed.is_some_and(|it| match event.kind {
+                        ColumnSignalKind::RowChanged | ColumnSignalKind::RowHasChildToggled => event.iter == Some(it),
+                        ColumnSignalKind::RowDeleted => view.get_model().is_some_and(|m| !m.iter_is_valid(&it)),
+                        _ => false,
+                    });
+                    if affected && event.kind == ColumnSignalKind::RowDeleted {
+                        view.0.state.borrow_mut().displayed = None;
+                    }
+                    if affected || (fit && event.kind != ColumnSignalKind::RowsReordered) {
+                        view.context().reset();
+                        let _ = view.widget().queue_resize();
+                        if affected { let _ = view.widget().queue_draw(); }
                     }
                 });
                 b.handlers.push((kind, id));
@@ -1475,8 +1618,13 @@ impl CellView {
             Some(p) => { let mut it = ColumnIter::invalid(); model.get_iter(&mut it, p)?.then_some(it) }
             None => None,
         };
+        if self.0.state.borrow().displayed == iter { return Ok(()); }
         self.0.state.borrow_mut().displayed = iter;
-        self.queue_refresh()
+        if !self.0.state.borrow().fit_model {
+            self.context().reset();
+            self.widget().queue_resize()?;
+        }
+        self.widget().queue_draw()
     }
 
     pub fn set_draw_sensitive(&self, value: bool) -> Result<(), ToolkitError> {
@@ -1484,7 +1632,7 @@ impl CellView {
         if self.0.state.borrow().draw_sensitive == value { return Ok(()); }
         self.0.state.borrow_mut().draw_sensitive = value;
         self.widget().notify_property("draw-sensitive");
-        self.queue_refresh()
+        self.widget().queue_draw()
     }
 
     pub fn set_fit_model(&self, value: bool) -> Result<(), ToolkitError> {
@@ -1502,17 +1650,19 @@ impl CellView {
 
     fn set_background(&self, written: &[&'static str], color: Option<GdkRgba>) -> Result<(), ToolkitError> {
         self.writable()?;
-        let changed = {
+        let (changed, repaint) = {
             let mut s = self.0.state.borrow_mut();
             let ch = s.background_set != color.is_some();
+            let repaint = ch || color.is_some_and(|c| c != s.background);
             s.background_set = color.is_some();
             if let Some(c) = color { s.background = c; }
-            ch
+            (ch, repaint)
         };
         let w = self.widget();
         for name in written { w.notify_property(name); }
         if changed { w.notify_property("background-set"); }
-        self.queue_refresh()
+        if repaint { w.queue_draw()?; }
+        Ok(())
     }
 
     fn apply_row(&self, model: &ColumnModel, iter: &ColumnIter) -> Result<(), ToolkitError> {
@@ -1537,12 +1687,12 @@ impl CellView {
         self.0.measuring.set(self.0.measuring.get() + 1);
         let _guard = MeasureGuard(&self.0.measuring);
         self.widget().ensure_computed_style().map_err(failure)?;
-        let (host, area, ctx) = (self.host(host), self.area(), self.context());
+        let (area, ctx) = (self.area(), self.context());
         let measure = || match (axis, for_size) {
-            (BoxOrientation::Horizontal, None) => area.get_preferred_width(&ctx, &host),
-            (BoxOrientation::Vertical, None) => area.get_preferred_height(&ctx, &host),
-            (BoxOrientation::Horizontal, Some(h)) => area.get_preferred_width_for_height(&ctx, &host, h),
-            (BoxOrientation::Vertical, Some(w)) => area.get_preferred_height_for_width(&ctx, &host, w),
+            (BoxOrientation::Horizontal, None) => area.get_preferred_width(&ctx, host),
+            (BoxOrientation::Vertical, None) => area.get_preferred_height(&ctx, host),
+            (BoxOrientation::Horizontal, Some(h)) => area.get_preferred_width_for_height(&ctx, host, h),
+            (BoxOrientation::Vertical, Some(w)) => area.get_preferred_height_for_width(&ctx, host, w),
         };
         let model = self.get_model();
         if !self.0.state.borrow().fit_model {
@@ -1578,42 +1728,58 @@ impl CellView {
     }
 
     pub fn measure(&self, host: &CellRenderContext) -> Result<(CellRequisition, CellRequisition), ToolkitError> {
-        let w = self.request_axis(host, BoxOrientation::Horizontal, None)?;
-        let h = self.request_axis(host, BoxOrientation::Vertical, Some(w.minimum))?;
+        let host = self.host(host);
+        let w = self.request_axis(&host, BoxOrientation::Horizontal, None)?;
+        let h = self.request_axis(&host, BoxOrientation::Vertical, Some(w.minimum))?;
         Ok((w, h))
     }
 
     fn allocate_context(&self, bounds: PixelRect) -> Result<(), ToolkitError> {
         let (w, h) = (i32::try_from(bounds.width()).map_err(failure)?, i32::try_from(bounds.height()).map_err(failure)?);
-        let ctx = self.context();
-        let alloc = ctx.get_allocation();
-        if self.0.state.borrow().fit_model { ctx.allocate(w, h); }
-        else {
-            match self.area().orientation() {
-                BoxOrientation::Horizontal if alloc.0 != w => ctx.allocate(w, -1),
-                BoxOrientation::Vertical if alloc.1 != h => ctx.allocate(-1, h),
-                _ => {}
-            }
-        }
+        let size = match (self.0.state.borrow().fit_model, self.0.area.orientation()) {
+            (true, _) => (w, h),
+            (false, BoxOrientation::Horizontal) => (w, -1),
+            (false, BoxOrientation::Vertical) => (-1, h),
+        };
+        let ctx = &self.0.context;
+        if ctx.get_allocation() != size { ctx.allocate(size.0, size.1); }
         Ok(())
     }
 
     pub fn render(&self, source: &CellRenderContext, bounds: PixelRect) -> Result<CellPaint, ToolkitError> {
-        let host = self.host(source);
+        self.render_row(&self.host(source), bounds, None)
+    }
+
+    pub(crate) fn paint_row(&self, ctx: &crate::widget::WidgetDrawContext, bounds: PixelRect) -> Result<(), ToolkitError> {
+        if bounds.intersection(ctx.clip).is_none() { return Ok(()); }
+        let paint = self.render_row(&self.render_context()?, bounds, Some(ctx))?;
+        ctx.paint_vector_paints(&paint.clipped_fills)
+    }
+
+    fn render_row(&self, host: &CellRenderContext, bounds: PixelRect, draw: Option<&crate::widget::WidgetDrawContext>) -> Result<CellPaint, ToolkitError> {
         let (bg_set, bg) = { let s = self.0.state.borrow(); (s.background_set, s.background) };
         let mut paint = CellPaint::default();
-        if bg_set && !bounds.is_empty() {
+        let selected = host.state.contains(WidgetPathState::SELECTED);
+        if bg_set && !selected && !bounds.is_empty() {
             let color = bg.to_profiled(RgbProfile::Srgb).map_err(failure)?;
             let clip = VectorClipRect::from_rect(bounds).map_err(failure)?;
-            paint.clipped_fills.push(view_background(bounds, color, &host)?.with_clip(clip).into());
+            paint.clipped_fills.push(view_background(bounds, color, host)?.with_clip(clip).into());
         }
         if let Some(m) = self.get_model() {
             let Some(it) = self.displayed_iter(&m) else { return Ok(paint); };
             self.apply_row(&m, &it)?;
         }
-        let flags = if source.state.contains(WidgetPathState::PRELIGHT) { CellRendererFlags::PRELIT } else { CellRendererFlags::default() };
+        let mut flags = if host.state.contains(WidgetPathState::PRELIGHT) { CellRendererFlags::PRELIT } else { CellRendererFlags::default() };
+        if selected && !bounds.is_empty() && !match draw {
+            Some(ctx) => host.widget.paint_object_selection(ctx, bounds)?,
+            None => false,
+        } {
+            let clip = VectorClipRect::from_rect(bounds)?;
+            paint.clipped_fills.push(view_background(bounds, host.style.active.background, host)?.with_clip(clip).into());
+            flags = flags.union(CellRendererFlags::SELECTED);
+        }
         self.allocate_context(bounds)?;
-        paint.clipped_fills.extend(self.area().render(&self.context(), &host, bounds, bounds, flags, false)?.clipped_fills);
+        paint.clipped_fills.extend(self.area().render(&self.context(), host, bounds, bounds, flags, false)?.clipped_fills);
         Ok(paint)
     }
 
@@ -1648,7 +1814,7 @@ impl CellView {
                 let ch = self.0.state.borrow().background_set != v;
                 self.0.state.borrow_mut().background_set = v;
                 self.widget().notify_property("background-set");
-                if ch { self.queue_refresh()?; }
+                if ch { self.widget().queue_draw()?; }
                 Ok(())
             }
             ("draw-sensitive", CellViewValue::Bool(v)) => self.set_draw_sensitive(v),

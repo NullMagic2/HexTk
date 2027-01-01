@@ -1213,9 +1213,9 @@ fn sentence_paragraph(scalars: &[char], cursors: &[bool], output: &mut [TextSent
                     let kept = epos.partition_point(|e| *e < min);
                     for e in epos.drain(kept..) { output[e].end = false; }
                 }
-            } else if term(prev) && matches!(cls, S::Continue | S::AmbiguousTerminator | S::Terminator) { boundary = false; }
-            else if matches!(prev, S::AmbiguousTerminator | S::Terminator) && matches!(cls, S::Close | S::Space | S::Separator) { boundary = false; }
-            else if term(prev) && matches!(cls, S::Space | S::Separator) { boundary = false; }
+            } else if (term(prev) && matches!(cls, S::Continue | S::AmbiguousTerminator | S::Terminator | S::Space | S::Separator))
+                || (matches!(prev, S::AmbiguousTerminator | S::Terminator) && cls == S::Close)
+            { boundary = false; }
             else if term(prev) && cls != S::Separator { boundary = true; }
             if cls != S::Extend && !(matches!(bprev, S::AmbiguousTerminator | S::AmbiguousTail) && other_term(prev) && other_term(cls)) {
                 bprev = prev; prev = cls; pidx = Some(i);

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <title>Error</title>
+  <defs>
+    <linearGradient id="face" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#cf5258"/>
+      <stop offset="1" stop-color="#b33742"/>
+    </linearGradient>
+    <linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="0" y1="5" x2="0" y2="18">
+      <stop stop-color="#fff" stop-opacity=".57"/>
+      <stop offset=".45" stop-color="#fff" stop-opacity=".21"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <circle cx="24" cy="24" r="20" fill="url(#face)" stroke="#a0313d" stroke-width=".7"/>
+  <circle cx="24" cy="24" r="19" fill="none" stroke="url(#rim)" stroke-width="1.1"/>
+  <path fill="#fff" d="M17.85 15.25L23.15 20.55Q24 21.4 24.85 20.55L30.15 15.25
+    C31.89 13.51 34.49 16.11 32.75 17.85L27.45 23.15Q26.6 24 27.45 24.85L32.75 30.15
+    C34.49 31.89 31.89 34.49 30.15 32.75L24.85 27.45Q24 26.6 23.15 27.45L17.85 32.75
+    C16.11 34.49 13.51 31.89 15.25 30.15L20.55 24.85Q21.4 24 20.55 23.15L15.25 17.85
+    C13.51 16.11 16.11 13.51 17.85 15.25Z"/>
+</svg>

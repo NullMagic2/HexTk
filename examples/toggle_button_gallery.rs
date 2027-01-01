@@ -4,6 +4,7 @@
 //!
 //! Capture headless PNGs:
 //!   cargo run --example toggle_button_gallery -- --capture-dir /tmp/hextk_toggle
+//!   cargo run --example toggle_button_gallery -- --notes-only --capture-dir /tmp/hextk_notes
 //!   cargo run --example toggle_button_gallery -- --statusbar-only --capture-dir /tmp/hextk_status
 
 #![deny(unsafe_code)]
@@ -472,11 +473,12 @@ fn capture_notes(dir: &Path, theme: Theme, variant: &str, status_only: bool) -> 
     let dark = theme.variant == ThemeVariant::Dark;
     let icon = area.pack_start(OwnedWidget::new(make_format_icon("notes", false, dark)), false, false, 0)?;
     area.reorder_child(icon, 0)?;
+    let link = LinkButton::new_with_label("https://example.org", Some("Project website"))?;
     if status_only {
         area.pack_end(OwnedWidget::new(Label::new("Saved")), false, false, 0)?;
         area.pack_end(OwnedWidget::new(make_format_icon("saved", false, dark)), false, false, 0)?;
     } else {
-        area.pack_end(OwnedWidget::new(LinkButton::new("https://example.org")?), false, true, 0)?;
+        area.pack_end(OwnedWidget::new(link.clone()), false, true, 0)?;
     }
     let column = WidgetBox::new(BoxOrientation::Vertical, 0);
     column.pack_start(OwnedWidget::new(root), true, true, 0)?;
@@ -502,8 +504,29 @@ fn capture_notes(dir: &Path, theme: Theme, variant: &str, status_only: bool) -> 
         }
         return Ok(());
     }
-    for state in ["on", "open", "off", "hover", "list_hover", "list_disabled", "disabled"] {
-        for (widget, hover) in [(options.widget(), "hover"), (ideas.widget(), "list_hover")] {
+    use hex_toolkit::gdk_event::{GdkEvent, GdkEventPayload, GdkEventType};
+    for state in [
+        "on", "link_hover", "link_pressed", "link_focus", "link_visited", "link_disabled",
+        "open", "off", "hover", "list_hover", "list_disabled", "disabled",
+    ] {
+        link.widget().set_sensitive(state != "link_disabled")?;
+        link.set_visited(state == "link_visited")?;
+        if state == "link_focus" || link.widget().has_focus() {
+            let focused = state == "link_focus";
+            if focused { link.widget().grab_focus()?; } else { win.set_focus(None)?; }
+            let mut event = GdkEvent::new(GdkEventType::FocusChange);
+            event.set_payload(GdkEventPayload::Focus { in_: focused })?;
+            link.widget().send_focus_change(&event, true);
+        }
+        if state == "link_pressed" {
+            link.widget().set_state_flags(WidgetStateFlags::ACTIVE, false)?;
+        } else {
+            link.widget().unset_state_flags(WidgetStateFlags::ACTIVE)?;
+        }
+        for (widget, hover) in [
+            (options.widget(), "hover"), (ideas.widget(), "list_hover"),
+            (link.widget().clone(), "link_hover"),
+        ] {
             if state == hover {
                 widget.set_state_flags(WidgetStateFlags::PRELIGHT, false)?;
             } else {

@@ -333,7 +333,7 @@ impl LockButton {
         let widget = self.widget();
         widget.set_tooltip_markup(text[tooltip].as_deref())?;
         widget.set_sensitive(if state.allowed { state.can_release } else { state.can_acquire })?;
-        widget.set_visible(!(state.allowed && !state.can_release))?;
+        widget.set_visible(!state.allowed || state.can_release)?;
         Ok(())
     }
 

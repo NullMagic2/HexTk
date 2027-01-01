@@ -765,26 +765,11 @@ fn paint_classic_check_indicator(
     let filled_state = checked || inconsistent;
     let has_clock = widget.attached_frame_clock().is_some();
     let vis = *button.inner.visual.borrow();
-    let sel_t = if !sensitive {
-        if filled_state { 1.0 } else { 0.0 }
-    } else if vis.is_animating() && (has_clock || vis.selection_has_progressed()) {
-        vis.selection_value()
-    } else if filled_state {
-        1.0
-    } else {
-        0.0
-    };
-    let hover_t = if sensitive {
-        if vis.is_animating() && (has_clock || vis.hover_has_progressed()) {
-            vis.hover_value()
-        } else if vis.hovered || flags.contains(WidgetStateFlags::PRELIGHT) {
-            1.0
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
+    let sel_t = if sensitive && vis.is_animating() && (has_clock || vis.selection_has_progressed()) { vis.selection_value() }
+        else { f32::from(filled_state) };
+    let hover_t = if !sensitive { 0.0 }
+        else if vis.is_animating() && (has_clock || vis.hover_has_progressed()) { vis.hover_value() }
+        else { f32::from(vis.hovered || flags.contains(WidgetStateFlags::PRELIGHT)) };
     let pressed = sensitive && (vis.pressed || flags.contains(WidgetStateFlags::ACTIVE));
 
     let x = snap_coord(f64::from(rect.x), scale);

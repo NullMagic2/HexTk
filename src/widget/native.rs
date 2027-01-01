@@ -1361,10 +1361,6 @@ impl WidgetParentTransition {
 
     pub(crate) async fn prepare_native_unparent(&mut self) -> Result<(), ToolkitError> {
         let w = self.widget.clone();
-        if let Some(p) = self.previous_parent.as_ref().filter(|p| p.is_drawable()) {
-            let clip = w.clip();
-            p.queue_draw_area(clip.x, clip.y, clip.width, clip.height)?;
-        }
         w.reset_unparent_allocation();
         if w.get_realized() {
             if w.inner.native.borrow().in_reparent && !w.in_raster_toplevel() { w.unmap().await?; }
@@ -1466,6 +1462,21 @@ impl WidgetState {
             expected_parent: parent.cloned(),
             native_phase_required: self.get_realized(),
         };
+        // The next frame cannot collect damage from a detached child. Record
+        // the exposed area on its parent while both allocations are still valid.
+        if parent.is_none() && self.get_mapped() && self.is_child_visible()
+            && let Some(p) = t.previous_parent.as_ref().filter(|p| p.is_drawable())
+        {
+            if let Some(origin) = p.inner.class.raster_child_window_origin(p, self) {
+                let clip = self.clip();
+                let a = p.allocation();
+                let (x, y) = if p.get_has_window() { (0, 0) } else { (a.x, a.y) };
+                p.queue_draw_area(clip.x.saturating_sub(x).saturating_add(origin.x),
+                    clip.y.saturating_sub(y).saturating_add(origin.y), clip.width, clip.height)?;
+            } else {
+                p.queue_draw()?;
+            }
+        }
         if parent.is_none() && t.native_phase_required {
             self.finish_native_teardown(t.prepare_native_unparent());
             t.native_phase_required = self.get_realized();

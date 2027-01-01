@@ -30,6 +30,46 @@ use crate::widget_layout::{
 };
 use std::collections::VecDeque;
 
+/// Work on the current UI thread since the last snapshot. Damage is counted
+/// from each offscreen surface's final, non-overlapping region per paint phase.
+/// Native presentations cannot be inferred from these counters.
+#[cfg(feature = "render-diagnostics")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderCounts {
+    pub paint_requests: u64,
+    pub paint_tree_walks: u64,
+    pub layout_requests: u64,
+    pub layout_tree_walks: u64,
+    pub draw_callbacks: u64,
+    /// Window backdrop passes, excluding the foreground rim and title bar.
+    pub window_backgrounds: u64,
+    /// Paned background passes, excluding the splitter handle.
+    pub paned_backgrounds: u64,
+    pub measures: u64,
+    pub allocations: u64,
+    pub offscreen_paints: u64,
+    pub damaged_pixels: u64,
+}
+
+#[cfg(feature = "render-diagnostics")]
+thread_local! {
+    static COUNTS: Cell<RenderCounts> = Cell::new(RenderCounts::default());
+}
+
+#[cfg(feature = "render-diagnostics")]
+impl RenderCounts {
+    /// Read and reset counters. Call before an operation and after it settles.
+    pub fn take() -> Self { COUNTS.with(Cell::take) }
+
+    pub(crate) fn record(update: impl FnOnce(&mut Self)) {
+        COUNTS.with(|cell| {
+            let mut counts = cell.get();
+            update(&mut counts);
+            cell.set(counts);
+        });
+    }
+}
+
 pub(super) const WIDGET_OPACITY_CHANNEL_MAX: f64 = u8::MAX as f64;
 const NO_BASELINES: WidgetBaselines = WidgetBaselines { minimum: NO_WIDGET_BASELINE, natural: NO_WIDGET_BASELINE };
 const OVERFLOW: GeometryError = ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "geometry: coordinate overflow");
@@ -61,7 +101,7 @@ fn push_image_quad(list: &RefCell<GpuDrawList>, rect: PixelRect, pixels: QuadPix
 #[derive(Clone, Copy)]
 enum WindowDamageRecursion { None, OwnedWindows, AllWindows }
 
-fn pixel_rect(r: &GdkRectangle) -> Result<PixelRect, GeometryError> {
+pub(super) fn pixel_rect(r: &GdkRectangle) -> Result<PixelRect, GeometryError> {
     PixelRect::new(i64::from(r.x), i64::from(r.y), r.width.max(0) as u32, r.height.max(0) as u32)
 }
 
@@ -209,6 +249,8 @@ impl WidgetState {
         let children = self.style_traversal();
         if constraint < -1 { return Err(err_invalid_req()); }
         self.ensure_request_cache();
+        #[cfg(feature = "render-diagnostics")]
+        RenderCounts::record(|c| c.measures += 1);
         let (raw, baseline) = if axis == WidgetLayoutAxis::Vertical && self.has_baseline_support()? {
             self.call_class(|c| c.get_preferred_height_and_baseline_for_width(self, constraint))?
         } else {
@@ -331,7 +373,8 @@ impl WidgetState {
     }
 
     fn check_resize_or_allocate(&self) -> Result<(), ToolkitError> {
-        if self.needs_allocate() && self.call_class(|c| c.check_resize(self))?? { return Ok(()); }
+        // A descendant allocation alone must not run the native window's resize path.
+        if self.own_allocation_needed() && self.needs_allocate() && self.call_class(|c| c.check_resize(self))?? { return Ok(()); }
         self.ensure_allocate()
     }
 
@@ -400,6 +443,8 @@ impl WidgetState {
         // (for example when wrapping text changes the required row height).
         { let mut req = frame.request.borrow_mut(); req.allocate = false; req.allocate_child = false; }
         let children = self.style_traversal();
+        #[cfg(feature = "render-diagnostics")]
+        RenderCounts::record(|c| c.allocations += 1);
         self.inner.class.size_allocate(self, adjusted, adj_base)?;
         drop(children);
         if self.allocation() == adjusted { frame.committed_layout.set(Some(self.inner.layout_revision.get())); }
@@ -820,6 +865,11 @@ impl WidgetDrawContext {
     pub fn with_gpu_list(mut self, list: Rc<RefCell<GpuDrawList>>) -> Self { self.gpu_list = Some(list); self }
     pub(crate) fn with_widget_renderer(mut self, widget: &WidgetState) -> Self { self.renderer = widget.inner.frame.renderer.clone(); self }
     pub fn device_scale(&self) -> ScaleFactor { self.scale }
+    /// Logical containment only proves device coverage on aligned pixel edges.
+    pub(crate) fn can_skip_background(&self) -> bool {
+        self.scale.denominator() == 1 && self.basis.is_none()
+            && self.sample_clip.is_none() && self.opacity == 1.0
+    }
     pub fn output_profile(&self) -> RgbProfile { self.output_profile }
 
     pub(crate) fn text_ink_width(&self, previous: Option<u32>, background: RgbaPixel) -> u32 {
@@ -892,7 +942,12 @@ impl WidgetDrawContext {
     }
 
     fn is_aligned_unit_opacity(&self) -> Result<bool, WidgetError> {
-        Ok(self.basis.is_none()
+        let axis_aligned = self.basis.is_none_or(|b| {
+            let [xx, xy, yx, yy, _, _] = b.coefficients();
+            let s = self.scale_f64();
+            xy == 0.0 && yx == 0.0 && (xx - s).abs() < 1e-6 && (yy - s).abs() < 1e-6
+        });
+        Ok(axis_aligned
             && self.checked_opacity()? == 1.0 && self.effective_clip().bounds.iter().all(|e| e.fract() == 0.0))
     }
 
@@ -1043,7 +1098,18 @@ impl WidgetDrawContext {
             }
             return Ok(geometry);
         }
-        image.paint_region(&mut self.target.borrow_mut(), physical_image, physical_clip, self.output_profile, opacity)?;
+        // A single native draw can cover disjoint dirty rectangles. For images
+        // already at device size, blend only those pieces without resampling.
+        let mut target = self.target.borrow_mut();
+        if let Some(region) = &self.native_damage
+            && (physical_image.width(), physical_image.height()) == (pixels.dimensions().width(), pixels.dimensions().height())
+        {
+            for clip in region.rectangles().iter().filter_map(|r| r.intersection(physical_clip)) {
+                image.paint_region(&mut target, physical_image, clip, self.output_profile, opacity)?;
+            }
+        } else {
+            image.paint_region(&mut target, physical_image, physical_clip, self.output_profile, opacity)?;
+        }
         Ok(geometry)
     }
 
@@ -1051,6 +1117,23 @@ impl WidgetDrawContext {
         if self.basis.is_some() || self.has_fractional_clip() || self.checked_opacity()? != 1.0 { return Ok(None); }
         let physical = self.device_rectangle(logical_bounds)?;
         Ok((!physical.is_empty()).then_some((self.scale, physical)))
+    }
+
+    /// Masks encode channel weights directly in sRGB. Match the shared GPU
+    /// quad on software surfaces without filtering or converting through linear light.
+    pub(crate) fn paint_physical_mask(&self, image: &ImageSnapshot, bounds: PixelRect) -> Result<(), ToolkitError> {
+        if self.gpu_list.is_none() && self.output_profile == RgbProfile::Srgb
+            && let Some(src) = image.storage.pixels()
+            && let Some((_, dst)) = self.direct_physical_target(bounds)?
+            && (dst.width(), dst.height()) == (src.dimensions().width(), src.dimensions().height())
+        {
+            if let Some(hit) = dst.intersection(self.device_clip_rectangle(self.clip)?) {
+                let part = hit.translated(-dst.x(), -dst.y())?;
+                self.target.borrow_mut().blit(src.surface(), part, hit.x(), hit.y()).map_err(err_drawing)?;
+            }
+            return Ok(());
+        }
+        self.paint_physical_image(image, bounds)
     }
 
     pub(crate) fn paint_physical_image(&self, image: &ImageSnapshot, logical_bounds: PixelRect) -> Result<(), ToolkitError> {
@@ -1343,6 +1426,21 @@ impl WidgetDrawContext {
     }
 
     fn paint_scene(&self, fills: &[VectorClippedPaintFill], compositing: VectorCompositing) -> Result<(), ToolkitError> {
+        // A single fitted bitmap can go straight to the shared image path.
+        if let [item] = fills && let VectorPaint::Image(image) = &item.fill.paint
+            && item.fill.path.contours().len() == 1
+            && let Some((x, y, right, bottom)) = item.fill.path.contour_points(0).and_then(aligned_contour_bounds)
+            && image.is_pixel_copy_at(x, y)
+            && right - x == f64::from(image.crop().width()) && bottom - y == f64::from(image.crop().height())
+            && item.clip.is_none_or(|clip| {
+                let [l, t, r, b] = clip.bounds();
+                l <= x && t <= y && r >= right && b >= bottom
+            })
+        {
+            let rect = PixelRect::new(x as i64, y as i64, image.crop().width(), image.crop().height())?;
+            self.paint_image(&ImageSnapshot::from_pixels(image.pixels().clone()), rect)?;
+            return Ok(());
+        }
         let dimensions = self.target.borrow().dimensions();
         let Some(clip) = self.clip.intersection(self.logical_surface_bounds(dimensions)?) else { return Ok(()); };
         if self.is_aligned_unit_opacity()? && let Some(rects) = extract_aligned_solid_rects(fills, compositing)
@@ -1474,6 +1572,18 @@ impl WidgetDrawContext {
         grad_y1: f64,
         mid_stop: f64,
     ) -> Result<bool, WidgetError> {
+        self.fill_rounded_gradient(bounds, radii, [top, mid, bottom], [0., grad_y0], [0., grad_y1], mid_stop)
+    }
+
+    pub(crate) fn fill_rounded_gradient(
+        &self, bounds: PixelRect, radii: [f64; 4], [top, mid, bottom]: [RgbaPixel; 3],
+        start: [f64; 2], end: [f64; 2], mid_stop: f64,
+    ) -> Result<bool, WidgetError> {
+        let vertical = start[0] == end[0] && end[1] > start[1];
+        // Keep the vector fallback for transforms, translucent angled fills and GPU shaders.
+        if !vertical && (self.gpu_list.is_some() || [top, mid, bottom].iter().any(|c| c.alpha != 255)) {
+            return Ok(false);
+        }
         if self.output_profile != RgbProfile::Srgb || !self.is_aligned_unit_opacity()? { return Ok(false); }
         if top == mid && mid == bottom {
             return self.fill_rounded_box_radii(bounds, radii, mid, 0.0, RgbaPixel::TRANSPARENT);
@@ -1484,8 +1594,9 @@ impl WidgetDrawContext {
         let scale = self.scale_f64();
         let (w, h) = (f64::from(rect.width()), f64::from(rect.height()));
         let phys_radii = scale_clamp_radii(radii, scale, w, h);
-        let py0 = (grad_y0 - self.origin[1] as f64) * scale - self.device_offset[1] as f64;
-        let py1 = ((grad_y1 - self.origin[1] as f64) * scale - self.device_offset[1] as f64).max(py0 + 1.0);
+        let [xx, _, _, yy, dx, dy] = self.device_transform().map_err(|_| err_drawing(OVERFLOW))?.coefficients();
+        let py0 = start[1] * yy + dy;
+        let py1 = if vertical { (end[1] * yy + dy).max(py0 + 1.) } else { end[1] * yy + dy };
         let mid_s = mid_stop.clamp(0.001, 0.999);
         if let Some(gpu_list) = &self.gpu_list {
             gpu_list.borrow_mut().push(GpuDrawOp::RoundedVerticalGradient {
@@ -1499,7 +1610,7 @@ impl WidgetDrawContext {
                 mid_stop: mid_s as f32,
             });
         } else {
-            rasterize_rounded_vertical_gradient_cpu(
+            rasterize_rounded_gradient_cpu(
                 &mut self.target.borrow_mut(),
                 rect,
                 visible,
@@ -1507,8 +1618,8 @@ impl WidgetDrawContext {
                 top,
                 mid,
                 bottom,
-                py0,
-                py1,
+                [start[0] * xx + dx, py0],
+                [end[0] * xx + dx, py1],
                 mid_s,
             );
         }
@@ -1594,6 +1705,7 @@ pub struct WidgetTick {
 }
 
 pub(super) struct WidgetFrameBinding {
+    pending: GdkFramePhases,
     paint: Option<WidgetNativeTask>,
     paint_deferred: bool,
     pub(super) clock: GdkFrameClock,
@@ -1677,6 +1789,7 @@ pub(super) struct WidgetFrameState {
     pub(super) owner: OwnerId,
     next_tick: Cell<u64>,
     pub(super) realized_clock: RefCell<Option<GdkFrameClock>>,
+    pub(super) tide: RefCell<Option<Box<super::tide::Tide>>>,
     pub(super) ticks: RefCell<BTreeMap<WidgetTickId, WidgetTickCallback>>,
     pub(super) request: RefCell<WidgetFrameRequest>,
     measurement_revision: Cell<u64>,
@@ -1709,6 +1822,7 @@ impl Default for WidgetFrameState {
             owner: OwnerId::new(),
             next_tick: Cell::new(0),
             realized_clock: RefCell::new(None),
+            tide: RefCell::new(None),
             ticks: RefCell::new(BTreeMap::new()),
             request: RefCell::new(WidgetFrameRequest::default()),
             measurement_revision: Cell::new(0),
@@ -1747,7 +1861,26 @@ impl WidgetState {
 
     pub(crate) fn request_widget_phase(&self, phase: GdkFramePhase) -> Result<(), WidgetError> {
         let Some(owner) = self.frame_owner()? else { return Ok(()); };
-        owner.attached_frame_clock().ok_or_else(err_unavail)?.request_phase(GdkFramePhases::phase(phase)).map_err(|_| err_unavail())
+        let clock = {
+            let mut binding = owner.inner.frame.binding.borrow_mut();
+            let binding = binding.as_mut().ok_or_else(err_unavail)?;
+            if binding.pending.contains(phase) { return Ok(()); }
+            binding.pending = binding.pending.union(GdkFramePhases::phase(phase));
+            binding.clock.clone()
+        };
+        #[cfg(feature = "render-diagnostics")]
+        RenderCounts::record(|c| match phase {
+            GdkFramePhase::Paint => c.paint_requests += 1,
+            GdkFramePhase::Layout => c.layout_requests += 1,
+            _ => {}
+        });
+        if clock.request_phase(GdkFramePhases::phase(phase)).is_err() {
+            if let Some(b) = owner.inner.frame.binding.borrow_mut().as_mut() {
+                b.pending.remove(phase);
+            }
+            return Err(err_unavail());
+        }
+        Ok(())
     }
 
     pub fn set_retain_drawing(&self, enabled: bool) -> Result<(), WidgetError> {
@@ -1786,34 +1919,42 @@ impl WidgetState {
 
     pub fn queue_draw_region(&self, rectangles: &[GdkRectangle]) -> Result<(), WidgetError> {
         self.ensure_live()?;
-        self.invalidate_retained_drawing();
         let bounds = GdkRectangle { x: 0, y: 0, width: self.allocated_width(), height: self.allocated_height() };
+        let mut visible = false;
         {
             let mut req = self.inner.frame.request.borrow_mut();
             for rect in rectangles {
+                let Some(clipped) = rect.intersect(&bounds)? else { continue; };
+                visible = true;
                 if req.whole_damage { break; }
-                match rect.intersect(&bounds) {
-                    Ok(Some(r)) => req.damage.push(r),
-                    Ok(None) => {}
-                    Err(_) => { req.whole_damage = true; req.damage.clear(); }
-                }
+                // Drop consecutive duplicates here. The surface region handles
+                // all other overlaps once the widget coordinates are known.
+                if req.damage.last() != Some(&clipped) { req.damage.push(clipped); }
             }
         }
+        if !visible { return Ok(()); }
+        self.invalidate_retained_drawing();
         self.request_widget_phase(GdkFramePhase::Paint)
     }
 
+    /// Recompute preferred size and layout. Allocation damages the old and new
+    /// clips when geometry changes. Queue a draw separately for changed content.
     pub fn queue_resize(&self) -> Result<(), WidgetError> {
-        if self.get_realized() { self.queue_draw()?; } else { self.invalidate_retained_drawing(); }
         self.queue_layout_request(true)
     }
 
     pub fn queue_resize_no_redraw(&self) -> Result<(), WidgetError> {
-        self.invalidate_retained_drawing();
-        self.queue_layout_request(true)
+        self.queue_resize()
     }
 
+    /// Content changes that also affect the widget's preferred size.
+    pub(crate) fn queue_resize_and_draw(&self) -> Result<(), WidgetError> {
+        self.queue_resize()?;
+        self.queue_draw()
+    }
+
+    /// Reallocate with the current size requests, preserving pending paint clips.
     pub fn queue_allocate(&self) -> Result<(), WidgetError> {
-        if self.get_realized() { self.queue_draw()?; }
         self.queue_layout_request(false)
     }
 
@@ -1869,9 +2010,18 @@ impl WidgetState {
                     .map_err(|e| widget.retain_frame_class_error(err_container_resize(e)))?,
                 None => ContainerResizeQueue::Parent,
             };
+            // A bound fixed-size container gets its own allocation pass. Without
+            // a frame clock keep the path for synchronous ancestor allocation.
             if resize_queue == ContainerResizeQueue::Parent && widget.is_visible()
+                && (resize || widget.inner.class.preferred_size_depends_on_children() || widget.frame_owner()?.is_none())
                 && let Some(parent) = widget.checked_container_parent()?
-            { pending.push(parent); }
+            {
+                if resize && !parent.inner.class.preferred_size_depends_on_children() {
+                    parent.queue_layout_request(false)?;
+                } else {
+                    pending.push(parent);
+                }
+            }
             if !widget.is_destroyed() && resize_queue != ContainerResizeQueue::Handled {
                 widget.request_widget_phase(GdkFramePhase::Layout)?;
             }
@@ -1880,6 +2030,12 @@ impl WidgetState {
     }
 
     pub(crate) fn measurement_revision(&self) -> Option<u64> { Some(self.inner.frame.measurement_revision.get()) }
+
+    pub(crate) fn invalidate_local_measurement(&self) {
+        let rev = &self.inner.frame.measurement_revision;
+        rev.set(rev.get().wrapping_add(1));
+        self.inner.allocation_needed.set(true);
+    }
 
     pub fn draw(&self, context: &WidgetDrawContext) -> Result<bool, WidgetError> {
         match self.draw_checked(context) {
@@ -1891,7 +2047,22 @@ impl WidgetState {
         }
     }
 
+    pub(crate) fn covers_clip(&self, clip: PixelRect) -> bool {
+        pixel_rect(&self.allocation()).is_ok_and(|r| r.intersection(clip) == Some(clip))
+            && pixel_rect(&self.clip()).is_ok_and(|r| r.intersection(clip) == Some(clip))
+            && self.is_drawable() && self.is_child_visible() && !self.get_has_window()
+            && self.inner.frame.draw.is_empty() && self.get_effective_opacity() == 1.0
+            && self.inner.class.covers_clip(self, clip)
+            && self.get_style_context().is_ok_and(|s| !s.may_use_css_opacity()
+                || s.capture().is_ok_and(|c| c.opacity() == 1.0))
+    }
+
     fn emit_draw(&self, context: WidgetDrawContext) -> Result<bool, ToolkitError> {
+        #[cfg(feature = "render-diagnostics")]
+        RenderCounts::record(|c| c.draw_callbacks += 1);
+        if let Some(tide) = self.inner.frame.tide.borrow_mut().as_mut() {
+            tide.forget(self.allocation(), context.clip);
+        }
         let event = WidgetDraw { widget: self.clone(), context };
         let _children = self.style_traversal();
         let mut handled = self.inner.frame.draw.emit_handled(&event).is_some();
@@ -2048,7 +2219,8 @@ impl WidgetState {
             (full, to_logical(full)?, None)
         } else { (bounds, logical_clip, (gpu_2d.is_none() && clip.rectangles().len() > 1).then(|| Rc::new(clip.clone()))) };
         if target.get_background_pattern().is_none() { self.sync_window_background_from_css(&target); }
-        let clear_bg = (target.get_background_pattern().is_some() || !output.has_alpha().unwrap_or(true))
+        let clear_bg = (target.get_background_pattern().is_some()
+            || (!output.has_alpha().unwrap_or(true) && !self.get_app_paintable()))
             .then(|| target.opaque_clear_pixel());
         let gpu_list = gpu_2d.as_ref().map(|_| {
             let mut list = GpuDrawList::new(dimensions.width(), dimensions.height(), bounds);
@@ -2170,6 +2342,7 @@ impl WidgetState {
                 })
             }).collect();
         self.inner.frame.binding.replace(Some(WidgetFrameBinding {
+            pending: GdkFramePhases::NONE,
             paint: None,
             paint_deferred: false,
             clock: clock.clone(),
@@ -2178,7 +2351,7 @@ impl WidgetState {
             target,
             participants: BTreeMap::new(),
         }));
-        let tree = self.capture_frame_tree()?;
+        let tree = self.capture_frame_tree(false)?;
         self.synchronize_bound_tick_clock()?;
         if tree.iter().any(|w| {
             let r = w.inner.frame.request.borrow();
@@ -2236,20 +2409,34 @@ impl WidgetState {
 
     fn dispatch_widget_phase(&self, clock: &GdkFrameClock, phase: GdkFramePhase) -> Result<(), WidgetError> {
         self.ensure_live()?;
+        if matches!(phase, GdkFramePhase::Layout | GdkFramePhase::Paint) {
+            // Clocks may be shared. Consume work before callbacks can queue more.
+            let mut binding = self.inner.frame.binding.borrow_mut();
+            let Some(binding) = binding.as_mut() else { return Ok(()); };
+            let native_expose = phase == GdkFramePhase::Paint && binding.target.is_none();
+            if !binding.pending.contains(phase) && !native_expose { return Ok(()); }
+            binding.pending.remove(phase);
+        }
         if !self.is_effectively_visible() && (phase != GdkFramePhase::Update || self.inner.frame.realized_clock.borrow().is_none())
         { return self.synchronize_bound_tick_clock(); }
         if phase == GdkFramePhase::Update && self.inner.frame.binding.borrow().as_ref().is_some_and(|b| b.participants.is_empty())
         { return Ok(()); }
-        let tree = self.capture_frame_tree()?;
+        #[cfg(feature = "render-diagnostics")]
+        if phase == GdkFramePhase::Paint { RenderCounts::record(|c| c.paint_tree_walks += 1); }
+        let tree = self.capture_frame_tree(phase == GdkFramePhase::Layout)?;
         self.synchronize_bound_tick_clock()?;
         match phase {
             GdkFramePhase::Update => self.dispatch_frame_ticks(clock, &tree),
             GdkFramePhase::Layout => {
                 let _styles = WidgetFrameStyleScope::enter(&tree);
-                if tree.iter().all(|w| w.inner.styling.pending_update.get().is_none()) { return self.dispatch_frame_layout(&tree); }
-                self.validate_frame_styles(&tree)?;
-                let current = self.capture_frame_tree()?;
-                self.dispatch_frame_layout(&current)
+                if tree.iter().any(|w| w.inner.styling.pending_update.get().is_some()) {
+                    self.validate_frame_styles(&tree)?;
+                    // Only resnapshot when style callbacks requested fresh layout.
+                    if self.inner.frame.binding.borrow().as_ref().is_some_and(|b| b.pending.contains(phase)) {
+                        return self.dispatch_frame_layout(&self.capture_frame_tree(true)?);
+                    }
+                }
+                self.dispatch_frame_layout(&tree)
             }
             GdkFramePhase::Paint => self.dispatch_frame_paint(&tree),
             _ => Ok(()),
@@ -2290,7 +2477,7 @@ impl WidgetState {
                 self.window_chain_offset(&common, true).map(|(a, b)| (a as i64, b as i64)),
                 dst.window_chain_offset(&common, true).map(|(a, b)| (a as i64, b as i64)),
             ),
-            _ => (raster_allocation_offset(&source), raster_allocation_offset(&target)),
+            _ => (raster_allocation_offset(&source, &mut None), raster_allocation_offset(&target, &mut None)),
         };
         let (Some((sx, sy)), Some((dx, dy))) = offsets else { return Ok(None); };
         Ok(i32::try_from(i64::from(x) + sx - dx).ok().zip(i32::try_from(i64::from(y) + sy - dy).ok()))
@@ -2353,10 +2540,13 @@ impl WidgetState {
         Ok(())
     }
 
-    fn capture_frame_tree(&self) -> Result<Vec<WidgetState>, WidgetError> {
+    fn capture_frame_tree(&self, layout_only: bool) -> Result<Vec<WidgetState>, WidgetError> {
+        #[cfg(feature = "render-diagnostics")]
+        if layout_only { RenderCounts::record(|c| c.layout_tree_walks += 1); }
         let mut nodes = Vec::new();
         let mut pending = vec![self.clone()];
         while let Some(widget) = pending.pop() {
+            if layout_only && (!widget.is_visible() || !widget.is_child_visible()) { continue; }
             if !widget.shares_state_with(self) && widget.inner.frame.binding.borrow().is_some() { continue; }
             if !widget.inner.frame.ticks.borrow().is_empty() { self.admit_frame_participant(&widget)?; }
             if let Some(body) = widget.capture_owned_body()? {
@@ -2431,11 +2621,11 @@ impl WidgetState {
             }
         }
         if work.is_empty() { return Ok(()); }
-        if let Err(error) = self.run_frame_layout(tree, &work) {
+        if let Err(error) = self.run_frame_layout(&work) {
             for (widget, request) in &work { widget.restore_frame_request(request); }
             return Err(error);
         }
-        for widget in tree {
+        for (widget, _) in &work {
             if widget.is_effectively_visible()
                 && widget.tagged_container().is_some_and(|c| c.resize_mode() == ContainerResizeMode::Queue && widget.needs_allocate())
             { widget.request_widget_phase(GdkFramePhase::Layout)?; }
@@ -2443,14 +2633,14 @@ impl WidgetState {
         Ok(())
     }
 
-    fn run_frame_layout(&self, tree: &[WidgetState], work: &[(WidgetState, WidgetFrameRequest)]) -> Result<(), WidgetError> {
+    fn run_frame_layout(&self, work: &[(WidgetState, WidgetFrameRequest)]) -> Result<(), WidgetError> {
         if work.iter().any(|(_, r)| r.compute_expand) {
             for axis in [WidgetLayoutAxis::Horizontal, WidgetLayoutAxis::Vertical] {
                 self.compute_expand(axis).map_err(|e| self.retain_frame_class_error(e))?;
             }
         }
         if !work.iter().any(|(_, r)| r.resize || r.allocate || r.allocate_child) { return Ok(()); }
-        for widget in tree {
+        for (widget, _) in work {
             if !widget.is_effectively_visible() { continue; }
             let result = match widget.tagged_container() {
                 Some(c) if c.resize_frame_pending() => c.dispatch_resize_frame().map_err(err_container_resize),
@@ -2485,11 +2675,11 @@ impl WidgetState {
         self.synchronize_bound_tick_clock()
     }
 
-    fn raster_damage_origin(&self, widget: &WidgetState) -> Option<(i64, i64)> {
+    fn raster_damage_origin(&self, widget: &WidgetState, clip: &mut Option<PixelRect>) -> Option<(i64, i64)> {
         if self.shares_state_with(widget) { return Some((0, 0)); }
         let mut chain = vec![widget.clone()];
         while !chain.last()?.shares_state_with(self) { chain.push(chain.last()?.checked_container_parent().ok()??); }
-        raster_allocation_offset(&chain)
+        raster_allocation_offset(&chain, clip)
     }
 
     fn dispatch_frame_paint(&self, tree: &[WidgetState]) -> Result<(), WidgetError> {
@@ -2511,9 +2701,11 @@ impl WidgetState {
                 damage = GdkWindowRegion::new([target.clip]);
                 break;
             }
-            let Some((x, y)) = self.raster_damage_origin(widget) else { damage = GdkWindowRegion::new([target.clip]); break; };
+            let mut limit = Some(target.clip);
+            let Some((x, y)) = self.raster_damage_origin(widget, &mut limit) else { damage = GdkWindowRegion::new([target.clip]); break; };
+            let Some(limit) = limit else { continue; };
             let mut add = |rect: GdkRectangle, dx: i64, dy: i64| {
-                if let Some(clip) = pixel_rect(&rect).and_then(|r| r.translated(dx, dy)).ok().and_then(|r| r.intersection(target.clip)) {
+                if let Some(clip) = pixel_rect(&rect).and_then(|r| r.translated(dx, dy)).ok().and_then(|r| r.intersection(limit)) {
                     damage.union_rectangle(clip);
                 }
             };
@@ -2528,6 +2720,15 @@ impl WidgetState {
             for rect in alloc_rectangles {
                 add(*rect, clip_origin_x, clip_origin_y);
             }
+        }
+        #[cfg(feature = "render-diagnostics")]
+        if !damage.is_empty() {
+            RenderCounts::record(|c| {
+                c.offscreen_paints += 1;
+                for rect in damage.rectangles() {
+                    c.damaged_pixels += u64::from(rect.width()) * u64::from(rect.height());
+                }
+            });
         }
         let result = damage.rectangles().iter().try_for_each(|&clip| {
             self.draw(&WidgetDrawContext { clip, ..target.clone() }).map(drop)
@@ -2693,11 +2894,14 @@ impl NativeDrawTarget<'_> {
     }
 }
 
-fn raster_allocation_offset(chain: &[WidgetState]) -> Option<(i64, i64)> {
+fn raster_allocation_offset(chain: &[WidgetState], limit: &mut Option<PixelRect>) -> Option<(i64, i64)> {
     let first = chain.first()?.allocation();
-    let mut offset = (i64::from(first.x), i64::from(first.y));
-    for pair in chain.windows(2) {
+    let mut offset = (0i64, 0i64);
+    for pair in chain.windows(2).rev() {
         let (child, parent) = (&pair[0], &pair[1]);
+        if let Some(clip) = *limit && let Some(bounds) = parent.inner.class.raster_child_clip() {
+            *limit = clip.intersection(bounds.translated(offset.0, offset.1).ok()?);
+        }
         let origin = parent.inner.class.raster_child_window_origin(parent, child)?;
         offset.0 += i64::from(origin.x);
         offset.1 += i64::from(origin.y);
@@ -2707,7 +2911,7 @@ fn raster_allocation_offset(chain: &[WidgetState]) -> Option<(i64, i64)> {
             offset.1 += i64::from(alloc.y);
         }
     }
-    Some(offset)
+    Some((offset.0 + i64::from(first.x), offset.1 + i64::from(first.y)))
 }
 
 fn aligned_contour_bounds(pts: &[PathPoint]) -> Option<(f64, f64, f64, f64)> {
@@ -2881,7 +3085,12 @@ fn rasterize_rounded_box_cpu(
                         };
                         let bg_cov = inner_cov.min(outer_cov);
                         let border_cov = (outer_cov - bg_cov).max(0.0);
-                        if bg_cov > 0.0 && bg.alpha != 0 { dst = blend_pixel_over(dst, bg, bg_cov); }
+                        // Fill and border occupy disjoint parts of a pixel. Account for
+                        // the following source-over step so it cannot attenuate the fill twice.
+                        if bg_cov > 0.0 && bg.alpha != 0 {
+                            let remaining = 1.0 - border_cov * (f64::from(border.alpha) / 255.0);
+                            dst = blend_pixel_over(dst, bg, bg_cov / remaining);
+                        }
                         if border_cov > 0.0 { dst = blend_pixel_over(dst, border, border_cov); }
                     } else if bg.alpha != 0 {
                         dst = blend_pixel_over(dst, bg, outer_cov);
@@ -2906,7 +3115,7 @@ fn scale_clamp_radii(radii: [f64; 4], scale: f64, w: f64, h: f64) -> [f64; 4] {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rasterize_rounded_vertical_gradient_cpu(
+fn rasterize_rounded_gradient_cpu(
     target: &mut CpuSurface,
     rect: PixelRect,
     visible: PixelRect,
@@ -2914,8 +3123,8 @@ fn rasterize_rounded_vertical_gradient_cpu(
     top: RgbaPixel,
     mid: RgbaPixel,
     bottom: RgbaPixel,
-    grad_y0: f64,
-    grad_y1: f64,
+    start: [f64; 2],
+    end: [f64; 2],
     mid_stop: f64,
 ) {
     let lerp_ch = |a: u8, b: u8, t: f64| -> u8 {
@@ -2929,9 +3138,10 @@ fn rasterize_rounded_vertical_gradient_cpu(
             lerp_ch(a.alpha, b.alpha, t),
         )
     };
-    let span = (grad_y1 - grad_y0).max(1.0);
-    let sample_row = |py: f64| -> RgbaPixel {
-        let t = ((py - grad_y0) / span).clamp(0.0, 1.0);
+    let (dx, dy) = (end[0] - start[0], end[1] - start[1]);
+    let length_sq = (dx * dx + dy * dy).max(f64::EPSILON);
+    let sample = |x: i64, y: i64| -> RgbaPixel {
+        let t = (((x as f64 + 0.5 - start[0]) * dx + (y as f64 + 0.5 - start[1]) * dy) / length_sq).clamp(0., 1.);
         if t <= mid_stop {
             lerp_px(top, mid, t / mid_stop)
         } else {
@@ -2950,7 +3160,11 @@ fn rasterize_rounded_vertical_gradient_cpu(
         let (cx0, cx1) = (x0.max(visible.x()), x1.min(visible.right()));
         if cx1 <= cx0 { return; }
         if let Some(row) = surface.row_mut(cx0 as u32, y as u32, (cx1 - cx0) as usize) {
-            if color.alpha == u8::MAX {
+            if dx != 0. {
+                for (i, dst) in row.iter_mut().enumerate() {
+                    *dst = sample(cx0 + i as i64, y);
+                }
+            } else if color.alpha == u8::MAX {
                 row.fill(color);
             } else {
                 for dst in row {
@@ -2961,7 +3175,7 @@ fn rasterize_rounded_vertical_gradient_cpu(
     };
 
     for y in visible.y()..visible.bottom() {
-        let color = sample_row(y as f64 + 0.5);
+        let color = sample(rx0, y);
         if color.alpha == 0 { continue; }
         if y >= mid_y0 && y < mid_y1 {
             fill_row_span(target, y, rx0, rx1, color);
@@ -2987,9 +3201,13 @@ fn rasterize_rounded_vertical_gradient_cpu(
                 } else { 1.0 };
                 if cov <= 0.0 { continue; }
                 if let Some(dst) = target.pixel(x as u32, y as u32) {
-                    let _ = target.set_pixel(x as u32, y as u32, blend_pixel_over(dst, color, cov));
+                    let _ = target.set_pixel(x as u32, y as u32, blend_pixel_over(dst, sample(x, y), cov));
                 }
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../drawing_tests/unit/widget/frame_drawing.rs"]
+mod drawing_tests;

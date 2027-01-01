@@ -6,7 +6,8 @@ use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::event_controller::{EventController, EventControllerClass, PropagationPhase};
 use crate::gdk_event::{GdkEvent, GdkEventMask, GdkEventPayload, GdkEventType};
 use crate::gdk_keymap::{GdkKeyTranslation, GdkKeymap, GdkKeymapKey, GdkModifierIntent};
-use crate::geometry::GdkRectangle;
+use crate::geometry::{GdkRectangle, PixelRect};
+use crate::theme::AccentColor;
 use crate::gesture::{EventSequenceState, GesturePan, GesturePanDirection};
 use crate::identity::OwnerId;
 use crate::image::{Image, ImageGicon, ImageIcon, ImageIconProvider, ImageIconRequest, ImagePixels};
@@ -27,7 +28,7 @@ use crate::widget_layout::{
 };
 use crate::widget_object::{OwnedWidget, WidgetObject, WidgetValueInterfaces};
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::rc::{Rc, Weak};
@@ -47,7 +48,7 @@ pub const ACCEL_META: u32 = 1 << 28;
 pub const ACCEL_RELEASE: u32 = 1 << 30;
 pub(crate) const ACCEL_MODIFIER_MASK: u32 = 0x5c00_1fff;
 const DEFAULT_ACCEL_MOD_MASK: u32 = ACCEL_CONTROL | ACCEL_SHIFT | ACCEL_ALT | ACCEL_SUPER | ACCEL_HYPER | ACCEL_META;
-const NO_KEY: AcceleratorKey = AcceleratorKey { keyval: 0, modifiers: 0 };
+pub(crate) const NO_KEY: AcceleratorKey = AcceleratorKey { keyval: 0, modifiers: 0 };
 
 fn act_err(kind: ErrorKind, detail: &'static str) -> ToolkitError { ToolkitError::new(ErrorDomain::Action, kind, detail) }
 fn lbl_err(kind: ErrorKind, detail: &'static str) -> ToolkitError { ToolkitError::new(ErrorDomain::Label, kind, detail) }
@@ -60,13 +61,15 @@ pub(crate) fn alt_word_direction(keyval: u32, state: u32) -> Option<i32> {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct AcceleratorKey { pub keyval: u32, pub modifiers: u32 }
 
+const ACCEL_MODIFIER_NAMES: [(u32, &str); 10] = [
+    (ACCEL_CONTROL, "Ctrl"), (ACCEL_SHIFT, "Shift"), (ACCEL_ALT, "Alt"),
+    (ACCEL_MOD2, "Mod2"), (ACCEL_MOD3, "Mod3"), (ACCEL_MOD4, "Mod4"), (ACCEL_MOD5, "Mod5"),
+    (ACCEL_SUPER, "Super"), (ACCEL_HYPER, "Hyper"), (ACCEL_META, "Meta"),
+];
+
 pub fn accelerator_get_label(key: AcceleratorKey) -> String {
     let (mut out, mut seen) = (String::new(), false);
-    for (mask, name) in [
-        (ACCEL_SHIFT, "Shift"), (ACCEL_CONTROL, "Ctrl"), (ACCEL_ALT, "Alt"),
-        (ACCEL_MOD2, "Mod2"), (ACCEL_MOD3, "Mod3"), (ACCEL_MOD4, "Mod4"), (ACCEL_MOD5, "Mod5"),
-        (ACCEL_SUPER, "Super"), (ACCEL_HYPER, "Hyper"), (ACCEL_META, "Meta"),
-    ] {
+    for (mask, name) in ACCEL_MODIFIER_NAMES {
         if key.modifiers & mask == 0 { continue; }
         if seen { out.push('+'); }
         out.push_str(name);
@@ -668,7 +671,7 @@ impl<'a> AcceleratorMapScanner<'a> {
     }
 }
 
-const ACCELERATOR_LABEL_PADDING: u32 = 20;
+const ACCELERATOR_LABEL_PADDING: i32 = 20;
 
 struct AcceleratorLabelBinding { group: AcceleratorGroup, handler: HandlerId }
 impl Drop for AcceleratorLabelBinding { fn drop(&mut self) { self.group.disconnect_changed(self.handler); } }
@@ -686,11 +689,40 @@ impl Drop for AcceleratorLabelWidgetLifetime {
     }
 }
 
-struct AcceleratorLabelInner {
-    body: WidgetBox,
+/// Visual presentation only. Changing this never changes a shortcut binding.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AcceleratorLabelStyle {
+    /// One neutral group with a divider between keys.
+    #[default]
+    Segmented,
+    /// Verbose modifiers with plus signs and a colored final key.
+    AccentKey,
+    /// Show the command alone.
+    Hidden,
+}
+
+struct KeyPart {
+    id: WidgetBoxChildId,
     label: Label,
-    accelerator: Label,
-    accel_string_width: Cell<u16>,
+    width: Cell<i32>,
+}
+
+// A single chord, either following a menu caption or inside a shortcut reference.
+struct KeyRowInner {
+    body: WidgetBox,
+    caption: Option<Label>,
+    parts: RefCell<Vec<KeyPart>>,
+    style: Cell<AcceleratorLabelStyle>,
+    key_accent: Cell<Option<AccentColor>>,
+    key_column: Cell<i32>,
+}
+
+#[derive(Clone)]
+struct KeyRow(Rc<KeyRowInner>);
+
+struct AcceleratorLabelInner {
+    row: KeyRow,
+    label: Label,
     key: Cell<AcceleratorKey>,
     closure: RefCell<Option<AcceleratorClosure>>,
     widget: RefCell<Option<WeakWidgetState>>,
@@ -703,38 +735,35 @@ struct AcceleratorLabelInner {
 
 impl Drop for AcceleratorLabelInner {
     fn drop(&mut self) {
-        if let Some(h) = self.destroy_handler.take() { self.body.widget().disconnect_changed(h); }
-        if let Some(h) = self.settings_handler.take() { self.body.widget().disconnect_settings_changed(h); }
+        if let Some(h) = self.destroy_handler.take() { self.row.widget_state().disconnect_changed(h); }
+        if let Some(h) = self.settings_handler.take() { self.row.widget_state().disconnect_settings_changed(h); }
     }
 }
 
-struct AcceleratorLabelWidthClass { owner: Rc<RefCell<Weak<AcceleratorLabelInner>>>, parent: Rc<dyn WidgetClass> }
+struct KeyRowClass { owner: Rc<RefCell<Weak<KeyRowInner>>>, parent: Rc<dyn WidgetClass> }
 
-impl AcceleratorLabelWidthClass {
-    fn owner(&self) -> Option<AcceleratorLabel> { self.owner.borrow().upgrade().map(AcceleratorLabel) }
-    fn caption_width(&self, w: &WidgetState, h: Option<i32>) -> WidgetAxisSize {
-        let size = self.parent.preferred_size(w, WidgetLayoutAxis::Horizontal, h.unwrap_or(-1));
-        let Some(owner) = self.owner() else { return size; };
-        if let Ok(aw) = owner.0.accelerator.rendered_text_width() { owner.0.accel_string_width.set(aw as u16); }
-        owner.0.label.widget().preferred_axis(WidgetLayoutAxis::Horizontal, h.unwrap_or(-1)).unwrap_or(size)
-    }
-    fn allocate_parts(&self, w: &WidgetState, alloc: GdkRectangle, bl: i32) -> Result<bool, ToolkitError> {
-        let Some(o) = self.owner() else { return Ok(false); };
-        let (lbl, acc) = (o.0.label.widget(), o.0.accelerator.widget());
-        let (aw, res) = (i32::from(o.0.accel_string_width.get()), i32::try_from(o.get_accel_width()).unwrap_or(i32::MAX));
-        let fits = res > 0 && alloc.width >= lbl.preferred_axis(WidgetLayoutAxis::Horizontal, -1)?.natural.saturating_add(res);
-        let rtl = w.direction() == WidgetLayoutDirection::RightToLeft;
-        let (mut cb, mut ab) = (alloc, alloc);
-        if fits {
-            cb.width -= res; ab.width = aw;
-            if rtl { cb.x += res; } else { ab.x += alloc.width - aw; }
-        } else {
-            ab.x += if rtl { 0 } else { alloc.width }; ab.width = 0;
+impl KeyRowClass {
+    fn owner(&self) -> Option<KeyRow> { self.owner.borrow().upgrade().map(KeyRow) }
+    fn caption_width(&self, w: &WidgetState, h: i32) -> WidgetAxisSize {
+        let Some(owner) = self.owner() else {
+            return self.parent.preferred_size(w, WidgetLayoutAxis::Horizontal, h);
+        };
+        let parts = owner.0.parts.borrow();
+        for (i, part) in parts.iter().enumerate() {
+            let text = part.label.rendered_text_width().unwrap_or_default() as i32;
+            let width = if i + 1 == parts.len() { (text + 10).max(26) }
+                else if owner.style() == AcceleratorLabelStyle::AccentKey { text + 5 }
+                else { (text + 12).max(36) };
+            part.width.set(width);
         }
-        w.set_allocation(alloc)?;
-        lbl.size_allocate_with_baseline(cb, bl)?;
-        acc.size_allocate_with_baseline(ab, bl)?;
-        Ok(true)
+        // The popup reserves the shortcut column once for all its rows.
+        if let Some(label) = &owner.0.caption {
+            label.widget().preferred_axis(WidgetLayoutAxis::Horizontal, h)
+                .unwrap_or_else(|_| self.parent.preferred_size(w, WidgetLayoutAxis::Horizontal, h))
+        } else {
+            let width = parts.iter().map(|p| p.width.get()).sum();
+            WidgetAxisSize { minimum: width, natural: width }
+        }
     }
 }
 
@@ -744,18 +773,85 @@ macro_rules! fwd_parent {
     };
 }
 
-impl WidgetClass for AcceleratorLabelWidthClass {
+impl WidgetClass for KeyRowClass {
     fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { self.parent.map(w) }
     fn unmap<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { self.parent.unmap(w) }
     fn preferred_size(&self, w: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize {
         if axis == WidgetLayoutAxis::Horizontal {
-            self.caption_width(w, (for_size >= 0).then_some(for_size))
+            self.caption_width(w, for_size)
         } else {
             self.parent.preferred_size(w, axis, for_size)
         }
     }
-    fn size_allocate(&self, w: &WidgetState, a: GdkRectangle, bl: i32) -> Result<(), ToolkitError> {
-        if self.allocate_parts(w, a, bl)? { Ok(()) } else { self.parent.size_allocate(w, a, bl) }
+    fn size_allocate(&self, w: &WidgetState, alloc: GdkRectangle, bl: i32) -> Result<(), ToolkitError> {
+        let Some(o) = self.owner() else { return self.parent.size_allocate(w, alloc, bl); };
+        w.set_allocation(alloc)?;
+        let (prefix, key) = o.column_widths();
+        let end = key.max(o.0.key_column.get());
+        let mut rect = alloc;
+        let mut fits = true;
+        if let Some(label) = &o.0.caption {
+            let width = prefix + end;
+            fits = key > 0 && alloc.width >= label.widget().preferred_axis(WidgetLayoutAxis::Horizontal, -1)?.natural + width;
+            let mut caption = alloc;
+            if fits {
+                caption.width -= width;
+                if w.direction() == WidgetLayoutDirection::RightToLeft { caption.x += width; }
+                else { rect.x += caption.width + ACCELERATOR_LABEL_PADDING; }
+            }
+            label.widget().size_allocate_with_baseline(caption, bl)?;
+        }
+        let parts = o.0.parts.borrow();
+        for (i, part) in parts.iter().enumerate() {
+            rect.width = if !fits { 0 } else if i + 1 == parts.len() { end } else { part.width.get() };
+            part.label.widget().size_allocate_with_baseline(rect, -1)?;
+            rect.x += rect.width;
+        }
+        Ok(())
+    }
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+        let Some(owner) = self.owner() else { return self.parent.draw(draw); };
+        let ctx = &draw.context;
+        if let Some(label) = &owner.0.caption {
+            crate::container::draw_raster_child(label.widget(), ctx)
+                .map_err(|e| ToolkitError::message(ErrorDomain::Label, ErrorKind::Render, e.to_string()))?;
+        }
+        let Some(bounds) = owner.key_bounds()? else { return Ok(false); };
+        let verbose = owner.style() == AcceleratorLabelStyle::AccentKey;
+        let parts = owner.0.parts.borrow();
+        let first = parts[0].label.widget().allocation();
+        if ctx.clip.right() <= i64::from(first.x) || ctx.clip.x() >= bounds.right() { return Ok(false); }
+        let theme = crate::theme::current_theme();
+        let p = theme.palette;
+        let enabled = draw.widget.is_effectively_sensitive();
+        let custom = owner.0.key_accent.get();
+        let accent = custom.map_or(theme.resolved_accent, |c| c.resolve(theme.variant, p.surfaces.popup));
+        let neutral = theme.button_face().mix(p.surfaces.popup, 0.32);
+        let edge = p.borders.strong.mix(p.surfaces.popup, 0.22);
+        let (face, border, ink) = if !enabled {
+            (neutral, p.borders.subtle, p.text.disabled)
+        } else if verbose {
+            (accent.base, accent.active, accent.on_accent)
+        } else if custom.is_some() {
+            (accent.soft, accent.focus_ring, accent.on_soft)
+        } else {
+            (neutral, edge, p.text.primary)
+        };
+        if ctx.clip.intersection(bounds).is_some()
+            && !ctx.fill_rounded_box(bounds, 4.0, face.pixel(), 1, border.pixel())? {
+            ctx.fill(bounds, face.pixel())?;
+        }
+        for (i, part) in parts.iter().enumerate() {
+            let r = part.label.widget().allocation();
+            if ctx.clip.right() <= i64::from(r.x) { break; }
+            if ctx.clip.x() >= i64::from(r.x + r.width) { continue; }
+            if !verbose && i > 0 && bounds.height() > 6 {
+                ctx.fill(PixelRect::new(r.x.into(), bounds.y() + 3, 1, bounds.height() - 6)?, border.pixel())?;
+            }
+            let color = if verbose && i + 1 < parts.len() && enabled { p.text.secondary } else { ink };
+            part.label.draw_caption(ctx, color.profiled())?;
+        }
+        Ok(false)
     }
     fwd_parent! {
         fn get_request_mode(&self, w: &WidgetState) -> WidgetRequestMode;
@@ -765,8 +861,92 @@ impl WidgetClass for AcceleratorLabelWidthClass {
         fn adjust_size_allocation(&self, w: &WidgetState, a: WidgetLayoutAxis, al: WidgetAxisAllocation) -> Result<WidgetAxisAllocation, ToolkitError>;
         fn adjust_baseline_request(&self, w: &WidgetState, b: WidgetBaselines) -> Result<WidgetBaselines, ToolkitError>;
         fn adjust_baseline_allocation(&self, w: &WidgetState, b: i32) -> Result<i32, ToolkitError>;
-        fn draw(&self, d: &WidgetDraw) -> Result<bool, ToolkitError>;
+
         fn destroy(&self, w: &WidgetState) -> ();
+    }
+}
+
+impl WidgetObject for KeyRow {
+    fn widget_state(&self) -> WidgetState { self.0.body.widget() }
+    fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> { self.0.body.show_all_children() }
+}
+
+impl KeyRow {
+    fn new(caption: Option<Label>) -> Result<Self, ToolkitError> {
+        let owner = Rc::new(RefCell::new(Weak::new()));
+        let src = owner.clone();
+        let body = WidgetBox::with_internal_class_wrapper(BoxOrientation::Horizontal, 0, move |parent| {
+            Rc::new(KeyRowClass { owner: src, parent })
+        });
+        if let Some(label) = &caption {
+            body.widget().set_constructed_type("GtkAccelLabel", "label");
+            label.widget().show()?;
+            body.pack_start(OwnedWidget::new(label.clone()), true, true, 0)?;
+        }
+        let row = Self(Rc::new(KeyRowInner {
+            body, caption, parts: RefCell::default(), style: Cell::default(),
+            key_accent: Cell::default(), key_column: Cell::default(),
+        }));
+        *owner.borrow_mut() = Rc::downgrade(&row.0);
+        Ok(row)
+    }
+
+    fn style(&self) -> AcceleratorLabelStyle { self.0.style.get() }
+    fn set_key_accent(&self, color: Option<AccentColor>) -> Result<(), ToolkitError> {
+        if self.0.key_accent.replace(color) != color && self.0.body.widget().is_effectively_visible() { self.redraw_keys()?; }
+        Ok(())
+    }
+
+    fn key_bounds(&self) -> Result<Option<PixelRect>, ToolkitError> {
+        let parts = self.0.parts.borrow();
+        let Some(last) = parts.last() else { return Ok(None); };
+        let key = last.label.widget().allocation();
+        // The widget allocator clamps a zero-width (hidden) child to one pixel.
+        if key.width < last.width.get() || last.width.get() == 0 { return Ok(None); }
+        let x = if self.style() == AcceleratorLabelStyle::AccentKey { key.x }
+            else { parts[0].label.widget().allocation().x };
+        let h = key.height.min(21);
+        let y = key.y + (key.height - h) / 2;
+        Ok(Some(PixelRect::new(x.into(), y.into(), (key.x + key.width - x) as u32, h as u32)?))
+    }
+
+    fn redraw_keys(&self) -> Result<(), ToolkitError> {
+        if let Some(r) = self.key_bounds()? {
+            let w = self.0.body.widget();
+            let a = w.allocation();
+            w.queue_draw_area(r.x() as i32 - a.x, r.y() as i32 - a.y, r.width() as i32, r.height() as i32)?;
+        }
+        Ok(())
+    }
+    fn column_widths(&self) -> (i32, i32) {
+        let parts = self.0.parts.borrow();
+        let Some((last, mods)) = parts.split_last() else { return (0, 0); };
+        (ACCELERATOR_LABEL_PADDING + mods.iter().map(|m| m.width.get()).sum::<i32>(), last.width.get())
+    }
+
+    fn set_parts(&self, mut tokens: Vec<String>) -> Result<(), ToolkitError> {
+        let inner = &self.0;
+        if self.style() == AcceleratorLabelStyle::AccentKey
+            && let Some((_, modifiers)) = tokens.split_last_mut() {
+            for text in modifiers { text.push_str(" +"); }
+        }
+        while inner.parts.borrow().len() > tokens.len() {
+            let part = inner.parts.borrow_mut().pop().unwrap();
+            inner.body.remove(part.id)?;
+        }
+        for (i, text) in tokens.into_iter().enumerate() {
+            let existing = inner.parts.borrow().get(i).map(|p| p.label.clone());
+            if let Some(label) = existing {
+                if label.snapshot().text.as_ref() != text { label.set_text(text)?; }
+            } else {
+                let label = Label::new_css_subnode(text, "GtkAccelLabelAccelerator", "accelerator");
+                label.set_xalign(0.5);
+                label.widget().show()?;
+                let id = inner.body.pack_start(OwnedWidget::new(label.clone()), false, true, 0)?;
+                inner.parts.borrow_mut().push(KeyPart { id, label, width: Cell::new(0) });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -774,75 +954,94 @@ impl WidgetClass for AcceleratorLabelWidthClass {
 pub struct AcceleratorLabel(Rc<AcceleratorLabelInner>);
 
 impl WidgetObject for AcceleratorLabel {
-    fn widget_state(&self) -> WidgetState { self.0.body.widget() }
+    fn widget_state(&self) -> WidgetState { self.0.row.widget_state() }
     fn value_interfaces(&self) -> WidgetValueInterfaces { WidgetValueInterfaces { label: Some(self.label()), ..Default::default() } }
-    fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> { WidgetObject::show_all_children(&self.0.body) }
+    fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> { self.0.row.show_all_children() }
 }
 
 impl AcceleratorLabel {
     pub fn new(text: &str, _policy: AcceleratorPolicy) -> Result<Self, ToolkitError> {
-        let owner = Rc::new(RefCell::new(Weak::new()));
-        let src = owner.clone();
-        let body = WidgetBox::with_internal_class_wrapper(BoxOrientation::Horizontal, ACCELERATOR_LABEL_PADDING as i16, move |parent| {
-            Rc::new(AcceleratorLabelWidthClass { owner: src, parent })
-        });
-        body.widget().set_constructed_type("GtkAccelLabel", "label");
         let label = Label::new(text);
         label.set_xalign(0.0);
-        let accelerator = Label::new_css_subnode("", "GtkAccelLabelAccelerator", "accelerator");
-        accelerator.set_xalign(1.0);
-        label.widget().set_visible(true)?;
-        accelerator.widget().set_visible(true)?;
-        body.pack_start(OwnedWidget::new(label.clone()), true, true, 0)?;
-        body.pack_end(OwnedWidget::new(accelerator.clone()), false, false, 0)?;
+        let row = KeyRow::new(Some(label.clone()))?;
         let inst = Self(Rc::new(AcceleratorLabelInner {
-            body, label, accelerator, accel_string_width: Cell::new(0), key: Cell::new(NO_KEY),
-            closure: RefCell::new(None), widget: RefCell::new(None), binding: RefCell::new(None),
-            widget_binding: RefCell::new(None), settings_handler: Cell::new(None),
-            destroy_handler: Cell::new(None), changed: Signal::new(),
+            row, label, key: Cell::new(NO_KEY),
+            closure: RefCell::default(), widget: RefCell::default(), binding: RefCell::default(),
+            widget_binding: RefCell::default(), settings_handler: Cell::default(),
+            destroy_handler: Cell::default(), changed: Signal::new(),
         }));
-        *owner.borrow_mut() = Rc::downgrade(&inst.0);
         let w = Rc::downgrade(&inst.0);
-        inst.0.settings_handler.set(Some(inst.0.body.widget().connect_settings_changed(move |_| {
+        inst.0.settings_handler.set(Some(inst.widget_state().connect_settings_changed(move |_| {
             if let Some(i) = w.upgrade() { let _ = AcceleratorLabel(i).refetch(); }
         })?));
         let w = Rc::downgrade(&inst.0);
-        inst.0.destroy_handler.set(Some(inst.0.body.widget().connect_changed(move |e| {
-            if matches!(e, WidgetChange::Destroyed) {
-                if let Some(i) = w.upgrade() {
-                    let watched = i.widget.take().is_some();
-                    i.widget_binding.take(); i.binding.take();
-                    if watched { AcceleratorLabel(i).notify("accel-widget"); }
-                }
+        inst.0.destroy_handler.set(Some(inst.widget_state().connect_changed(move |e| {
+            if matches!(e, WidgetChange::Destroyed) && let Some(i) = w.upgrade() {
+                let watched = i.widget.take().is_some();
+                i.widget_binding.take(); i.binding.take();
+                if watched { AcceleratorLabel(i).notify("accel-widget"); }
             }
         })?));
         Ok(inst)
     }
 
     pub fn label(&self) -> Label { self.0.label.clone() }
-    pub(crate) fn get_accel(&self) -> AcceleratorKey { self.0.key.get() }
-    pub(crate) fn get_accel_width(&self) -> u32 {
-        let w = u32::from(self.0.accel_string_width.get());
-        if w == 0 { 0 } else { w + ACCELERATOR_LABEL_PADDING }
+    pub fn style(&self) -> AcceleratorLabelStyle { self.0.row.style() }
+    pub fn set_style(&self, style: AcceleratorLabelStyle) -> Result<(), ToolkitError> {
+        if self.0.row.0.style.replace(style) == style { return Ok(()); }
+        self.synchronize()?;
+        // A single key has no modifier text to trigger a layout change.
+        if self.0.row.0.parts.borrow().len() == 1 { self.0.row.redraw_keys()?; }
+        Ok(())
     }
+    pub fn key_accent(&self) -> Option<AccentColor> { self.0.row.0.key_accent.get() }
+    /// Tint the segmented group or fill the final key in AccentKey mode.
+    /// None restores the theme default without changing any other control.
+    pub fn set_key_accent(&self, color: Option<AccentColor>) -> Result<(), ToolkitError> {
+        self.0.row.set_key_accent(color)
+    }
+
+    pub(crate) fn column_widths(&self) -> (i32, i32) { self.0.row.column_widths() }
+
+    pub(crate) fn set_key_column(&self, width: i32) { self.0.row.0.key_column.set(width); }
     fn get_accel_widget(&self) -> Option<WidgetState> { self.0.widget.borrow().as_ref().and_then(|w| w.upgrade()) }
     fn notify(&self, name: &'static str) { self.0.changed.emit(&name); }
     pub fn refetch(&self) -> Result<bool, ToolkitError> { self.synchronize()?; Ok(false) }
     pub fn connect_changed(&self, cb: impl Fn(&&'static str) + 'static) -> HandlerId { self.0.changed.connect(cb) }
     pub fn disconnect_changed(&self, h: HandlerId) -> bool { self.0.changed.disconnect(h) }
-    pub fn set_accel(&self, key: AcceleratorKey) -> Result<(), ToolkitError> { self.0.key.set(key); self.synchronize()?; self.notify("accel"); Ok(()) }
+    pub fn set_accel(&self, key: AcceleratorKey) -> Result<(), ToolkitError> {
+        if self.0.key.replace(key) == key { return Ok(()); }
+        self.synchronize()?;
+        self.notify("accel");
+        Ok(())
+    }
 
     fn synchronize(&self) -> Result<(), ToolkitError> {
-        let (closure, manual) = (self.0.closure.borrow().clone(), self.get_accel());
-        let key = if manual.keyval != 0 { Some(manual) } else {
-            closure.as_ref().and_then(|c| c.group()?.find(|e| e.closure.id() == c.id()))
-                .filter(|e| e.flags.contains(AcceleratorFlags::VISIBLE)).map(|e| e.key)
-        };
-        let enabled = !matches!(self.0.body.widget().bound_settings()?.map(|s| s.get("gtk-enable-accels")), Some(Ok(crate::settings::SettingValue::Boolean(false))));
-        let text = match key { _ if !enabled => String::new(), Some(k) => accelerator_get_label(k), None if closure.is_some() => "-/-".to_owned(), None => String::new() };
-        self.0.accelerator.set_text(text)?;
-        self.0.body.widget().queue_resize()?;
-        Ok(())
+        use crate::settings::SettingValue;
+        let inner = &self.0;
+        let mut tokens = Vec::new();
+        if self.style() != AcceleratorLabelStyle::Hidden
+            && !matches!(self.widget_state().bound_settings()?.map(|s| s.get("gtk-enable-accels")), Some(Ok(SettingValue::Boolean(false))))
+        {
+            let manual = inner.key.get();
+            let closure = inner.closure.borrow();
+            let binding = (manual.keyval != 0).then_some(manual).or_else(|| {
+                let c = closure.as_ref()?;
+                c.group()?.find(|e| e.closure.id() == c.id())
+                    .filter(|e| e.flags.contains(AcceleratorFlags::VISIBLE)).map(|e| e.key)
+            });
+            if let Some(key) = binding {
+                // Use the binding itself so a literal '+' remains a single key.
+                for (mask, name) in ACCEL_MODIFIER_NAMES {
+                    if key.modifiers & mask != 0 {
+                        tokens.push(name.to_owned());
+                    }
+                }
+                let name = accelerator_get_label(AcceleratorKey { modifiers: 0, ..key });
+                if !name.is_empty() { tokens.push(name); }
+            } else if closure.is_some() { tokens.push("-/-".to_owned()); }
+        }
+        inner.row.set_parts(tokens)
     }
 
     pub(crate) fn set_accel_widget(&self, widget: Option<&WidgetState>) -> Result<(), ToolkitError> {
@@ -1078,19 +1277,28 @@ impl BindingEntry {
 
 const SHORTCUT_LABEL_SPACING: i16 = 6;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ShortcutLabelRole { Keycap, Separator, Disabled }
-
 struct ShortcutLabelInner {
-    body: WidgetBox, accelerator: RefCell<Option<String>>, disabled: RefCell<Option<String>>,
-    translations: RefCell<TranslationContext>, policy: AcceleratorPolicy,
+    body: WidgetBox,
+    accelerator: RefCell<Option<String>>,
+    translations: RefCell<TranslationContext>,
+    policy: AcceleratorPolicy,
+    style: Cell<AcceleratorLabelStyle>,
+    key_accent: Cell<Option<AccentColor>>,
 }
+
+/// Keyboard shortcut for help views. A space separates alternatives, `...`
+/// denotes a range, `+` a sequence and `&` simultaneous chords.
 #[derive(Clone)]
-pub(crate) struct ShortcutLabel(Rc<ShortcutLabelInner>);
+pub struct ShortcutLabel(Rc<ShortcutLabelInner>);
 
 impl WidgetObject for ShortcutLabel {
     fn widget_state(&self) -> WidgetState { self.widget() }
-    fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> { WidgetObject::show_all_children(&self.0.body) }
+    fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> { self.0.body.show_all_children() }
+}
+
+enum ShortcutPart {
+    Chord(Vec<String>),
+    Separator(&'static str),
 }
 
 impl ShortcutLabel {
@@ -1098,82 +1306,115 @@ impl ShortcutLabel {
         let body = WidgetBox::new(BoxOrientation::Horizontal, SHORTCUT_LABEL_SPACING);
         body.widget().set_direction(Some(WidgetLayoutDirection::LeftToRight))?;
         body.widget().set_constructed_type("GtkShortcutLabel", "box");
-        let lbl = Self(Rc::new(ShortcutLabelInner {
-            body, policy, accelerator: RefCell::new(None), disabled: RefCell::new(None), translations: RefCell::new(TranslationContext::new()),
+        let label = Self(Rc::new(ShortcutLabelInner {
+            body, policy, accelerator: RefCell::default(), translations: RefCell::new(TranslationContext::new()),
+            style: Cell::default(), key_accent: Cell::default(),
         }));
-        lbl.rebuild()?;
-        lbl.set_accelerator(accel)?;
-        Ok(lbl)
+        label.set_accelerator(accel)?;
+        Ok(label)
     }
+
     pub fn widget(&self) -> WidgetState { self.0.body.widget() }
-    pub(crate) fn get_accelerator(&self) -> Option<String> { self.0.accelerator.borrow().clone() }
+    pub fn get_accelerator(&self) -> Option<String> { self.0.accelerator.borrow().clone() }
     pub fn set_accelerator(&self, value: Option<&str>) -> Result<(), ToolkitError> {
-        self.0.body.widget().ensure_live()?;
+        self.widget().ensure_live()?;
         if self.0.accelerator.borrow().as_deref() == value { return Ok(()); }
+        let parts = self.parse(value)?;
         self.0.accelerator.replace(value.map(str::to_owned));
-        self.rebuild()
+        self.update(parts)
     }
-    fn rebuild(&self) -> Result<(), ToolkitError> {
-        let tokens = {
-            let tr = self.0.translations.borrow();
-            let t = |m: &str| tr.translate_with_context(Some(GTK_COMPAT_TRANSLATION_DOMAIN), "keyboard label", m);
-            shortcut_label_tokens(self.0.accelerator.borrow().as_deref(), self.0.disabled.borrow().as_deref(), &self.0.policy, &t)
-                .map_err(|e| ToolkitError::message(ErrorDomain::Label, ErrorKind::Io, format!("shortcut label: translation: {e:?}")))?.0
-        };
-        for c in self.0.body.snapshot().children.into_iter().rev() { self.0.body.remove(c.id)?; c.widget.destroy(); }
-        for (role, text, modifier) in tokens {
-            let lbl = Label::new(&text);
-            let ctx = lbl.widget().get_style_context().map_err(section_service)?;
-            if role == ShortcutLabelRole::Keycap { ctx.add_class("keycap").map_err(section_service)?; lbl.set_use_markup(true)?; }
-            else { ctx.add_class("dim-label").map_err(section_service)?; }
-            lbl.widget().show()?;
-            if modifier { lbl.widget().set_size_request(50, -1); }
-            self.0.body.pack_start(OwnedWidget::new(lbl), false, true, 0)?;
+
+    pub fn style(&self) -> AcceleratorLabelStyle { self.0.style.get() }
+    pub fn set_style(&self, style: AcceleratorLabelStyle) -> Result<(), ToolkitError> {
+        if self.style() == style { return Ok(()); }
+        self.0.style.set(style);
+        self.refresh()
+    }
+
+    pub fn key_accent(&self) -> Option<AccentColor> { self.0.key_accent.get() }
+    /// Tint each segmented chord or just its last key. None restores the theme.
+    pub fn set_key_accent(&self, color: Option<AccentColor>) -> Result<(), ToolkitError> {
+        if self.0.key_accent.replace(color) == color { return Ok(()); }
+        for child in self.0.body.show_all_children()? {
+            if let Some(row) = child.downcast_ref::<KeyRow>() { row.set_key_accent(color)?; }
         }
         Ok(())
     }
-}
 
-type ShortcutLabelTokens = Vec<(ShortcutLabelRole, String, bool)>;
+    fn refresh(&self) -> Result<(), ToolkitError> {
+        if self.0.accelerator.borrow().is_none() { return Ok(()); }
+        let parts = self.parse(self.0.accelerator.borrow().as_deref())?;
+        self.update(parts)
+    }
 
-fn shortcut_label_tokens(
-    accel: Option<&str>, disabled: Option<&str>, policy: &AcceleratorPolicy,
-    translate: &dyn Fn(&str) -> Result<String, LocaleError>,
-) -> Result<(ShortcutLabelTokens, Option<ToolkitError>), LocaleError> {
-    let mut tokens = Vec::new();
-    let Some(accel) = accel.filter(|v| !v.is_empty()) else {
-        tokens.push((ShortcutLabelRole::Disabled, disabled.unwrap_or("").to_owned(), false));
-        return Ok((tokens, None));
-    };
-    for (ai, alt) in accel.split(' ').enumerate() {
-        if ai != 0 { tokens.push((ShortcutLabelRole::Separator, "/".to_owned(), false)); }
-        let (first, last) = alt.split_once("...").map_or((alt, None), |(a, b)| (a, Some(b)));
-        for (ri, ep) in std::iter::once(first).chain(last).enumerate() {
-            if ri != 0 { tokens.push((ShortcutLabelRole::Separator, "⋯".to_owned(), false)); }
-            for seq in ep.split('+') {
-                for (ci, chord) in seq.split('&').enumerate() {
-                    let key = match policy.parse(chord) {
-                        Ok(k) if k != NO_KEY => k,
-                        Ok(_) => return Ok((tokens, Some(act_err(ErrorKind::InvalidText, "accelerator: invalid syntax")))),
-                        Err(e) => return Ok((tokens, Some(e))),
-                    };
-                    if ci != 0 { tokens.push((ShortcutLabelRole::Separator, "+".to_owned(), false)); }
-                    let mut caps = Vec::new();
-                    for (bit, name, tr) in [
-                        (ACCEL_SHIFT, "Shift", true), (ACCEL_CONTROL, "Ctrl", true), (ACCEL_ALT, "Alt", true),
-                        (ACCEL_MOD2, "Mod2", false), (ACCEL_MOD3, "Mod3", false), (ACCEL_MOD4, "Mod4", false), (ACCEL_MOD5, "Mod5", false),
-                        (ACCEL_SUPER, "Super", true), (ACCEL_HYPER, "Hyper", true), (ACCEL_META, "Meta", true),
-                    ] { if key.modifiers & bit != 0 { caps.push((if tr { translate(name)? } else { name.to_owned() }, true)); } }
-                    if key.keyval != 0 { caps.push((shortcut_key_caption(key.keyval, translate)?, false)); }
-                    for (idx, (cap, m)) in caps.into_iter().enumerate() {
-                        if idx != 0 { tokens.push((ShortcutLabelRole::Separator, "+".to_owned(), false)); }
-                        tokens.push((ShortcutLabelRole::Keycap, cap, m));
+    fn parse(&self, value: Option<&str>) -> Result<Vec<ShortcutPart>, ToolkitError> {
+        let mut parts = Vec::new();
+        let tr = self.0.translations.borrow();
+        let translate = |s: &str| tr.translate_with_context(Some(GTK_COMPAT_TRANSLATION_DOMAIN), "keyboard label", s);
+        let error = |e| ToolkitError::message(ErrorDomain::Label, ErrorKind::Io, format!("shortcut label: translation: {e:?}"));
+        for (a, alt) in value.unwrap_or_default().split_whitespace().enumerate() {
+            if a != 0 { parts.push(ShortcutPart::Separator("/")); }
+            for (r, end) in alt.splitn(2, "...").enumerate() {
+                if r != 0 { parts.push(ShortcutPart::Separator("⋯")); }
+                for seq in end.split('+') {
+                    for (i, chord) in seq.split('&').enumerate() {
+                        if i != 0 { parts.push(ShortcutPart::Separator("+")); }
+                        let key = self.0.policy.parse(chord)?;
+                        if key == NO_KEY { return Err(act_err(ErrorKind::InvalidText, "accelerator: invalid syntax")); }
+                        let mut caps = Vec::new();
+                        for (mask, name) in ACCEL_MODIFIER_NAMES {
+                            if key.modifiers & mask != 0 {
+                                caps.push(translate(name).map_err(error)?);
+                            }
+                        }
+                        if key.keyval != 0 { caps.push(shortcut_key_caption(key.keyval, &translate).map_err(error)?); }
+                        parts.push(ShortcutPart::Chord(caps));
                     }
                 }
             }
         }
+        Ok(parts)
     }
-    Ok((tokens, None))
+
+    fn update(&self, mut parts: Vec<ShortcutPart>) -> Result<(), ToolkitError> {
+        if self.style() == AcceleratorLabelStyle::Hidden { parts.clear(); }
+        // Pack from the trailing edge so a size group aligns the final keys.
+        let body = &self.0.body;
+        let mut old = body.snapshot().children.into_iter();
+        for part in parts.into_iter().rev() {
+            let next = old.as_slice().first().map(|c| &c.object);
+            let child = match part {
+                ShortcutPart::Chord(caps) => {
+                    let existing = next.and_then(|c| c.downcast_ref::<KeyRow>());
+                    let row = match existing { Some(r) => r.clone(), None => KeyRow::new(None)? };
+                    let changed = row.0.style.replace(self.style()) != self.style();
+                    row.0.key_accent.set(self.key_accent());
+                    row.set_parts(caps)?;
+                    if existing.is_some() {
+                        if changed && row.widget_state().is_effectively_visible() { row.widget_state().queue_draw()?; }
+                        old.next();
+                        continue;
+                    }
+                    OwnedWidget::new(row)
+                }
+                ShortcutPart::Separator(text) => {
+                    if let Some(label) = next.and_then(|c| c.downcast_ref::<Label>()) {
+                        if label.snapshot().text.as_ref() != text { label.set_text(text)?; }
+                        old.next();
+                        continue;
+                    }
+                    let label = Label::new(text);
+                    label.widget().get_style_context().map_err(section_service)?.add_class("dim-label").map_err(section_service)?;
+                    OwnedWidget::new(label)
+                }
+            };
+            for c in old.by_ref() { body.remove(c.id)?; }
+            child.widget_state().show()?;
+            body.pack_end(child, false, true, 0)?;
+        }
+        for c in old { body.remove(c.id)?; }
+        Ok(())
+    }
 }
 
 fn shortcut_key_caption(key: u32, translate: &dyn Fn(&str) -> Result<String, LocaleError>) -> Result<String, LocaleError> {
@@ -1199,16 +1440,16 @@ pub enum ShortcutsShortcutValue {
 #[derive(Default)]
 struct ShortcutsShortcutState {
     subtitle_set: bool, icon_set: bool, direction: ShortcutDirection, kind: ShortcutType,
-    filter: Option<WidgetLayoutDirection>, action_name: Option<String>,
+    action_name: Option<String>,
 }
 
 struct ShortcutSizeBinding { group: SizeGroup, members: Vec<SizeGroupWidgetId> }
 impl Drop for ShortcutSizeBinding { fn drop(&mut self) { for m in self.members.drain(..) { let _ = self.group.remove_widget(m); } } }
 
 struct ShortcutsShortcutInner {
-    body: WidgetBox, shortcut: ShortcutLabel, title: Label, text_body: WidgetBox, subtitle: Label, image: Image,
+    body: WidgetBox, shortcut: ShortcutLabel, title: Label, text_body: WidgetBox, subtitle: OnceCell<Label>, image: OnceCell<Image>,
     state: RefCell<ShortcutsShortcutState>, accelerator_group: RefCell<Option<ShortcutSizeBinding>>,
-    title_group: RefCell<Option<ShortcutSizeBinding>>, translations: RefCell<TranslationContext>, direction_handler: Cell<Option<HandlerId>>,
+    title_group: RefCell<Option<ShortcutSizeBinding>>, direction_handler: Cell<Option<HandlerId>>,
 }
 impl Drop for ShortcutsShortcutInner {
     fn drop(&mut self) { if let Some(h) = self.direction_handler.take() { self.body.widget().disconnect_direction_changed(h); } }
@@ -1228,27 +1469,29 @@ fn pack_start(parent: &WidgetBox, child: impl WidgetObject + 'static, expand: bo
 
 impl ShortcutsShortcut {
     pub fn new(accel: Option<&str>, title: &str, policy: AcceleratorPolicy) -> Result<Self, ToolkitError> {
-        let body = WidgetBox::new(BoxOrientation::Horizontal, SHORTCUT_LABEL_SPACING);
+        Self::with_keys(ShortcutLabel::new(accel, policy)?, title)
+    }
+
+    fn with_keys(shortcut: ShortcutLabel, title: &str) -> Result<Self, ToolkitError> {
+        let body = WidgetBox::new(BoxOrientation::Horizontal, 20);
+        body.widget().set_size_request(-1, 24);
         body.widget().set_constructed_type("GtkShortcutsShortcut", "shortcut");
-        let (shortcut, title, text_body, subtitle, image) = (
-            ShortcutLabel::new(accel, policy)?, Label::new(title),
-            WidgetBox::new(BoxOrientation::Vertical, 0), Label::new(""), Image::new(),
-        );
-        shortcut.widget().show()?; title.widget().show()?; text_body.widget().show()?;
-        title.set_xalign(0.0); subtitle.set_xalign(0.0);
-        subtitle.widget().get_style_context().map_err(section_service)?.add_class("dim-label").map_err(section_service)?;
-        for w in [shortcut.widget(), subtitle.widget().clone(), image.widget()] { w.set_no_show_all(true)?; }
-        image.set_icon_provider(Some(Rc::new(ShortcutGestureIconProvider { widget: image.widget().downgrade() })))?;
+        let title = Label::new(title);
+        let text_body = WidgetBox::new(BoxOrientation::Vertical, 0);
+        shortcut.widget().set_no_show_all(true)?;
+        shortcut.widget().show()?;
+        title.widget().show()?;
+        title.set_xalign(0.0);
+        text_body.widget().show()?;
+        text_body.widget().set_alignment(WidgetLayoutAxis::Vertical, WidgetAlignment::Center);
         pack_start(&text_body, title.clone(), false)?;
-        pack_start(&text_body, subtitle.clone(), false)?;
         pack_start(&body, shortcut.clone(), false)?;
-        pack_start(&body, image.clone(), false)?;
         pack_start(&body, text_body.clone(), true)?;
         let owner = Self(Rc::new(ShortcutsShortcutInner {
-            body, shortcut, title, text_body, subtitle, image,
+            body, shortcut, title, text_body, subtitle: OnceCell::new(), image: OnceCell::new(),
             state: RefCell::new(ShortcutsShortcutState::default()),
             accelerator_group: RefCell::new(None), title_group: RefCell::new(None),
-            translations: RefCell::new(TranslationContext::new()), direction_handler: Cell::new(None),
+            direction_handler: Cell::new(None),
         }));
         let w = Rc::downgrade(&owner.0);
         owner.0.direction_handler.set(Some(owner.widget().connect_direction_changed(move |_| {
@@ -1259,9 +1502,61 @@ impl ShortcutsShortcut {
 
     pub fn widget(&self) -> WidgetState { self.0.body.widget() }
     pub fn body(&self) -> WidgetBox { self.0.body.clone() }
-    pub(crate) fn shortcut_label(&self) -> ShortcutLabel { self.0.shortcut.clone() }
-    pub(crate) fn icon_image(&self) -> Image { self.0.image.clone() }
-    pub(crate) fn translation_context(&self) -> TranslationContext { self.0.translations.borrow().clone() }
+    pub fn shortcut_label(&self) -> ShortcutLabel { self.0.shortcut.clone() }
+    // Plain keyboard shortcuts need neither a gesture image nor a second line.
+    fn icon_image(&self) -> Result<&Image, ToolkitError> {
+        if let Some(image) = self.0.image.get() { return Ok(image); }
+        let image = Image::new();
+        image.widget().set_no_show_all(true)?;
+        image.set_icon_provider(Some(Rc::new(ShortcutGestureIconProvider { widget: image.widget().downgrade() })))?;
+        let id = self.0.body.pack_start(OwnedWidget::new(image.clone()), false, true, 0)?;
+        self.0.body.reorder_child(id, 1)?;
+        if let Some(binding) = self.0.accelerator_group.borrow_mut().as_mut() {
+            binding.members.push(binding.group.add_widget(&image.widget())?);
+        }
+        Ok(self.0.image.get_or_init(|| image))
+    }
+
+    fn set_subtitle(&self, text: Option<String>) -> Result<(), ToolkitError> {
+        let text = text.unwrap_or_default();
+        let visible = !text.is_empty();
+        if let Some(label) = self.0.subtitle.get() {
+            label.set_text(text)?;
+            label.widget().set_visible(visible)?;
+        } else if visible {
+            let label = Label::new(text);
+            label.set_xalign(0.0);
+            label.widget().set_no_show_all(true)?;
+            label.widget().get_style_context()?.add_class("dim-label")?;
+            label.widget().show()?;
+            pack_start(&self.0.text_body, label.clone(), false)?;
+            let _ = self.0.subtitle.set(label);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn search_result(&self) -> Result<Self, ToolkitError> {
+        let source = &self.0.shortcut;
+        let keys = ShortcutLabel::new(None, source.0.policy.clone())?;
+        keys.0.translations.replace(source.0.translations.borrow().clone());
+        keys.0.style.set(source.style());
+        keys.0.key_accent.set(source.key_accent());
+        keys.set_accelerator(source.get_accelerator().as_deref())?;
+        let copy = Self::with_keys(keys, &self.0.title.label())?;
+        let state = self.0.state.borrow();
+        copy.set_property("action-name", ShortcutsShortcutValue::ActionName(state.action_name.clone()))?;
+        copy.set_property("direction", ShortcutsShortcutValue::Direction(state.direction))?;
+        if state.kind != ShortcutType::Accelerator {
+            copy.set_property("shortcut-type", ShortcutsShortcutValue::Kind(state.kind))?;
+        }
+        if state.icon_set && let Some(image) = self.0.image.get() {
+            copy.icon_image()?.set_icon_provider(image.icon_provider())?;
+            copy.set_property("icon", self.property("icon")?)?;
+        }
+        if state.subtitle_set { copy.set_property("subtitle", self.property("subtitle")?)?; }
+        copy.widget().set_no_show_all(true)?;
+        Ok(copy)
+    }
 
     pub fn property(&self, name: &str) -> Result<ShortcutsShortcutValue, ToolkitError> {
         use ShortcutsShortcutValue as V;
@@ -1269,8 +1564,8 @@ impl ShortcutsShortcut {
         let sg = |b: &RefCell<Option<ShortcutSizeBinding>>| V::SizeGroup(b.borrow().as_ref().map(|x| x.group.clone()));
         Ok(match name {
             "accelerator" => V::Accelerator(self.0.shortcut.get_accelerator()), "title" => V::Title(self.0.title.label()),
-            "subtitle" => V::Subtitle(Some(self.0.subtitle.label())), "subtitle-set" => V::Boolean(s.subtitle_set),
-            "icon-set" => V::Boolean(s.icon_set), "icon" => V::Icon(self.0.image.get_gicon().0),
+            "subtitle" => V::Subtitle(Some(self.0.subtitle.get().map(Label::label).unwrap_or_default())), "subtitle-set" => V::Boolean(s.subtitle_set),
+            "icon-set" => V::Boolean(s.icon_set), "icon" => V::Icon(self.0.image.get().and_then(|i| i.get_gicon().0)),
             "direction" => V::Direction(s.direction), "shortcut-type" => V::Kind(s.kind),
             "action-name" => V::ActionName(s.action_name.clone()),
             "accel-size-group" => sg(&self.0.accelerator_group), "title-size-group" => sg(&self.0.title_group),
@@ -1287,8 +1582,7 @@ impl ShortcutsShortcut {
             ("title", V::Title(t)) => { self.0.title.set_text(t)?; "title" }
             ("subtitle", V::Subtitle(t)) => {
                 let exp = t.as_ref().is_some_and(|s| !s.is_empty());
-                self.0.subtitle.set_text(t.unwrap_or_default())?;
-                self.0.subtitle.widget().set_visible(exp)?;
+                self.set_subtitle(t)?;
                 self.set_subtitle_override(exp, &mut pending)?;
                 "subtitle"
             }
@@ -1296,7 +1590,7 @@ impl ShortcutsShortcut {
             ("icon-set", V::Boolean(v)) => { self.set_icon_override(v, &mut pending)?; "icon-set" }
             ("icon", V::Icon(icon)) => {
                 let exp = icon.is_some();
-                self.0.image.set_from_gicon(icon, crate::icon_set::IconSize::DIALOG)?;
+                self.icon_image()?.set_from_gicon(icon, crate::icon_set::IconSize::DIALOG)?;
                 self.set_icon_override(exp, &mut pending)?;
                 "icon"
             }
@@ -1313,7 +1607,7 @@ impl ShortcutsShortcut {
                 self.update_default_icon()?;
                 let accel = k == ShortcutType::Accelerator;
                 self.0.shortcut.widget().set_visible(accel)?;
-                self.0.image.widget().set_visible(!accel)?;
+                self.icon_image()?.widget().set_visible(!accel)?;
                 "shortcut-type"
             }
             ("action-name", V::ActionName(n)) => { self.0.state.borrow_mut().action_name = n; "action-name" }
@@ -1333,11 +1627,10 @@ impl ShortcutsShortcut {
 
     fn update_default_subtitle(&self, pending: &mut Vec<&'static str>) -> Result<(), ToolkitError> {
         let msg = { let s = self.0.state.borrow(); if s.subtitle_set { return Ok(()); } s.kind.artwork().map(|a| a.subtitle) };
-        let tr = self.0.translations.borrow().clone();
+        let tr = self.0.shortcut.0.translations.borrow().clone();
         let text = msg.map(|m| tr.translate(Some(GTK_COMPAT_TRANSLATION_DOMAIN), m)).transpose()
             .map_err(|e| ToolkitError::message(ErrorDomain::Label, ErrorKind::Io, format!("shortcut label: translation: {e:?}")))?;
-        self.0.subtitle.widget().set_visible(text.is_some())?;
-        self.0.subtitle.set_text(text.unwrap_or_default())?;
+        self.set_subtitle(text)?;
         push_unique(pending, "subtitle");
         Ok(())
     }
@@ -1351,41 +1644,34 @@ impl ShortcutsShortcut {
         let name = { let s = self.0.state.borrow(); if s.icon_set { return Ok(()); } s.kind.artwork().map(|a| a.name) };
         if let Some(name) = name {
             let names: Arc<[Arc<str>]> = Arc::from([Arc::from(name)]);
-            self.0.image.set_from_gicon(Some(Arc::new(ImageGicon::Themed(names))), crate::icon_set::IconSize::DIALOG)?;
-            self.0.image.set_pixel_size(64)?;
+            let image = self.icon_image()?;
+            image.set_from_gicon(Some(Arc::new(ImageGicon::Themed(names))), crate::icon_set::IconSize::DIALOG)?;
+            image.set_pixel_size(64)?;
         }
         Ok(())
     }
 
-    pub(crate) fn set_translation_context(&self, ctx: &TranslationContext) -> Result<(), ToolkitError> {
-        self.0.translations.replace(ctx.clone());
-        let exp = self.0.state.borrow().subtitle_set;
-        self.set_property("subtitle-set", ShortcutsShortcutValue::Boolean(exp))
-    }
-
-    pub(crate) fn set_filter_direction(&self, d: Option<WidgetLayoutDirection>) -> Result<(), ToolkitError> {
-        self.0.state.borrow_mut().filter = d;
-        self.apply_direction_filter()
+    pub(crate) fn matches_direction(&self, direction: WidgetLayoutDirection) -> bool {
+        use WidgetLayoutDirection as D;
+        matches!((self.0.state.borrow().direction, direction),
+            (ShortcutDirection::Both, _) | (ShortcutDirection::LeftToRight, D::LeftToRight) | (ShortcutDirection::RightToLeft, D::RightToLeft))
     }
 
     fn apply_direction_filter(&self) -> Result<(), ToolkitError> {
-        use WidgetLayoutDirection as D;
-        let (dir, filter) = { let s = self.0.state.borrow(); (s.direction, s.filter) };
-        let vis = matches!((dir, filter.unwrap_or(self.widget().direction())),
-            (ShortcutDirection::Both, _) | (ShortcutDirection::LeftToRight, D::LeftToRight) | (ShortcutDirection::RightToLeft, D::RightToLeft));
+        let vis = self.matches_direction(self.widget().direction());
         self.widget().set_visible(vis)?;
         self.widget().set_no_show_all(!vis)?;
         Ok(())
     }
 
     fn set_shortcut_size_group(&self, accel: bool, group: Option<SizeGroup>) -> Result<(), ToolkitError> {
-        let (widgets, target) = if accel { (vec![self.0.image.widget(), self.0.shortcut.widget()], &self.0.accelerator_group) }
-            else { (vec![self.0.text_body.widget()], &self.0.title_group) };
+        let target = if accel { &self.0.accelerator_group } else { &self.0.title_group };
         if target.borrow().as_ref().map(|b| b.group.id()) == group.as_ref().map(|g| g.id()) { return Ok(()); }
         let repl = match group {
             Some(group) => {
-                let mut members = Vec::with_capacity(widgets.len());
-                for w in &widgets { members.push(group.add_widget(w).map_err(section_service)?); }
+                let widget = if accel { self.0.shortcut.widget() } else { self.0.text_body.widget() };
+                let mut members = vec![group.add_widget(&widget)?];
+                if accel && let Some(image) = self.0.image.get() { members.push(group.add_widget(&image.widget())?); }
                 Some(ShortcutSizeBinding { group, members })
             }
             None => None,
@@ -1408,7 +1694,7 @@ fn push_unique(pending: &mut Vec<&'static str>, prop: &'static str) { if !pendin
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ShortcutDirection { #[default] Both, LeftToRight, RightToLeft }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum ShortcutType {
     #[default]
     Accelerator, GesturePinch, GestureStretch, GestureRotateClockwise, GestureRotateCounterclockwise,
@@ -1465,20 +1751,21 @@ impl WidgetObject for ShortcutsGroup {
 
 impl ShortcutsGroup {
     pub fn new(title: &str) -> Result<Self, ToolkitError> {
-        let body = WidgetBox::new(BoxOrientation::Vertical, SHORTCUT_LABEL_SPACING);
+        let body = WidgetBox::new(BoxOrientation::Vertical, 9);
         body.widget().set_constructed_type("GtkShortcutsGroup", "box");
-        let title = Label::new(title);
+        let title = crate::SectionHeading::new(title);
+        title.set_decoration(crate::LabelDecoration::Trailing);
         title.widget().show()?;
         pack_start(&body, title.clone(), false)?;
         Ok(Self(Rc::new(ShortcutsGroupInner {
-            body, title, rows: RefCell::new(Vec::new()), view: RefCell::new(None),
+            body, title: title.label().clone(), rows: RefCell::new(Vec::new()), view: RefCell::new(None),
             accelerator_group: RefCell::new(None), title_group: RefCell::new(None), changed: Signal::new(),
         })))
     }
     pub fn widget(&self) -> WidgetState { self.0.body.widget() }
     pub fn rows(&self) -> Vec<ShortcutsShortcut> {
-        let ch = self.0.body.snapshot().children;
-        self.0.rows.borrow_mut().retain(|r| !r.widget().is_destroyed() && ch.iter().any(|c| c.widget.shares_state_with(&r.widget())));
+        self.0.rows.borrow_mut().retain(|r| !r.widget().is_destroyed()
+            && r.widget().container_parent().is_some_and(|w| w.shares_state_with(&self.widget())));
         self.0.rows.borrow().clone()
     }
     fn height(&self) -> usize { 1 + self.rows().iter().filter(|r| r.widget().is_visible()).count() }
@@ -1517,7 +1804,8 @@ impl ShortcutsGroup {
         for (n, g) in [("accel-size-group", self.0.accelerator_group.borrow().clone()), ("title-size-group", self.0.title_group.borrow().clone())] {
             row.set_property(n, ShortcutsShortcutValue::SizeGroup(g))?;
         }
-        row.widget().show()?;
+        row.apply_direction_filter()?;
+        row.widget().set_margin_start(24);
         pack_start(&self.0.body, row.clone(), false)?;
         self.0.rows.borrow_mut().push(row.clone());
         self.0.changed.emit(self);
@@ -1591,7 +1879,8 @@ impl ShortcutsSection {
     pub fn new(name: Option<&str>, title: &str) -> Result<Self, ToolkitError> {
         let body = WidgetBox::new(BoxOrientation::Vertical, SHORTCUT_SECTION_SPACING);
         body.widget().set_constructed_type("GtkShortcutsSection", "box");
-        let (heading, stack) = (Label::new(title), Stack::new());
+        let (heading, stack) = (Label::new(title), Stack::embedded());
+        stack.widget().get_style_context()?.add_class("shortcuts")?;
         stack.set_homogeneous(true).map_err(section_service)?;
         stack.set_transition_type(StackTransitionType::SlideLeftRight).map_err(section_service)?;
         stack.widget().show()?;
@@ -1777,7 +2066,8 @@ impl ShortcutsSection {
         while self.0.st.pages.borrow().len() < count {
             let body = WidgetBox::new(BoxOrientation::Horizontal, SHORTCUT_SECTION_SPACING);
             let columns = [self.make_column()?, self.make_column()?];
-            for c in &columns { pack_start(&body, c.body.clone(), false)?; }
+            body.set_homogeneous(true)?;
+            for c in &columns { pack_start(&body, c.body.clone(), true)?; }
             body.widget().show()?;
             let title = format!("_{}", self.0.st.pages.borrow().len() + 1);
             let id = self.0.stack.add_titled(OwnedWidget::new(body), title.clone(), title).map_err(section_service)?;
@@ -1786,8 +2076,13 @@ impl ShortcutsSection {
         Ok(())
     }
 
+    pub(crate) fn prepare_layout(&self) -> Result<(), ToolkitError> {
+        if self.0.st.need_reflow.get() { self.reflow_now()?; }
+        Ok(())
+    }
+
     fn maybe_reflow(&self) -> Result<(), ToolkitError> {
-        if self.widget().get_mapped() && self.0.st.need_reflow.get() { self.reflow_now()?; }
+        if self.widget().get_mapped() { self.prepare_layout()?; }
         Ok(())
     }
 
@@ -1870,17 +2165,21 @@ fn section_columns(heights: &[usize], maximum: usize) -> Vec<Vec<usize>> {
         cols.last_mut().expect("open column").push(i);
         rows += h;
     }
-    if cols.len() % SHORTCUT_SECTION_COLUMNS != 0 {
-        let last = cols.last_mut().expect("odd column count");
-        let (mut moved, mut split) = (0usize, last.len());
-        for pos in (0..last.len()).rev() {
-            let h = heights[last[pos]];
-            let diff = |l: usize, r: usize| (l as u32).wrapping_sub(r as u32);
-            if rows == h || diff(rows, moved) < diff(rows - h, moved + h) { break; }
-            rows -= h; moved += h; split = pos;
+    // Balance the last page even when the greedy pass has already started
+    // its right column. Keep groups intact and respect the page height.
+    if cols.len() % SHORTCUT_SECTION_COLUMNS != 0 { cols.push(Vec::new()); }
+    if let [.., left, right] = cols.as_mut_slice() {
+        let mut lhs: usize = left.iter().map(|&i| heights[i]).sum();
+        let mut rhs: usize = right.iter().map(|&i| heights[i]).sum();
+        let mut split = left.len();
+        while split > 1 {
+            let h = heights[left[split - 1]];
+            if rhs + h > maximum || lhs.abs_diff(rhs) <= (lhs - h).abs_diff(rhs + h) { break; }
+            lhs -= h;
+            rhs += h;
+            split -= 1;
         }
-        let right = last.split_off(split);
-        cols.push(right);
+        right.splice(..0, left.drain(split..));
     }
     cols
 }

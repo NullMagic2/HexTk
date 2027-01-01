@@ -863,17 +863,25 @@ impl WidgetClass for WindowWidgetClass {
             None
         };
         if !draw.widget.get_app_paintable() {
-            if let Some(style) = chrome_style.as_ref() {
-                crate::window_chrome::paint_window_chrome_background(
-                    &draw.context,
-                    alloc,
-                    titlebar_height,
-                    radii,
-                    max_or_full,
-                    style,
-                )?;
-            } else {
-                crate::container::draw_css_box(&draw.widget, &draw.context, alloc)?;
+            // The rim and title bar still draw over the content.
+            let covered = if alloc.x == 0 && alloc.y == 0 && draw.context.can_skip_background()
+                && let Some(child) = owner.layout_child(WindowSlot::Content)
+                && child.covers_clip(draw.context.clip)
+            {
+                draw.context.target_window()?.is_none_or(|target| {
+                    child.get_window().is_some_and(|w| w.shares_object_with(&target))
+                })
+            } else { false };
+            if !covered {
+                #[cfg(feature = "render-diagnostics")]
+                crate::widget::RenderCounts::record(|c| c.window_backgrounds += 1);
+                if let Some(style) = chrome_style.as_ref() {
+                    crate::window_chrome::paint_window_chrome_background(
+                        &draw.context, alloc, titlebar_height, radii, max_or_full, style,
+                    )?;
+                } else {
+                    crate::container::draw_css_box(&draw.widget, &draw.context, alloc)?;
+                }
             }
         }
         let drawn = crate::container::draw_container_children(draw)?;
@@ -1106,6 +1114,10 @@ impl Window {
     pub fn gpu_preference_override(&self) -> Option<GpuPreference> { self.inner.flags.gpu_preference.get() }
     pub fn active_gpu_backend(&self) -> GpuBackendKind {
         self.widget().get_window().and_then(|n| n.active_gpu_backend()).unwrap_or(GpuBackendKind::Cpu)
+    }
+    /// Connected display protocol, or `None` before the window has a native surface.
+    pub fn display_backend(&self) -> Option<crate::DisplayBackend> {
+        self.widget().get_window().map(|window| window.native_display().backend())
     }
     pub fn gpu_device_info(&self) -> Option<GpuDeviceInfo> {
         self.widget().get_window().and_then(|n| n.gpu_device_info())
@@ -2660,9 +2672,13 @@ impl Window {
                 })?;
             }
             let visible = self.titlebar_policy_visible();
-            if tb.widget.is_child_visible() != visible { tb.widget.set_child_visible(visible)?; }
+            // HeaderBar already requests layout when its controls change.
+            if tb.widget.is_child_visible() != visible {
+                tb.widget.set_child_visible(visible)?;
+                self.widget().queue_resize()?;
+            }
         }
-        self.widget().queue_resize()
+        Ok(())
     }
     pub async fn set_decorated(&self, value: bool) -> Result<(), ToolkitError> {
         self.live()?;
@@ -3986,7 +4002,12 @@ impl WindowNative {
         self.synchronize_modal_grab()?;
         if !owner.widget().get_mapped() { return Ok(()); }
         self.0.native.mark_tree_full_damage();
-        let _ = self.0.native.process_updates(true).await;
+        // Paint once after the map's layout and exposure events have settled.
+        if owner.widget().attached_frame_clock().is_some() {
+            owner.widget().request_widget_phase(GdkFramePhase::Paint)?;
+        } else {
+            self.0.native.process_updates(true).await?;
+        }
         self.0.native.raise().await?;
         if !activate || (!focus_on_map && unmapped) { return Ok(()); }
         self.activate_native(time).await
@@ -4968,35 +4989,5 @@ impl OffscreenWindow {
 }
 
 #[cfg(test)]
-mod csd_tests {
-    use super::{Window, csd_resize_edge};
-    use crate::x11::X11ResizeEdge;
-
-    #[test]
-    fn default_csd_titlebar_installs_and_syncs_title() {
-        let win = Window::new();
-        win.set_title(Some("Initial Title")).expect("set_title");
-        assert!(win.snapshot().titlebar.is_none());
-        win.install_default_csd_titlebar().expect("install default CSD titlebar");
-        assert!(win.snapshot().titlebar.is_some());
-        assert!(win.snapshot().client_decorations_requested());
-        let tb = win.snapshot().titlebar.as_ref().expect("titlebar present").object.widget_state();
-        assert!(tb.get_style_context().expect("style").has_class("default-decoration"));
-        assert!(tb.get_style_context().expect("style").has_class("titlebar"));
-        win.set_title(Some("Updated Title")).expect("update title");
-        assert_eq!(win.snapshot().title.as_deref(), Some("Updated Title"));
-    }
-
-    #[test]
-    fn csd_resize_edge_detects_corners_edges_and_interior() {
-        assert_eq!(csd_resize_edge(2.0, 2.0, 800, 600), Some(X11ResizeEdge::NorthWest));
-        assert_eq!(csd_resize_edge(798.0, 2.0, 800, 600), Some(X11ResizeEdge::NorthEast));
-        assert_eq!(csd_resize_edge(2.0, 598.0, 800, 600), Some(X11ResizeEdge::SouthWest));
-        assert_eq!(csd_resize_edge(798.0, 598.0, 800, 600), Some(X11ResizeEdge::SouthEast));
-        assert_eq!(csd_resize_edge(2.0, 300.0, 800, 600), Some(X11ResizeEdge::West));
-        assert_eq!(csd_resize_edge(798.0, 300.0, 800, 600), Some(X11ResizeEdge::East));
-        assert_eq!(csd_resize_edge(400.0, 2.0, 800, 600), Some(X11ResizeEdge::North));
-        assert_eq!(csd_resize_edge(400.0, 598.0, 800, 600), Some(X11ResizeEdge::South));
-        assert_eq!(csd_resize_edge(400.0, 300.0, 800, 600), None);
-    }
-}
+#[path = "../tests/unit/window_csd.rs"]
+mod csd_tests;

@@ -250,6 +250,11 @@ impl BoxWidgetClass {
 }
 
 impl WidgetClass for BoxWidgetClass {
+    fn covers_clip(&self, _: &WidgetState, clip: crate::geometry::PixelRect) -> bool {
+        self.owner().is_some_and(|o| {
+            o.inner.state.borrow().snapshot.children.iter().any(|c| c.widget.covers_clip(clip))
+        })
+    }
     fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> { draw_container_children(draw) }
     fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(w.map_container_default()) }
     fn unmap<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(w.unmap_container_default()) }

@@ -18,7 +18,7 @@ use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::font::Font;
 use crate::font_chooser::FontMap;
 use crate::geometry::{LogicalRect, PixelRect};
-use crate::image::{Image, ImagePixels, ImageSnapshot};
+use crate::image::ImagePixels;
 use crate::progress_bar::{
     ProgressBar, ProgressBarEllipsize, ProgressBarGeometry, ProgressBarLayoutMetrics,
 };
@@ -499,7 +499,7 @@ struct LabelPaintState {
     pattern: Option<String>,
     attributes: Option<LabelAttributes>,
     underline_positions: Vec<usize>,
-    xalign: f32,
+    xalign: f64,
     yalign: f32,
     wrap: bool,
     single_line_mode: bool,
@@ -533,7 +533,7 @@ impl LabelPaintState {
             } else {
                 source.underline_positions.to_vec()
             },
-            xalign: source.xalign,
+            xalign: source.horizontal_fraction(direction),
             yalign: source.yalign,
             wrap: source.wrap,
             single_line_mode: source.single_line_mode,
@@ -554,13 +554,11 @@ impl LabelPaintState {
         })
     }
 
-    fn horizontal_fraction(&self) -> f64 { mirrored(f64::from(self.xalign), self.direction) }
-
     fn layout_origin(&self, width: f64, height: f64, ascent: f64, bounds: PixelRect, content: PixelRect) -> Result<PathPoint, ToolkitError> {
         if !width.is_finite() || width < 0.0 {
             return Err(render_err(ErrorKind::Overflow, "widget paint: text outside bounds"));
         }
-        let x = content.x() as f64 + (f64::from(content.width()) - width) * self.horizontal_fraction();
+        let x = content.x() as f64 + (f64::from(content.width()) - width) * self.xalign;
         let y = self.allocated_baseline.map_or_else(
             || content.y() as f64 + (f64::from(content.height()) - height) * f64::from(self.yalign),
             |b| bounds.y() as f64 + b - ascent,
@@ -591,7 +589,6 @@ pub(crate) struct WidgetPaintSnapshot {
     font_map: Option<FontMap>,
     progress: Option<ProgressBarGeometry>,
     label: Option<Arc<LabelPaintState>>,
-    image: Option<Arc<ImageSnapshot>>,
     entry: Option<EntryPaintState>,
     entry_attributes: Option<LabelAttributes>,
     entry_tabs: Option<TextTabArray>,
@@ -599,25 +596,6 @@ pub(crate) struct WidgetPaintSnapshot {
     entry_paint_spans: Option<Arc<[TextPaintSpan]>>,
     entry_runs: Option<Arc<[EntryRunStyle]>>,
     entry_progress: Option<EntryProgressPaint>,
-}
-
-fn append_raster_image(
-    fills: &mut Vec<VectorFill>,
-    clips: &mut Option<Vec<Option<VectorClipRect>>>,
-    image: &ImageSnapshot,
-    bounds: PixelRect,
-    clip: PixelRect,
-    flatten: FlattenOptions,
-) -> Result<bool, ToolkitError> {
-    let geom = image.geometry(bounds, clip)?;
-    let (Some(pixels), Some(origin), Some(painted)) = (image.storage.pixels(), geom.image, geom.painted) else {
-        return Ok(false);
-    };
-    let source = PixelRect::new(painted.x() - origin.x(), painted.y() - origin.y(), painted.width(), painted.height())?;
-    let image_fills = raster_pixel_fills(pixels, source, PathPoint::new(painted.x() as f64, painted.y() as f64)?, flatten)?;
-    let emitted = !image_fills.is_empty();
-    push_clipped(fills, clips, image_fills, VectorClipRect::from_rect(painted)?);
-    Ok(emitted)
 }
 
 pub(crate) fn raster_pixel_fills(
@@ -648,18 +626,6 @@ pub(crate) fn raster_pixel_fills(
     Ok(fills)
 }
 
-fn paint_image_snapshot(snapshot: WidgetPaintSnapshot, clip: PixelRect, flatten: FlattenOptions) -> Result<WidgetPaint, ToolkitError> {
-    let image = snapshot.image.clone().ok_or_else(|| render_err(ErrorKind::Render, "widget paint: expected image"))?;
-    let (mut fills, mut clips, mut linear_samples) = (Vec::new(), None, false);
-    if let Some(clip) = snapshot.bounds.intersection(clip).filter(|_| snapshot.visible) {
-        flatten.validate()?;
-        linear_samples = append_raster_image(&mut fills, &mut clips, &image, snapshot.bounds, clip, flatten)?;
-    }
-    let mut paint = WidgetPaint::new(snapshot, fills, clips);
-    paint.linear_samples = linear_samples;
-    Ok(paint)
-}
-
 impl WidgetPaintSnapshot {
     fn capture(widget: &WidgetState, bounds: PixelRect, text: String) -> Result<Self, ToolkitError> {
         let live = !widget.is_destroyed();
@@ -678,7 +644,6 @@ impl WidgetPaintSnapshot {
             font_map: if live { widget.effective_font_map()? } else { None },
             progress: None,
             label: None,
-            image: None,
             entry: None,
             entry_attributes: None,
             entry_tabs: None,
@@ -687,22 +652,6 @@ impl WidgetPaintSnapshot {
             entry_runs: None,
             entry_progress: None,
         })
-    }
-
-    pub(crate) fn capture_image(image: &Image, bounds: PixelRect) -> Result<Self, ToolkitError> {
-        let source = image.prepare_snapshot()?;
-        let mut s = Self::capture(&image.widget(), bounds, String::new())?;
-        s.image = Some(Arc::new(source.as_ref().clone()));
-        Ok(s)
-    }
-
-    pub(crate) fn paint_image(self, flatten: FlattenOptions) -> Result<WidgetPaint, ToolkitError> {
-        let clip = self.bounds;
-        paint_image_snapshot(self, clip, flatten)
-    }
-
-    pub(crate) fn paint_image_clipped(self, clip: PixelRect, flatten: FlattenOptions) -> Result<WidgetPaint, ToolkitError> {
-        paint_image_snapshot(self, clip, flatten)
     }
 
     pub(crate) fn capture_label_with_direction(
@@ -906,7 +855,6 @@ impl WidgetPaintSnapshot {
         placeholder_color: Option<ProfiledColor>,
     ) -> Result<WidgetPaint, ToolkitError> {
         let show_mnemonics = allow_mnemonics && self.mnemonics_visible && self.label.is_some();
-        if self.image.is_some() { return self.paint_image(flatten); }
         if !self.visible || self.bounds.is_empty() { return Ok(WidgetPaint::new(self, Vec::new(), None)); }
         if !self.text.is_empty()
             && matches!(mode, PaintTextMode::Scalar { .. })
@@ -1307,7 +1255,7 @@ impl WidgetPaintSnapshot {
         inter.bounds = PixelRect::new(0, 0, diagonal as u32, diagonal as u32)?;
         let mut policy = source.clone();
         policy.angle = 0.0;
-        policy.xalign = mirrored(0.0, source.direction) as f32;
+        policy.xalign = 0.0;
         policy.yalign = 0.0;
         policy.allocated_baseline = None;
         policy.decoration_geometry_clip = Some(VectorClipRect::new(-MAX_VECTOR_GPU_COORDINATE, -MAX_VECTOR_GPU_COORDINATE, MAX_VECTOR_GPU_COORDINATE, MAX_VECTOR_GPU_COORDINATE)?);
@@ -1342,7 +1290,7 @@ fn rotated_label_transform(source: &LabelPaintState, content: PixelRect, width: 
     let mut vert = (f64::from(content.height()) - extent[1]) * f64::from(source.yalign);
     if multiline { vert = vert.max(0.0); }
     Ok(rotation.then(VectorTransform::translation(
-        (content.x() as f64 + (f64::from(content.width()) - extent[0]) * source.horizontal_fraction() - low[0]).floor(),
+        (content.x() as f64 + (f64::from(content.width()) - extent[0]) * source.xalign - low[0]).floor(),
         (content.y() as f64 + vert).floor() - low[1],
     )?)?)
 }

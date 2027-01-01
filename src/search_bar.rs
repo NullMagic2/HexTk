@@ -81,6 +81,7 @@ struct Bodies {
 #[doc(hidden)]
 pub struct Inner {
     owner: OwnerId,
+    pinned: bool,
     widget: WidgetState,
     bodies: Bodies,
     state: RefCell<State>,
@@ -203,6 +204,14 @@ impl WidgetObject for SearchBar {
 
 impl SearchBar {
     pub fn new() -> Result<Self, ToolkitError> {
+        Self::build(false)
+    }
+
+    pub(crate) fn pinned() -> Result<Self, ToolkitError> {
+        Self::build(true)
+    }
+
+    fn build(fill: bool) -> Result<Self, ToolkitError> {
         let link: Rc<OnceCell<Weak<Inner>>> = Rc::new(OnceCell::new());
         let widget = WidgetState::with_builtin_class(Rc::new(SearchBarWidgetClass(link.clone())), "GtkSearchBar", "searchbar");
         let owner = OwnerId::new();
@@ -221,14 +230,14 @@ impl SearchBar {
         let h = WidgetLayoutAxis::Horizontal;
         revealer.widget().set_expand(h, true)?;
         left.widget().set_alignment(h, WidgetAlignment::Start);
-        center.widget().set_alignment(h, WidgetAlignment::Center);
+        if !fill { center.widget().set_alignment(h, WidgetAlignment::Center); }
         right.widget().set_alignment(h, WidgetAlignment::End);
-        left.widget().set_expand(h, true)?;
-        right.widget().set_expand(h, true)?;
+        left.widget().set_expand(h, !fill)?;
+        right.widget().set_expand(h, !fill)?;
         close.widget().set_no_show_all(true)?;
         right.pack_start(OwnedWidget::new(close.clone()), true, true, 0)?;
-        tool.pack_start(OwnedWidget::new(left.clone()), true, true, 0)?;
-        tool.pack_start(OwnedWidget::new(center.clone()), false, true, 0)?;
+        tool.pack_start(OwnedWidget::new(left.clone()), !fill, true, 0)?;
+        tool.pack_start(OwnedWidget::new(center.clone()), fill, true, 0)?;
         tool.pack_start(OwnedWidget::new(right.clone()), false, true, 0)?;
         revealer.set_child(Some(OwnedWidget::new(tool)))?;
         let registry = SizeGroupRegistry::new();
@@ -242,7 +251,7 @@ impl SearchBar {
         revealer.widget().set_child_visible(false)?;
         let bar = Self {
             inner: Rc::new(Inner {
-                owner, widget,
+                owner, widget, pinned: fill,
                 bodies: Bodies { revealer, center, close, revealer_object, _size_group: size_group, _registry: registry },
                 state: RefCell::new(State { mode: false, close_visible: false, next_serial: 0, binding: None }),
                 changed: Signal::new(), base_handler: Cell::new(None), revealer_handler: Cell::new(None),
@@ -382,6 +391,8 @@ impl SearchBar {
             search: search.map(SearchEntry::downgrade), stop_handler: None, terminal_handler, escape_handler: None,
         };
         let w = self.downgrade();
+        // A pinned bar leaves Escape to its host, keeping the entry in the layout.
+        if self.inner.pinned { return Ok(b); }
         if let Some(s) = search {
             b.stop_handler = Some(s.connect_stop_search(move |_| { if let Some(bar) = w.upgrade() { let _ = bar.set_search_mode(false); } }));
         } else {

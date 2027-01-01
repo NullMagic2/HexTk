@@ -105,6 +105,7 @@ struct EditorDemo {
     file_heading: MenuItem,
     file_menu: Menu,
     open_item: MenuItem,
+    save_as_item: MenuItem,
     recent_item: MenuItem,
     recent_menu: Menu,
     first_recent: MenuItem,
@@ -260,7 +261,7 @@ fn build_editor_demo(variant: ThemeVariant) -> EditorDemo {
     recent_menu.widget().show_all().expect("show recent");
 
     EditorDemo {
-        win, bar, file_heading, file_menu, open_item, recent_item, recent_menu, first_recent,
+        win, bar, file_heading, file_menu, open_item, save_as_item, recent_item, recent_menu, first_recent,
         _engine: engine, screen, env,
     }
 }
@@ -335,7 +336,7 @@ fn save_png(surface: &CpuSurface, path: &Path) {
 }
 
 #[derive(Clone, Copy)]
-enum CaptureState { Closed, FileOpen, Expanded, EdgeFlip }
+enum CaptureState { Closed, FileOpen, Expanded, EdgeFlip, Shortcuts(hex_toolkit::AcceleratorLabelStyle) }
 
 fn capture_scene(dir: &Path, name: &str, variant: ThemeVariant, scale: ScaleFactor, state: CaptureState) {
     let demo = build_editor_demo(variant);
@@ -346,6 +347,17 @@ fn capture_scene(dir: &Path, name: &str, variant: ThemeVariant, scale: ScaleFact
         CaptureState::Closed => {
             let _ = demo.file_menu.widget().set_visible(false);
             let _ = demo.recent_menu.widget().set_visible(false);
+        }
+        CaptureState::Shortcuts(style) => {
+            for item in demo.file_menu.shell().items() {
+                if let Some(label) = item.accelerator_label() {
+                    label.set_style(style).expect("shortcut presentation");
+                }
+            }
+            // Offscreen capture draws the popup explicitly without a native window.
+            let _ = demo.bar.shell().select_item(&demo.file_heading);
+            demo.file_menu.shell().select_item(&demo.save_as_item).expect("select Save As");
+            demo.recent_menu.widget().set_visible(false).expect("hide Recent files");
         }
         CaptureState::FileOpen => {
             let _ = demo.bar.shell().select_item(&demo.file_heading);
@@ -403,8 +415,88 @@ fn capture_scene(dir: &Path, name: &str, variant: ThemeVariant, scale: ScaleFact
     println!("Wrote {} ({}x{})", out.display(), final_surf.dimensions().width(), final_surf.dimensions().height());
 }
 
+fn capture_shortcuts(dir: &Path, name: &str, variant: ThemeVariant, style: hex_toolkit::AcceleratorLabelStyle) {
+    use hex_toolkit::{SectionHeading, accelerator::ShortcutsShortcut};
+    let theme = Theme::for_variant(variant);
+    set_theme(theme.clone());
+    let win = Window::new();
+    let title = "Keyboard shortcuts";
+    win.set_title(Some(title)).unwrap();
+    win.set_resizable(false);
+    let bar = win.install_base_header_bar(Some(title), true).unwrap();
+    bar.synchronize_window_controls(HeaderBarDecorationContext {
+        is_toplevel: true, sovereign: false, resizable: false, deletable: true,
+        maximized: false, window_icon_available: false, application_menu_available: false,
+        shell_shows_application_menu: false,
+    }, Some(":close")).unwrap();
+    let panel = WidgetBox::new(BoxOrientation::Vertical, 12);
+    panel.widget().set_margin_start(24);
+    panel.widget().set_margin_end(24);
+    panel.widget().set_margin_top(16);
+    panel.widget().set_margin_bottom(16);
+    let entries = [
+        ("<Control>c", "Copy"),
+        ("<Control><Shift>s", "Save as"),
+        ("<Control>z", "Undo"),
+        ("F3 <Control>g", "Find next"),
+        ("<Alt>1...9", "Switch tab"),
+    ];
+    for (i, (binding, command)) in entries.into_iter().enumerate() {
+        if i == 0 || i == 3 {
+            let heading = SectionHeading::new(if i == 0 { "Editing" } else { "Navigation" });
+            if i != 0 { heading.widget().set_margin_top(6); }
+            panel.add(OwnedWidget::new(heading)).unwrap();
+        }
+        let row = ShortcutsShortcut::new(Some(binding), command, AcceleratorPolicy::default()).unwrap();
+        row.body().set_spacing(28);
+        let keys = row.shortcut_label();
+        keys.set_style(style).unwrap();
+        keys.widget().set_size_request(184, 24);
+        panel.add(OwnedWidget::new(row)).unwrap();
+    }
+    win.set_child(Some(&OwnedWidget::new(panel))).unwrap();
+    let display = GdkDisplay::new(":99").unwrap();
+    let screen = GdkScreen::new(&display, 0, ":99.0").unwrap();
+    let env = win.environment().style_environment();
+    let engine = StyleEngine::new(theme);
+    let _binding = engine.bind_screen(&env, &screen);
+    bind_subtree(&OwnedWidget::new(win.clone()), &screen, &env);
+    win.widget().show_all().unwrap();
+    for n in [1, 2] {
+        let surface = win.render_offscreen_surface(396, 334, ScaleFactor::new(n, 1).unwrap()).unwrap();
+        save_png(&surface, &dir.join(format!("{name}-{n}x.png")));
+    }
+}
+
+#[path = "common/field_notes.rs"]
+mod field_notes;
+#[path = "menu_bar_gallery/application_window.rs"]
+mod application_window;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "--application-window") {
+        application_window::capture(Path::new(&args[2])).expect("ApplicationWindow captures");
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--accelerators" || a == "--shortcuts") {
+        use hex_toolkit::AcceleratorLabelStyle::{AccentKey, Segmented};
+        let dir = PathBuf::from(args.get(pos + 1).expect("capture dir"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for (id, style) in [("segmented", Segmented), ("accent", AccentKey)] {
+            for (variant, name) in [(ThemeVariant::Light, "light"), (ThemeVariant::Dark, "dark")] {
+                if args[pos] == "--shortcuts" {
+                    capture_shortcuts(&dir, &format!("{id}-{name}"), variant, style);
+                    continue;
+                }
+                for scale in [1, 2] {
+                    let file = format!("{id}-{name}-{scale}x.png");
+                    capture_scene(&dir, &file, variant, ScaleFactor::new(scale, 1).unwrap(), CaptureState::Shortcuts(style));
+                }
+            }
+        }
+        return;
+    }
     if let Some(pos) = args.iter().position(|a| a == "--capture") {
         let dir = PathBuf::from(args.get(pos + 1).expect("capture dir"));
         std::fs::create_dir_all(&dir).expect("mkdir");

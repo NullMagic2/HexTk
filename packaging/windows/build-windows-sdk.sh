@@ -112,13 +112,11 @@ fi
 
 echo "==> Packaging archive"
 archive="$out_dir/${sdk_name}.zip"
-rm -f "$archive" "${archive}.sha256"
+rm -f "$archive"
 if command -v zip >/dev/null 2>&1; then
     (cd "$out_dir" && zip -qr "$archive" "$sdk_name")
 else
     archive="$out_dir/${sdk_name}.tar.gz"
     (cd "$out_dir" && tar -czf "$archive" "$sdk_name")
 fi
-sha256sum "$archive" >"${archive}.sha256"
-cat "${archive}.sha256"
 echo "==> Windows SDK ready: $archive"

@@ -1068,9 +1068,10 @@ impl DesktopAppRegistry {
         ids.into_iter().filter(|id| self.lookup.get_app(id).is_some()).collect()
     }
 
-    pub(crate) fn set_as_last_used_for_type(&self, id: &str, content_type: &str) -> std::io::Result<()> {
+    pub(crate) fn set_association(&self, id: &str, content_type: &str, make_default: bool) -> std::io::Result<()> {
         let Some(dir) = &self.user_config else { return Err(std::io::ErrorKind::NotFound.into()); };
-        if self.lookup.get_app(id).is_none() || content_type.is_empty() {
+        if self.lookup.get_app(id).is_none() || id.contains(['\r', '\n', ';'])
+            || content_type.is_empty() || content_type.contains(['\r', '\n', '=', '[', ']']) {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         let path = dir.join(MIMEAPPS);
@@ -1085,6 +1086,9 @@ impl DesktopAppRegistry {
         set_key_line(&mut lines, "Added Associations", content_type, Some(&added));
         let rem: Vec<String> = key_line_list(&lines, "Removed Associations", content_type).into_iter().filter(|x| x != id).collect();
         set_key_line(&mut lines, "Removed Associations", content_type, (!rem.is_empty()).then_some(rem.as_slice()));
+        if make_default {
+            set_key_line(&mut lines, "Default Applications", content_type, Some(&added[..1]));
+        }
         let mut out = lines.join("\n");
         out.push('\n');
         std::fs::create_dir_all(dir)?;

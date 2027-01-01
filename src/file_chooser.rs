@@ -1,13 +1,13 @@
 //! Module: hex_toolkit.file_chooser
-//! Purpose: Local file selection, async folder listing/search, chooser widget, dialog, native wrapper, and button.
+//! Purpose: Local file selection, async folder listing/search, chooser widget, dialog, and native wrapper.
 
 use crate::accelerator::{ACCEL_ALT, ACCEL_CONTROL, ACCEL_HYPER, ACCEL_META, ACCEL_MOD4, ACCEL_SHIFT, ACCEL_SUPER};
 use crate::box_layout::BoxOrientation;
 use crate::cell_renderer::{CellRendererPixbuf, CellRendererText, CellValue};
 use crate::check_button::CheckButton;
 use crate::clipboard::Clipboard;
-use crate::column_store::{ColumnIter, ColumnListStore, ColumnModel, ColumnType, ColumnValue};
-use crate::combo_box::{ComboBox, ComboBoxText, ComboProperty};
+use crate::column_store::{ColumnListStore, ColumnType, ColumnValue};
+use crate::combo_box::ComboBoxText;
 use crate::context::{MainContext, TaskId};
 use crate::css::CssProvider;
 use crate::dialog::{
@@ -25,6 +25,8 @@ use crate::file_filter::{
 use crate::gdk_event::{GdkEvent, GdkEventType};
 use crate::geometry::GdkRectangle;
 use crate::icon_set::IconSize;
+use crate::icon_view::IconView;
+use crate::widget::WidgetStateFlags;
 use crate::identity::OwnerId;
 use crate::image::{Image, ImageIconProvider};
 use crate::list_selection::ListSelectionMode;
@@ -69,6 +71,7 @@ use std::time::SystemTime;
 pub(crate) const FILE_URI_PREFIX: &str = "file://";
 const NAVIGATION_STYLE: &str = "
     button#fileNavigation { font-size: 20px; font-weight: bold; min-width: 22px; padding: 1px 6px; background-color: transparent; border: 0; }
+    button#fileView { min-width: 22px; min-height: 22px; padding: 3px 7px; border-radius: 6px; font-size: 18px; }
     button#fileNavigation:disabled { color: #696d75; }
     button#fileNavigation:hover, button#fileSearch:hover { background-color: rgba(128,128,128,0.22); }
     entry#fileSearch:focus { border-color: #0078d4; caret-color: #0078d4; }
@@ -138,7 +141,7 @@ impl FileChooserDesktopSettings {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum WidgetAction {
     DesktopFolder, DownFolder, HomeFolder, LocationPopup(Option<String>), LocationPopupOnPaste,
-    LocationTogglePopup, PlacesShortcut, QuickBookmark(i32), RecentShortcut, SearchShortcut, ShowHidden, UpFolder,
+    PlacesShortcut, QuickBookmark(i32), RecentShortcut, SearchShortcut, ShowHidden, UpFolder,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -198,7 +201,7 @@ pub struct FileChooserNotification { pub property: FileChooserProperty }
 pub struct FileChooserSelection { pub files: Vec<FileLocation>, pub preview: Option<FileLocation> }
 
 struct WorkerState<T> { result: Option<T>, waker: Option<Waker> }
-struct WorkerFuture<T>(Arc<Mutex<WorkerState<T>>>);
+pub(crate) struct WorkerFuture<T>(Arc<Mutex<WorkerState<T>>>);
 impl<T> Future for WorkerFuture<T> {
     type Output = T;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
@@ -206,7 +209,7 @@ impl<T> Future for WorkerFuture<T> {
         match s.result.take() { Some(r) => Poll::Ready(r), None => { s.waker = Some(cx.waker().clone()); Poll::Pending } }
     }
 }
-fn spawn_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<WorkerFuture<T>, ToolkitError> {
+pub(crate) fn spawn_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<WorkerFuture<T>, ToolkitError> {
     let sh = Arc::new(Mutex::new(WorkerState { result: None, waker: None }));
     let out = sh.clone();
     crate::concurrency::submit_io(move || {
@@ -215,6 +218,25 @@ fn spawn_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) ->
         if let Some(w) = w { w.wake(); }
     }).map_err(|e| ToolkitError::message(ErrorDomain::Model, ErrorKind::Io, format!("file chooser: io pool: {e}")))?;
     Ok(WorkerFuture(sh))
+}
+
+pub(crate) fn raster_image(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext|
+        ["png", "jpg", "jpeg"].iter().any(|e| ext.eq_ignore_ascii_case(e)))
+}
+
+pub(crate) fn decode_preview(path: &Path) -> Option<Arc<crate::image::ImagePixels>> {
+    let options = crate::png::PngDecodeOptions {
+        max_bytes: 16 * 1024 * 1024, max_decoded_bytes: 64 * 1024 * 1024,
+        ..crate::png::PngDecodeOptions::pixbuf()
+    };
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > options.max_bytes as u64 { return None; }
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    std::fs::File::open(path).ok()?.take(options.max_bytes as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > options.max_bytes || !(bytes.starts_with(b"\x89PNG\r\n\x1a\n") || crate::jpeg::is_jpeg(&bytes)) { return None; }
+    crate::image::decode_image_bytes(&bytes, options).ok()
 }
 
 struct DirListing {
@@ -279,15 +301,33 @@ impl Drop for FolderControls {
     }
 }
 
+/// Presentation of the current folder. Both icon sizes use the same responsive grid.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FileChooserViewMode {
+    #[default]
+    Details,
+    MediumIcons,
+    LargeIcons,
+}
+
+impl FileChooserViewMode {
+    const ALL: [Self; 3] = [Self::Details, Self::MediumIcons, Self::LargeIcons];
+}
+
 struct FileListView {
+    thumbnails: RefCell<std::collections::HashMap<usize, Option<Arc<crate::image::ImagePixels>>>>,
+    thumbnail_task: Cell<Option<TaskId>>,
+    mode: Cell<FileChooserViewMode>, buttons: [Button; 3],
+    grid: IconView, grid_scroll: ScrolledWindow, grid_icons: CellRendererPixbuf,
     scrolled: ScrolledWindow, tree: TreeView, columns: Vec<(FileChooserSortColumn, TreeViewColumn)>,
     icons: CellRendererPixbuf, placeholder: Label, rows: RefCell<Vec<FileLocation>>, syncing: Cell<bool>,
 }
 impl FileListView {
-    fn new() -> Result<Self, ToolkitError> {
+    fn new(provider: Rc<dyn ImageIconProvider>) -> Result<Self, ToolkitError> {
         let tree = TreeView::new().map_err(comp_err)?;
         tree.widget().set_name(Some("fileList"))?;
         let icons = CellRendererPixbuf::new();
+        icons.set_icon_provider(Some(provider.clone()));
         let mut columns = Vec::new();
         for (kind, title, col_i, min_w) in [
             (FileChooserSortColumn::Name, "Name", 0, 156), (FileChooserSortColumn::Location, "Location", 2, 128),
@@ -324,9 +364,34 @@ impl FileListView {
         let scrolled = ScrolledWindow::new().map_err(comp_err)?;
         scrolled.set_min_content_width(360); scrolled.set_min_content_height(220);
         scrolled.set_child(Some(OwnedWidget::new(tree.clone()))).map_err(comp_err)?;
+        let grid = IconView::icon_grid(0, 1)?;
+        let grid_icons = grid.pixbuf_renderer().expect("icon column installed");
+        grid_icons.set_icon_provider(Some(provider));
+        grid.widget().set_name(Some("fileGrid"))?;
+        grid.set_margin(16)?;
+        grid.set_item_padding(8)?;
+        grid.set_row_spacing(14)?;
+        let layout = grid.cell_area().unwrap().layout();
+        layout.add_attribute(&grid_icons.renderer(), "sensitive", 6)?;
+        layout.add_attribute(&grid.text_renderer().unwrap().renderer(), "sensitive", 6)?;
+        grid.widget().show()?;
+        let grid_scroll = ScrolledWindow::new()?;
+        grid_scroll.set_overlay_scrolling(false)?;
+        grid_scroll.set_min_content_width(360);
+        grid_scroll.set_min_content_height(220);
+        grid_scroll.set_child(Some(OwnedWidget::new(grid.clone())))?;
+        grid_scroll.widget().set_no_show_all(true)?;
+        let buttons = [Button::new("☷"), Button::new("▦"), Button::new("⊞")];
+        for (button, tip) in buttons.iter().zip(["Details", "Medium icons", "Large icons"]) {
+            button.widget().set_name(Some("fileView"))?;
+            button.widget().set_tooltip_text(Some(tip))?;
+            button.widget().get_accessible()?.set_name(Some(tip));
+            button.set_focus_on_click(false)?;
+        }
+        buttons[0].widget().set_state_flags(WidgetStateFlags::CHECKED, false)?;
         let placeholder = Label::new("No Results Found\nTry a different search");
         placeholder.widget().set_no_show_all(true)?;
-        Ok(Self { scrolled, tree, columns, icons, placeholder, rows: RefCell::new(Vec::new()), syncing: Cell::new(false) })
+        Ok(Self { thumbnails: RefCell::default(), thumbnail_task: Cell::new(None), mode: Cell::default(), buttons, grid, grid_scroll, grid_icons, scrolled, tree, columns, icons, placeholder, rows: RefCell::new(Vec::new()), syncing: Cell::new(false) })
     }
 }
 
@@ -404,11 +469,11 @@ pub struct ChooserInner {
     name_handler: Cell<Option<HandlerId>>, location_handler: Cell<Option<HandlerId>>,
     search_handler: Cell<Option<HandlerId>>, destroy_handler: Cell<Option<HandlerId>>,
     sidebar_handler: Cell<Option<HandlerId>>, input: RefCell<Option<EventController>>,
-    paste_task: Cell<Option<TaskId>>, places_task: Cell<Option<TaskId>>, places_changed: Signal<()>,
+    paste_task: Cell<Option<TaskId>>, places_task: Cell<Option<TaskId>>,
 }
 impl Drop for ChooserInner {
     fn drop(&mut self) {
-        for t in [self.preview_task.take(), self.places_task.take(), self.new_folder.check_task.take(), self.paste_task.take()].into_iter().flatten() {
+        for t in [self.view.thumbnail_task.take(), self.preview_task.take(), self.places_task.take(), self.new_folder.check_task.take(), self.paste_task.take()].into_iter().flatten() {
             self.context.cancel(t);
         }
         for slot in [self.folder_creation.get_mut().take(), self.search_task.get_mut().take()].into_iter().flatten() {
@@ -429,6 +494,11 @@ pub struct FileChooser(Rc<ChooserInner>);
 crate::impl_rc_handle!(FileChooser => ChooserInner);
 pub type WeakFileChooser = crate::handle::WeakHandle<FileChooser>;
 
+/// Embeddable file browser used by [`FileChooserDialog`].
+///
+/// The widget owns navigation, Places, search, filters, the three file views
+/// and the image preview. The host supplies any accept and cancel actions.
+/// In browse mode the first map opens Home unless a path was already requested.
 #[derive(Clone)]
 pub struct FileChooserWidget(FileChooser);
 impl std::ops::Deref for FileChooserWidget { type Target = FileChooser; fn deref(&self) -> &FileChooser { &self.0 } }
@@ -443,7 +513,10 @@ impl FileChooserWidget {
     pub fn with_desktop(action: FileChooserAction, ctx: MainContext, mime: FilterMimeDatabase, desktop: FileChooserDesktopSettings) -> Result<Self, ToolkitError> {
         FileChooser::with_desktop(action, ctx, mime, None, desktop).map(Self)
     }
+    /// Handle to the same selection and folder state as this widget.
     pub fn chooser(&self) -> FileChooser { self.0.clone() }
+    /// The existing preview pane, visible for a supported image in Details view.
+    pub fn file_preview(&self) -> FilePreview { self.0.0.image_preview.clone() }
 }
 
 fn pack_visible(c: &WidgetBox, kids: &[(OwnedWidget, bool)]) -> Result<(), ToolkitError> {
@@ -464,7 +537,7 @@ impl FileChooser {
         if desktop.folder_display_name.as_ref().is_some_and(|m| !m.directory) {
             return Err(err_m(ErrorKind::InvalidArgument, "file chooser: invalid value"));
         }
-        let root = WidgetBox::new(BoxOrientation::Vertical, 6);
+        let root = WidgetBox::new(BoxOrientation::Vertical, 9);
         root.widget().set_constructed_type("GtkFileChooserWidget", "filechooser");
         let (rows, browse, places) = (WidgetBox::new(BoxOrientation::Vertical, 6), WidgetBox::new(BoxOrientation::Vertical, 6), WidgetBox::new(BoxOrientation::Vertical, 6));
         let (filter_box, header, save_box) = (WidgetBox::new(BoxOrientation::Horizontal, 6), WidgetBox::new(BoxOrientation::Horizontal, 6), WidgetBox::new(BoxOrientation::Horizontal, 6));
@@ -474,14 +547,18 @@ impl FileChooser {
         if let Some(ml) = context.default_main_loop() { search_entry.set_cursor_blink_main_loop(Some(ml))?; }
         let new_folder = FolderControls::new()?;
         let subtitle_label = Label::new("");
-        let view = FileListView::new()?;
+        let sidebar = PlacesSidebar::new(Default::default()).map_err(comp_err)?;
+        let view = FileListView::new(sidebar.icons())?;
         let menu = FileContextMenu::new(&view.tree.widget())?;
         let filter_combo = ComboBoxText::new().map_err(comp_err)?;
         filter_box.widget().set_expand(WidgetLayoutAxis::Horizontal, false).map_err(comp_err)?;
         filter_combo.widget().set_size_request(190, -1);
         filter_combo.combo_box().button().widget().set_name(Some("fileFilter"))?;
-        let sidebar = PlacesSidebar::new(Default::default()).map_err(comp_err)?;
-        view.icons.set_icon_provider(Some(sidebar.icons()));
+        let views = WidgetBox::new(BoxOrientation::Horizontal, 2);
+        for button in &view.buttons {
+            pack_visible(&views, &[(OwnedWidget::new(button.clone()), false)])?;
+        }
+        views.widget().set_margin_start(6);
         let nav = |lbl: &str, tip: &str| -> Result<Button, ToolkitError> {
             let b = Button::new(lbl); b.widget().set_name(Some("fileNavigation"))?;
             b.widget().set_tooltip_text(Some(tip))?; b.set_focus_on_click(false)?; Ok(b)
@@ -502,11 +579,11 @@ impl FileChooser {
             (OwnedWidget::new(back.clone()), false), (OwnedWidget::new(forward.clone()), false),
             (OwnedWidget::new(up.clone()), false), (OwnedWidget::new(path.clone()), true),
             (OwnedWidget::new(location_entry.clone()), true), (OwnedWidget::new(cancel_location.clone()), false),
-            (OwnedWidget::new(search_entry.clone()), true), (OwnedWidget::new(search.clone()), false),
+            (OwnedWidget::new(search_entry.clone()), true), (OwnedWidget::new(views), false), (OwnedWidget::new(search.clone()), false),
             (OwnedWidget::new(new_folder.body.clone()), false),
         ])?;
         pack_visible(&save_box, &[(OwnedWidget::new(Label::new("Name:")), false), (OwnedWidget::new(name_entry.clone()), true)])?;
-        pack_visible(&rows, &[(OwnedWidget::new(view.scrolled.clone()), true), (OwnedWidget::new(view.placeholder.clone()), false)])?;
+        pack_visible(&rows, &[(OwnedWidget::new(view.scrolled.clone()), true), (OwnedWidget::new(view.grid_scroll.clone()), true), (OwnedWidget::new(view.placeholder.clone()), false)])?;
         pack_visible(&filter_box, &[(OwnedWidget::new(filter_combo.clone()), false)])?;
         let image_preview = FilePreview::new()?;
         image_preview.widget().set_no_show_all(true)?;
@@ -522,7 +599,7 @@ impl FileChooser {
         paned.add_first(OwnedWidget::new(places)).map_err(comp_err)?;
         browse.widget().set_visible(true)?;
         paned.add_second(OwnedWidget::new(browse)).map_err(comp_err)?;
-        paned.widget().set_name(Some("filePanes"))?; paned.set_position(190);
+        paned.widget().set_name(Some("filePanes"))?; paned.set_position(220);
         let divider = Separator::new(BoxOrientation::Horizontal); divider.widget().set_name(Some("fileRule"))?;
         pack_visible(&root, &[(OwnedWidget::new(save_box.clone()), false), (OwnedWidget::new(header), false), (OwnedWidget::new(divider), false), (OwnedWidget::new(paned.clone()), true)])?;
         new_folder.body.widget().set_visible(false)?; filter_box.widget().set_no_show_all(true)?; filter_box.widget().set_visible(false)?;
@@ -554,7 +631,7 @@ impl FileChooser {
             folder_created: Signal::new(), widget_notifications: Signal::new(),
             name_handler: Cell::new(None), location_handler: Cell::new(None), search_handler: Cell::new(None),
             destroy_handler: Cell::new(None), sidebar_handler: Cell::new(None), input: RefCell::new(None),
-            paste_task: Cell::new(None), places_task: Cell::new(None), places_changed: Signal::new(),
+            paste_task: Cell::new(None), places_task: Cell::new(None),
         }));
         chooser.wire_all()?;
         chooser.rebuild_sidebar()?;
@@ -564,15 +641,27 @@ impl FileChooser {
 
     fn wire_all(&self) -> Result<(), ToolkitError> {
         let w = self.downgrade();
+        self.widget().connect_mapping_changed(move |change| {
+            if change.current && let Some(chooser) = w.upgrade() {
+                let home = {
+                    let st = chooser.0.state.borrow();
+                    if st.operation_mode != OpMode::Browse || st.folder.is_some() || st.pending.is_some() { return; }
+                    st.desktop.home()
+                };
+                let _ = chooser.show_folder(home);
+            }
+        })?;
+        let w = self.downgrade();
         self.0.destroy_handler.set(Some(self.widget().connect_changed(move |c| {
             if let (WidgetChange::Destroyed, Some(ch)) = (c, w.upgrade()) {
                 if let Some(t) = ch.0.preview_task.take() { ch.0.context.cancel(t); }
+                ch.reset_thumbnails();
                 if let Some(t) = ch.0.paste_task.take() { ch.0.context.cancel(t); }
                 if let Some((f, _)) = ch.0.folder_creation.borrow().as_ref() { f.store(true, Ordering::Release); }
                 ch.cancel_search();
                 ch.0.changed.disconnect_all(); ch.0.selection.disconnect_all(); ch.0.folder.disconnect_all();
                 ch.0.preview.disconnect_all(); ch.0.activated.disconnect_all(); ch.0.folder_created.disconnect_all();
-                ch.0.widget_notifications.disconnect_all(); ch.0.places_changed.disconnect_all();
+                ch.0.widget_notifications.disconnect_all();
             }
         })?));
         self.sync_entry_clipboards()?;
@@ -599,13 +688,70 @@ impl FileChooser {
             col.connect_clicked(move |_| { if let Some(c) = w.upgrade() { let _ = c.sort_by(kind); } });
         }
         self.0.view.tree.get_selection().set_mode(selection_mode(false)).map_err(comp_err)?;
-        // Context menu & toggles
-        let tree = self.0.view.tree.widget();
-        let (w5, w6) = (self.downgrade(), self.downgrade());
-        tree.connect_specific_event(WidgetEventKind::ButtonPress, move |ev| {
-            w5.upgrade().is_some_and(|c| ev.event.triggers_context_menu() && c.context_press(&ev.event).is_ok())
+        self.0.view.grid.set_selection_mode(selection_mode(false))?;
+        // Both icon sizes share the same selection and thumbnail lifecycle.
+        let view = &self.0.view;
+        let weak = self.downgrade();
+        let icons = view.grid_icons.clone();
+        view.grid.cell_area().unwrap().layout().set_cell_data_func(&icons.renderer(), Some(Rc::new(move |_, _, model, iter| {
+            let Some(c) = weak.upgrade() else { return };
+            if let Ok(path) = model.get_path(iter)
+                && let Some(&i) = path.indices().first()
+                && let Some(Some(pixels)) = c.0.view.thumbnails.borrow().get(&(i as usize)) {
+                let _ = icons.set_pixbuf(Some(pixels.clone()));
+            }
+        })))?;
+        let weak = self.downgrade();
+        view.grid.widget().connect_size_allocate(move |_| {
+            if let Some(c) = weak.upgrade() { c.load_visible_thumbnails(); }
         })?;
-        tree.connect_popup_menu(move |_| { if let Some(c) = w6.upgrade() { let _ = c.popup_file_context_at(None); } true })?;
+        let weak = self.downgrade();
+        if let Some(scroll) = view.grid.get_vadjustment() {
+            scroll.connect_value_changed(move |_| {
+                if let Some(c) = weak.upgrade() { c.load_visible_thumbnails(); }
+            });
+        }
+        let weak = self.downgrade();
+        view.grid.connect_item_activated(move |event| {
+            if let Some(c) = weak.upgrade() && let Some(file) = c.row_location(&event.path) {
+                let _ = c.activate_file(&file);
+            }
+        });
+        let weak = self.downgrade();
+        view.grid.connect_selection_changed(move |grid| {
+            if let Some(c) = weak.upgrade().filter(|c| !c.0.view.syncing.get())
+                && let Ok(paths) = grid.get_selected_items() {
+                let _ = c.view_selection_changed(&paths);
+            }
+        });
+        for (button, mode) in view.buttons.iter().zip(FileChooserViewMode::ALL) {
+            let weak = self.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(c) = weak.upgrade() { let _ = c.set_view_mode(mode); }
+            })?;
+        }
+        for target in [view.tree.widget(), view.grid.widget()] {
+            let weak = self.downgrade();
+            target.connect_specific_event(WidgetEventKind::Scroll, move |ev| {
+                use crate::gdk_event::GdkScrollDirection::{Up, Down};
+                if ev.event.get_state().unwrap_or(0) & ACCEL_CONTROL == 0 { return false; }
+                let Some(c) = weak.upgrade() else { return false; };
+                let step = match ev.event.get_scroll_direction() {
+                    Some(Up) => 1, Some(Down) => -1,
+                    None => match ev.event.get_scroll_deltas().map(|p| p.y) {
+                        Some(y) if y < 0.0 => 1, Some(y) if y > 0.0 => -1, _ => return false,
+                    },
+                    _ => return false,
+                };
+                let index = (c.view_mode() as i32 + step).clamp(0, 2);
+                c.set_view_mode(FileChooserViewMode::ALL[index as usize]).is_ok()
+            })?;
+            let (w5, w6) = (self.downgrade(), self.downgrade());
+            target.connect_specific_event(WidgetEventKind::ButtonPress, move |ev| {
+                w5.upgrade().is_some_and(|c| ev.event.triggers_context_menu() && c.context_press(&ev.event).is_ok())
+            })?;
+            target.connect_popup_menu(move |_| { if let Some(c) = w6.upgrade() { let _ = c.popup_file_context_at(None); } true })?;
+        }
         let menu = &self.0.menu;
         let acts: [(&Button, fn(&Self) -> Result<(), ToolkitError>); 9] = [
             (&menu.open, |c| c.activate_file(&c.single_target()?.location).map(drop)),
@@ -645,6 +791,7 @@ impl FileChooser {
                 PlacesAction::ShowOtherLocationsWithFlags(_) => c.set_operation_mode(OpMode::OtherLocations),
                 PlacesAction::ShowEnterLocation => c.widget_action(&WidgetAction::LocationPopup(None)).map(drop),
                 PlacesAction::ShowErrorMessage { primary, secondary } => c.error_message(primary, secondary),
+                PlacesAction::UnmountVolume { location } => c.unmount_volume(location),
                 PlacesAction::MountVolume { volume, .. } => c.mount_volume(volume.clone(), |c, r| {
                     if c.op_mode() != OpMode::Browse { c.set_operation_mode(OpMode::Browse)?; }
                     c.set_current_folder_file(&r).map(drop)
@@ -657,6 +804,7 @@ impl FileChooser {
         let css = CssProvider::new();
         css.load_from_data(NAVIGATION_STYLE, STYLE_PROVIDER_PRIORITY_APPLICATION).map_err(comp_err)?;
         for w in [
+            self.0.view.buttons[0].widget(), self.0.view.buttons[1].widget(), self.0.view.buttons[2].widget(),
             self.0.back.widget(), self.0.forward.widget(), self.0.up.widget(), self.0.path.widget(),
             self.0.cancel_location.widget(), self.0.search.widget(), &self.0.search_entry.widget(), &self.0.location_entry.widget(),
         ] { w.get_style_context().map_err(comp_err)?.add_css_provider(&css, STYLE_PROVIDER_PRIORITY_APPLICATION); }
@@ -711,11 +859,63 @@ impl FileChooser {
     pub fn downgrade(&self) -> WeakFileChooser { crate::handle::RcHandle::downgrade(self) }
     pub fn places_sidebar(&self) -> PlacesSidebar { self.0.sidebar.clone() }
     pub fn paned(&self) -> Paned { self.0.paned.clone() }
+    pub fn icon_view(&self) -> IconView { self.0.view.grid.clone() }
+    pub fn view_mode(&self) -> FileChooserViewMode { self.0.view.mode.get() }
+
+    fn active_view(&self) -> WidgetState {
+        if self.view_mode() == FileChooserViewMode::Details { self.0.view.tree.widget() }
+        else { self.0.view.grid.widget() }
+    }
+
+    /// Change the layout without requesting a new directory listing or emitting selection changes.
+    pub fn set_view_mode(&self, mode: FileChooserViewMode) -> Result<(), ToolkitError> {
+        self.live()?;
+        let old = self.view_mode();
+        if mode == old { return Ok(()); }
+        let v = &self.0.view;
+        let focused = self.active_view().has_focus();
+        let details = mode == FileChooserViewMode::Details;
+        if !details {
+            let size = if mode == FileChooserViewMode::MediumIcons { 48 } else { 96 };
+            v.grid_icons.set_pixel_size(size)?;
+            v.grid_icons.renderer().set_fixed_size(size, size)?;
+            v.grid.set_item_width(if size == 48 { 164 } else { 220 })?;
+        }
+        v.mode.set(mode);
+        if details { self.reset_thumbnails(); }
+        v.buttons[old as usize].widget().unset_state_flags(WidgetStateFlags::CHECKED)?;
+        v.buttons[mode as usize].widget().set_state_flags(WidgetStateFlags::CHECKED, false)?;
+        if details || old == FileChooserViewMode::Details {
+            v.syncing.set(true);
+            let result = v.grid.set_model(if details { None } else { v.tree.get_model() }.as_ref());
+            v.syncing.set(false);
+            result?;
+            self.sync_view_visibility(!v.placeholder.widget().is_visible())?;
+            self.0.menu.popover.set_relative_to(Some(&self.active_view()))?;
+            self.sync_view_selection()?;
+            let cursor = self.0.state.borrow().cursor.clone();
+            self.update_image_preview(cursor.as_ref().filter(|_| self.0.state.borrow().selection.len() == 1))?;
+            if focused { self.active_view().grab_focus()?; }
+        } else if let (Some(path), _) = v.grid.get_cursor()? {
+            v.grid.scroll_to_path(&path, false, 0.0, 0.0)?;
+        }
+        Ok(())
+    }
+
+    fn sync_view_visibility(&self, visible: bool) -> Result<(), ToolkitError> {
+        let details = self.view_mode() == FileChooserViewMode::Details;
+        self.0.view.scrolled.widget().set_visible(visible && details)?;
+        self.0.view.grid_scroll.widget().set_visible(visible && !details)?;
+        Ok(())
+    }
+
     pub fn tree_view(&self) -> TreeView { self.0.view.tree.clone() }
     pub fn filter_combo(&self) -> ComboBoxText { self.0.filter_combo.clone() }
     pub fn search_entry(&self) -> Entry { self.0.search_entry.clone() }
+    /// The native editable path field shown by clicking the location bar or pressing Ctrl+L.
+    pub fn location_entry(&self) -> Entry { self.0.location_entry.clone() }
     pub fn error_dialog(&self) -> Option<MessageDialog> { self.0.error_dialog.borrow().clone() }
-    pub fn set_icon_provider(&self, p: Option<Rc<dyn ImageIconProvider>>) { self.0.view.icons.set_icon_provider(p); }
+    pub fn set_icon_provider(&self, p: Option<Rc<dyn ImageIconProvider>>) { self.0.view.grid_icons.set_icon_provider(p.clone()); self.0.view.icons.set_icon_provider(p); }
     fn live(&self) -> Result<(), ToolkitError> { self.widget().ensure_live()?; Ok(()) }
     fn notify(&self, property: FileChooserProperty) { self.0.changed.emit(&FileChooserNotification { property }); }
     fn op_mode(&self) -> OpMode { self.0.state.borrow().operation_mode }
@@ -775,6 +975,7 @@ impl FileChooser {
         self.notify(FileChooserProperty::Action);
         if mul_changed {
             self.0.view.tree.get_selection().set_mode(selection_mode(false)).map_err(comp_err)?;
+            self.0.view.grid.set_selection_mode(selection_mode(false))?;
             self.notify(FileChooserProperty::SelectMultiple);
         }
         self.refresh_widget_chrome()?; self.publish_selection()?; self.refresh_rows()
@@ -787,6 +988,7 @@ impl FileChooser {
         let ch = { let mut st = self.0.state.borrow_mut(); st.multiple = v; let c = !v && st.selection.len() > 1; st.selection.truncate(1); c };
         self.notify(FileChooserProperty::SelectMultiple);
         self.0.view.tree.get_selection().set_mode(selection_mode(v)).map_err(comp_err)?;
+        self.0.view.grid.set_selection_mode(selection_mode(v))?;
         if ch { self.publish_selection()?; }
         Ok(())
     }
@@ -1023,31 +1225,58 @@ impl FileChooser {
         self.0.selection.emit(&ev); self.0.preview.emit(&ev.preview); Ok(())
     }
 
-    /// Decode only local, bounded raster files, off the UI thread. A new selection
-    /// invalidates the previous result, including navigation into another folder.
+    fn reset_thumbnails(&self) {
+        let view = &self.0.view;
+        if let Some(id) = view.thumbnail_task.take() { self.0.context.cancel(id); }
+        view.thumbnails.borrow_mut().clear();
+    }
+
+    // One bounded decode at a time. Recheck the viewport between files so rapid
+    // scrolling never queues a whole folder of obsolete work.
+    fn load_visible_thumbnails(&self) {
+        let view = &self.0.view;
+        if view.thumbnail_task.get().is_some() || self.view_mode() == FileChooserViewMode::Details { return; }
+        let Ok(Some((first, last))) = view.grid.get_visible_range() else { return };
+        let range = first.indices()[0] as usize..=last.indices()[0] as usize;
+        let next = {
+            let rows = view.rows.borrow();
+            let mut cached = view.thumbnails.borrow_mut();
+            cached.retain(|i, _| range.contains(i));
+            range.filter(|i| !cached.contains_key(i)).find_map(|i| {
+                let file = rows.get(i)?;
+                raster_image(file.path()).then(|| (i, file.path.clone()))
+            })
+        };
+        let Some((i, path)) = next else { return };
+        let Ok(worker) = spawn_worker(move || {
+            crate::image::scale_icon_pixels(decode_preview(&path)?, 96, 96).ok()
+        }) else { return };
+        let weak = self.downgrade();
+        view.thumbnail_task.set(Some(self.0.context.spawn_local(async move {
+            let pixels = worker.await;
+            let Some(c) = weak.upgrade() else { return };
+            let view = &c.0.view;
+            view.thumbnail_task.set(None);
+            if c.widget().is_destroyed() { return; }
+            if pixels.is_some() && let Ok(path) = TreePath::from_indices(&[i as i32])
+                && let Ok(Some(rect)) = view.grid.get_cell_rect(&path, None) {
+                let _ = view.grid.widget().queue_draw_area(rect.x() as i32, rect.y() as i32,
+                    rect.width() as i32, rect.height() as i32);
+            }
+            view.thumbnails.borrow_mut().insert(i, pixels);
+            c.load_visible_thumbnails();
+        })));
+    }
+
     fn update_image_preview(&self, selected: Option<&FileLocation>) -> Result<(), ToolkitError> {
         if let Some(task) = self.0.preview_task.take() { self.0.context.cancel(task); }
-        let preview = &self.0.image_preview;
-        if preview.pixels().is_some() { preview.set_pixels(None)?; }
-        let Some(file) = selected.filter(|file| self.get_action() == FileChooserAction::Open
-            && file.path().extension().and_then(|e| e.to_str()).is_some_and(|ext|
-                ["png", "jpg", "jpeg"].iter().any(|e| ext.eq_ignore_ascii_case(e)))) else {
+        self.0.image_preview.clear()?;
+        let Some(file) = selected.filter(|file| self.view_mode() == FileChooserViewMode::Details && self.get_action() == FileChooserAction::Open
+            && raster_image(file.path())) else {
             return self.show_image_preview(false);
         };
         let path = file.path.clone();
-        let Ok(worker) = spawn_worker(move || {
-            let options = crate::png::PngDecodeOptions {
-                max_bytes: 16 * 1024 * 1024, max_decoded_bytes: 64 * 1024 * 1024,
-                ..crate::png::PngDecodeOptions::pixbuf()
-            };
-            let meta = std::fs::symlink_metadata(&path).ok()?;
-            if !meta.is_file() || meta.len() > options.max_bytes as u64 { return None; }
-            let mut bytes = Vec::new();
-            use std::io::Read;
-            std::fs::File::open(path).ok()?.take(options.max_bytes as u64 + 1).read_to_end(&mut bytes).ok()?;
-            if bytes.len() > options.max_bytes || !(bytes.starts_with(b"\x89PNG\r\n\x1a\n") || crate::jpeg::is_jpeg(&bytes)) { return None; }
-            crate::image::decode_image_bytes(&bytes, options).ok()
-        }) else { return self.show_image_preview(false); };
+        let Ok(worker) = spawn_worker(move || decode_preview(&path)) else { return self.show_image_preview(false); };
         let weak = self.downgrade();
         let expected = file.clone();
         self.0.preview_task.set(Some(self.0.context.spawn_local(async move {
@@ -1163,14 +1392,19 @@ impl FileChooser {
             st.selection.clear(); st.cursor = None; st.location_visible = false;
         }
         let text = l.folder.path.to_str().unwrap_or(&l.folder.uri);
-        self.0.path.set_label(text)?;
+        let home = self.0.state.borrow().desktop.home();
+        let relative = home.as_ref().and_then(|h| l.folder.path.strip_prefix(h.path()).ok());
+        let mut parts = vec![if relative.is_some() { "Home" } else { "/" }];
+        parts.extend(relative.unwrap_or(&l.folder.path).iter().filter_map(|part| part.to_str()).filter(|s| *s != "/"));
+        self.0.path.set_label(parts.join("   ›   "))?;
+        self.0.path.widget().set_tooltip_text(Some(text))?;
         if let Some(lbl) = self.0.path.caption_label() { lbl.set_ellipsize(TextEllipsizeMode::Start)?; }
         self.0.location_entry.set_text(text)?;
         self.cancel_search(); self.refresh_widget_chrome()?; self.sync_sidebar_location()?;
         if old_mode == OpMode::Search { self.notify_widget_prop(FileChooserWidgetProperty::SearchMode); }
         self.0.folder.emit(&l.folder);
         self.refresh_rows()?;
-        if editing { self.0.view.tree.widget().grab_focus()?; }
+        if editing { self.active_view().grab_focus()?; }
         let pend = self.0.state.borrow_mut().pending_select.take();
         if let Some((t, ex)) = pend { self.show_and_select(&t, ex)?; }
         if let Some(f) = l.activate { self.show_and_select(&f, true)?; return self.activate_file(&f).map(drop); }
@@ -1213,8 +1447,32 @@ impl FileChooser {
     fn reload_places(&self) -> Result<(), ToolkitError> {
         self.live()?;
         self.0.state.borrow_mut().desktop.places = DesktopPlaces::discover();
-        self.rebuild_sidebar()?; self.0.places_changed.emit(&()); Ok(())
+        self.rebuild_sidebar()
     }
+    fn unmount_volume(&self, location: &PlaceLocation) -> Result<(), ToolkitError> {
+        let path = FileLocation::from_uri(location.uri())?.path;
+        if !self.0.state.borrow().desktop.places.mounts.iter().any(|m| m.path == path) { return Ok(()); }
+        let worker = spawn_worker(move || {
+            let out = std::process::Command::new("/usr/bin/umount").arg("--").arg(&path).output()?;
+            if !out.status.success() { return Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_owned())); }
+            Ok(path)
+        })?;
+        let weak = self.downgrade();
+        self.0.context.spawn_local(async move {
+            let result = worker.await;
+            let Some(chooser) = weak.upgrade() else { return; };
+            match result {
+                Ok(path) => {
+                    let inside = chooser.0.state.borrow().folder.as_ref().is_some_and(|f| f.path.starts_with(&path));
+                    if inside { let _ = chooser.set_operation_mode(OpMode::OtherLocations); }
+                    let _ = chooser.reload_places();
+                }
+                Err(e) => { let _ = chooser.error_message("Unable to eject drive", &e.to_string()); }
+            }
+        });
+        Ok(())
+    }
+
     fn mount_volume(&self, vol: DesktopVolume, opened: impl FnOnce(&FileChooser, FileLocation) -> Result<(), ToolkitError> + 'static) -> Result<(), ToolkitError> {
         self.live()?;
         let name = vol.name.clone();
@@ -1315,11 +1573,6 @@ impl FileChooser {
             A::SearchShortcut => { self.set_operation_mode(OpMode::Search)?; Ok(None) }
             A::PlacesShortcut => { self.0.sidebar.widget().child_focus(WidgetFocusDirection::TabForward)?; Ok(None) }
             A::LocationPopup(p) => self.location_popup(p.as_deref()),
-            A::LocationTogglePopup => {
-                if self.0.state.borrow().location_visible && self.0.location_entry.widget().has_focus() { self.cancel_location()?; }
-                else { self.location_popup(None)?; }
-                Ok(None)
-            }
             A::LocationPopupOnPaste => self.location_popup_on_paste().map(Some),
         }
     }
@@ -1327,18 +1580,28 @@ impl FileChooser {
     fn location_popup(&self, path: Option<&str>) -> Result<Option<TaskId>, ToolkitError> {
         if self.op_mode() != OpMode::Browse { self.set_operation_mode(OpMode::Browse)?; }
         let e = &self.0.location_entry;
-        if let Some(p) = path { e.set_text(p)?; } else if let Some(f) = self.get_current_folder_file() { e.set_text(f.path.to_str().unwrap_or(&f.uri))?; }
-        self.0.state.borrow_mut().location_visible = true;
-        self.refresh_widget_chrome()?;
+        // A pending paste from the file list must not replace an edit in progress.
+        if let Some(t) = self.0.paste_task.take() { self.0.context.cancel(t); }
+        let opening = !self.0.state.borrow().location_visible;
+        if let Some(p) = path {
+            e.set_text(p)?;
+        } else if opening {
+            let folder = self.get_current_folder_file();
+            e.set_text(folder.as_ref().map_or("", |f| f.path.to_str().unwrap_or(&f.uri)))?;
+        }
+        if opening {
+            self.0.state.borrow_mut().location_visible = true;
+            self.refresh_widget_chrome()?;
+        }
         e.widget().grab_focus()?;
         if path.is_some() { e.editable().set_position(None); } else { e.editable().select_region(0, None); }
         Ok(None)
     }
     fn cancel_location(&self) -> Result<(), ToolkitError> {
-        self.0.state.borrow_mut().location_visible = false; self.refresh_widget_chrome()?; self.0.view.tree.widget().grab_focus()?; Ok(())
+        self.0.state.borrow_mut().location_visible = false; self.refresh_widget_chrome()?; self.active_view().grab_focus()?; Ok(())
     }
     fn location_popup_on_paste(&self) -> Result<TaskId, ToolkitError> {
-        let cb = self.0.state.borrow().desktop.clipboard.clone().ok_or_else(|| err_m(ErrorKind::InvalidArgument, "file chooser: invalid value"))?;
+        let cb = self.location_clipboard().ok_or_else(|| err_m(ErrorKind::Unavailable, "file chooser: clipboard unavailable"))?;
         if let Some(t) = self.0.paste_task.take() { self.0.context.cancel(t); }
         let req = cb.request_text();
         let w = self.downgrade();
@@ -1427,11 +1690,18 @@ impl FileChooser {
     }
     fn sync_view_selection(&self) -> Result<(), ToolkitError> {
         let (sel, cur) = { let s = self.0.state.borrow(); (s.selection.clone(), s.cursor.clone()) };
-        let rows = self.0.view.rows.borrow().clone();
+        let rows = self.0.view.rows.borrow();
         let idx = |l: &FileLocation| rows.iter().position(|r| r == l);
         let tp = |i: usize| TreePath::from_indices(&[i as i32]).map_err(comp_err);
         self.0.view.syncing.set(true);
         let res = (|| {
+            if self.view_mode() != FileChooserViewMode::Details {
+                let grid = &self.0.view.grid;
+                if let Some(i) = cur.as_ref().and_then(idx) { grid.set_cursor(&tp(i)?, None, false)?; }
+                grid.unselect_all()?;
+                for i in sel.iter().filter_map(idx) { grid.select_path(&tp(i)?)?; }
+                return Ok(());
+            }
             if let Some(i) = cur.as_ref().and_then(idx) {
                 self.0.view.tree.set_cursor(&tp(i)?, self.0.view.columns.first().map(|(_, c)| c), false).map_err(comp_err)?;
             }
@@ -1483,14 +1753,18 @@ impl FileChooser {
             ]).map_err(comp_err)?;
         }
         self.sync_columns();
+        self.reset_thumbnails();
         self.0.view.syncing.set(true);
-        let r = self.0.view.tree.set_model(Some(store.model()));
+        let r = self.0.view.tree.set_model(Some(store.model())).and_then(|()| {
+            if self.view_mode() == FileChooserViewMode::Details { Ok(()) }
+            else { self.0.view.grid.set_model(Some(store.model())) }
+        });
         self.0.view.syncing.set(false);
         r.map_err(comp_err)?;
         self.0.view.rows.replace(files.iter().map(|f| f.location.clone()).collect());
         let empty = mode == OpMode::Search && files.is_empty() && !running && !search_words(&self.0.search_entry.get_text()?).is_empty();
         self.0.view.placeholder.widget().set_visible(empty)?;
-        self.0.view.scrolled.widget().set_visible(!empty)?;
+        self.sync_view_visibility(!empty)?;
         Ok(())
     }
 
@@ -1550,12 +1824,20 @@ impl FileChooser {
         Ok(true)
     }
     fn context_press(&self, ev: &GdkEvent) -> Result<(), ToolkitError> {
-        let tree = &self.0.view.tree;
-        let Some((x, y)) = view_event_point(tree, ev).map_err(comp_err)? else { return Ok(()); };
-        let (bx, by) = tree.convert_widget_to_bin_window_coords(x, y).map_err(comp_err)?;
-        let hit = tree.get_path_at_pos(bx, by).map_err(comp_err)?;
-        tree.widget().grab_focus()?;
-        if let Some(loc) = hit.and_then(|(p, ..)| self.row_location(&p)) {
+        let (x, y, hit) = if self.view_mode() == FileChooserViewMode::Details {
+            let tree = &self.0.view.tree;
+            let Some((x, y)) = view_event_point(tree, ev)? else { return Ok(()); };
+            let (bx, by) = tree.convert_widget_to_bin_window_coords(x, y)?;
+            (x, y, tree.get_path_at_pos(bx, by)?.map(|(p, ..)| p))
+        } else {
+            let Some(pt) = ev.get_coords() else { return Ok(()); };
+            let (x, y) = (pt.x as i64, pt.y as i64);
+            let grid = &self.0.view.grid;
+            let (bx, by) = grid.convert_widget_to_bin_window_coords(x, y)?;
+            (x, y, grid.get_path_at_pos(bx, by)?)
+        };
+        self.active_view().grab_focus()?;
+        if let Some(loc) = hit.and_then(|p| self.row_location(&p)) {
             if !self.0.state.borrow().selection.contains(&loc) { self.select_observed(&loc, true)?; }
         } else { self.unselect_all()?; }
         self.popup_file_context_at(Some(GdkRectangle { x: x as i32, y: y as i32, width: 1, height: 1 }))
@@ -1609,7 +1891,7 @@ impl FileChooser {
         self.0.state.borrow_mut().desktop = desk;
         self.sync_entry_clipboards()?;
         if let Some(t) = self.0.paste_task.take() { self.0.context.cancel(t); }
-        self.watch_places()?; self.rebuild_sidebar()?; self.0.places_changed.emit(&()); self.refresh_widget_chrome()
+        self.watch_places()?; self.rebuild_sidebar()?; self.refresh_widget_chrome()
     }
     fn show_rename(&self) -> Result<(), ToolkitError> {
         let f = self.single_target()?;
@@ -1698,7 +1980,7 @@ impl EventControllerClass for ChooserInput {
         let (alt, editing, in_list) = (
             mods == ACCEL_ALT,
             ch.0.state.borrow().location_visible && ch.op_mode() == OpMode::Browse,
-            ch.0.view.tree.widget().has_focus(),
+            ch.active_view().has_focus(),
         );
         let nav = match (mods, name.as_str()) {
             (0, "F5") if ch.op_mode() == OpMode::Browse => Some(ch.reload_browse_folder().map(drop)),
@@ -1715,7 +1997,7 @@ impl EventControllerClass for ChooserInput {
         if matches!((mods, name.as_str()), (0, "Menu") | (ACCEL_SHIFT, "F10")) { return Ok(ch.popup_file_context_at(None).is_ok()); }
         use WidgetAction as A;
         let act = match (mods, name.as_str()) {
-            (ACCEL_CONTROL, "l") => A::LocationTogglePopup, (ACCEL_CONTROL, "v") => A::LocationPopupOnPaste,
+            (ACCEL_CONTROL, "l") => A::LocationPopup(None), (ACCEL_CONTROL, "v") => A::LocationPopupOnPaste,
             (ACCEL_CONTROL, "h") => A::ShowHidden, (ACCEL_CONTROL, "f") => A::SearchShortcut,
             (0, "slash") => A::LocationPopup(Some("/".into())), (0, "asciitilde" | "dead_tilde") => A::LocationPopup(Some("~".into())),
             (_, "Up" | "KP_Up") if alt || mods == ACCEL_ALT | ACCEL_SHIFT => A::UpFolder,
@@ -1770,8 +2052,8 @@ impl FileChooserDialog {
         dialog.window().widget().set_constructed_type("GtkFileChooserDialog", "window");
         dialog.window().set_default_size(1020, 640);
         dialog.add_buttons(buttons)?;
-        dialog.get_vbox().widget().set_margins(WidgetMargins { left: 12, right: 12, top: 10, bottom: 12 });
-        dialog.get_vbox().set_spacing(10);
+        dialog.get_vbox().widget().set_margins(WidgetMargins { left: 16, right: 16, top: 12, bottom: 16 });
+        dialog.get_vbox().set_spacing(16);
         if let Some(b) = dialog.get_widget_for_response(ResponseId::ACCEPT) { b.widget_state().set_name(Some("fileAccept"))?; }
         dialog.window().set_transient_for(parent).map_err(win_err)?;
         dialog.get_content_area().pack_start(OwnedWidget::new(chooser.clone()), true, true, 0)?;
@@ -1802,6 +2084,8 @@ impl FileChooserDialog {
     }
 
     pub fn dialog(&self) -> DialogWindow { self.0.dialog.clone() }
+    /// Access the embedded browser without constructing a second chooser.
+    pub fn chooser_widget(&self) -> FileChooserWidget { self.0.chooser.clone() }
     pub fn chooser(&self) -> FileChooser { self.0.chooser.chooser() }
     pub fn window(&self) -> Window { self.0.dialog.window() }
     fn cancel_save(&self) { if let Some(t) = self.0.pending_save.take().and_then(|p| p.task) { self.0.chooser.0.0.context.cancel(t); } }
@@ -1823,13 +2107,7 @@ impl FileChooserDialog {
     }
     fn prepare_on_map(&self) -> Result<(), ToolkitError> {
         if let Some(r) = self.accept_response(true)? { self.0.dialog.set_default_response(r)?; }
-        let ch = self.chooser();
-        let home = {
-            let st = ch.0.state.borrow();
-            if st.operation_mode != OpMode::Browse || st.folder.is_some() || st.pending.is_some() { return Ok(()); }
-            st.desktop.home()
-        };
-        ch.show_folder(home)?; Ok(())
+        Ok(())
     }
     fn defer_save(&self, resp: ResponseId) -> Result<bool, ToolkitError> {
         if self.0.bypass.take() == Some(resp) { return Ok(false); }
@@ -1991,291 +2269,6 @@ impl FileChooserNative {
     pub fn disconnect(&self, h: HandlerId) -> bool { self.0.notify.disconnect(h) || self.0.preview.disconnect(h) }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FileChooserButtonProperty { Dialog, Title, WidthChars }
-#[derive(Clone)]
-pub enum FileChooserButtonValue { Dialog(FileChooserDialog), Title(Option<String>), WidthChars(i32) }
-#[derive(Clone)]
-pub struct FileChooserButtonNotification { pub property: FileChooserButtonProperty, pub value: FileChooserButtonValue }
-#[derive(Clone, Debug)]
-pub struct FileChooserButtonSelection { pub file: Option<FileLocation> }
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum FolderComboTarget { Folder(FileLocation), Volume(DesktopVolume), Separator, Empty, Other }
-
-#[doc(hidden)]
-pub struct FileChooserButtonInner {
-    root: WidgetBox, button: Button, image: Image, label: Label, combo: ComboBox,
-    combo_store: RefCell<Option<ColumnListStore>>, combo_targets: RefCell<Vec<FolderComboTarget>>,
-    current_folder: RefCell<Option<FileLocation>>, syncing_combo: Cell<bool>,
-    combo_handler: Cell<Option<HandlerId>>, popup_shown_handler: Cell<Option<HandlerId>>,
-    action_handler: Cell<Option<HandlerId>>, dialog: FileChooserDialog, open: Cell<bool>,
-    selected: RefCell<Option<FileLocation>>, pending: RefCell<Option<FileLocation>>, width_chars: Cell<i32>,
-    file_set: Signal<FileChooserButtonSelection>, notify: Signal<FileChooserButtonNotification>,
-    clicked: Cell<Option<HandlerId>>, response: Cell<Option<HandlerId>>, selection: Cell<Option<HandlerId>>,
-    places_handler: Cell<Option<HandlerId>>,
-}
-impl Drop for FileChooserButtonInner {
-    fn drop(&mut self) {
-        if let Some(h) = self.clicked.take() { self.button.disconnect_clicked(h); }
-        if let Some(h) = self.response.take() { self.dialog.0.dialog.disconnect(h); }
-        if let Some(h) = self.selection.take() { self.dialog.chooser().disconnect(h); }
-        if let Some(h) = self.action_handler.take() { self.dialog.chooser().disconnect(h); }
-        if let Some(h) = self.combo_handler.take() { self.combo.disconnect_changed(h); }
-        if let Some(h) = self.popup_shown_handler.take() { self.combo.disconnect_property_changed(h); }
-        if let Some(h) = self.places_handler.take() { self.dialog.chooser().0.places_changed.disconnect(h); }
-    }
-}
-
-#[derive(Clone)]
-pub struct FileChooserButton(Rc<FileChooserButtonInner>);
-crate::impl_rc_handle!(FileChooserButton => FileChooserButtonInner);
-pub type WeakFileChooserButton = crate::handle::WeakHandle<FileChooserButton>;
-impl WidgetObject for FileChooserButton {
-    fn widget_state(&self) -> WidgetState { self.widget() }
-    fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> { self.0.root.show_all_children() }
-}
-
-impl FileChooserButton {
-    pub fn new(title: Option<&str>, action: FileChooserAction, ctx: MainContext, mime: FilterMimeDatabase) -> Result<Self, ToolkitError> {
-        if is_saving(action) { return Err(err_m(ErrorKind::Io, "file chooser: wrong action")); }
-        let dialog = FileChooserDialog::new(Some(title.unwrap_or("Select a File")), None, action, ctx, mime, &NATIVE_BUTTONS)?;
-        dialog.dialog().set_default_response(ResponseId::ACCEPT)?;
-        let root = WidgetBox::new(BoxOrientation::Horizontal, 0);
-        root.widget().set_constructed_type("GtkFileChooserButton", "filechooserbutton");
-        let button = Button::new("");
-        let content = WidgetBox::new(BoxOrientation::Horizontal, 4);
-        let (image, label, open_icon) = (Image::new(), Label::new("(None)"), Image::new());
-        label.set_ellipsize(TextEllipsizeMode::Middle)?; label.set_xalign(0.0);
-        open_icon.set_from_icon_name(Some("document-open-symbolic"), IconSize::BUTTON).map_err(comp_err)?;
-        pack_visible(&content, &[(OwnedWidget::new(image.clone()), false), (OwnedWidget::new(label.clone()), true), (OwnedWidget::new(open_icon), false)])?;
-        content.widget().set_visible(true)?;
-        button.set_child(Some(&OwnedWidget::new(content)))?;
-        let combo = ComboBox::new().map_err(comp_err)?;
-        let (ic, nm) = (CellRendererPixbuf::new().renderer(), CellRendererText::new().renderer());
-        nm.set_property("ellipsize", CellValue::I32(3)).map_err(comp_err)?;
-        combo.cell_layout().pack_start(&ic, false).map_err(comp_err)?; combo.cell_layout().add_attribute(&ic, "icon-name", 0).map_err(comp_err)?;
-        combo.cell_layout().pack_start(&nm, true).map_err(comp_err)?; combo.cell_layout().add_attribute(&nm, "text", 1).map_err(comp_err)?;
-        combo.set_row_separator_func(Some(Rc::new(|m: &ColumnModel, it: &ColumnIter| matches!(m.get_value(it, 2), Ok(ColumnValue::Bool(true)))))).map_err(comp_err)?;
-        root.pack_start(OwnedWidget::new(button.clone()), true, true, 0)?;
-        root.pack_start(OwnedWidget::new(combo.clone()), true, true, 0)?;
-        dialog.window().widget().connect_specific_event(WidgetEventKind::Delete, |_| true)?;
-        let owner = Self(Rc::new(FileChooserButtonInner {
-            root, button, image, label, combo, combo_store: RefCell::new(None), combo_targets: RefCell::new(Vec::new()),
-            current_folder: RefCell::new(None), syncing_combo: Cell::new(false), combo_handler: Cell::new(None),
-            popup_shown_handler: Cell::new(None), action_handler: Cell::new(None), dialog, open: Cell::new(false),
-            selected: RefCell::new(None), pending: RefCell::new(None), width_chars: Cell::new(-1),
-            file_set: Signal::new(), notify: Signal::new(), clicked: Cell::new(None), response: Cell::new(None),
-            selection: Cell::new(None), places_handler: Cell::new(None),
-        }));
-        let (w1, w2, w3, w4, w5, w6, w7, w8) = (owner.downgrade(), owner.downgrade(), owner.downgrade(), owner.downgrade(), owner.downgrade(), owner.downgrade(), owner.downgrade(), owner.downgrade());
-        owner.0.clicked.set(Some(owner.0.button.connect_clicked(move |_| { if let Some(o) = w1.upgrade() { let _ = o.open(); } })?));
-        owner.0.response.set(Some(owner.0.dialog.0.dialog.connect_response(move |(_, r)| { if let Some(o) = w2.upgrade() { let _ = o.respond(*r); } })));
-        owner.0.selection.set(Some(owner.0.dialog.chooser().connect_selection_changed(move |_| {
-            let Some(o) = w3.upgrade() else { return; };
-            let Some(p) = o.0.pending.borrow().clone().filter(|_| !o.0.open.get()) else { return; };
-            if o.0.dialog.chooser().get_file().ok().flatten() == Some(p.clone()) { o.0.pending.replace(None); let _ = o.commit_file(Some(p), false); }
-        })));
-        owner.0.combo_handler.set(Some(owner.0.combo.connect_changed(move |_| { if let Some(o) = w4.upgrade().filter(|o| !o.0.syncing_combo.get()) { let _ = o.combo_changed(); } })));
-        owner.0.popup_shown_handler.set(Some(owner.0.combo.connect_property_changed(move |c| {
-            if c.property == ComboProperty::PopupShown { if let Some(o) = w5.upgrade() { let _ = o.popup_shown_changed(); } }
-        })));
-        owner.0.action_handler.set(Some(owner.0.dialog.chooser().connect_property_notify(move |ev| {
-            if ev.property == FileChooserProperty::Action { if let Some(o) = w6.upgrade() { let _ = o.sync_action(); } }
-        })));
-        owner.0.places_handler.set(Some(owner.0.dialog.chooser().0.places_changed.connect(move |_| { if let Some(o) = w7.upgrade() { let _ = o.rebuild_folder_combo(); } })));
-        owner.widget().connect_changed(move |c| {
-            if let (WidgetChange::Destroyed, Some(o)) = (c, w8.upgrade()) { o.0.file_set.disconnect_all(); o.0.notify.disconnect_all(); o.0.dialog.window().widget().destroy(); }
-        })?;
-        owner.sync_action()?;
-        if let Some(f) = owner.0.dialog.chooser().get_file()? { owner.commit_file(Some(f), false)?; }
-        owner.rebuild_folder_combo()?;
-        Ok(owner)
-    }
-
-    pub fn widget(&self) -> WidgetState { self.0.root.widget() }
-    pub fn button(&self) -> Button { self.0.button.clone() }
-    pub fn folder_combo(&self) -> ComboBox { self.0.combo.clone() }
-    pub fn dialog(&self) -> FileChooserDialog { self.0.dialog.clone() }
-    pub fn downgrade(&self) -> WeakFileChooserButton { crate::handle::RcHandle::downgrade(self) }
-    pub fn get_file(&self) -> Option<FileLocation> { self.0.selected.borrow().clone() }
-    pub fn get_title(&self) -> Option<String> { self.0.dialog.window().title().map(|t| t.to_string()) }
-    pub fn get_focus_on_click(&self) -> bool { self.0.button.widget().focus_on_click() }
-
-    pub fn set_title(&self, title: &str) -> Result<(), ToolkitError> {
-        self.widget().ensure_live()?;
-        self.0.dialog.window().set_title(Some(title)).map_err(win_err)?;
-        self.0.notify.emit(&FileChooserButtonNotification { property: FileChooserButtonProperty::Title, value: FileChooserButtonValue::Title(Some(title.into())) });
-        Ok(())
-    }
-    pub fn set_width_chars(&self, width: i32) -> Result<(), ToolkitError> {
-        self.widget().ensure_live()?;
-        self.0.width_chars.set(width); self.0.label.set_width_chars(width.max(-1)); self.widget().queue_resize()?;
-        self.0.notify.emit(&FileChooserButtonNotification { property: FileChooserButtonProperty::WidthChars, value: FileChooserButtonValue::WidthChars(width) });
-        Ok(())
-    }
-    pub fn set_focus_on_click(&self, focus: bool) -> Result<(), ToolkitError> {
-        self.widget().ensure_live()?;
-        if self.get_focus_on_click() == focus { return Ok(()); }
-        self.0.button.set_focus_on_click(focus)?; self.widget().notify_property("focus-on-click"); Ok(())
-    }
-    pub fn set_property(&self, v: FileChooserButtonValue) -> Result<(), ToolkitError> {
-        match v {
-            FileChooserButtonValue::Dialog(_) => Err(err_m(ErrorKind::InvalidArgument, "file chooser: construct only")),
-            FileChooserButtonValue::Title(Some(t)) => self.set_title(&t),
-            FileChooserButtonValue::Title(None) => Err(err_m(ErrorKind::InvalidArgument, "file chooser: invalid value")),
-            FileChooserButtonValue::WidthChars(w) => self.set_width_chars(w),
-        }
-    }
-    pub fn property(&self, p: FileChooserButtonProperty) -> Result<FileChooserButtonValue, ToolkitError> {
-        self.widget().ensure_live()?;
-        match p {
-            FileChooserButtonProperty::Dialog => Err(err_m(ErrorKind::InvalidArgument, "file chooser: construct only")),
-            FileChooserButtonProperty::Title => Ok(FileChooserButtonValue::Title(self.get_title())),
-            FileChooserButtonProperty::WidthChars => Ok(FileChooserButtonValue::WidthChars(self.0.width_chars.get())),
-        }
-    }
-
-    fn sync_action(&self) -> Result<(), ToolkitError> {
-        let f = self.0.dialog.chooser().get_action() == FileChooserAction::SelectFolder;
-        self.0.button.widget().set_visible(!f)?; self.0.combo.widget().set_visible(f)?;
-        self.rebuild_folder_combo()
-    }
-    fn folder_icon(places: &DesktopPlaces, p: &Path) -> String {
-        if places.home.as_deref() == Some(p) { return "user-home".into(); }
-        places.user_directories.iter().find(|(_, c)| c == p)
-            .map_or_else(|| "folder".into(), |(k, _)| k.icon_name().strip_suffix("-symbolic").unwrap_or(k.icon_name()).into())
-    }
-    fn rebuild_folder_combo(&self) -> Result<(), ToolkitError> {
-        let desk = self.0.dialog.chooser().0.state.borrow().desktop.clone();
-        let places = &desk.places;
-        let is_dir = |f: &FileLocation| std::fs::metadata(f.path()).is_ok_and(|m| m.is_dir());
-        let mut rows: Vec<(Option<String>, String, FolderComboTarget)> = Vec::new();
-        let home = desk.home();
-        if let Some(h) = home.clone().filter(is_dir) { rows.push((Some(Self::folder_icon(places, h.path())), file_label(&h), FolderComboTarget::Folder(h))); }
-        if let Some(d) = desk.desktop().filter(|f| Some(f) != home.as_ref() && is_dir(f)) { rows.push((Some("user-desktop".into()), "Desktop".into(), FolderComboTarget::Folder(d))); }
-        for m in &places.mounts {
-            if let Ok(f) = FileLocation::from_path(&m.path) {
-                rows.push((Some(m.icon_name.strip_suffix("-symbolic").unwrap_or(m.icon_name).into()), m.name.clone(), FolderComboTarget::Folder(f)));
-            }
-        }
-        for v in &places.volumes {
-            rows.push((Some(v.icon_name.strip_suffix("-symbolic").unwrap_or(&v.icon_name).into()), v.name.clone(), FolderComboTarget::Volume(v.clone())));
-        }
-        if !places.bookmarks.is_empty() { rows.push((None, String::new(), FolderComboTarget::Separator)); }
-        for (f, lbl) in desk.bookmarks().into_iter().filter(|(f, _)| is_dir(f)) {
-            rows.push((Some(Self::folder_icon(places, f.path())), lbl.unwrap_or_else(|| file_label(&f)), FolderComboTarget::Folder(f)));
-        }
-        let sel = self.get_file();
-        let mut active = sel.as_ref().and_then(|f| { let t = FolderComboTarget::Folder(f.clone()); rows.iter().position(|(_, _, r)| *r == t) });
-        if active.is_none() { if let Some(f) = &sel { self.0.current_folder.replace(Some(f.clone())); } }
-        if let Some(f) = self.0.current_folder.borrow().clone() {
-            rows.push((None, String::new(), FolderComboTarget::Separator));
-            let name = PlaceLocation::from_uri(f.uri()).ok().and_then(|l| places.bookmark_label(&l).map(str::to_owned)).unwrap_or_else(|| file_label(&f));
-            rows.push((Some(Self::folder_icon(places, f.path())), name, FolderComboTarget::Folder(f)));
-            if active.is_none() && sel.is_some() { active = Some(rows.len() - 1); }
-        }
-        rows.push((None, String::new(), FolderComboTarget::Separator));
-        rows.push((None, "Other…".into(), FolderComboTarget::Other));
-        if sel.is_none() && !self.0.combo.get_popup_shown() { rows.push((None, "(None)".into(), FolderComboTarget::Empty)); active = Some(rows.len() - 1); }
-        let store = ColumnListStore::new(&[ColumnType::String, ColumnType::String, ColumnType::Bool]).map_err(comp_err)?;
-        for (ic, nm, t) in &rows {
-            store.insert_with_values(-1, &[(0, ColumnValue::String(ic.clone())), (1, ColumnValue::String(Some(nm.clone()))), (2, ColumnValue::Bool(*t == FolderComboTarget::Separator))]).map_err(comp_err)?;
-        }
-        self.0.syncing_combo.set(true);
-        let r = self.0.combo.set_model(Some(store.model().clone())).and_then(|()| self.0.combo.set_active(active));
-        self.0.syncing_combo.set(false);
-        self.0.combo_store.replace(Some(store));
-        self.0.combo_targets.replace(rows.into_iter().map(|(_, _, t)| t).collect());
-        r.map_err(comp_err)
-    }
-    fn popup_shown_changed(&self) -> Result<(), ToolkitError> {
-        if !self.0.combo.get_popup_shown() { return self.rebuild_folder_combo(); }
-        let idx = { let ts = self.0.combo_targets.borrow(); if ts.last() == Some(&FolderComboTarget::Empty) { ts.len() - 1 } else { return Ok(()); } };
-        let Some(store) = self.0.combo_store.borrow().clone() else { return Ok(()); };
-        let mut it = ColumnIter::invalid();
-        if !store.model().iter_nth_child(&mut it, None, idx).map_err(comp_err)? { return Ok(()); }
-        self.0.syncing_combo.set(true); let r = store.remove(&mut it); self.0.syncing_combo.set(false);
-        r.map_err(comp_err)?;
-        self.0.combo_targets.borrow_mut().pop(); Ok(())
-    }
-    fn combo_changed(&self) -> Result<(), ToolkitError> {
-        let tgt = self.0.combo.get_active().map_err(comp_err)?.and_then(|i| self.0.combo_targets.borrow().get(i).cloned());
-        match tgt {
-            Some(FolderComboTarget::Folder(f)) => {
-                let ch = self.0.dialog.chooser(); ch.unselect_all()?; ch.set_current_folder_file(&f)?;
-                self.commit_file(Some(f), true)?; self.rebuild_folder_combo()
-            }
-            Some(FolderComboTarget::Volume(v)) => {
-                self.rebuild_folder_combo()?;
-                let w = self.downgrade();
-                self.0.dialog.chooser().mount_volume(v, move |ch, r| {
-                    let Some(o) = w.upgrade() else { return Ok(()); };
-                    ch.unselect_all()?; ch.set_current_folder_file(&r)?; o.commit_file(Some(r), true)?; o.rebuild_folder_combo()
-                })
-            }
-            Some(FolderComboTarget::Other) => { self.rebuild_folder_combo()?; self.open() }
-            _ => Ok(()),
-        }
-    }
-    pub fn open(&self) -> Result<(), ToolkitError> {
-        self.widget().ensure_live()?;
-        if self.0.pending.borrow().is_some() { return Err(err_m(ErrorKind::Busy, "file chooser: busy")); }
-        if !self.0.open.replace(true) {
-            let ch = self.0.dialog.chooser(); ch.unselect_all()?;
-            if let Some(f) = self.get_file() { ch.select_file(&f)?; }
-        }
-        let win = self.0.dialog.window();
-        if let Some(p) = self.widget().containing_window()? {
-            win.set_transient_for(Some(&p)).map_err(win_err)?;
-            win.inherit_modality(&p).map_err(|e| win_err(e.to_string()))?;
-        }
-        win.widget().show()?; Ok(())
-    }
-    fn respond(&self, resp: ResponseId) -> Result<(), ToolkitError> {
-        self.widget().ensure_live()?;
-        if !self.0.open.get() { return Ok(()); }
-        let file = if ACCEPT_RESPONSES.contains(&resp) {
-            Some(self.0.dialog.chooser().get_file()?.ok_or_else(|| err_m(ErrorKind::NotFound, "file chooser: unknown file"))?)
-        } else { None };
-        self.0.open.set(false);
-        let r = match file {
-            Some(f) if self.0.selected.borrow().as_ref() == Some(&f) => { self.0.file_set.emit(&FileChooserButtonSelection { file: Some(f) }); Ok(()) }
-            Some(f) => self.commit_file(Some(f), true),
-            None => Ok(()),
-        };
-        if !self.0.open.get() { self.0.dialog.window().widget().hide()?; }
-        r
-    }
-    fn commit_file(&self, file: Option<FileLocation>, user: bool) -> Result<(), ToolkitError> {
-        self.widget().ensure_live()?;
-        if *self.0.selected.borrow() == file { return Ok(()); }
-        self.0.selected.replace(file.clone());
-        let cap = file.as_ref().map(file_label).unwrap_or_else(|| "(None)".into());
-        self.0.label.set_label(cap)?;
-        let icon = file.as_ref().map(|f| {
-            let ch = self.0.dialog.chooser();
-            let mime = ch.0.mime.borrow().clone();
-            ch.0.state.borrow().files.iter().find(|c| c.location == *f).map(|c| file_icon_name(c, &mime)).unwrap_or_else(|| {
-                if std::fs::metadata(f.path()).is_ok_and(|m| m.is_dir()) { Self::folder_icon(&ch.0.state.borrow().desktop.places, f.path()) }
-                else {
-                    let ct = f.path().file_name().and_then(|n| mime.types_for_file_name(&n.to_string_lossy()).into_iter().next()).unwrap_or_else(|| "application/octet-stream".into());
-                    mime.icon_names(&ct).into_iter().next().unwrap_or_default()
-                }
-            })
-        });
-        self.0.image.set_from_icon_name(icon.as_deref(), IconSize::MENU).map_err(comp_err)?;
-        self.rebuild_folder_combo()?;
-        if user { self.0.file_set.emit(&FileChooserButtonSelection { file }); }
-        Ok(())
-    }
-
-    crate::signal_methods! {
-        pub connect connect_file_set(&FileChooserButtonSelection) => [0.file_set];
-        pub connect connect_property_notify(&FileChooserButtonNotification) => [0.notify];
-    }
-    pub fn disconnect(&self, h: HandlerId) -> bool { self.0.file_set.disconnect(h) || self.0.notify.disconnect(h) }
-}
-
 fn file_label(loc: &FileLocation) -> String {
     loc.path.file_name().map_or_else(|| loc.path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
 }
@@ -2385,6 +2378,12 @@ fn file_icon_name(f: &FileChooserFile, mime: &FilterMimeDatabase) -> String {
 fn type_text(f: &FileChooserFile, mime: &FilterMimeDatabase) -> String {
     if f.directory { return "Folder".into(); }
     let Some(ct) = f.mime_type.as_deref() else { return "Unknown".into(); };
+    match ct {
+        "application/pdf" => return "PDF".into(),
+        "application/vnd.oasis.opendocument.text" => return "Document".into(),
+        "application/vnd.oasis.opendocument.spreadsheet" => return "Spreadsheet".into(),
+        _ => {}
+    }
     match mime.generic_icon_name(ct).as_str() {
         "application-x-executable" | "text-x-script" => "Program", "audio-x-generic" => "Audio",
         "font-x-generic" => "Font", "image-x-generic" => "Image", "package-x-generic" => "Archive",
@@ -2531,93 +2530,5 @@ fn path_from_bytes(b: Vec<u8>) -> Result<PathBuf, ToolkitError> {
 }
 
 #[cfg(test)]
-mod navigation_tests {
-    use super::*;
-
-    #[test]
-    fn file_patterns_visibility_and_selection_stay_in_sync() {
-        let chooser = FileChooserWidget::new(
-            FileChooserAction::Open,
-            MainContext::new(),
-            FilterMimeDatabase::new(),
-        ).unwrap().chooser();
-        assert!(!chooser.get_select_multiple());
-        chooser.set_select_multiple(true).unwrap();
-        let items = ["lib.rs", "Cargo.toml", "LICENSE", ".secret.rs", ".config", "src"];
-        chooser.0.state.borrow_mut().files = items.iter().map(|name| {
-            FileChooserFile::from_observation(
-                FileLocation::from_path(&std::env::temp_dir().join(name)).unwrap(),
-                name,
-                matches!(*name, ".config" | "src"),
-                name.starts_with('.'),
-                None,
-            )
-        }).collect();
-        let all = chooser.add_pattern_filter("All files", "*.*").unwrap();
-        let source = chooser.add_pattern_filter("Source", "*.rs; *.toml").unwrap();
-        assert!(chooser.add_pattern_filter("Empty", "; ").is_err());
-        chooser.select_all().unwrap();
-        assert_eq!(chooser.get_filenames().unwrap().len(), 3);
-        chooser.set_filter(Some(&source)).unwrap();
-        assert_eq!(chooser.get_filenames().unwrap().len(), 2);
-        chooser.0.show_hidden.set_active(true).unwrap();
-        assert!(chooser.0.menu.hidden.is_active());
-        assert_eq!(chooser.visible_files().unwrap().len(), 5);
-        chooser.select_all().unwrap();
-        assert_eq!(chooser.get_filenames().unwrap().len(), 3);
-        chooser.set_show_hidden(false).unwrap();
-        assert_eq!(chooser.get_filenames().unwrap().len(), 2);
-        chooser.set_filter(Some(&all)).unwrap();
-        chooser.set_action(FileChooserAction::SelectFolder).unwrap();
-        assert_eq!(chooser.visible_files().unwrap().len(), 1);
-        chooser.set_show_hidden(true).unwrap();
-        assert_eq!(chooser.visible_files().unwrap().len(), 2);
-        chooser.set_action(FileChooserAction::Save).unwrap();
-        assert_eq!(chooser.tree_view().get_selection().get_mode(), selection_mode(false));
-        assert!(chooser.set_select_multiple(true).is_err());
-    }
-
-    #[test]
-    fn mapping_loads_home_once_unless_navigation_is_already_pending() {
-        for action in [FileChooserAction::Open, FileChooserAction::SelectFolder] {
-            let desktop = DesktopPlaces { home: Some(std::env::temp_dir()), ..Default::default() };
-            let dialog = FileChooserDialog::with_desktop(
-                Some("Choose"),
-                None,
-                action,
-                MainContext::new(),
-                FilterMimeDatabase::new(),
-                &NATIVE_BUTTONS,
-                FileChooserDesktopSettings::with_places(desktop),
-            ).unwrap();
-            let chooser = dialog.chooser();
-            assert!(chooser.0.state.borrow().pending.is_none());
-            dialog.prepare_on_map().unwrap();
-            let first = chooser.0.state.borrow().pending.unwrap();
-            dialog.prepare_on_map().unwrap();
-            assert_eq!(chooser.0.state.borrow().pending, Some(first));
-            chooser.set_current_folder(&std::env::current_dir().unwrap()).unwrap();
-            let explicit = chooser.0.state.borrow().pending.unwrap();
-            assert_ne!(first, explicit);
-            dialog.prepare_on_map().unwrap();
-            assert_eq!(chooser.0.state.borrow().pending, Some(explicit));
-            dialog.window().widget().destroy();
-        }
-    }
-
-    #[test]
-    fn back_then_reload_preserves_forward_and_a_new_visit_branches() {
-        let mut history = FolderHistory::default();
-        let [root, a, b] = ["/", "/a", "/b"].map(|path| FileLocation::from_path(Path::new(path)).unwrap());
-        history.visit(&root);
-        history.visit(&a);
-        history.requested = Some(0);
-        history.visit(&root);
-        history.visit(&root);
-        assert_eq!(history.current, 0);
-        assert_eq!(history.folders[1], a);
-        history.visit(&b);
-        assert_eq!(history.folders, [root, b]);
-        assert_eq!(history.current, 1);
-    }
-}
+#[path = "../tests/unit/file_chooser_navigation.rs"]
+mod navigation_tests;

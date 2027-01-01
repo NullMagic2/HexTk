@@ -13,7 +13,8 @@ use crate::desktop_bus::{BusMessage, BusMessageKind, BusValue as V, DesktopBusCo
 use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::identity::OwnerId;
 use crate::image::ImageGicon;
-use crate::menu::MenuEnvironment;
+use crate::header_bar::HeaderBar;
+use crate::menu::{MenuBar, MenuEnvironment};
 use crate::signal::{HandlerId, Signal};
 use crate::variant::VariantValue;
 use crate::widget::{WidgetChange, WidgetError, WidgetState};
@@ -25,7 +26,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 
-const APPLICATION_MENU_SPACING: i16 = 6;
 const SHELL_SHOWS_APP_MENU: &str = "gtk-shell-shows-app-menu";
 const SHELL_SHOWS_MENUBAR: &str = "gtk-shell-shows-menubar";
 const DEFAULT_APP_MENU_TITLE: &str = "Application";
@@ -366,6 +366,14 @@ impl ApplicationMenuEntry {
                 entry.presented_entry()
             }
             _ => (self, None),
+        }
+    }
+
+    pub(crate) fn accelerator(&self) -> Option<&str> {
+        match self {
+            Self::WithAccelerator { accelerator, .. } => Some(accelerator),
+            Self::WithAttribute { entry, .. } | Self::WithIcon { entry, .. } => entry.accelerator(),
+            _ => None,
         }
     }
 
@@ -718,6 +726,8 @@ impl Application {
             return Err(app_err(ErrorKind::InvalidText, "application: invalid name"));
         }
         let policy = AcceleratorPolicy::default();
+        let menus = MenuEnvironment::default();
+        menus.set_window_environment(&runtime.window_environment());
         Ok(Self(Rc::new(ApplicationInner {
             id: id.map(str::to_owned),
             runtime: runtime.clone(),
@@ -730,7 +740,7 @@ impl Application {
             accelerators: RefCell::default(),
             group: AcceleratorGroup::new(&policy),
             policy,
-            menus: MenuEnvironment::default(),
+            menus,
             app_menu: RefCell::new(None),
             menubar: RefCell::new(None),
             added: Signal::new(),
@@ -817,11 +827,10 @@ impl Application {
             if let Some(events) = self.0.runtime.event_runtime() {
                 events.install_display_tooltips();
             }
-            if self.get_register_session() {
-                if let Err(error) = self.start_session_monitor() {
+            if self.get_register_session()
+                && let Err(error) = self.start_session_monitor() {
                     self.store_error(error);
                 }
-            }
         }
         Ok(())
     }
@@ -908,11 +917,10 @@ impl Application {
         if self.position_of(window).is_some() {
             return Ok(());
         }
-        if let Some(previous) = window.get_application() {
-            if !previous.same_application(self) {
+        if let Some(previous) = window.get_application()
+            && !previous.same_application(self) {
                 previous.remove_window(window)?;
             }
-        }
         if window.get_application().is_some_and(|o| !o.same_application(self)) {
             return Err(app_err(ErrorKind::Stale, "application: stale operation"));
         }
@@ -1828,8 +1836,8 @@ impl SessionWorker {
         };
         self.queries.clear();
         if let Some(ep) = &mut self.endpoint {
-            if respond {
-                if let Err(err) = ep.call_empty(
+            if respond
+                && let Err(err) = ep.call_empty(
                     &client,
                     interface,
                     "EndSessionResponse",
@@ -1838,7 +1846,6 @@ impl SessionWorker {
                 ) {
                     self.events.push(SessionEvent::Failure(err));
                 }
-            }
             let (path, mgr) = (ep.path, ep.interface);
             if let Err(err) = ep.call_empty(
                 path,
@@ -2004,6 +2011,8 @@ impl Drop for ApplicationWindowInner {
     }
 }
 
+/// A standard decorated window with application actions and an optional model-backed menu.
+/// Set the app's content with [`Self::set_child`] so the menu stays above it.
 #[derive(Clone)]
 pub struct ApplicationWindow(Rc<ApplicationWindowInner>);
 
@@ -2021,10 +2030,12 @@ impl ApplicationWindow {
         let runtime = &application.0.runtime;
         let window = Window::with_environment(&runtime.window_environment())?;
         window.widget().set_constructed_type("GtkApplicationWindow", "window");
-        let root = WidgetBox::new(BoxOrientation::Vertical, APPLICATION_MENU_SPACING);
+        window.install_default_csd_titlebar()?;
+        let root = WidgetBox::new(BoxOrientation::Vertical, 0);
         let content = Alignment::new(0.0, 0.0, 1.0, 1.0)?;
         let menu = Alignment::new(0.0, 0.0, 1.0, 0.0)?;
-        root.add(OwnedWidget::new(menu.clone()))?;
+        menu.widget().set_no_show_all(true)?;
+        root.pack_start(OwnedWidget::new(menu.clone()), false, true, 0)?;
         root.pack_start(OwnedWidget::new(content.clone()), true, true, 0)?;
         window.set_child(Some(&OwnedWidget::new(root.clone())))?;
         let body = Self(Rc::new(ApplicationWindowInner {
@@ -2054,8 +2065,8 @@ impl ApplicationWindow {
             bodies.insert(body.window().owner_id(), Rc::downgrade(&body.0));
         }
         body.window().widget().insert_action_group("win", Some(body.0.parameter_actions.clone()))?;
+        // Registration binds the application and builds the menu once.
         application.add_window(&body.window())?;
-        body.update_menubar()?;
         Ok(body)
     }
 
@@ -2071,6 +2082,23 @@ impl ApplicationWindow {
     }
 
     pub fn window(&self) -> Window { self.0.window.clone() }
+    /// The current header, or None after installing a different kind of titlebar.
+    pub fn header_bar(&self) -> Option<HeaderBar> {
+        self.0.window.titlebar()?.downcast_ref::<HeaderBar>().cloned()
+    }
+
+    /// The local menu, when the application supplies one and the desktop does not host it.
+    pub fn menubar(&self) -> Option<MenuBar> {
+        self.0.menu.child()?.downcast_ref::<MenuBar>().cloned()
+    }
+
+    /// Replace only the application content, preserving the header and menu.
+    pub fn set_child(&self, child: Option<&OwnedWidget>) -> Result<(), ToolkitError> {
+        self.0.window.widget().ensure_live()?;
+        self.0.content.set_child(child.cloned())
+    }
+
+    pub fn child(&self) -> Option<OwnedWidget> { self.0.content.child() }
     pub fn content(&self) -> Alignment { self.0.content.clone() }
     pub fn root(&self) -> WidgetBox { self.0.root.clone() }
     pub fn get_show_menubar(&self) -> bool { self.0.show_menubar.get() }
@@ -2102,6 +2130,10 @@ impl ApplicationWindow {
 
     fn update_menubar(&self) -> Result<(), ToolkitError> {
         let Some(application) = self.application() else { return Ok(()); };
+        if !self.get_show_menubar() {
+            self.0.menu.widget().set_visible(false)?;
+            return self.0.menu.set_child(None);
+        }
         let mut sections = Vec::new();
         let app_menu_elsewhere =
             self.shell_setting(SHELL_SHOWS_APP_MENU)? || self.window().titlebar_shows_app_menu();
@@ -2122,13 +2154,13 @@ impl ApplicationWindow {
         {
             sections.push(ApplicationMenuEntry::Section { label: None, model: menubar });
         }
-        if !self.get_show_menubar() || sections.is_empty() {
+        if sections.is_empty() {
             self.0.menu.set_child(None)?;
             self.0.menu.widget().set_visible(false)?;
             return Ok(());
         }
         let combined = ApplicationMenu::from_entries(None, sections)?;
-        let menubar = crate::menu::MenuBar::new_from_model(&application.0.menus, &combined)?;
+        let menubar = MenuBar::new_from_model(&application.0.menus, &combined)?;
         menubar.widget().show_all()?;
         self.0.menu.set_child(Some(OwnedWidget::new(menubar.clone())))?;
         self.0.menu.widget().set_visible(true)?;
@@ -2138,60 +2170,5 @@ impl ApplicationWindow {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-    use std::rc::Rc;
-
-    #[test]
-    fn application_run_auto_initializes_gtk_even_without_display() {
-        let manager = crate::gdk_desktop::GdkNativeDisplayManager::new();
-        manager.program().set_allowed_backends("none").unwrap();
-        let runtime = ApplicationRuntime::with_display_manager(&manager);
-        let app = Application::new(None, &runtime).unwrap();
-
-        let activated = Rc::new(Cell::new(false));
-        let initialized_during_activate = Rc::new(Cell::new(false));
-        let app_clone = app.clone();
-        let runtime_clone = runtime.clone();
-        let activated_clone = activated.clone();
-        let init_flag = initialized_during_activate.clone();
-        app.connect_activate(move |_| {
-            activated_clone.set(true);
-            init_flag.set(
-                crate::toolkit_init::GtkInitialization::new(&runtime_clone).is_initialized(),
-            );
-            app_clone.quit();
-        });
-
-        let status = app.run(&["hextk-test-app".to_owned()]).unwrap();
-        assert_eq!(status, 0);
-        assert!(activated.get());
-        assert!(initialized_during_activate.get());
-        assert!(crate::toolkit_init::GtkInitialization::new(&runtime).is_initialized());
-    }
-
-    #[test]
-    fn application_run_reuses_existing_gtk_initialization() {
-        let manager = crate::gdk_desktop::GdkNativeDisplayManager::new();
-        manager.program().set_allowed_backends("none").unwrap();
-        let runtime = ApplicationRuntime::with_display_manager(&manager);
-        let init = crate::toolkit_init::GtkInitialization::new(&runtime);
-        let mut args = vec!["hextk-preinit".to_owned()];
-        let parsed = runtime
-            .context()
-            .wait_future(init.parse_args(&mut args), std::time::Duration::from_secs(5))
-            .unwrap();
-        assert!(parsed);
-        assert!(init.is_initialized());
-
-        let app = Application::new(None, &runtime).unwrap();
-        let app_clone = app.clone();
-        app.connect_activate(move |_| {
-            app_clone.quit();
-        });
-        let status = app.run(&["hextk-preinit".to_owned()]).unwrap();
-        assert_eq!(status, 0);
-        assert!(init.is_initialized());
-    }
-}
+#[path = "../tests/unit/application.rs"]
+mod tests;

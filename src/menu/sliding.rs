@@ -2,12 +2,77 @@
 //! Only the strip layout and the shared moving indicator differ from MenuBar.
 use super::*;
 use crate::color::{ProfiledColor, RgbProfile};
-use crate::motion::{SlidingSelectorController, current_motion_settings};
+use crate::motion::{SelectorRect, SlidingSelectorController, current_motion_settings};
 use crate::surface::RgbaPixel;
 use crate::widget::{WidgetDraw, WidgetTickId};
 
 const PAD: i32 = 3;
 const ARROW: i32 = 19;
+const DRAG_THRESHOLD: f64 = 8.0;
+
+#[derive(Clone, Copy, Default)]
+struct Wheel {
+    source: Option<u16>,
+    horizontal: bool,
+    time: u32,
+    emitted: i32,
+    remainder: f64,
+}
+
+impl Wheel {
+    fn discrete(
+        mut self,
+        source: Option<u16>,
+        time: u32,
+        direction: crate::gdk_event::GdkScrollDirection,
+        emulated: bool,
+    ) -> (Self, i32) {
+        use crate::gdk_event::GdkScrollDirection as D;
+        let horizontal = matches!(direction, D::Left | D::Right);
+        let step = if matches!(direction, D::Left | D::Up) {
+            -1
+        } else {
+            1
+        };
+        if emulated
+            && self.time == time
+            && self.source == source
+            && self.horizontal == horizontal
+            && self.emitted.signum() == step
+        {
+            self.emitted -= step;
+            return (self, 0);
+        }
+        (Self::default(), step)
+    }
+
+    fn accumulate(self, source: Option<u16>, time: u32, x: f64, y: f64) -> (Self, i32) {
+        let horizontal = x.abs() > y.abs();
+        let delta = if horizontal { x } else { y };
+        if !delta.is_finite() || delta == 0. {
+            return (Self::default(), 0);
+        }
+        let mut total = delta;
+        if source == self.source
+            && horizontal == self.horizontal
+            && time.wrapping_sub(self.time) < 250
+            && delta.signum() == self.remainder.signum()
+        {
+            total += self.remainder;
+        }
+        if (total - total.round()).abs() < 1e-6 {
+            total = total.round();
+        }
+        let next = Self {
+            source,
+            horizontal,
+            emitted: total as i32,
+            time,
+            remainder: total.fract(),
+        };
+        (next, next.emitted.clamp(-5, 5))
+    }
+}
 
 /// A horizontal selector or command strip. Stack instances in a vertical WidgetBox.
 /// Only segments with a populated submenu have a disclosure chevron.
@@ -16,10 +81,12 @@ pub struct SlidingController(MenuBar);
 
 pub(super) struct State {
     persistent: bool,
+    wheel_enabled: Cell<bool>,
     selected: Cell<Option<MenuItemId>>,
     hover: Cell<Option<MenuItemId>>,
-    pressed: Cell<Option<MenuItemId>>,
-    wheel: Cell<f64>,
+    pressed: Cell<Option<(MenuItemId, f64, f64, usize)>>,
+    dragging: Cell<bool>,
+    wheel: Cell<Wheel>,
     pending: Cell<Option<MenuItemId>>,
     motion: Cell<SlidingSelectorController>,
     tick: Cell<Option<WidgetTickId>>,
@@ -55,7 +122,7 @@ impl MenuShell {
                 let _ = slider.shell().cancel();
             }
             slider.reconcile();
-            let _ = slider.widget().queue_resize();
+            let _ = slider.widget().queue_resize_and_draw();
         }
     }
 }
@@ -95,10 +162,12 @@ impl SlidingController {
     fn build(env: &MenuEnvironment, persistent: bool) -> Self {
         let state = State {
             persistent,
+            wheel_enabled: Cell::new(persistent),
             selected: Cell::new(None),
             hover: Cell::new(None),
             pressed: Cell::new(None),
-            wheel: Cell::new(0.),
+            dragging: Cell::new(false),
+            wheel: Cell::new(Wheel::default()),
             pending: Cell::new(None),
             motion: Cell::new(SlidingSelectorController::new_1d(0, 1.)),
             tick: Cell::new(None),
@@ -148,10 +217,24 @@ impl SlidingController {
         if !self.shell().contains(item) {
             return Err(foreign_err());
         }
-        if !self.state().persistent || item.get_submenu().is_some() || !item.is_selectable() {
+        if !self.state().persistent || !item.is_selectable() {
             return Err(prop_err());
         }
         self.commit(Some(item))
+    }
+
+    pub fn set_wheel_selection_enabled(&self, enabled: bool) {
+        let s = self.state();
+        if s.wheel_enabled.replace(enabled) == enabled || enabled {
+            return;
+        }
+        s.wheel.set(Wheel::default());
+        if s.pending.take().is_some() {
+            let _ = self.retarget(false);
+        }
+    }
+    pub fn wheel_selection_enabled(&self) -> bool {
+        self.state().wheel_enabled.get()
     }
 
     pub fn connect_changed(&self, cb: impl Fn(&MenuItem) + 'static) -> HandlerId {
@@ -176,26 +259,42 @@ impl SlidingController {
                 .iter()
                 .any(|i| Some(i.id()) == id && i.is_selectable())
         };
-        if !enabled(s.pending.get()) {
-            s.pending.set(None)
+        let mut changed = false;
+        if s.pending.get().is_some() && !enabled(s.pending.get()) {
+            s.pending.set(None);
+            changed = true;
         }
-        if !enabled(s.hover.get()) {
-            s.hover.set(None)
+        if s.hover.get().is_some() && !enabled(s.hover.get()) {
+            s.hover.set(None);
+            changed = true;
         }
-        if !enabled(s.pressed.get()) {
-            s.pressed.set(None)
+        if let Some((id, _, _, _)) = s.pressed.get()
+            && !enabled(Some(id))
+        {
+            s.pressed.set(None);
+            s.dragging.set(false);
+            changed = true;
         }
         if s.persistent
-            && !items.iter().any(|i| {
-                Some(i.id()) == s.selected.get() && i.is_selectable() && i.get_submenu().is_none()
-            })
+            && !items
+                .iter()
+                .any(|i| Some(i.id()) == s.selected.get() && i.is_selectable())
         {
             let first = items
                 .iter()
-                .find(|i| i.is_selectable() && i.get_submenu().is_none());
+                .find(|i| i.is_selectable() && i.get_submenu().is_none())
+                .or_else(|| items.iter().find(|i| i.is_selectable()));
             let _ = self.commit(first);
+            return;
         }
-        let _ = self.retarget(false);
+        let target_index = self.target().and_then(|id| items.iter().position(|i| i.id() == id));
+        let motion_mismatch = match target_index {
+            Some(index) => !s.dragging.get() && index != s.motion.get().target_index(),
+            None => s.tick.get().is_some(),
+        };
+        if changed || motion_mismatch {
+            let _ = self.retarget(false);
+        }
     }
 
     pub(super) fn retire(&self) {
@@ -215,32 +314,121 @@ impl SlidingController {
     fn commit(&self, item: Option<&MenuItem>) -> Result<(), ToolkitError> {
         let s = self.state();
         let id = item.map(MenuItem::id);
-        s.pending.set(None);
+        let had_pending = s.pending.take().is_some();
+        let had_drag = s.dragging.replace(false);
         let changed = s.selected.replace(id) != id;
-        s.hover.set(None);
-        self.retarget(false)?;
+        if !s.persistent || s.hover.get() == id {
+            s.hover.set(None);
+        }
+        let needs_snap = item.is_some_and(|it| {
+            self.items()
+                .iter()
+                .position(|i| i.id() == it.id())
+                .is_some_and(|idx| (s.motion.get().position() - idx as f32).abs() > 1e-4)
+        });
+        if changed || had_pending || had_drag || needs_snap {
+            self.retarget(false)?;
+        }
         if changed && let Some(item) = item {
             s.changed.emit(item);
         }
         Ok(())
     }
 
-    pub(super) fn highlight(&self, id: Option<MenuItemId>) -> Result<(), ToolkitError> {
-        if self.state().pending.get().is_some() {
+    fn commit_pending(&self) -> Result<(), ToolkitError> {
+        if let Some(id) = self.state().pending.take() {
+            if let Some(item) = self
+                .items()
+                .iter()
+                .find(|i| i.id() == id && i.is_selectable() && i.get_submenu().is_none())
+            {
+                self.commit(Some(item))?;
+            } else {
+                self.retarget(false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn queue_items_draw(&self, ids: [Option<MenuItemId>; 2]) -> Result<(), ToolkitError> {
+        let a = self.widget().allocation();
+        if a.width <= 0 || a.height <= 0 {
             return Ok(());
         }
-        if self.state().hover.replace(id) != id {
-            self.retarget(false)?
+        let items = self.items();
+        let mut bounds: Option<(i32, i32)> = None;
+        for id in ids.into_iter().flatten() {
+            if let Some(item) = items.iter().find(|i| i.id() == id) {
+                let r = item.widget().allocation();
+                if r.width > 0 {
+                    let x0 = (r.x - a.x - 2).max(0);
+                    let x1 = (r.x - a.x + r.width + 2).min(a.width);
+                    bounds = Some(match bounds {
+                        Some((b0, b1)) => (b0.min(x0), b1.max(x1)),
+                        None => (x0, x1),
+                    });
+                }
+            }
+        }
+        if let Some((x0, x1)) = bounds && x1 > x0 {
+            self.widget().queue_draw_area(x0, 0, x1 - x0, a.height)?;
+        }
+        Ok(())
+    }
+
+    fn queue_pill_span_draw(&self, from: f32, to: f32) -> Result<(), ToolkitError> {
+        let a = self.widget().allocation();
+        let count = self.items().len();
+        if count == 0 || a.width <= 2 * PAD || a.height <= 0 {
+            return Ok(());
+        }
+        let inner = (a.width - 2 * PAD) as f32;
+        let cell = inner / count as f32;
+        let to_x = |pos: f32| {
+            let p = pos.clamp(0., (count - 1) as f32);
+            let slot = if self.rtl() { (count - 1) as f32 - p } else { p };
+            PAD + (slot * cell).round() as i32
+        };
+        let x0 = (to_x(from).min(to_x(to)) - 2).max(0);
+        let x1 = (to_x(from).max(to_x(to)) + cell.ceil() as i32 + 3).min(a.width);
+        if x1 > x0 {
+            self.widget().queue_draw_area(x0, 0, x1 - x0, a.height)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn highlight(&self, id: Option<MenuItemId>) -> Result<(), ToolkitError> {
+        let s = self.state();
+        if s.pending.get().is_some() || s.dragging.get() {
+            return Ok(());
+        }
+        let prev_target = self.target();
+        let prev = s.hover.replace(id);
+        let next_target = self.target();
+        let target_idx = next_target.and_then(|t| self.items().iter().position(|i| i.id() == t));
+        let motion_mismatch = target_idx.is_some_and(|idx| idx != s.motion.get().target_index());
+        if prev_target != next_target || motion_mismatch {
+            self.retarget(false)?;
+        } else if prev != id
+            && (!s.persistent
+                || prev.filter(|&x| Some(x) != next_target)
+                    != id.filter(|&x| Some(x) != next_target))
+        {
+            self.queue_items_draw([prev, id])?;
         }
         Ok(())
     }
 
     fn target(&self) -> Option<MenuItemId> {
-        self.state()
-            .pending
-            .get()
-            .or(self.state().hover.get())
-            .or(self.state().selected.get())
+        let s = self.state();
+        if s.persistent {
+            s.pending
+                .get()
+                .or_else(|| self.shell().is_active().then(|| s.hover.get()).flatten())
+                .or(s.selected.get())
+        } else {
+            s.pending.get().or(s.hover.get()).or(s.selected.get())
+        }
     }
 
     fn retarget(&self, wheel: bool) -> Result<(), ToolkitError> {
@@ -258,18 +446,22 @@ impl SlidingController {
         };
         let mut motion = s.motion.get();
         let settings = current_motion_settings();
+        let displaced = (motion.position() - index as f32).abs() > 1e-4;
         if !widget.get_mapped() || !settings.effective_motion_enabled() {
             motion = SlidingSelectorController::new_1d(index, 1.);
-        } else if index != motion.target_index() {
+        } else if index != motion.target_index() || (displaced && !motion.needs_frame()) {
             if wheel {
                 motion.retarget_wheel_1d(index, 1., &settings)
             } else {
-                motion.set_duration_ms(settings.selector_slide_ms);
                 motion.select_1d(index, 1., &settings)
             }
         }
         s.motion.set(motion);
-        if motion.needs_frame() && s.tick.get().is_none() {
+        if !motion.needs_frame() {
+            if let Some(id) = s.tick.take() {
+                widget.remove_tick_callback(id);
+            }
+        } else if s.tick.get().is_none() {
             let weak = Rc::downgrade(&self.0.0);
             let last = Cell::new(None);
             let id = widget.add_tick_callback(move |ev| {
@@ -279,7 +471,7 @@ impl SlidingController {
                 let now = ev.clock.get_frame_time().unwrap_or_default();
                 let dt = last
                     .replace(Some(now))
-                    .map_or(0., |prev| (now - prev) as f32 / 1000.);
+                    .map_or(0., |prev| ((now - prev).clamp(0, 50_000) as f32 / 1000.).min(24.));
                 slider.advance(dt)
             })?;
             s.tick.set(Some(id));
@@ -290,13 +482,14 @@ impl SlidingController {
     fn advance(&self, dt: f32) -> bool {
         let s = self.state();
         let mut motion = s.motion.get();
+        let prev_pos = motion.position();
         let running = self.widget().get_mapped() && motion.step(dt, &current_motion_settings());
         if !running {
             motion = SlidingSelectorController::new_1d(motion.target_index(), 1.);
             s.tick.set(None);
         }
         s.motion.set(motion);
-        let _ = self.widget().queue_draw();
+        let _ = self.queue_pill_span_draw(prev_pos, motion.position());
         if let Some(id) = s.pending.get()
             && motion.committed_index() == motion.target_index()
         {
@@ -312,18 +505,28 @@ impl SlidingController {
         running
     }
 
-    fn scroll(&self, delta: f64) -> Result<bool, ToolkitError> {
+    fn scroll(&self, event: &GdkEvent) -> Result<bool, ToolkitError> {
         let s = self.state();
-        if !s.persistent || !delta.is_finite() || delta == 0. {
+        if !s.persistent || !s.wheel_enabled.get() || s.pressed.get().is_some() {
             return Ok(false);
         }
+        let source = event
+            .get_source_device()
+            .and_then(|d| d.get_native_input_id())
+            .map(|id| id.value());
+        let time = event.get_time();
         let prev = s.wheel.get();
-        let total = if prev * delta < 0. {
-            delta
+        let (wheel, step) = if let Some(d) = event.get_scroll_deltas() {
+            prev.accumulate(source, time, d.x, d.y)
+        } else if let Some(direction) = event.get_scroll_direction() {
+            prev.discrete(source, time, direction, event.get_pointer_emulated())
         } else {
-            prev + delta
+            return Ok(false);
         };
-        s.wheel.set(total.fract());
+        s.wheel.set(wheel);
+        if step == 0 {
+            return Ok(true);
+        }
         let items: Vec<_> = self
             .items()
             .into_iter()
@@ -336,7 +539,7 @@ impl SlidingController {
             return Ok(false);
         };
         let next = index
-            .saturating_add_signed(total as isize)
+            .saturating_add_signed(step as isize)
             .min(items.len() - 1);
         if next != index {
             s.pending.set(Some(items[next].id()));
@@ -349,15 +552,18 @@ impl SlidingController {
         Ok(true)
     }
 
-    fn point(&self, event: &GdkEvent) -> Option<MenuItem> {
-        let a = self.widget().allocation();
-        let point = self
-            .widget()
+    fn coords(&self, event: &GdkEvent) -> Option<crate::gdk_event::GdkEventPoint> {
+        self.widget()
             .current_event_runtime()
             .ok()
             .flatten()
             .and_then(|rt| rt.event_coordinates().point(event, &self.widget()).ok())
-            .or_else(|| event.get_coords())?;
+            .or_else(|| event.get_coords())
+    }
+
+    fn point(&self, event: &GdkEvent) -> Option<MenuItem> {
+        let a = self.widget().allocation();
+        let point = self.coords(event)?;
         let (x, y) = (point.x.floor() as i32, point.y.floor() as i32);
         if y < 0 || y >= a.height || x < 0 || x >= a.width {
             return None;
@@ -368,62 +574,144 @@ impl SlidingController {
         })
     }
 
+    fn drag_position(&self, origin: usize, dx: f64, count: usize) -> f32 {
+        let a = self.widget().allocation();
+        let cell = ((a.width - 2 * PAD).max(1) as f64) / (count.max(1) as f64);
+        let delta = if self.rtl() { -dx } else { dx } / cell;
+        (origin as f64 + delta).clamp(0.0, (count.saturating_sub(1)) as f64) as f32
+    }
+
     pub(super) fn input(&self, event: &GdkEvent) -> Result<bool, ToolkitError> {
-        use crate::gdk_event::{GdkEventType as E, GdkScrollDirection as D};
+        use crate::gdk_event::GdkEventType as E;
         let s = self.state();
         let shell = self.shell();
         let kind = event.get_event_type();
         if matches!(kind, E::GrabBroken | E::FocusChange) {
-            s.pressed.set(None);
+            let was_dragging = s.dragging.replace(false);
+            let had_pressed = s.pressed.take().is_some();
+            if was_dragging {
+                self.retarget(false)?;
+            } else if had_pressed {
+                self.widget().queue_draw()?;
+            }
         }
         if shell.is_active() {
             return Ok(false);
         }
         match kind {
-            E::Scroll if !event.get_pointer_emulated() => {
-                let delta = match event.get_scroll_direction() {
-                    Some(D::Up | D::Left) => -1.,
-                    Some(D::Down | D::Right) => 1.,
-                    _ => event
-                        .get_scroll_deltas()
-                        .map_or(0., |d| if d.x.abs() > d.y.abs() { d.x } else { d.y }),
-                };
-                return self.scroll(delta);
-            }
+            E::Scroll => return self.scroll(event),
             E::EnterNotify | E::MotionNotify => {
-                if s.pending.get().is_none()
-                    && (s.pressed.get().is_some()
-                        || crate::effects::current_effect_settings()
-                            .effective_hover()
-                            .effective_strength()
-                            > 0.)
+                if let Some((_, start_x, start_y, origin)) = s.pressed.get() {
+                    if s.persistent
+                        && let Some(pt) = self.coords(event)
+                    {
+                        let (dx, dy) = (pt.x - start_x, pt.y - start_y);
+                        if !s.dragging.get() && dx.abs() > DRAG_THRESHOLD && dx.abs() > dy.abs() {
+                            s.dragging.set(true);
+                            s.hover.set(None);
+                            if let Some(id) = s.tick.take() {
+                                self.widget().remove_tick_callback(id);
+                            }
+                        }
+                        if s.dragging.get() {
+                            let items = self.items();
+                            if !items.is_empty() {
+                                let pos = self.drag_position(origin, dx, items.len());
+                                let mut motion = s.motion.get();
+                                let prev_pos = motion.position();
+                                if (prev_pos - pos).abs() > 1e-4 {
+                                    motion.set_drag_position(
+                                        pos,
+                                        SelectorRect::from_horizontal_slot(pos.round() as usize, 1., 1.),
+                                    );
+                                    s.motion.set(motion);
+                                    self.queue_pill_span_draw(prev_pos, pos)?;
+                                }
+                            }
+                        }
+                    } else if !s.persistent {
+                        self.highlight(self.point(event).map(|i| i.id()))?;
+                    }
+                } else if s.pending.get().is_none()
+                    && crate::effects::current_effect_settings()
+                        .effective_hover()
+                        .effective_strength()
+                        > 0.
                 {
                     self.highlight(self.point(event).map(|i| i.id()))?;
                 }
             }
-            E::LeaveNotify => self.highlight(None)?,
+            E::LeaveNotify => {
+                if !s.dragging.get() {
+                    self.highlight(None)?;
+                }
+            }
             E::ButtonPress if event.get_button() == Some(1) => {
                 let Some(item) = self.point(event) else {
                     return Ok(false);
                 };
-                s.pending.set(None);
+                let pt = self.coords(event).unwrap_or_default();
+                let had_pending = s.pending.take().is_some();
+                s.wheel.set(Wheel::default());
+                s.dragging.set(false);
                 self.widget().grab_focus()?;
-                self.highlight(Some(item.id()))?;
                 if has_menu(&item) {
                     return Ok(false);
                 }
-                s.pressed.set(Some(item.id()));
+                let origin = self
+                    .items()
+                    .iter()
+                    .position(|i| i.id() == item.id())
+                    .unwrap_or(0);
+                s.pressed.set(Some((item.id(), pt.x, pt.y, origin)));
+                if had_pending {
+                    self.retarget(false)?;
+                }
+                if !s.persistent {
+                    self.highlight(Some(item.id()))?;
+                }
             }
             E::ButtonRelease if event.get_button() == Some(1) => {
-                let Some(pressed) = s.pressed.take() else {
+                let Some((pressed, start_x, _, origin)) = s.pressed.take() else {
                     return Ok(false);
                 };
-                self.highlight(None)?;
-                if let Some(item) = self.point(event)
-                    && (pressed == item.id() || s.persistent)
-                    && !has_menu(&item)
-                {
-                    shell.activate_item(&item, true)?;
+                let was_dragging = s.dragging.replace(false);
+                if s.persistent && was_dragging {
+                    let items = self.items();
+                    let pos = self
+                        .coords(event)
+                        .map(|pt| self.drag_position(origin, pt.x - start_x, items.len()))
+                        .unwrap_or_else(|| s.motion.get().position());
+                    let idx = (pos.round() as usize).min(items.len().saturating_sub(1));
+                    if let Some(item) = items.get(idx)
+                        && item.is_selectable()
+                        && item.get_submenu().is_none()
+                    {
+                        s.hover.set(None);
+                        if Some(item.id()) == s.selected.get() {
+                            self.retarget(false)?;
+                        } else {
+                            shell.activate_item(item, true)?;
+                        }
+                    } else {
+                        self.retarget(false)?;
+                    }
+                } else {
+                    let target = self.point(event);
+                    if let Some(ref item) = target
+                        && pressed == item.id()
+                        && !has_menu(item)
+                    {
+                        s.hover.set(None);
+                        shell.activate_item(item, true)?;
+                    } else {
+                        s.hover.set(target.map(|i| i.id()));
+                        if !s.persistent {
+                            self.retarget(false)?;
+                        } else {
+                            self.widget().queue_draw()?;
+                        }
+                    }
                 }
             }
             _ => return Ok(false),
@@ -441,6 +729,8 @@ impl SlidingController {
         {
             return Ok(false);
         }
+        self.state().wheel.set(Wheel::default());
+        self.commit_pending()?;
         let is = |name| key == crate::keysym::keyval_from_name(name);
         let items: Vec<_> = self
             .items()
@@ -472,13 +762,24 @@ impl SlidingController {
             item.activate_item()?;
             return Ok(true);
         } else if is("Escape") {
-            self.highlight(None)?;
+            let s = self.state();
+            let was_dragging = s.dragging.replace(false);
+            s.pressed.set(None);
+            let had_pending = s.pending.take().is_some();
+            if was_dragging || had_pending {
+                s.hover.set(None);
+                self.retarget(false)?;
+            } else {
+                self.highlight(None)?;
+            }
             return Ok(true);
         } else {
             return Ok(false);
         };
         let item = &items[next];
-        if self.state().persistent && !has_menu(item) {
+        if has_menu(item) {
+            self.shell().select_item(item)?;
+        } else if self.state().persistent {
             self.select(item)?
         } else {
             self.highlight(Some(item.id()))?
@@ -558,7 +859,6 @@ impl SlidingController {
     }
 
     pub(super) fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
-        use crate::chrome::{ChromeInteractionState, PillVariant, resolve_pill_chrome};
         let a = self.widget().allocation();
         let items = self.items();
         if items.is_empty() || a.width <= 2 * PAD || a.height <= 2 * PAD {
@@ -568,27 +868,61 @@ impl SlidingController {
         let theme = crate::theme::current_theme();
         let fx = crate::effects::current_effect_settings();
         let palette = &theme.palette;
-        let spec = resolve_pill_chrome(
-            &theme,
-            &fx,
-            PillVariant::ActiveIndicator,
-            ChromeInteractionState::Selected,
-            1000,
-        );
         let style = crate::radio_button::RadioStyle::resolve(&theme, &fx);
         let track = PixelRect::new(a.x.into(), a.y.into(), a.width as u32, a.height as u32)?;
-        let radius = if spec.pill_radius_px > 0 {
+        let radius = if fx.effective_corners().enabled {
             a.height as f64 / 2.
         } else {
             0.
+        };
+        let (track_border_w, track_border_c) = if fx.effective_border_highlights().needs_rim_pass() {
+            (
+                1,
+                if theme.variant.is_dark() {
+                    RgbaPixel::new(255, 255, 255, 36)
+                } else {
+                    RgbaPixel::new(255, 255, 255, 196)
+                },
+            )
+        } else {
+            (0, RgbaPixel::TRANSPARENT)
         };
         ctx.fill_rounded_box(
             track,
             radius,
             theme.button_face().pixel(),
-            spec.border_width_px,
-            palette.borders.default.pixel(),
+            track_border_w,
+            track_border_c,
         )?;
+        let hover_strength = fx.effective_hover().effective_strength();
+        if self.state().persistent
+            && !self.state().dragging.get()
+            && hover_strength > 0.0
+            && let Some(hover_id) = self.state().hover.get()
+            && Some(hover_id) != self.target()
+            && let Some(item) = items.iter().find(|i| i.id() == hover_id)
+        {
+            let hr = item.widget().allocation();
+            if hr.width > 0 && hr.height > 0 {
+                let rect = PixelRect::new(hr.x.into(), hr.y.into(), hr.width as u32, hr.height as u32)?;
+                let rad = (radius - PAD as f64).max(0.);
+                let tint = if fx.effective_hover().use_accent_tint {
+                    theme.resolved_accent.base
+                } else {
+                    palette.text.primary
+                };
+                let alpha = (if theme.variant.is_dark() { 34.0 } else { 24.0 } * hover_strength)
+                    .round()
+                    .clamp(1.0, 255.0) as u8;
+                ctx.fill_rounded_box(
+                    rect,
+                    rad,
+                    tint.with_alpha(alpha).pixel(),
+                    0,
+                    RgbaPixel::TRANSPARENT,
+                )?;
+            }
+        }
         let mut indicator = None;
         if self.target().is_some() {
             let pos = self
@@ -631,17 +965,9 @@ impl SlidingController {
                     rect.bottom() as f64,
                     0.45,
                 )?;
-            ctx.fill_rounded_box(
-                rect,
-                rad,
-                if gradient {
-                    RgbaPixel::TRANSPARENT
-                } else {
-                    mid
-                },
-                spec.border_width_px,
-                style.selected_border,
-            )?;
+            if !gradient {
+                ctx.fill_rounded_box(rect, rad, mid, 0, RgbaPixel::TRANSPARENT)?;
+            }
             if style.highlights_enabled && rect.height() > 5 && rect.width() > 5 {
                 let inner = PixelRect::new(
                     rect.x() + 1,
@@ -717,7 +1043,9 @@ impl SlidingController {
                 paint(clip.x(), clip.right(), base)?
             }
         }
-        ctx.paint_vector_paints(&arrows)?;
+        if !arrows.is_empty() {
+            ctx.paint_vector_paints(&arrows)?;
+        }
         if self.widget().has_visible_focus()? {
             ctx.fill_rounded_box(track, radius, RgbaPixel::TRANSPARENT, 2, style.focus_ring)?;
         }

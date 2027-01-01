@@ -1345,8 +1345,6 @@ const CONTROL_DEFAULTS: &str = "
     treeview#fileList { background-color: #ffffff; color: #202329; }
     treeview#fileList:selected { background-color: #bfd6fb; color: #10274a; }
     separator#fileRule { min-height: 1px; background-color: rgba(128,128,128,0.35); }
-    paned > separator { min-width: 1px; min-height: 1px; background-color: #abb2be; }
-    paned > separator:hover, paned > separator:selected { background-color: #3869bb; }
     button#fileFilter { padding: 3px 8px; }
     checkbutton#fileToggle { padding: 6px 9px; }
     label#placesHeading { font-weight: bold; padding: 0 9px; }
@@ -1426,7 +1424,7 @@ impl StyleEnvironment {
 
     pub fn new() -> Self {
         static DEFAULTS: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
-            crate::theme::Theme::light().with_button_defaults(CONTROL_DEFAULTS));
+            crate::theme::Theme::light().with_control_defaults(CONTROL_DEFAULTS));
         Self(Rc::new(StyleEnvironmentInner {
             defaults: Arc::new(CssStylesheet::parse(&DEFAULTS, 0).expect("built-in HexTk CSS")),
             providers: RefCell::new(Vec::new()),
@@ -1566,6 +1564,8 @@ impl StyleContext {
         }
         false
     }
+
+    pub(crate) fn may_style_level_bar(&self) -> bool { self.any_sheet(|s| s.styles_meter_children) }
 
     pub(crate) fn may_use_css_opacity(&self) -> bool { self.any_sheet(CssStylesheet::uses_opacity) }
 
@@ -1813,9 +1813,11 @@ impl StyleContext {
         absolute_size: bool,
     ) -> Result<(Option<TextFontDescription>, StyleCapture), ToolkitError> {
         let own = self.capture()?;
-        let mut nodes = own.nodes.clone();
-        if let Some(last) = nodes.last_mut() {
-            last.set_state(state.css_state());
+        // Measuring a label normally asks for the captured state. Only copy
+        // the selector path when resolving a different state.
+        let mut nodes = std::borrow::Cow::Borrowed(own.nodes.as_slice());
+        if own.leaf_node()?.state() != state.css_state() {
+            nodes.to_mut().last_mut().ok_or_else(source_mismatch)?.set_state(state.css_state());
         }
         let mut font = TextFontDescription {
             family: own.style_inputs.first().map(|d| d.font.family.clone()),
@@ -1826,7 +1828,7 @@ impl StyleContext {
             let props = resolve_css_font_properties(&providers, &nodes[..=index], &font, &own.style_inputs[index].font, None)?;
             props.apply(&mut font);
         }
-        let computed = own.computed_for_state_classes(state, &[], &[])?;
+        let computed = memoized_style(Some(self), &own.scopes, &nodes, &own.style_inputs)?;
         let units = computed.font_size
             * f64::from(TEXT_FONT_SCALE)
             * if absolute_size { 1.0 } else { STYLE_FONT_POINTS_PER_INCH / computed.dpi };
@@ -1843,48 +1845,5 @@ impl StyleContext {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gdk_desktop::GdkDisplay;
-
-    fn context_for(screen: &GdkScreen, env: &StyleEnvironment, name: &str, classes: &[&str]) -> (WidgetState, StyleContext) {
-        let widget = WidgetState::new();
-        let ctx = StyleContext::new(&widget, name, None, classes, CssState::default()).unwrap();
-        ctx.set_screen(Some(screen), Some(env));
-        (widget, ctx)
-    }
-
-    #[test]
-    fn fallback_theme_defaults_apply_and_yield_to_higher_priorities() {
-        let display = GdkDisplay::new(":99").unwrap();
-        let screen = GdkScreen::new(&display, 0, ":99.0").unwrap();
-        let env = StyleEnvironment::new();
-
-        let (_w, window) = context_for(&screen, &env, "window", &[]);
-        assert_eq!(window.get_background_color(WidgetPathState::NORMAL).unwrap().to_pixel(), RgbaPixel::new(0xed, 0xee, 0xf0, 0xff));
-        assert_eq!(window.get_color(WidgetPathState::NORMAL).unwrap().to_pixel(), RgbaPixel::new(0x20, 0x23, 0x29, 0xff));
-
-        let (_p, popup) = context_for(&screen, &env, "window", &["popup"]);
-        assert_eq!(popup.get_background_color(WidgetPathState::NORMAL).unwrap().to_pixel().alpha, 0);
-
-        let (_b, button) = context_for(&screen, &env, "button", &[]);
-        assert_eq!(button.get_background_color(WidgetPathState::NORMAL).unwrap().to_pixel(), crate::theme::Theme::light().button_face().pixel());
-        assert_eq!(button.get_background_color(WidgetPathState::PRELIGHT).unwrap().to_pixel(), RgbaPixel::new(0xd8, 0xe5, 0xf8, 0xff));
-        assert_eq!(button.get_border_color(WidgetPathState::FOCUSED).unwrap().to_pixel(), RgbaPixel::new(0x38, 0x69, 0xbb, 0xff));
-        let pad = button.get_padding(WidgetPathState::NORMAL).unwrap();
-        assert_eq!((pad.top, pad.right, pad.bottom, pad.left), (5, 9, 5, 9));
-
-        let (_e, entry) = context_for(&screen, &env, "entry", &[]);
-        assert_eq!(entry.get_background_color(WidgetPathState::NORMAL).unwrap().to_pixel(), RgbaPixel::new(0xff, 0xff, 0xff, 0xff));
-        assert_eq!(entry.get_border_color(WidgetPathState::FOCUSED).unwrap().to_pixel(), RgbaPixel::new(0x38, 0x69, 0xbb, 0xff));
-
-        let (_t, textview) = context_for(&screen, &env, "textview", &[]);
-        assert_eq!(textview.get_background_color(WidgetPathState::NORMAL).unwrap().to_pixel(), RgbaPixel::new(0xff, 0xff, 0xff, 0xff));
-
-        let app = CssProvider::new();
-        app.load_from_data("window { background-color: #112233; } button { background-color: #445566; }", STYLE_PROVIDER_PRIORITY_APPLICATION).unwrap();
-        env.add_css_provider_for_screen(&screen, &app, STYLE_PROVIDER_PRIORITY_APPLICATION);
-        assert_eq!(window.get_background_color(WidgetPathState::NORMAL).unwrap().to_pixel(), RgbaPixel::new(0x11, 0x22, 0x33, 0xff));
-        assert_eq!(button.get_background_color(WidgetPathState::NORMAL).unwrap().to_pixel(), RgbaPixel::new(0x44, 0x55, 0x66, 0xff));
-    }
-}
+#[path = "../drawing_tests/unit/style_context.rs"]
+mod tests;

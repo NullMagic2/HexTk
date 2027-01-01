@@ -1021,7 +1021,6 @@ impl ComboBox {
                 c.emit_changed();
             });
         }
-        combo.ensure_popup()?;
         combo.set_model(model)?;
         combo.refresh_button()?;
         Ok(combo)
@@ -1219,6 +1218,9 @@ impl ComboBox {
 
     fn synchronize_once(&self) -> Result<(), ToolkitError> {
         self.refresh_popup()?;
+        if !self.0.layout.has_icon() || !self.0.st.overlay.row_meta.borrow().icons.is_empty() {
+            self.widget().queue_draw()?;
+        }
         let (model, active) = (self.get_model(), self.get_active_iter());
         let Some(view) = &self.0.cell_view else {
             let (Some(m), Some(it)) = (model.as_ref(), active) else {
@@ -1237,7 +1239,6 @@ impl ComboBox {
         }
         if let Some(m) = model.as_ref() { view.set_displayed_row(active.map(|it| m.get_path(&it)).transpose()?.as_ref())?; }
         self.sync_accessible_state();
-        let _ = self.widget().queue_draw();
         Ok(())
     }
 
@@ -1491,7 +1492,8 @@ impl ComboBox {
     fn invalidate_popup(&self) { self.0.st.render_generation.set(self.0.st.render_generation.get() + 1); }
 
     fn refresh_popup(&self) -> Result<(), ToolkitError> {
-        let popup = self.ensure_popup()?;
+        // Build menu rows only once the application has requested the popup.
+        let Some(popup) = self.0.st.popup.borrow().clone() else { return Ok(()); };
         if popup.building.replace(true) { popup.dirty.set(true); self.0.st.pending_sync.set(true); return Ok(()); }
         let res = loop {
             popup.dirty.set(false);
@@ -1533,7 +1535,11 @@ impl ComboBox {
         Ok(())
     }
 
-    pub fn popup_menu(&self) -> Result<Menu, ToolkitError> { self.refresh_popup()?; Ok(self.ensure_popup()?.menu.clone()) }
+    pub fn popup_menu(&self) -> Result<Menu, ToolkitError> {
+        let popup = self.ensure_popup()?;
+        self.refresh_popup()?;
+        Ok(popup.menu.clone())
+    }
     pub fn get_popup_shown(&self) -> bool {
         self.0.st.overlay.open.get()
             || self.0.st.popup.borrow().as_ref().is_some_and(|p| !p.menu.widget().is_destroyed() && p.menu.widget().is_visible())
@@ -1547,8 +1553,8 @@ impl ComboBox {
     }
 
     pub fn bind_popup_native(&self, native: &crate::window::WindowNative, parent: &crate::window::Window, context: &crate::context::MainContext) -> Result<MenuNativePopup, ToolkitError> {
-        self.refresh_popup()?;
         let popup = self.ensure_popup()?;
+        self.refresh_popup()?;
         if !self.widget().get_toplevel()?.shares_state_with(&parent.widget()) { return Err(err_unrelated()); }
         native.owner().set_transient_for(Some(parent)).map_err(|e| ToolkitError::message(ErrorDomain::Entry, ErrorKind::InvalidArgument, format!("column combo: transient: {e:?}")))?;
         let binding = MenuNativePopup::bind(&popup.menu, native, context)?;
@@ -1600,8 +1606,8 @@ impl ComboBox {
     }
 
     fn show_popup(&self) -> Result<(), ToolkitError> {
-        self.refresh_popup()?;
         let popup = self.ensure_popup()?;
+        self.refresh_popup()?;
         if popup.menu.widget().is_visible() { return Ok(()); }
         if let Some(idx) = self.get_active()? { popup.menu.set_active(idx)?; }
         self.update_popup_width()?;
@@ -2568,13 +2574,29 @@ impl ComboBox {
         if !editable {
             let active_idx = self.get_active().ok().flatten();
             let icon = active_idx.and_then(|i| self.row_icon(i));
-            let text = self.text();
             let pad_h = f64::from(COMBO_FIELD_PAD_H_PX);
             let content_left = if rtl { x + aw + pad_h } else { x + pad_h };
             let content_right = if rtl { x + w - pad_h } else { x + w - aw - pad_h };
+
+            // A packed icon layout already supplies both the image and the label.
+            if icon.is_none() && let Some(view) = &self.0.cell_view
+                && self.0.layout.has_icon()
+            {
+                ctx.paint_vector_paints_with_compositing(&fills, VectorCompositing::LinearSamples)?;
+                // Use the same bounds the embedded view invalidates on row changes.
+                let a = view.widget().allocation();
+                let field = PixelRect::new(content_left.round() as i64, i64::from(alloc.y) + 1,
+                    (content_right - content_left).max(0.) as u32, (alloc.height - 2).max(0) as u32)?;
+                let cell = PixelRect::new(a.x.into(), a.y.into(), a.width.max(0) as u32, a.height.max(0) as u32)?;
+                if let Some(bounds) = field.intersection(cell) {
+                    view.paint_row(ctx, bounds)?;
+                }
+                return Ok(());
+            }
+
+            let text = self.text();
             let mut text_x = content_left;
             let mut text_w = (content_right - content_left).max(0.0);
-
             if let Some(ref ic) = icon {
                 let iw = f64::from(COMBO_ICON_WIDTH_PX);
                 let ih = f64::from(COMBO_ICON_HEIGHT_PX);

@@ -380,6 +380,8 @@ impl GdkWindowDisplay {
     }
 
     pub fn downgrade(&self) -> WeakGdkWindowDisplay { crate::handle::RcHandle::downgrade(self) }
+    /// Actual display protocol, including X11 for XWayland clients.
+    pub fn backend(&self) -> crate::DisplayBackend { crate::DisplayBackend::for_worker(&self.0.worker) }
     pub fn is_wayland(&self) -> bool { self.0.worker.is_wayland() }
 
     #[cfg(target_os = "linux")]
@@ -429,17 +431,15 @@ impl GdkWindowDisplay {
     fn parent_from_peer(&self, peer: X11PeerWindow, root: u32, scale: ScaleFactor) -> Result<GdkWindowParent, GdkWindowError> {
         self.ensure_open()?;
         if let Some(window) = self.lookup_native_window(peer.id()) { return Ok(GdkWindowParent::Window(window)); }
-        if peer.id() == root {
-            if let Some(screen) = self.native_screen(root) { return Ok(GdkWindowParent::Root(screen)); }
-        }
+        if peer.id() == root
+            && let Some(screen) = self.native_screen(root) { return Ok(GdkWindowParent::Root(screen)); }
         Ok(GdkWindowParent::Peer(GdkWindowPeer { display: self.clone(), native: peer, root, scale }))
     }
 
     async fn resolve_parent(&self, id: u32, root: u32, scale: ScaleFactor) -> Result<GdkWindowParent, GdkWindowError> {
         if let Some(window) = self.lookup_native_window(id) { return Ok(GdkWindowParent::Window(window)); }
-        if id == root {
-            if let Some(screen) = self.native_screen(root) { return Ok(GdkWindowParent::Root(screen)); }
-        }
+        if id == root
+            && let Some(screen) = self.native_screen(root) { return Ok(GdkWindowParent::Root(screen)); }
         match self.submit(X11Operation::Desktop(X11DesktopOperation::PeerWindow { id })).await? {
             X11OperationResult::Desktop(X11DesktopResult::PeerWindow(peer)) => self.parent_from_peer(peer, root, scale),
             _ => Err(wrong_reply()),
@@ -647,11 +647,10 @@ pub struct GdkWindowInner {
 
 impl Drop for GdkWindowInner {
     fn drop(&mut self) {
-        if self.events_paused.replace(false) {
-            if let Some(queues) = self.display.native_desktop().and_then(|d| d.bound_event_queues()) {
+        if self.events_paused.replace(false)
+            && let Some(queues) = self.display.native_desktop().and_then(|d| d.bound_event_queues()) {
                 queues.unpause_display(&self.display.display());
             }
-        }
         let mut windows = self.display.0.windows.borrow_mut();
         let own = std::ptr::from_ref::<GdkWindowInner>(self);
         if windows.get(&self.native.id()).is_some_and(|e| e.as_ptr() == own) {
@@ -933,7 +932,21 @@ impl GdkWindow {
             X11Operation::WindowCore { window: w, operation: X11CoreWindowOperation::Resize { width, height } } if own(w) => Some((*width, *height)),
             _ => None,
         };
-        let pending = self.0.display.0.worker.submit(operation).map_err(|e| worker_err(e.error))?;
+        let queued = if self.is_child_kind() {
+            match &operation {
+                X11Operation::Map(w) if own(w) => Some(X11OperationResult::Mapped(X11Request { sequence: 0, opcode: 0 })),
+                X11Operation::Configure { window: w, .. } if own(w) => Some(X11OperationResult::Configured(X11Request { sequence: 0, opcode: 0 })),
+                X11Operation::WindowCore {
+                    window: w,
+                    operation: X11CoreWindowOperation::Unmap | X11CoreWindowOperation::Move { .. } | X11CoreWindowOperation::Resize { .. } | X11CoreWindowOperation::Stack { .. },
+                } if own(w) => Some(X11OperationResult::WindowCore(X11CoreWindowResult::Sent(X11Request { sequence: 0, opcode: 0 }))),
+                _ => None,
+            }
+        } else { None };
+        let pending = match queued {
+            Some(reply) => { self.0.display.0.worker.submit_queued(operation).map_err(worker_err)?; Ok(reply) }
+            None => Err(self.0.display.0.worker.submit(operation).map_err(|e| worker_err(e.error))?),
+        };
         // Toplevel geometry is committed by the window manager's Configure.
         // A child request takes effect directly in parent coordinates.
         if let Some((width, height)) = size && !self.is_toplevel_kind() {
@@ -941,12 +954,14 @@ impl GdkWindow {
         }
         if position.is_some() { self.0.native_position.set(position); }
         if child_change { Self::queue_parent_pass_through(self.logical_parent_window()); }
-        let Some(mapped) = mapping else { return pending.await.map_err(worker_err); };
+        let Some(mapped) = mapping else {
+            return match pending { Ok(reply) => Ok(reply), Err(p) => p.await.map_err(worker_err) };
+        };
         self.0.mapped.set(mapped);
         let clock = if self.is_toplevel_kind() { self.set_map_frozen(!mapped) } else { Ok(()) };
         let state = self.0.state_flags.get();
         self.0.state_flags.set(if mapped { state & !GDK_WINDOW_STATE_WITHDRAWN } else { state | GDK_WINDOW_STATE_WITHDRAWN });
-        let result = pending.detach().await.map_err(worker_err);
+        let result = match pending { Ok(reply) => Ok(reply), Err(p) => p.detach().await.map_err(worker_err) };
         clock.and(result)
     }
 
@@ -966,9 +981,8 @@ impl GdkWindow {
 
     pub(crate) async fn show_unraised(&self) -> Result<X11Request, GdkWindowError> {
         self.live()?;
-        if self.0.window_type.get() == GdkNativeWindowType::Child && self.is_logically_mapped() {
-            if let Some(req) = self.0.raster.last_map_request.get() { return Ok(req); }
-        }
+        if self.0.window_type.get() == GdkNativeWindowType::Child && self.is_logically_mapped()
+            && let Some(req) = self.0.raster.last_map_request.get() { return Ok(req); }
         let first_map = !self.is_logically_mapped() && self.is_toplevel_kind();
         if first_map { self.publish_initial_hints().await?; }
         self.synchronize_group_hint().await?;
@@ -993,9 +1007,8 @@ impl GdkWindow {
     }
 
     pub async fn hide(&self) -> Result<X11Request, GdkWindowError> {
-        if self.0.window_type.get() == GdkNativeWindowType::Child && !self.is_destroyed() && !self.is_logically_mapped() {
-            if let Some(req) = self.0.raster.last_unmap_request.get() { return Ok(req); }
-        }
+        if self.0.window_type.get() == GdkNativeWindowType::Child && !self.is_destroyed() && !self.is_logically_mapped()
+            && let Some(req) = self.0.raster.last_unmap_request.get() { return Ok(req); }
         if !self.is_destroyed() { self.get_display().end_window_grabs_on_hide(&self.downgrade()); }
         self.synthesize_withdrawn()?;
         let request = self.sent(X11CoreWindowOperation::Unmap).await?;
@@ -1029,7 +1042,7 @@ impl GdkWindow {
 
     pub(crate) fn hide_queued(&self) -> Result<Option<crate::x11_worker::X11DetachedOperation>, GdkWindowError> {
         if self.is_destroyed() { return Ok(None); }
-        self.live()?;
+        self.0.display.ensure_open()?;
         self.get_display().end_window_grabs_on_hide(&self.downgrade());
         self.native_display().worker().retire_window_mapping(self.native_window()).map(Some).map_err(worker_err)
     }
@@ -1308,7 +1321,7 @@ impl GdkWindow {
 
     pub async fn get_children(&self) -> Result<Vec<GdkWindow>, GdkWindowError> {
         if self.is_destroyed() { return Ok(Vec::new()); }
-        self.live()?;
+        self.0.display.ensure_open()?;
         let id = self.native_window().id();
         Ok(self.0.display.registered().into_iter().rev()
             .filter(|c| !c.is_destroyed() && c.0.logical_parent.get() == Some(id))
@@ -1317,7 +1330,7 @@ impl GdkWindow {
 
     pub async fn get_parent(&self) -> Result<Option<GdkWindowParent>, GdkWindowError> {
         if self.is_destroyed() { return Ok(None); }
-        self.live()?;
+        self.0.display.ensure_open()?;
         let Some(parent) = self.0.foreign_parent.get().or_else(|| self.0.logical_parent.get()) else { return Ok(None); };
         self.0.display.resolve_parent(parent, self.0.screen_root, self.get_scale_factor()).await.map(Some)
     }
@@ -1463,12 +1476,11 @@ impl GdkWindow {
 
     async fn configure(&self, geometry: X11WindowGeometry) -> Result<X11Request, GdkWindowError> {
         let mut vacated = None;
-        if self.0.window_type.get() == GdkNativeWindowType::Child {
-            if let Some((last, request)) = self.0.raster.last_configured.get() {
+        if self.0.window_type.get() == GdkNativeWindowType::Child
+            && let Some((last, request)) = self.0.raster.last_configured.get() {
                 if last == geometry { self.live()?; return Ok(request); }
                 vacated = Some(last);
             }
-        }
         match self.execute(X11Operation::Configure { window: self.native_window(), geometry }).await? {
             X11OperationResult::Configured(request) => {
                 if self.0.window_type.get() == GdkNativeWindowType::Child {
@@ -2377,11 +2389,10 @@ impl GdkWindow {
 
     pub(crate) async fn set_user_time(&self, time: X11FocusTime) -> Result<(), GdkWindowError> {
         let words = vec![time.value()];
-        if let Some(window) = self.0.user_time_window.get() {
-            if self.window_manager_supports(b"_NET_WM_USER_TIME_WINDOW").await? {
+        if let Some(window) = self.0.user_time_window.get()
+            && self.window_manager_supports(b"_NET_WM_USER_TIME_WINDOW").await? {
                 return self.change_words_on(window, b"_NET_WM_USER_TIME", b"CARDINAL", words).await;
             }
-        }
         self.replace_words(b"_NET_WM_USER_TIME", b"CARDINAL", words).await
     }
 
@@ -3019,7 +3030,22 @@ impl GdkWindowRegion {
             additions = additions.into_iter().flat_map(|a| subtract_rectangle(a, *existing)).collect();
             if additions.is_empty() { return; }
         }
-        self.rectangles.extend(additions);
+        // Join touching strips only when the union adds no undamaged pixels.
+        for mut part in additions {
+            while let Some(i) = self.rectangles.iter().position(|r|
+                (r.y() == part.y() && r.height() == part.height() && (r.right() == part.x() || part.right() == r.x()))
+                || (r.x() == part.x() && r.width() == part.width() && (r.bottom() == part.y() || part.bottom() == r.y())))
+            {
+                let r = self.rectangles[i];
+                let (x, y) = (r.x().min(part.x()), r.y().min(part.y()));
+                let (Some(w), Some(h)) = (u32::try_from(r.right().max(part.right()) - x).ok(),
+                    u32::try_from(r.bottom().max(part.bottom()) - y).ok()) else { break };
+                let Ok(joined) = PixelRect::new(x, y, w, h) else { break };
+                self.rectangles.swap_remove(i);
+                part = joined;
+            }
+            self.rectangles.push(part);
+        }
     }
 
     // Retained pixels stay at the same origin. A configure burst can expose
@@ -3085,9 +3111,8 @@ impl GdkBackgroundPattern {
         if [color.red, color.green, color.blue, color.alpha].into_iter().any(f64::is_nan) {
             return Err(werr(ErrorKind::Style, "gdk window: invalid color"));
         }
-        let restrict = |v| if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v };
         Ok(Self(Rc::new(GdkBackgroundSource::Rgba(GdkRgba::new(
-            restrict(color.red), restrict(color.green), restrict(color.blue), restrict(color.alpha),
+            color.red.clamp(0.0, 1.0), color.green.clamp(0.0, 1.0), color.blue.clamp(0.0, 1.0), color.alpha.clamp(0.0, 1.0),
         )))))
     }
 
@@ -3166,8 +3191,54 @@ type NativeDrawFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>
 
 enum GpuWindowSlot { Active(crate::gpu::render_thread::LiveRenderSurface), Disabled }
 
+/// Per-window counters for the native frame tests. A CPU upload can contain
+/// several rectangles. Presentations count successful buffer handoffs.
+#[cfg(feature = "render-diagnostics")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeFrameCounts {
+    pub frame: i64,
+    pub schedules: u64,
+    pub pending: bool,
+    pub submissions: u64,
+    pub duplicate_submissions: u64,
+    pub upload_rectangles: u64,
+    /// Direct X11 CPU uploads have no independent buffer swap.
+    pub presentations: Option<u64>,
+}
+
+#[cfg(feature = "render-diagnostics")]
+impl GdkWindow {
+    fn record_submission(&self, rectangles: usize) {
+        let mut c = self.0.raster.counts.get();
+        let frame = self.0.frame_clock.get_frame_counter();
+        if c.submissions > 0 && c.frame == frame { c.duplicate_submissions += 1; }
+        c.frame = frame;
+        c.submissions += 1;
+        c.upload_rectangles += rectangles as u64;
+        self.0.raster.counts.set(c);
+    }
+
+    pub fn native_frame_counts(&self) -> NativeFrameCounts {
+        let mut c = self.0.raster.counts.get();
+        let clock = &self.0.frame_clock;
+        c.frame = clock.get_frame_counter();
+        c.schedules = clock.schedule_count();
+        c.pending = clock.next_wakeup_us().is_some();
+        #[cfg(target_os = "linux")]
+        if let Some(n) = self.0.display.0.worker.wayland_commits(self.native_window().id()) {
+            c.presentations = Some(n);
+        }
+        if let Some(GpuWindowSlot::Active(surface)) = self.0.raster.gpu.borrow().as_ref() {
+            c.presentations = Some(surface.presentation_count());
+        }
+        c
+    }
+}
+
 #[derive(Default)]
 struct GdkWindowRaster {
+    #[cfg(feature = "render-diagnostics")]
+    counts: Cell<NativeFrameCounts>,
     overlay: Cell<bool>,
     rounded: Cell<[f64; 4]>,
     corner_cuts: RefCell<Option<Vec<PixelRect>>>,
@@ -3763,6 +3834,8 @@ impl GdkWindow {
         if let Some(GpuWindowSlot::Active(surface)) = slot.as_ref() {
             let cuts = self.0.raster.corner_cuts.borrow().clone();
             surface.submit_draw_list(list.clone(), present, cuts, damage.to_vec());
+            #[cfg(feature = "render-diagnostics")]
+            if present { self.record_submission(0); }
             self.settle_gpu_slot(&mut slot, None);
             return true;
         }
@@ -3786,6 +3859,8 @@ impl GdkWindow {
         }
         if let Some(GpuWindowSlot::Active(surface)) = slot.as_ref() {
             surface.submit_rgba(source.pixels().to_vec(), dims.width(), dims.height(), alpha, dirty);
+            #[cfg(feature = "render-diagnostics")]
+            self.record_submission(0);
             self.settle_gpu_slot(&mut slot, None);
             return true;
         }
@@ -3939,8 +4014,8 @@ impl GdkWindow {
                 return Ok(());
             }
             let damage = context.0.clip.rectangles();
-            if damage.len() > 1 && self.begin_gpu_2d_frame(list.width, list.height, context.0.alpha) == Some(false) {
-                if let Some((last, earlier)) = damage.split_last() {
+            if damage.len() > 1 && self.begin_gpu_2d_frame(list.width, list.height, context.0.alpha) == Some(false)
+                && let Some((last, earlier)) = damage.split_last() {
                     for &rect in earlier {
                         list.clip = rect;
                         if let Some(batch) = batch.as_deref_mut() {
@@ -3951,7 +4026,6 @@ impl GdkWindow {
                     }
                     list.clip = *last;
                 }
-            }
             if let Some(batch) = batch { batch.record(self, list); return Ok(()); }
             if self.render_gpu_pass(&list, true) { return Ok(()); }
             self.0.raster.full_damage.set(true);
@@ -3977,14 +4051,24 @@ impl GdkWindow {
             })
         });
         if self.try_gpu_present(&context.0.surface.borrow(), context.0.alpha, dirty) { return Ok(()); }
-        if self.try_wayland_child_gpu_present(context, batch, None) { return Ok(()); }
+        if self.try_wayland_child_gpu_present(context, batch.as_deref_mut(), None) { return Ok(()); }
         let graphics = self.graphics_context().await?;
         self.check_upload_backing(context)?;
+        // Multiple windows already share a batch. A single wl_shm surface
+        // also needs one when the frame arrives in disjoint rectangles.
+        #[cfg(target_os = "linux")]
+        let regions = if batch.is_none() && context.0.clip.rectangles().len() > 1 {
+            self.0.display.0.worker.begin_wayland_frame()
+        } else { None };
         for clip in context.0.clip.rectangles() {
             let op = self.surface_upload(graphics, &context.0.surface.borrow(), *clip, context.0.alpha)?;
             if !matches!(self.execute(op).await?, X11OperationResult::SurfaceUploaded(_)) { return Err(wrong_reply()); }
             self.check_upload_backing(context)?;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(guard) = regions { self.finish_wayland_batch(guard).await?; }
+        #[cfg(feature = "render-diagnostics")]
+        self.record_submission(context.0.clip.rectangles().len());
         Ok(())
     }
 
@@ -4174,10 +4258,13 @@ impl GdkWindow {
         }
         let Some(surface) = raster.surface.borrow().clone() else { return Ok(false); };
         let source = surface.borrow();
-        for clip in region.intersection(source.dimensions().bounds()).rectangles() {
+        let clips = region.intersection(source.dimensions().bounds());
+        for clip in clips.rectangles() {
             let op = self.surface_upload(graphics, &source, *clip, alpha)?;
             self.0.display.0.worker.submit(op).map_err(|e| worker_err(e.error))?.detach();
         }
+        #[cfg(feature = "render-diagnostics")]
+        if !clips.is_empty() { self.record_submission(clips.rectangles().len()); }
         Ok(true)
     }
 
@@ -4292,14 +4379,18 @@ impl GdkWindow {
         }
         #[cfg(target_os = "linux")]
         let batch = if uploads.len() > 1 { self.0.display.0.worker.begin_wayland_frame() } else { None };
-        let mut gpu = (uploads.len() > 1 && self.0.display.0.worker.is_wayland()).then(GpuFrameBatch::default);
+        let mut gpu = (uploads.len() > 1 && shared_surface).then(GpuFrameBatch::default);
         for upload in uploads { upload.submit(gpu.as_mut()).await?; }
         if let Some(gpu) = gpu { gpu.present(); }
         #[cfg(target_os = "linux")]
-        if let Some(batch) = batch {
-            drop(batch);
-            self.execute(X11Operation::Desktop(X11DesktopOperation::Flush)).await?;
-        }
+        if let Some(guard) = batch { self.finish_wayland_batch(guard).await?; }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn finish_wayland_batch(&self, guard: crate::wayland::WaylandFrameBatch) -> Result<(), GdkWindowError> {
+        drop(guard);
+        self.execute(X11Operation::Desktop(X11DesktopOperation::Flush)).await?;
         Ok(())
     }
 }
@@ -4364,10 +4455,13 @@ impl GdkDirectDrawing {
         let window = self.window().ok_or_else(invalid_ctx)?;
         let result = operation(&mut self.surface.borrow_mut())?;
         let source = self.surface.borrow();
-        for clip in touched.intersection(source.dimensions().bounds()).rectangles() {
+        let clips = touched.intersection(source.dimensions().bounds());
+        for clip in clips.rectangles() {
             let op = window.surface_upload(self.graphics, &source, *clip, self.alpha)?;
             window.0.display.0.worker.submit(op).map_err(|e| worker_err(e.error))?.detach();
         }
+        #[cfg(feature = "render-diagnostics")]
+        if !clips.is_empty() { window.record_submission(clips.rectangles().len()); }
         Ok(result)
     }
 }
@@ -4597,18 +4691,16 @@ impl GdkWindowDisplay {
                 } else {
                     X11Operation::WindowCore { window, operation: X11CoreWindowOperation::Move { x: geometry.x, y: geometry.y } }
                 };
-                if !state.window.is_destroyed() {
-                    if let Ok(pending) = self.0.worker.submit(op) { drop(pending.detach()); }
-                }
+                if !state.window.is_destroyed()
+                    && let Ok(pending) = self.0.worker.submit(op) { drop(pending.detach()); }
             }
         }
         if finish { self.finish_move_resize(); }
     }
 
     fn finish_move_resize(&self) {
-        if let Some(state) = self.0.move_resize.borrow_mut().take() {
-            if let Ok(Some(retire)) = state.grab_window.destroy_queued() { drop(retire); }
-        }
+        if let Some(state) = self.0.move_resize.borrow_mut().take()
+            && let Ok(Some(retire)) = state.grab_window.destroy_queued() { drop(retire); }
     }
 }
 
@@ -5342,12 +5434,11 @@ impl GdkWindowDisplay {
         let window = self.adopt_typed(window, scale, kind).await?;
         window.0.input_shape_specified.set(Some(false));
         lease.window = None;
-        if let Some(events) = logical {
-            if let Err(error) = window.commit_event_mask(events, false).await {
+        if let Some(events) = logical
+            && let Err(error) = window.commit_event_mask(events, false).await {
                 if let Ok(Some(retire)) = window.destroy_queued() { drop(retire); }
                 return Err(error);
             }
-        }
         Ok(GdkNativeWindowCreated { window, request })
     }
 }
@@ -6230,14 +6321,12 @@ fn rounded_spans(width: u32, height: u32, radii: [f64; 4], alpha: bool) -> Vec<P
         let x1 = width.saturating_sub(inset(cy, tr).max(inset(h - cy, br)));
         if x1 <= x0 { continue; }
         let (run_w, x0_i, y_i) = (x1 - x0, i64::from(x0), i64::from(y));
-        if let Some(last) = rects.last_mut() {
-            if last.x() == x0_i && last.width() == run_w && last.y() + i64::from(last.height()) == y_i {
-                if let Ok(merged) = PixelRect::new(last.x(), last.y(), last.width(), last.height() + 1) {
+        if let Some(last) = rects.last_mut()
+            && last.x() == x0_i && last.width() == run_w && last.y() + i64::from(last.height()) == y_i
+                && let Ok(merged) = PixelRect::new(last.x(), last.y(), last.width(), last.height() + 1) {
                     *last = merged;
                     continue;
                 }
-            }
-        }
         if let Ok(rect) = PixelRect::new(x0_i, y_i, run_w, 1) { rects.push(rect); }
     }
     rects
@@ -6279,24 +6368,8 @@ pub fn rounded_corner_cuts(width: u32, height: u32, radii: [f64; 4]) -> Vec<Pixe
 }
 
 #[cfg(test)]
-mod popup_clip_tests {
-    use super::*;
-
-    #[test]
-    fn popup_shape_survives_partial_and_nested_child_updates() {
-        let radii = [6.0, 5.0, 4.0, 3.0];
-        let mut frame = vec![RgbaPixel::BLACK; 20 * 16];
-        clip_rounded_pixels(&mut frame, 20, 0, 0, 20, 16, radii);
-        for corner in [0, 19, 300, 319] { assert_eq!(frame[corner].alpha, 0); }
-        assert_eq!(frame[170].alpha, 255);
-        assert!(frame.iter().any(|p| p.alpha > 0 && p.alpha < 255));
-        let mut child = vec![RgbaPixel::BLACK; 8 * 6];
-        for _ in 0..2 { clip_rounded_pixels(&mut child, 8, 12, 10, 20, 16, radii); }
-        for (row, expected) in frame.chunks_exact(20).skip(10).enumerate() {
-            assert_eq!(&child[row * 8..row * 8 + 8], &expected[12..]);
-        }
-    }
-}
+#[path = "../drawing_tests/unit/gdk_window_popup_clip.rs"]
+mod popup_clip_tests;
 
 pub(crate) fn same_pointer_motion(previous: &X11Event, next: &X11Event) -> bool {
     use crate::x11::X11InputKind::Motion;
@@ -6306,42 +6379,10 @@ pub(crate) fn same_pointer_motion(previous: &X11Event, next: &X11Event) -> bool 
         && a.same_screen == b.same_screen && previous.synthetic == next.synthetic
 }
 
-#[test]
-fn motion_compression_preserves_drag_boundaries() {
-    use crate::x11::{X11InputEvent, X11InputKind};
-    let sample = X11InputEvent {
-        kind: X11InputKind::Motion, detail: 0, time_ms: 1, root: 1, window: 2, child: 0,
-        root_x: 0, root_y: 0, x: 0, y: 0, state: 256, same_screen: true,
-    };
-    let event = |input| X11Event { sequence: None, synthetic: false, kind: X11EventKind::Input(input) };
-    let first = event(sample);
-    let matches = |next| same_pointer_motion(&first, &event(next));
-    assert!(matches(X11InputEvent { x: 20, time_ms: 2, ..sample }));
-    assert!(!matches(X11InputEvent { kind: X11InputKind::ButtonRelease, ..sample }));
-    assert!(!matches(X11InputEvent { window: 3, ..sample }));
-    assert!(!matches(X11InputEvent { state: 257, ..sample }));
-}
+#[cfg(test)]
+#[path = "../tests/unit/gdk_window_input.rs"]
+mod input_tests;
 
 #[cfg(test)]
-mod resize_tests {
-    use super::*;
-
-    #[test]
-    fn burst_preserves_pending_damage_and_paints_exposed_pixels_once() {
-        let bounds = |w, h| PixelRect::new(0, 0, w, h).unwrap();
-        let pending = GdkWindowRegion::new([PixelRect::new(1, 1, 2, 2).unwrap()]);
-        let grown = pending.resized_damage(bounds(8, 6), bounds(11, 9));
-        let shrunk = grown.resized_damage(bounds(11, 9), bounds(10, 4));
-        let final_size = shrunk.resized_damage(bounds(10, 4), bounds(12, 8));
-        for y in 0..10 {
-            for x in 0..14 {
-                let pixel = PixelRect::new(x, y, 1, 1).unwrap();
-                let hits = final_size.rectangles().iter().filter(|r| r.intersection(pixel).is_some()).count();
-                let expected = x < 12 && y < 8
-                    && (x >= 8 || y >= 4 || ((1..3).contains(&x) && (1..3).contains(&y)));
-                assert_eq!(hits, usize::from(expected), "pixel ({x}, {y})");
-            }
-        }
-        assert!(GdkWindowRegion::default().resized_damage(bounds(8, 6), bounds(4, 4)).is_empty());
-    }
-}
+#[path = "../drawing_tests/unit/gdk_window_resize.rs"]
+mod resize_tests;

@@ -778,6 +778,12 @@ impl RadioButton {
     }
 
     fn schedule_transition_tick(&self) {
+        if !self.presentation().draw_indicator {
+            let mut v = self.inner.visual.borrow_mut();
+            v.selection.snap();
+            v.hover.snap();
+            return;
+        }
         if !self.is_animating() || self.inner.tick_active.get() {
             return;
         }
@@ -879,10 +885,7 @@ impl RadioButton {
         let group = self.live_group()?;
         let was_active = self.is_active();
         let peer = group.live_members().into_iter().find(|m| m.id() != self.id() && m.is_active());
-        if was_active && peer.is_none() {
-            self.widget().queue_draw()?;
-            return Ok(());
-        }
+        if was_active && peer.is_none() { return Ok(()); }
         let change = self.inner.check.commit_active(!was_active)?;
         self.sync_selection_visual(!was_active);
         let peer_click = match peer.filter(|_| !was_active) {
@@ -892,7 +895,6 @@ impl RadioButton {
         if let Some(c) = change {
             self.inner.check.emit_active(&c);
         }
-        self.widget().queue_draw()?;
         peer_click
     }
 
@@ -1004,26 +1006,11 @@ pub(crate) fn paint_classic_radio_indicator(
     let (sel_t, hover_t, pressed) = match button.radio_visual() {
         Some(v) => {
             let state = *v.borrow();
-            let sel = if !sensitive {
-                if checked { 1.0 } else { 0.0 }
-            } else if state.is_animating() && (has_clock || state.selection_has_progressed()) {
-                state.selection.current
-            } else if checked {
-                1.0
-            } else {
-                0.0
-            };
-            let hov = if sensitive {
-                if state.hover.is_animating() && (has_clock || state.hover_has_progressed()) {
-                    state.hover.current
-                } else if state.hovered || flags.contains(WidgetStateFlags::PRELIGHT) {
-                    1.0
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
+            let sel = if sensitive && state.is_animating() && (has_clock || state.selection_has_progressed()) { state.selection.current }
+                else { f32::from(checked) };
+            let hov = if !sensitive { 0.0 }
+                else if state.hover.is_animating() && (has_clock || state.hover_has_progressed()) { state.hover.current }
+                else { f32::from(state.hovered || flags.contains(WidgetStateFlags::PRELIGHT)) };
             let pr = sensitive && (state.pressed || flags.contains(WidgetStateFlags::ACTIVE));
             (sel, hov, pr)
         }
@@ -1304,7 +1291,6 @@ impl WidgetClass for RadioWidgetClass {
         };
         if changed {
             r.schedule_transition_tick();
-            let _ = r.widget().queue_draw();
         }
     }
 

@@ -13,7 +13,7 @@ use crate::column_store::{
     TreeDragSelectionData, tree_get_row_drag_data, tree_set_row_drag_data,
 };
 use crate::context::RuntimeTimer;
-use crate::css_paint::{StylePrimitive, StyleRenderRequest};
+use crate::css_paint::{CssBoxPainter, CssGadget, StylePrimitive, StyleRenderRequest, css_border_visible};
 use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::event_controller::{
     ControllerError, ControllerKeyEvent, EventController, EventControllerClass, EventControllerKey,
@@ -88,7 +88,7 @@ struct IconFlowClass(RefCell<WeakIconView>);
 impl FlowBoxClass for IconFlowClass {
     fn size_allocate(&self, _: &FlowBox, a: GdkRectangle) -> bool {
         let Some(view) = self.0.borrow().upgrade() else { return false };
-        let Some(host) = view.0.frame_context.borrow().clone().or_else(|| CellRenderContext::for_widget(&view.widget()).ok()) else { return false };
+        let Some(host) = view.cell_context() else { return false };
         if let Ok(bounds) = PixelRect::new(a.x.into(), a.y.into(), a.width.max(0).unsigned_abs(), a.height.max(0).unsigned_abs()) {
             let _ = view.allocate(&host, bounds);
         }
@@ -173,7 +173,15 @@ impl crate::accessibility::AccessibleClass for IconItemAccessibleClass {
 struct IconRubberBand {
     start: (i64, i64),
     end: (i64, i64),
-    node: crate::style_context::StyleContext,
+    overlay: Option<Box<CssGadget>>,
+}
+
+impl IconRubberBand {
+    fn rect(&self) -> Result<PixelRect, ToolkitError> {
+        let ((x, y), (u, v)) = (self.start, self.end);
+        let side = |d: u64| u32::try_from(d + 1).map_err(|_| iv_err(ErrorKind::InvalidArgument, "icon view: invalid value"));
+        PixelRect::new(x.min(u), y.min(v), side(x.abs_diff(u))?, side(y.abs_diff(v))?)
+    }
 }
 
 struct ModelBinding {
@@ -303,12 +311,13 @@ struct State {
     markup_column: i32,
     tooltip_column: i32,
     pixbuf_column: i32,
+    icon_name_column: i32,
     drag_destination: Option<ColumnIter>,
     drag_position: IconViewDropPosition,
     reorderable: bool,
     drag_source: Option<IconViewDragConfiguration>,
     drag_dest: Option<IconViewDragConfiguration>,
-    allocation: Option<IconViewAllocation>,
+    allocation: Option<Rc<IconViewAllocation>>,
     scroll_request: Option<IconViewScrollRequest>,
 }
 
@@ -320,6 +329,7 @@ struct IconEditorChild {
 #[doc(hidden)]
 pub struct Inner {
     flow: FlowBox,
+    uniform: bool,
     area: RefCell<Option<CellArea>>,
     context: RefCell<Option<CellAreaContext>>,
     disposed: Cell<bool>,
@@ -329,6 +339,7 @@ pub struct Inner {
     state: RefCell<State>,
     syncing: Cell<bool>,
     frame_context: RefCell<Option<CellRenderContext>>,
+    frame_theme: Cell<u64>,
     tooltip_handler: Cell<Option<HandlerId>>,
     selection: Signal<IconView>,
     activated: Signal<IconViewItemEvent>,
@@ -420,6 +431,40 @@ impl IconView {
     }
 
     pub fn new_with_area(area: &CellArea) -> Result<Self, ToolkitError> {
+        Self::with_area(area, false)
+    }
+
+    /// Classic grid of named icons over centered, single-line labels.
+    /// Both columns contain strings. The grid wraps as its host changes width.
+    pub fn new_with_icons(model: &ColumnModel, text_column: i32, icon_column: i32) -> Result<Self, ToolkitError> {
+        let view = Self::icon_grid(text_column, icon_column)?;
+        view.set_model(Some(model))?;
+        Ok(view)
+    }
+
+    // Fixed-size icons and single-line labels need just one measurement.
+    pub(crate) fn icon_grid(text: i32, icon: i32) -> Result<Self, ToolkitError> {
+        if text < 0 || icon < 0 { return Err(iv_err(ErrorKind::InvalidArgument, "icon view: invalid column")); }
+        let area = CellAreaBox::new()?.area();
+        let view = Self::with_area(&area, true)?;
+        view.set_item_width(120)?;
+        view.set_item_padding(10)?;
+        view.set_margin(14)?;
+        view.set_column_spacing(12)?;
+        view.set_row_spacing(10)?;
+        view.set_spacing(6)?;
+        view.0.state.borrow_mut().icon_name_column = icon;
+        view.update_pixbuf_cell()?;
+        let icons = view.pixbuf_renderer().expect("icon column installed");
+        icons.set_pixel_size(68)?;
+        icons.renderer().set_fixed_size(100, 68)?;
+        view.set_text_column(text)?;
+        view.text_renderer().unwrap().renderer().set_property("ellipsize", CellValue::I32(2))?;
+        view.set_tooltip_column(text)?;
+        Ok(view)
+    }
+
+    fn with_area(area: &CellArea, uniform: bool) -> Result<Self, ToolkitError> {
         let flow_class = Rc::new(IconFlowClass(RefCell::new(WeakIconView::new())));
         let flow = FlowBox::with_class(flow_class.clone());
         let w = flow.widget();
@@ -440,6 +485,7 @@ impl IconView {
         let context = area.create_context();
         let view = Self(Rc::new(Inner {
             flow,
+            uniform,
             area: RefCell::new(Some(area.clone())),
             context: RefCell::new(Some(context)),
             disposed: Cell::new(false),
@@ -451,12 +497,13 @@ impl IconView {
                 draw_focus: true, empty_view_drop: false, row_contexts: Vec::new(),
                 item_orientation: BoxOrientation::Vertical, item_width: -1, spacing: 0, columns: -1,
                 padding: DEFAULT_ICON_PADDING, margin: DEFAULT_ICON_MARGIN,
-                text_column: -1, markup_column: -1, tooltip_column: -1, pixbuf_column: -1,
+                text_column: -1, markup_column: -1, tooltip_column: -1, pixbuf_column: -1, icon_name_column: -1,
                 drag_destination: None, drag_position: IconViewDropPosition::NoDrop, reorderable: false,
                 drag_source: None, drag_dest: None, allocation: None, scroll_request: None,
             }),
             syncing: Cell::new(false),
             frame_context: RefCell::new(None),
+            frame_theme: Cell::new(crate::theme::theme_generation()),
             tooltip_handler: Cell::new(None),
             selection: Signal::new(),
             activated: Signal::new(),
@@ -529,7 +576,7 @@ impl IconView {
     fn area_context(&self) -> Result<CellAreaContext, ToolkitError> { self.0.context.borrow().clone().ok_or_else(|| iv_err(ErrorKind::Destroyed, "icon view: destroyed")) }
     fn notify(&self, property: IconViewProperty) { self.widget().notify_property(property.name()); }
     fn stop_editing(&self) -> Result<(), ToolkitError> { self.cell_area().map_or(Ok(()), |a| a.stop_editing(true).map_err(source)) }
-    fn invalidate_item_sizes(&self) -> Result<(), ToolkitError> { self.0.state.borrow_mut().allocation = None; self.widget().queue_resize().map_err(source) }
+    fn invalidate_item_sizes(&self) -> Result<(), ToolkitError> { self.0.state.borrow_mut().allocation = None; self.widget().queue_resize_and_draw().map_err(source) }
 
     fn add_editable(&self, event: &crate::cell_area::CellAreaAddEditable) -> Result<(), ToolkitError> {
         let editor = event.editor.widget();
@@ -622,7 +669,7 @@ impl IconView {
             .ok_or_else(|| iv_err(ErrorKind::Io, "icon view: invalid path"))
     }
 
-    fn model_rows(model: &ColumnModel) -> Result<Vec<(ColumnIter, TreePath)>, ToolkitError> {
+    fn model_rows(model: &ColumnModel) -> Result<Vec<ColumnIter>, ToolkitError> {
         let count = model.iter_n_children(None).map_err(source)?;
         let mut rows = Vec::with_capacity(count);
         for i in 0..count {
@@ -630,7 +677,7 @@ impl IconView {
             if !model.iter_nth_child(&mut iter, None, i).map_err(source)? {
                 return Err(iv_err(ErrorKind::Io, "icon view: invalid path"));
             }
-            rows.push((iter, model.get_path(&iter).map_err(source)?));
+            rows.push(iter);
         }
         Ok(rows)
     }
@@ -661,6 +708,7 @@ impl IconView {
         let dirty = self.unselect_all_internal()?;
         if let Some(m) = model {
             Self::validate_pixbuf_column(m, self.get_pixbuf_column())?;
+            Self::validate_string_column(m, self.0.state.borrow().icon_name_column)?;
             Self::validate_string_column(m, self.get_text_column())?;
             Self::validate_string_column(m, self.get_markup_column())?;
         }
@@ -684,7 +732,7 @@ impl IconView {
         self.synchronize()?;
         self.notify(IconViewProperty::Model);
         if dirty { self.selection_changed(); }
-        self.widget().queue_resize().map_err(source)
+        Ok(()) // synchronize_items already queued the resize.
     }
 
     fn retire_items(&self, items: Vec<Item>) -> Result<(), ToolkitError> {
@@ -713,12 +761,12 @@ impl IconView {
 
     fn synchronize_items(&self) -> Result<bool, ToolkitError> {
         let rows = match self.get_model() { Some(m) => Self::model_rows(&m)?, None => Vec::new() };
-        let present: BTreeSet<ColumnIter> = rows.iter().map(|(it, _)| *it).collect();
+        let present: BTreeSet<ColumnIter> = rows.iter().copied().collect();
         let retired = {
             let mut s = self.0.state.borrow_mut();
             s.allocation = None;
             let mut known: BTreeMap<ColumnIter, Item> = std::mem::take(&mut s.items).into_iter().map(|i| (i.iter, i)).collect();
-            s.items = rows.iter().map(|(it, _)| known.remove(it).unwrap_or_else(|| Item::new(*it))).collect();
+            s.items = rows.iter().map(|it| known.remove(it).unwrap_or_else(|| Item::new(*it))).collect();
             if !s.cursor.is_some_and(|it| present.contains(&it)) { s.cursor = None; }
             if !s.anchor.is_some_and(|it| present.contains(&it)) { s.anchor = None; }
             if !s.last_single_clicked.is_some_and(|it| present.contains(&it)) { s.last_single_clicked = None; }
@@ -726,7 +774,7 @@ impl IconView {
         };
         let lost = retired.iter().any(Item::is_selected);
         self.retire_items(retired)?;
-        self.widget().queue_resize().map_err(source)?;
+        self.widget().queue_resize_and_draw().map_err(source)?;
         Ok(lost)
     }
 
@@ -751,7 +799,8 @@ impl IconView {
         let Some(item) = usize::try_from(index).ok().and_then(|i| self.0.state.borrow().items.get(i).cloned()) else {
             return Ok(None);
         };
-        let acc = item.record.accessible.borrow().clone().unwrap_or_else(|| {
+        let cached = item.record.accessible.borrow().clone();
+        let acc = cached.unwrap_or_else(|| {
             let a = crate::accessibility::Accessible::with_class(Rc::new(IconItemAccessibleClass(Rc::downgrade(&item.record))));
             a.set_role(crate::accessibility::AccessibleRole::ICON);
             item.record.accessible.replace(Some(a.clone()));
@@ -764,23 +813,38 @@ impl IconView {
     }
 
     fn unselect_all_internal(&self) -> Result<bool, ToolkitError> {
-        let items = self.0.state.borrow().items.clone();
+        self.unselect_except(None)
+    }
+
+    fn unselect_except(&self, keep: Option<ColumnIter>) -> Result<bool, ToolkitError> {
+        let items: Vec<_> = self.0.state.borrow().items.iter()
+            .filter(|i| i.is_selected() && Some(i.iter) != keep).cloned().collect();
         let mut dirty = false;
         for item in &items { dirty |= self.set_item_selected(item, false)?; }
         Ok(dirty)
     }
 
+    fn redraw_item(&self, iter: ColumnIter) -> Result<(), ToolkitError> {
+        let state = self.0.state.borrow();
+        let Some(layout) = &state.allocation else { return Ok(()) };
+        let Some(item) = layout.items.iter().find(|item| item.iter == iter) else { return Ok(()) };
+        let (dx, dy) = self.bin_window_position()?;
+        let rect = item.background.translated(dx - layout.bounds.x(), dy - layout.bounds.y())?;
+        drop(state);
+        self.widget().queue_draw_area(rect.x() as i32, rect.y() as i32, rect.width() as i32, rect.height() as i32)
+    }
+
     fn set_item_selected(&self, item: &Item, value: bool) -> Result<bool, ToolkitError> {
         if item.record.selected.replace(value) == value { return Ok(false); }
-        if self.widget().get_realized() { self.widget().queue_draw().map_err(source)?; }
+        self.redraw_item(item.iter)?;
         if let Some(acc) = item.record.accessible.borrow().clone() { acc.notify_selected(value); }
         Ok(true)
     }
 
     pub fn get_selected_items(&self) -> Result<Vec<TreePath>, ToolkitError> {
         let Some(model) = self.get_model() else { return Ok(Vec::new()) };
-        let items = self.0.state.borrow().items.clone();
-        Ok(Self::model_rows(&model)?.into_iter().filter(|(it, _)| items.iter().any(|i| i.iter == *it && i.is_selected())).map(|(_, p)| p).collect())
+        self.0.state.borrow().items.iter().filter(|i| i.is_selected())
+            .map(|i| model.get_path(&i.iter).map_err(source)).collect()
     }
 
     fn item_at_first_index(&self, path: &TreePath) -> Result<Item, ToolkitError> {
@@ -856,11 +920,21 @@ impl IconView {
         Ok(())
     }
 
+    fn set_draw_focus(&self, visible: bool) -> Result<(), ToolkitError> {
+        let mut state = self.0.state.borrow_mut();
+        if state.draw_focus == visible { return Ok(()); }
+        state.draw_focus = visible;
+        let cursor = state.cursor;
+        drop(state);
+        if let Some(iter) = cursor && self.widget().has_focus() { self.redraw_item(iter)?; }
+        Ok(())
+    }
+
     pub fn click_item(&self, path: &TreePath, clicks: u32) -> Result<(), ToolkitError> {
         self.ensure_writable()?;
         self.widget().ensure_interactive().map_err(source)?;
         let item = self.item(path)?;
-        self.0.state.borrow_mut().draw_focus = false;
+        self.set_draw_focus(false)?;
         self.set_cursor_item(item.iter, None)?;
         let single = self.get_activate_on_single_click();
         let activates = (clicks == 1 && single) || (clicks == 2 && !single);
@@ -909,7 +983,11 @@ impl IconView {
     }
 
     pub fn get_spacing(&self) -> i32 { self.0.state.borrow().spacing }
-    pub fn set_spacing(&self, value: i32) -> Result<(), ToolkitError> { self.set_layout_field(IconViewProperty::Spacing, |s| s.spacing, |s, v| s.spacing = v, value) }
+    pub fn set_spacing(&self, value: i32) -> Result<(), ToolkitError> {
+        self.set_layout_field(IconViewProperty::Spacing, |s| s.spacing, |s, v| s.spacing = v, value)?;
+        self.area()?.set_spacing(value);
+        Ok(())
+    }
     pub fn get_columns(&self) -> i32 { self.0.state.borrow().columns }
     pub fn set_columns(&self, value: i32) -> Result<(), ToolkitError> { self.set_layout_field(IconViewProperty::Columns, |s| s.columns, |s, v| s.columns = v, value) }
     pub fn get_item_padding(&self) -> u32 { self.0.state.borrow().padding }
@@ -1014,18 +1092,24 @@ impl IconView {
 
     fn update_pixbuf_cell(&self) -> Result<(), ToolkitError> {
         let col = self.get_pixbuf_column();
+        let (col, property) = if col >= 0 { (col, "pixbuf") }
+            else { (self.0.state.borrow().icon_name_column, "icon-name") };
         if col < 0 { return self.remove_managed_cell(ManagedIconCell::Pixbuf); }
         let renderer = self.ensure_managed_cell(ManagedIconCell::Pixbuf)?;
         let layout = self.area()?.layout();
         layout.clear_attributes(&renderer).map_err(source)?;
-        layout.add_attribute(&renderer, "pixbuf", col as usize).map_err(source)?;
+        layout.add_attribute(&renderer, property, col as usize).map_err(source)?;
         let _freeze = renderer.freeze_notifications();
-        let (x, y) = if self.get_item_orientation() == BoxOrientation::Vertical { (0.5, 1.0) } else { (0.0, 0.0) };
+        let (x, y) = if property == "icon-name" { (0.5, 0.5) }
+            else if self.get_item_orientation() == BoxOrientation::Vertical { (0.5, 1.0) } else { (0.0, 0.0) };
         renderer.set_alignment(x, y).map_err(source)
     }
 
     fn adjust_wrap_width(&self, host: &CellRenderContext) -> Result<(), ToolkitError> {
         let Some(text) = self.text_renderer() else { return Ok(()) };
+        if self.0.uniform && self.get_item_orientation() == BoxOrientation::Vertical && self.get_item_width() > 0 {
+            return text.renderer().set_property("width", CellValue::I32(self.get_item_width()));
+        }
         let mut host = host.clone();
         host.widget = self.widget();
         let pixbuf = self.pixbuf_renderer();
@@ -1057,7 +1141,7 @@ impl IconView {
         if !self.0.disposed.get() {
             self.stop_editing()?;
             if pixbuf { self.update_pixbuf_cell()?; } else { self.update_text_cell()?; }
-            self.widget().queue_resize().map_err(source)?;
+            self.widget().queue_resize_and_draw().map_err(source)?;
         }
         self.notify(prop);
         Ok(())
@@ -1158,14 +1242,16 @@ impl IconView {
             _ => false,
         };
         let iter = path.and_then(|p| self.resolve(p).ok().map(|(_, it)| it));
-        {
+        let previous = {
             let mut s = self.0.state.borrow_mut();
             if s.drag_destination == iter && s.drag_position == position && s.empty_view_drop == empty { return Ok(()); }
-            s.drag_destination = iter;
             s.drag_position = position;
             s.empty_view_drop = empty;
-        }
-        self.widget().queue_draw().map_err(source)
+            std::mem::replace(&mut s.drag_destination, iter)
+        };
+        if let Some(old) = previous { self.redraw_item(old)?; }
+        if let Some(new) = iter && Some(new) != previous { self.redraw_item(new)?; }
+        Ok(())
     }
 
     pub(crate) fn get_drag_dest_item(&self) -> Result<(Option<TreePath>, IconViewDropPosition), ToolkitError> {
@@ -1214,7 +1300,7 @@ impl IconView {
         req.clip = Some(clip);
         let mut paint = req.paint_default(StylePrimitive::Background, Some(&style)).map_err(source)?;
         let focused = self.widget().has_focus() && self.0.state.borrow().cursor == Some(item.iter);
-        paint.clipped_fills.extend(self.paint_item(&IconPaintItem { allocated: &alloc, context: &row_ctx, focused, draw_focus: false }, &host, &style, clip)?.clipped_fills);
+        paint.clipped_fills.extend(self.paint_item(&IconPaintItem { allocated: &alloc, context: &row_ctx, focused, draw_focus: false }, &host, &style, clip, None)?.clipped_fills);
         let tf = crate::vector_transform::VectorTransform::translation(-(outer.x() as f64), -(outer.y() as f64)).map_err(source)?;
         let fills = paint.clipped_fills.into_iter().map(|f| f.transformed(tf).map_err(source)).collect::<Result<Vec<_>, _>>()?;
         let dims = crate::geometry::PixelDimensions::new(outer.width(), outer.height()).map_err(source)?;
@@ -1255,15 +1341,14 @@ impl IconView {
                 if mode == ListSelectionMode::None {
                     self.set_cursor_item(item.iter, cursor_cell.as_ref())?;
                 } else if mode == ListSelectionMode::Multiple && extend {
-                    dirty = self.unselect_all_internal()?;
                     self.set_cursor_item(item.iter, cursor_cell.as_ref())?;
-                    dirty |= self.select_from_anchor(item, alloc)?;
+                    dirty = self.select_from_anchor(alloc)?;
                 } else {
                     let selected = item.is_selected();
                     if (mode == ListSelectionMode::Multiple || (mode == ListSelectionMode::Single && selected)) && modify {
                         dirty |= self.set_item_selected(item, !selected)?;
                     } else {
-                        dirty |= self.unselect_all_internal()?;
+                        dirty |= self.unselect_except(Some(item.iter))?;
                         dirty |= self.set_item_selected(item, true)?;
                     }
                     self.set_cursor_item(item.iter, cursor_cell.as_ref())?;
@@ -1278,14 +1363,14 @@ impl IconView {
                 if mode == ListSelectionMode::Multiple { self.start_rubber_band(x, y)?; }
             }
         }
-        self.0.state.borrow_mut().draw_focus = false;
+        self.set_draw_focus(false)?;
         if dirty { self.selection_changed(); }
         if self.second_press(event.get_time(), x, y) {
             let hit = self.item_at_coords(x, y, false)?.map(|(it, _)| it.iter);
             let first = self.0.state.borrow_mut().last_single_clicked.take();
             self.0.pressed_button.set(None);
-            if !self.get_activate_on_single_click() && hit.is_some() && hit == first {
-                self.item_activated(&model.get_path(&hit.unwrap()).map_err(source)?)?;
+            if !self.get_activate_on_single_click() && let Some(iter) = hit && first == Some(iter) {
+                self.item_activated(&model.get_path(&iter).map_err(source)?)?;
             }
         }
         Ok(())
@@ -1302,20 +1387,19 @@ impl IconView {
         matched
     }
 
-    fn select_from_anchor(&self, item: &Item, alloc: &IconViewItemAllocation) -> Result<bool, ToolkitError> {
-        let layout = self.layout_items();
-        let Some(anchor) = self.0.state.borrow().anchor.and_then(|a| layout.iter().find(|o| o.iter == a).cloned()) else {
-            self.0.state.borrow_mut().anchor = Some(item.iter);
-            return self.set_item_selected(item, true);
-        };
-        let rows = anchor.row.min(alloc.row)..=anchor.row.max(alloc.row);
-        let cols = anchor.column.min(alloc.column)..=anchor.column.max(alloc.column);
-        let mut dirty = false;
-        for other in &layout {
-            if rows.contains(&other.row) && cols.contains(&other.column) {
-                if let Some(o) = self.item_for(other.iter) { dirty |= self.set_item_selected(&o, true)?; }
-            }
-        }
+    // Pointer and keyboard ranges have the same rectangular selection.
+    fn select_from_anchor(&self, target: &IconViewItemAllocation) -> Result<bool, ToolkitError> {
+        let layout = self.stored_layout()?;
+        let anchor = *self.0.state.borrow_mut().anchor.get_or_insert(target.iter);
+        let anchor = layout.items.iter().find(|a| a.iter == anchor).unwrap_or(target);
+        let rows = anchor.row.min(target.row)..=anchor.row.max(target.row);
+        let cols = anchor.column.min(target.column)..=anchor.column.max(target.column);
+        let changes: Vec<_> = self.0.state.borrow().items.iter().zip(&layout.items).filter_map(|(it, a)| {
+            let selected = rows.contains(&a.row) && cols.contains(&a.column);
+            (it.is_selected() != selected).then(|| (it.clone(), selected))
+        }).collect();
+        let dirty = !changes.is_empty();
+        for (item, selected) in changes { self.set_item_selected(&item, selected)?; }
         Ok(dirty)
     }
 
@@ -1325,28 +1409,39 @@ impl IconView {
             item.record.selected_before_rubberband.set(item.record.selected.get());
         }
         let parent = self.widget().get_style_context().map_err(source)?;
-        let node = crate::style_context::StyleContext::new(&self.widget(), ICON_RUBBER_BAND_NODE, None, &[], parent.get_state().css_state()).map_err(source)?;
-        node.set_parent(Some(&parent)).map_err(source)?;
-        self.0.rubber_band.replace(Some(IconRubberBand { start: (x, y), end: (x, y), node }));
+        // Classic shows selection on the tiles alone. Only a theme that paints
+        // the drag rectangle needs to invalidate it as the pointer moves.
+        let style = parent.capture()?.child(ICON_RUBBER_BAND_NODE, &[], parent.get_state())?.computed();
+        let overlay = if style.background.alpha() > 0.0 || style.background_image.is_some() || css_border_visible(&style) {
+            Some(Box::new(CssGadget::new(style)?))
+        } else { None };
+        self.0.rubber_band.replace(Some(IconRubberBand { start: (x, y), end: (x, y), overlay }));
         Ok(())
     }
 
     fn update_rubber_band(&self, x: i64, y: i64) -> Result<(), ToolkitError> {
-        let ((x1, y1), (x2, y2)) = {
+        let ((x1, y1), (x2, y2), damage) = {
             let mut band = self.0.rubber_band.borrow_mut();
             let Some(band) = band.as_mut() else { return Ok(()) };
-            band.end = (x.max(0), y.max(0));
-            (band.start, band.end)
+            let end = (x.max(0), y.max(0));
+            if band.end == end { return Ok(()); }
+            let old = band.rect()?;
+            band.end = end;
+            let damage = if band.overlay.is_some() { Some([old, band.rect()?]) } else { None };
+            (band.start, band.end, damage)
         };
         let rect = (x1.min(x2), y1.min(y2), x1.abs_diff(x2), y1.abs_diff(y2));
         let layout = self.stored_layout()?;
         let mut dirty = false;
-        for alloc in &layout.items {
-            let Some(item) = self.item_for(alloc.iter) else { continue };
+        for (index, alloc) in layout.items.iter().enumerate() {
+            let Some(item) = self.0.state.borrow().items.get(index).cloned() else { continue };
             let inside = self.item_hit_test(&layout, alloc, rect)?;
             dirty |= self.set_item_selected(&item, inside ^ item.record.selected_before_rubberband.get())?;
         }
-        self.widget().queue_draw().map_err(source)?;
+        if let Some([old, new]) = damage {
+            self.redraw_band(old)?;
+            self.redraw_band(new)?;
+        }
         if dirty { self.selection_changed(); }
         Ok(())
     }
@@ -1373,8 +1468,14 @@ impl IconView {
         Ok(false)
     }
 
+    fn redraw_band(&self, rect: PixelRect) -> Result<(), ToolkitError> {
+        let (x, y) = self.bin_window_position()?;
+        let rect = rect.translated(x, y)?;
+        self.widget().queue_draw_area(rect.x() as i32, rect.y() as i32, rect.width() as i32, rect.height() as i32)
+    }
+
     fn stop_rubber_band(&self) -> Result<(), ToolkitError> {
-        if self.0.rubber_band.take().is_some() { self.widget().queue_draw().map_err(source)?; }
+        if let Some(band) = self.0.rubber_band.take() && band.overlay.is_some() { self.redraw_band(band.rect()?)?; }
         Ok(())
     }
 
@@ -1798,12 +1899,15 @@ impl IconView {
 
     fn set_cursor_item(&self, iter: ColumnIter, cell: Option<&CellRenderer>) -> Result<(), ToolkitError> {
         let area = self.area()?;
-        if self.widget().get_realized() { self.widget().queue_draw().map_err(source)?; }
         let focus = area.get_focus_cell();
         if self.0.state.borrow().cursor == Some(iter) && cell.is_none_or(|c| focus.is_some_and(|f| f.id() == c.id())) {
             return Ok(());
         }
-        self.0.state.borrow_mut().cursor = Some(iter);
+        let previous = self.0.state.borrow_mut().cursor.replace(iter);
+        if self.widget().has_focus() && self.0.state.borrow().draw_focus {
+            if let Some(old) = previous { self.redraw_item(old)?; }
+            self.redraw_item(iter)?;
+        }
         match cell {
             Some(c) => area.set_focus_cell(Some(c)),
             None if area.get_focus_cell().is_none() => { area.focus(CellFocusDirection::TabForward).map_err(source)?; }
@@ -1828,7 +1932,11 @@ impl IconView {
 
     fn laid_out_item(&self, iter: ColumnIter) -> Result<Option<(IconViewItemAllocation, CellAreaContext, CellRenderContext)>, ToolkitError> {
         if self.0.state.borrow().allocation.is_none() { return Ok(None); }
-        let Some(item) = self.allocation()?.items.into_iter().find(|i| i.iter == iter) else { return Ok(None) };
+        let Some(mut item) = self.stored_layout()?.items.iter().find(|i| i.iter == iter).cloned() else { return Ok(None) };
+        let [h, v] = self.axes()?;
+        let (dx, dy) = (-(h.get_value().trunc() as i64), -(v.get_value().trunc() as i64));
+        item.background = item.background.translated(dx, dy)?;
+        item.cell = item.cell.translated(dx, dy)?;
         let ctx = self.0.state.borrow().row_contexts.get(item.row).cloned();
         let host = self.0.frame_context.borrow().clone();
         Ok(ctx.zip(host).map(|(c, h)| (item, c, h)))
@@ -1882,9 +1990,8 @@ impl IconView {
                 if let Some(item) = self.cursor_item() {
                     match self.get_selection_mode() {
                         ListSelectionMode::None => {}
-                        ListSelectionMode::Browse => self.select_item(&item)?,
                         ListSelectionMode::Single if item.is_selected() => self.unselect_item(&item)?,
-                        ListSelectionMode::Single => self.select_item(&item)?,
+                        ListSelectionMode::Browse | ListSelectionMode::Single => self.select_item(&item)?,
                         ListSelectionMode::Multiple => { self.set_item_selected(&item, !item.is_selected())?; self.selection_changed(); }
                     }
                 }
@@ -1919,12 +2026,8 @@ impl IconView {
             FlowBoxMovementStep::Pages => self.move_cursor_page(count, mods)?,
             FlowBoxMovementStep::BufferEnds => self.move_cursor_end(count, mods)?,
         }
-        self.0.state.borrow_mut().draw_focus = true;
+        self.set_draw_focus(true)?;
         Ok(true)
-    }
-
-    fn layout_items(&self) -> Vec<IconViewItemAllocation> {
-        self.0.state.borrow().allocation.as_ref().map_or_else(Vec::new, |a| a.items.clone())
     }
 
     fn move_cursor_line(&self, count: i32, vertical: bool, mods: CursorModifiers) -> Result<(), ToolkitError> {
@@ -1937,7 +2040,8 @@ impl IconView {
             (false, false) => (CellFocusDirection::Right, WidgetFocusDirection::Right),
         };
         let area = self.area()?;
-        let layout = self.layout_items();
+        let Some(allocation) = self.0.state.borrow().allocation.clone() else { return Ok(()) };
+        let layout = &allocation.items;
         let mut saved = None;
         let target = match self.0.state.borrow().cursor {
             None => {
@@ -1967,11 +2071,12 @@ impl IconView {
             area.set_focus_cell(saved.as_ref());
             return Ok(());
         };
-        self.finish_cursor_move(&layout, &target, area.get_focus_cell().as_ref(), mods)
+        self.finish_cursor_move(&target, area.get_focus_cell().as_ref(), mods)
     }
 
     fn move_cursor_page(&self, count: i32, mods: CursorModifiers) -> Result<(), ToolkitError> {
-        let layout = self.layout_items();
+        let Some(allocation) = self.0.state.borrow().allocation.clone() else { return Ok(()) };
+        let layout = &allocation.items;
         let Some(start) = self.0.state.borrow().cursor.and_then(|c| layout.iter().position(|i| i.iter == c)) else { return Ok(()) };
         let col = layout[start].column;
         let page = self.get_vadjustment().map_or(0.0, |a| a.get_page_size());
@@ -1984,17 +2089,18 @@ impl IconView {
             idx = next;
         }
         if idx == start { let _ = self.widget().request_error_bell(); }
-        self.finish_cursor_move(&layout, &layout[idx], None, mods)
+        self.finish_cursor_move(&layout[idx], None, mods)
     }
 
     fn move_cursor_end(&self, count: i32, mods: CursorModifiers) -> Result<(), ToolkitError> {
-        let layout = self.layout_items();
+        let Some(allocation) = self.0.state.borrow().allocation.clone() else { return Ok(()) };
+        let layout = &allocation.items;
         let Some(target) = (if count < 0 { layout.first() } else { layout.last() }) else { return Ok(()) };
         if self.0.state.borrow().cursor == Some(target.iter) { let _ = self.widget().request_error_bell(); }
-        self.finish_cursor_move(&layout, target, None, mods)
+        self.finish_cursor_move(target, None, mods)
     }
 
-    fn finish_cursor_move(&self, layout: &[IconViewItemAllocation], target: &IconViewItemAllocation, cell: Option<&CellRenderer>, mods: CursorModifiers) -> Result<(), ToolkitError> {
+    fn finish_cursor_move(&self, target: &IconViewItemAllocation, cell: Option<&CellRenderer>, mods: CursorModifiers) -> Result<(), ToolkitError> {
         let mode = self.get_selection_mode();
         {
             let mut s = self.0.state.borrow_mut();
@@ -2003,18 +2109,7 @@ impl IconView {
             }
         }
         self.set_cursor_item(target.iter, cell)?;
-        let mut dirty = false;
-        if !mods.modify && mode != ListSelectionMode::None {
-            dirty = self.unselect_all_internal()?;
-            let anchor = self.0.state.borrow().anchor.and_then(|a| layout.iter().find(|i| i.iter == a)).unwrap_or(target);
-            let rows = anchor.row.min(target.row)..=anchor.row.max(target.row);
-            let cols = anchor.column.min(target.column)..=anchor.column.max(target.column);
-            for a in layout {
-                if rows.contains(&a.row) && cols.contains(&a.column) {
-                    if let Some(it) = self.item_for(a.iter) { dirty |= self.set_item_selected(&it, true)?; }
-                }
-            }
-        }
+        let dirty = !mods.modify && mode != ListSelectionMode::None && self.select_from_anchor(target)?;
         self.scroll_to_item(target.iter, None)?;
         if dirty { self.selection_changed(); }
         Ok(())
@@ -2064,7 +2159,7 @@ impl IconView {
             None => false,
         };
         let alignment = use_align.then_some((row_align, col_align));
-        if !(found && self.laid_out_item(iter)?.is_some()) || !self.widget().get_realized() {
+        if !found || self.laid_out_item(iter)?.is_none() || !self.widget().get_realized() {
             self.0.state.borrow_mut().scroll_request = found.then_some(IconViewScrollRequest { iter, alignment });
             return Ok(());
         }
@@ -2113,16 +2208,16 @@ impl IconView {
         let width = i64::from(bounds.width());
         let rtl = self.widget().direction() == WidgetLayoutDirection::RightToLeft;
         let mut cells = Vec::with_capacity(items.len());
-        let mut row_contexts = Vec::new();
+        let mut row_contexts: Vec<CellAreaContext> = Vec::new();
         let (mut content_w, mut content_h, mut n_cols) = (width, i64::from(bounds.height()), 1i64);
         if !items.is_empty() {
-            let probe = area.create_context();
-            for (i, item) in items.iter().enumerate() {
+            shared.reset();
+            for (i, item) in self.measured_items(&items).iter().enumerate() {
                 self.apply_item(&item.iter)?;
                 if i == 0 { self.adjust_wrap_width(&host)?; }
-                area.get_preferred_width(&probe, &host).map_err(source)?;
+                area.get_preferred_width(&shared, &host).map_err(source)?;
             }
-            let (mut min_w, mut nat_w) = probe.get_preferred_width();
+            let (mut min_w, mut nat_w) = shared.get_preferred_width();
             if self.get_item_width() >= 0 { min_w = min_w.max(self.get_item_width()); nat_w = min_w; }
             let min_w = (i64::from(min_w) + 2 * pad).max(1) + col_sp;
             let nat_w = (i64::from(nat_w) + 2 * pad).max(1) + col_sp;
@@ -2133,18 +2228,22 @@ impl IconView {
             let item_w_u32 = narrow_u32(item_w)?;
             let stride = item_w + 2 * pad + col_sp;
             content_w = (n_cols * stride - col_sp + 2 * margin).max(width);
-            shared.reset();
-            for item in &items { self.apply_item(&item.iter)?; area.get_preferred_width(&shared, &host).map_err(source)?; }
             let mut y = margin;
             let per_row = usize::try_from(n_cols).map_err(|_| iv_err(ErrorKind::InvalidArgument, "icon view: invalid value"))?;
             for (row, chunk) in items.chunks(per_row).enumerate() {
-                let rctx = area.copy_context(&shared).map_err(source)?;
-                for item in chunk {
-                    self.apply_item(&item.iter)?;
-                    area.get_preferred_height_for_width(&rctx, &host, item_w_u32).map_err(source)?;
-                }
-                let h = rctx.get_preferred_height_for_width(item_w_u32).map_err(source)?.minimum;
-                rctx.allocate(narrow_i32(item_w)?, narrow_i32(h.into())?);
+                let rctx = if self.0.uniform && row > 0 {
+                    row_contexts[0].clone()
+                } else {
+                    let ctx = area.copy_context(&shared).map_err(source)?;
+                    for item in self.measured_items(chunk) {
+                        self.apply_item(&item.iter)?;
+                        area.get_preferred_height_for_width(&ctx, &host, item_w_u32).map_err(source)?;
+                    }
+                    let height = ctx.get_preferred_height_for_width(item_w_u32).map_err(source)?.minimum;
+                    ctx.allocate(narrow_i32(item_w)?, narrow_i32(height.into())?);
+                    ctx
+                };
+                let h = narrow_u32(i64::from(rctx.get_allocation().1))?;
                 for (column, item) in chunk.iter().enumerate() {
                     let mut x = margin + column as i64 * stride + pad;
                     if rtl { x = content_w - item_w - x; }
@@ -2159,12 +2258,25 @@ impl IconView {
         }
         let per_line = usize::try_from(n_cols).map_err(|_| iv_err(ErrorKind::InvalidArgument, "icon view: invalid value"))?;
         self.0.flow.allocate_explicit(gdk_rectangle(bounds)?, &[], per_line).map_err(source)?;
-        let alloc = IconViewAllocation { bounds, items: cells, content_width: narrow_u32(content_w)?, content_height: narrow_u32(content_h.max(0))? };
+        let alloc = Rc::new(IconViewAllocation { bounds, items: cells, content_width: narrow_u32(content_w)?, content_height: narrow_u32(content_h.max(0))? });
         { let mut s = self.0.state.borrow_mut(); s.allocation = Some(alloc.clone()); s.row_contexts = row_contexts; }
         self.0.frame_context.replace(Some(host));
+        self.0.frame_theme.set(crate::theme::theme_generation());
         self.configure_viewport(&alloc)?;
         if self.widget().get_realized() { self.apply_scroll_request()?; }
         self.allocation()
+    }
+
+    // A theme switch can change text colors without changing the allocation.
+    fn cell_context(&self) -> Option<CellRenderContext> {
+        let generation = crate::theme::theme_generation();
+        if let Some(host) = self.0.frame_context.borrow().as_ref() && self.0.frame_theme.get() == generation {
+            return Some(host.clone());
+        }
+        let host = CellRenderContext::for_widget(&self.widget()).ok()?;
+        self.0.frame_theme.set(generation);
+        self.0.frame_context.replace(Some(host.clone()));
+        Some(host)
     }
 
     fn request(&self, axis: WidgetLayoutAxis, for_size: i32) -> Result<Option<WidgetAxisSize>, ToolkitError> {
@@ -2175,7 +2287,7 @@ impl IconView {
             let m = narrow_i32(margins)?;
             return Ok(Some(WidgetAxisSize { minimum: m, natural: m }));
         };
-        let Some(mut host) = self.0.frame_context.borrow().clone().or_else(|| CellRenderContext::for_widget(&self.widget()).ok()) else {
+        let Some(mut host) = self.cell_context() else {
             return Ok(None);
         };
         host.widget = self.widget();
@@ -2206,7 +2318,12 @@ impl IconView {
         Ok(Some(WidgetAxisSize { minimum: narrow_i32(min + margins)?, natural: narrow_i32(nat + margins)? }))
     }
 
+    fn measured_items<'a>(&self, items: &'a [Item]) -> &'a [Item] {
+        if self.0.uniform { &items[..items.len().min(1)] } else { items }
+    }
+
     fn preferred_item_size(&self, host: &CellRenderContext, items: &[Item], axis: WidgetLayoutAxis, for_size: i64) -> Result<(i64, i64), ToolkitError> {
+        let items = self.measured_items(items);
         let area = self.area()?;
         let ctx = area.create_context();
         let pad = 2 * i64::from(self.get_item_padding());
@@ -2259,12 +2376,12 @@ impl IconView {
         Ok(self.0.state.borrow().items.iter().filter(|i| m.iter_is_valid(&i.iter)).cloned().collect())
     }
 
-    fn stored_layout(&self) -> Result<IconViewAllocation, ToolkitError> {
+    fn stored_layout(&self) -> Result<Rc<IconViewAllocation>, ToolkitError> {
         self.0.state.borrow().allocation.clone().ok_or_else(|| iv_err(ErrorKind::NotFound, "icon view: missing allocation"))
     }
 
     pub fn allocation(&self) -> Result<IconViewAllocation, ToolkitError> {
-        let mut alloc = self.stored_layout()?;
+        let mut alloc = (*self.stored_layout()?).clone();
         let [h, v] = self.axes()?;
         let (x, y) = (-h.get_value().trunc() as i64, -v.get_value().trunc() as i64);
         for item in &mut alloc.items {
@@ -2275,7 +2392,7 @@ impl IconView {
     }
 
     fn item_grid_index(&self, path: &TreePath, select: impl Fn(&IconViewItemAllocation) -> usize) -> Result<i32, ToolkitError> {
-        let res = self.resolve(path).and_then(|(_, it)| Ok(self.stored_layout()?.items.into_iter().find(|i| i.iter == it)));
+        let res = self.resolve(path).and_then(|(_, it)| Ok(self.stored_layout()?.items.iter().find(|i| i.iter == it).cloned()));
         match res {
             Ok(item) => Ok(item.map_or(-1, |i| select(&i) as i32)),
             Err(ref e) if e.has_tag("icon view: missing allocation") => Ok(0),
@@ -2352,11 +2469,8 @@ impl IconView {
     }
 
     pub fn get_visible_range(&self) -> Result<Option<(TreePath, TreePath)>, ToolkitError> {
-        let layout = match self.stored_layout() {
-            Ok(l) => l,
-            Err(ref e) if e.has_tag("icon view: missing allocation") => return Ok(None),
-            Err(e) => return Err(e),
-        };
+        let state = self.0.state.borrow();
+        let Some(layout) = state.allocation.as_ref() else { return Ok(None); };
         let [h, v] = self.axes()?;
         let (l, t) = (h.get_value().trunc() as i64, v.get_value().trunc() as i64);
         let (r, b) = ((h.get_value() + h.get_page_size()).trunc() as i64, (v.get_value() + v.get_page_size()).trunc() as i64);
@@ -2365,32 +2479,48 @@ impl IconView {
             x + i64::from(it.cell.width()) >= l && y + i64::from(it.cell.height()) >= t && x <= r && y <= b
         });
         let Some(first) = vis.next() else { return Ok(None) };
-        let last = vis.last().unwrap_or(first);
+        let last = vis.next_back().unwrap_or(first);
         Ok(Some((self.item_path(&first.iter)?, self.item_path(&last.iter)?)))
     }
 
     // --- Painting ---
 
     pub fn render(&self, context: &CellRenderContext) -> Result<CellPaint, ToolkitError> {
-        let alloc = self.allocation()?;
-        let (cursor, dest, pos, draw_focus, row_ctxs) = {
+        self.render_region(context, None)
+    }
+
+    fn render_region(&self, context: &CellRenderContext, draw: Option<&crate::widget::WidgetDrawContext>) -> Result<CellPaint, ToolkitError> {
+        let alloc = self.stored_layout()?;
+        let [h, v] = self.axes()?;
+        let (dx, dy) = (h.get_value().trunc() as i64, v.get_value().trunc() as i64);
+        let (cursor, dest, pos, draw_focus) = {
             let s = self.0.state.borrow();
-            (s.cursor, s.drag_destination, s.drag_position, s.draw_focus, s.row_contexts.clone())
+            (s.cursor, s.drag_destination, s.drag_position, s.draw_focus)
         };
         let mut host = context.clone();
         host.widget = self.widget();
         let style = self.widget().get_style_context().map_err(source)?;
         let has_focus = self.widget().has_focus();
         let bounds = alloc.bounds;
-        let clip = crate::vector_render::VectorClipRect::from_rect(bounds).map_err(source)?;
+        let Some(visible) = bounds.intersection(draw.map_or(bounds, |ctx| ctx.clip)) else { return Ok(CellPaint::default()); };
+        let clip = crate::vector_render::VectorClipRect::from_rect(visible)?;
         let mut paint = CellPaint::default();
-        for item in alloc.items.iter().filter(|i| i.background.intersection(bounds).is_some()) {
-            let rctx = row_ctxs.get(item.row).ok_or_else(|| iv_err(ErrorKind::NotFound, "icon view: missing allocation"))?;
-            let p = self.paint_item(&IconPaintItem { allocated: item, context: rctx, focused: has_focus && cursor == Some(item.iter), draw_focus }, &host, &style, clip)?;
+        // Rows are laid out top-to-bottom, including in RTL. Only translate
+        // the cells intersecting this damage region, even in a large model.
+        let damage = visible.translated(dx, dy)?;
+        let first = alloc.items.partition_point(|i| i.background.bottom() <= damage.y());
+        for item in alloc.items[first..].iter().take_while(|i| i.background.y() < damage.bottom()) {
+            if item.background.intersection(damage).is_none() { continue; }
+            let rctx = self.0.state.borrow().row_contexts.get(item.row).cloned()
+                .ok_or_else(|| iv_err(ErrorKind::NotFound, "icon view: missing allocation"))?;
+            let mut item = item.clone();
+            item.cell = item.cell.translated(-dx, -dy)?;
+            item.background = item.background.translated(-dx, -dy)?;
+            let p = self.paint_item(&IconPaintItem { allocated: &item, context: &rctx, focused: has_focus && cursor == Some(item.iter), draw_focus }, &host, &style, clip, draw)?;
             paint.clipped_fills.extend(p.clipped_fills);
         }
         if let Some(item) = dest.and_then(|it| alloc.items.iter().find(|i| i.iter == it)) {
-            paint.clipped_fills.extend(icon_drop_marker(item.cell, pos, &host, &style, clip)?.clipped_fills);
+            paint.clipped_fills.extend(icon_drop_marker(item.cell.translated(-dx, -dy)?, pos, &host, &style, clip)?.clipped_fills);
         }
         self.paint_rubber_band(&mut paint, &host, clip)?;
         self.paint_editor(&mut paint, &host, clip)?;
@@ -2400,22 +2530,19 @@ impl IconView {
     fn paint_rubber_band(&self, paint: &mut CellPaint, host: &CellRenderContext, clip: crate::vector_render::VectorClipRect) -> Result<(), ToolkitError> {
         let band = self.0.rubber_band.borrow();
         let Some(band) = band.as_ref() else { return Ok(()) };
+        let Some(overlay) = &band.overlay else { return Ok(()) };
         let layout = self.stored_layout()?;
         let (l, t) = self.bin_window_position()?;
-        let ((x1, y1), (x2, y2)) = (band.start, band.end);
-        let to_u32 = |v: u64| u32::try_from(v + 1).map_err(|_| iv_err(ErrorKind::InvalidArgument, "icon view: invalid value"));
-        let rect = PixelRect::new(layout.bounds.x() + l + x1.min(x2), layout.bounds.y() + t + y1.min(y2), to_u32(x1.abs_diff(x2))?, to_u32(y1.abs_diff(y2))?).map_err(source)?;
-        let mut req = StyleRenderRequest::new(host.clone(), rect);
-        req.clip = Some(crate::vector_render::VectorClipRect::from_rect(rect).map_err(source)?.intersection(clip));
-        for prim in [StylePrimitive::Background, StylePrimitive::Frame] {
-            paint.clipped_fills.extend(req.paint_default(prim, Some(&band.node)).map_err(source)?.clipped_fills);
-        }
+        let rect = band.rect()?.translated(layout.bounds.x() + l, layout.bounds.y() + t)?;
+        let mut painter = CssBoxPainter::with_clip_rect(clip, host.flatten);
+        painter.paint_box(&overlay.style, rect, overlay.border_widths())?;
+        paint.clipped_fills.extend(painter.into_fills());
         Ok(())
     }
 
     fn draw_view(&self, draw: &crate::widget::WidgetDraw) -> Result<(), ToolkitError> {
         if self.0.state.borrow().allocation.is_none() { return Ok(()); }
-        let Some(mut host) = self.0.frame_context.borrow().clone() else { return Ok(()) };
+        let Some(mut host) = self.cell_context() else { return Ok(()) };
         let w = draw.widget.clone();
         host.widget = w.clone();
         host.has_focus = w.has_focus();
@@ -2424,24 +2551,35 @@ impl IconView {
         let bounds = self.stored_layout()?.bounds;
         let style = w.get_style_context().map_err(source)?;
         let mut req = StyleRenderRequest::new(host.clone(), bounds);
-        req.clip = Some(crate::vector_render::VectorClipRect::from_rect(bounds).map_err(source)?);
-        let mut paint = req.paint_default(StylePrimitive::Background, Some(&style)).map_err(source)?;
-        paint.clipped_fills.extend(self.render(&host)?.clipped_fills);
-        draw.context.paint_vector_paints(&paint.clipped_fills).map_err(source)
+        let Some(visible) = bounds.intersection(draw.context.clip) else { return Ok(()) };
+        req.clip = Some(crate::vector_render::VectorClipRect::from_rect(visible)?);
+        let background = req.paint_default(StylePrimitive::Background, Some(&style)).map_err(source)?;
+        draw.context.paint_vector_paints(&background.clipped_fills).map_err(source)?;
+        let paint = self.render_region(&host, Some(&draw.context))?;
+        for batch in paint.clipped_fills.chunks(crate::vector_render::MAX_VECTOR_FILL_JOBS) {
+            draw.context.paint_vector_paints(batch).map_err(source)?;
+        }
+        Ok(())
     }
 
-    fn paint_item(&self, item: &IconPaintItem<'_>, host: &CellRenderContext, style: &crate::style_context::StyleContext, clip: crate::vector_render::VectorClipRect) -> Result<CellPaint, ToolkitError> {
+    fn paint_item(&self, item: &IconPaintItem<'_>, host: &CellRenderContext, style: &crate::style_context::StyleContext, clip: crate::vector_render::VectorClipRect, draw: Option<&crate::widget::WidgetDrawContext>) -> Result<CellPaint, ToolkitError> {
         let alloc = item.allocated;
         let body = self.item_for(alloc.iter).ok_or_else(|| iv_err(ErrorKind::NotFound, "icon view: missing allocation"))?;
         let mut flags = CellRendererFlags::default();
         if body.is_selected() { flags = flags.union(CellRendererFlags::SELECTED); }
         if item.focused { flags = flags.union(CellRendererFlags::FOCUSED); }
         let mut paint = CellPaint::default();
-        for prim in [StylePrimitive::Background, StylePrimitive::Frame] {
-            let mut req = StyleRenderRequest::new(host.clone(), alloc.background);
-            req.context.state = CellRenderer::host_state(host, flags);
-            req.clip = Some(clip);
-            paint.clipped_fills.extend(req.paint_default(prim, Some(style)).map_err(source)?.clipped_fills);
+        let glass = body.is_selected() && match draw {
+            Some(ctx) => host.widget.paint_object_selection(ctx, alloc.background)?,
+            None => false,
+        };
+        if !glass {
+            for prim in [StylePrimitive::Background, StylePrimitive::Frame] {
+                let mut req = StyleRenderRequest::new(host.clone(), alloc.background);
+                req.context.state = CellRenderer::host_state(host, flags);
+                req.clip = Some(clip);
+                paint.clipped_fills.extend(req.paint_default(prim, Some(style)).map_err(source)?.clipped_fills);
+            }
         }
         self.apply_item(&alloc.iter)?;
         let rendered = self.area()?.render(item.context, host, alloc.cell, alloc.cell, flags, item.draw_focus).map_err(source)?;

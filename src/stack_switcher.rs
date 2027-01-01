@@ -38,13 +38,14 @@ impl Drop for Binding {
 
 #[derive(Clone, Default, Eq, PartialEq)]
 struct PageContent { title: Option<String>, icon_name: Option<String>, public_visible: bool, icon_size: i32, pixels: Option<usize> }
-struct PageButton { page: StackChildId, button: RadioButton, slot: WidgetBoxChildId, content: RefCell<Option<PageContent>>, clicked: HandlerId }
+struct PageButton { page: StackChildId, button: RadioButton, slot: WidgetBoxChildId, content: RefCell<Option<PageContent>>, toggled: HandlerId }
 struct IconResource { name: String, size: i32, pixels: Arc<ImagePixels> }
 struct State { binding: Option<Binding>, icon_size: i32, icon_resources: Vec<IconResource>, buttons: Vec<Rc<PageButton>> }
 
 #[doc(hidden)]
 pub struct Inner {
     container: WidgetBox,
+    setup_button: Option<fn(&StackSwitcher, &RadioButton) -> Result<(), ToolkitError>>,
     state: RefCell<State>,
     busy: Cell<bool>,
     pending: Cell<bool>,
@@ -59,7 +60,7 @@ impl Drop for Inner {
         if let Some(h) = self.base_handler.take() { self.container.widget().disconnect_changed(h); }
         let s = self.state.get_mut();
         s.binding = None;
-        for r in s.buttons.drain(..) { r.button.disconnect(r.clicked); }
+        for r in s.buttons.drain(..) { r.button.disconnect(r.toggled); }
     }
 }
 
@@ -95,18 +96,23 @@ impl WidgetClass for StackSwitcherClass {
 }
 
 impl StackSwitcher {
-    pub fn new() -> Result<Self, ToolkitError> {
+    pub fn new() -> Result<Self, ToolkitError> { Self::with_button_setup(None) }
+
+    pub(crate) fn with_button_setup(
+        setup_button: Option<fn(&Self, &RadioButton) -> Result<(), ToolkitError>>,
+    ) -> Result<Self, ToolkitError> {
         let inner = Rc::new_cyclic(|weak: &Weak<Inner>| {
             let sw = weak.clone();
             let container = WidgetBox::with_class_wrapper(BoxOrientation::Horizontal, 0, move |parent| Rc::new(StackSwitcherClass { parent, switcher: sw }));
             Inner {
-                container,
+                container, setup_button,
                 state: RefCell::new(State { binding: None, icon_size: DEFAULT_STACK_SWITCHER_ICON_SIZE, icon_resources: Vec::new(), buttons: Vec::new() }),
                 busy: Cell::new(false), pending: Cell::new(false), rebuild_controls: Cell::new(false),
                 base_handler: Cell::new(None), switch_button: Cell::new(None), switch_timer: RefCell::new(None),
             }
         });
         let switcher = Self { inner };
+        if setup_button.is_some() { switcher.inner.container.set_homogeneous(true)?; }
         let w = switcher.widget();
         w.set_constructed_type("GtkStackSwitcher", "stackswitcher");
         let style = w.get_style_context()?;
@@ -134,6 +140,11 @@ impl StackSwitcher {
     pub fn stack(&self) -> Option<Stack> { self.inner.state.borrow().binding.as_ref().map(|b| b.stack.clone()) }
     pub fn get_stack(&self) -> Option<Stack> { self.stack() }
     pub fn icon_size(&self) -> i32 { self.inner.state.borrow().icon_size }
+    pub(crate) fn visible_buttons(&self) -> Vec<RadioButton> {
+        self.inner.state.borrow().buttons.iter().filter(|r| r.button.widget().is_visible())
+            .map(|r| r.button.clone()).collect()
+    }
+
     pub fn button(&self, page: StackChildId) -> Option<RadioButton> {
         self.inner.state.borrow().buttons.iter().find(|r| r.page == page).map(|r| r.button.clone())
     }
@@ -167,6 +178,11 @@ impl StackSwitcher {
             if *k == StackChangeKind::Destroyed {
                 drop(sw.inner.state.borrow_mut().binding.take());
                 let _ = sw.reconcile();
+            } else if *k == StackChangeKind::Selection && !sw.inner.busy.get() {
+                // A selection does not change the list, its labels, or their order.
+                if let Some(b) = sw.stack().and_then(|s| s.visible_child_id()).and_then(|id| sw.button(id)) {
+                    let _ = b.set_active(true);
+                }
             } else if matches!(k, StackChangeKind::Children | StackChangeKind::ChildMetadata | StackChangeKind::Selection | StackChangeKind::ChildVisibility) {
                 let _ = sw.reconcile();
             }
@@ -249,7 +265,7 @@ impl StackSwitcher {
 
     fn sync_pass(&self) -> Result<(), ToolkitError> {
         if self.widget().is_destroyed() {
-            for r in std::mem::take(&mut self.inner.state.borrow_mut().buttons) { r.button.disconnect(r.clicked); }
+            for r in std::mem::take(&mut self.inner.state.borrow_mut().buttons) { r.button.disconnect(r.toggled); }
             return Ok(());
         }
         if self.inner.rebuild_controls.replace(false) { self.retire_all()?; }
@@ -283,19 +299,24 @@ impl StackSwitcher {
         let res = (|| {
             btn.widget().set_focus_on_click(false)?;
             btn.set_draw_indicator(false)?;
+            if let Some(setup) = self.inner.setup_button { setup(self, &btn)?; }
             self.rebuild_content(&btn, &content, child)?;
             let first = self.inner.container.snapshot().children.first().map(|e| e.id);
             let anchor = first.and_then(|sl| self.inner.state.borrow().buttons.iter().find(|r| r.slot == sl).map(|r| r.button.clone()));
             if let Some(a) = anchor { btn.join_group(Some(&a))?; }
             let slot = self.inner.container.add(OwnedWidget::new(btn.clone()))?;
             let weak = self.downgrade();
-            let clicked = match btn.connect_clicked(move |_| {
-                if let Some(sw) = weak.upgrade() { if !sw.inner.busy.get() { let _ = sw.request_page(page); } }
+            let toggled = match btn.connect_toggled(move |change| {
+                if change.current && let Some(sw) = weak.upgrade()
+                    && !sw.inner.busy.get() && let Some(stack) = sw.stack() && stack.visible_child_id() != Some(page)
+                {
+                    let _ = stack.set_visible_child(page);
+                }
             }) {
                 Ok(h) => h,
                 Err(e) => { let _ = self.inner.container.remove(slot); return Err(e.into()); }
             };
-            Ok(Rc::new(PageButton { page, button: btn.clone(), slot, content, clicked }))
+            Ok(Rc::new(PageButton { page, button: btn.clone(), slot, content, toggled }))
         })();
         if res.is_err() { btn.widget().destroy(); }
         res
@@ -345,7 +366,7 @@ impl StackSwitcher {
     }
 
     fn retire_button(&self, rec: &PageButton) -> Result<(), ToolkitError> {
-        rec.button.disconnect(rec.clicked);
+        rec.button.disconnect(rec.toggled);
         if self.inner.switch_button.get() == Some(rec.page) { self.inner.switch_button.set(None); }
         if !self.widget().is_destroyed() && self.inner.container.snapshot().children.iter().any(|c| c.id == rec.slot) {
             self.inner.container.remove(rec.slot)?;
@@ -354,12 +375,4 @@ impl StackSwitcher {
         Ok(())
     }
 
-    fn request_page(&self, page: StackChildId) -> Result<(), ToolkitError> {
-        let Some(stack) = self.stack() else { return Ok(()); };
-        self.inner.busy.set(true);
-        let sel = stack.set_visible_child(page);
-        self.inner.busy.set(false);
-        sel?;
-        self.reconcile()
-    }
 }

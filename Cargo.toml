@@ -23,169 +23,14 @@ path = "src/lib.rs"
 test = true
 doctest = false
 
-[[test]]
-name = "concurrency"
-path = "tests/concurrency.rs"
-
-[[test]]
-name = "observable"
-path = "tests/observable.rs"
-
-[[test]]
-name = "render_thread"
-path = "tests/render_thread.rs"
-
-[[test]]
-name = "compositor"
-path = "tests/compositor.rs"
-
-[[test]]
-name = "parallel_layout"
-path = "tests/parallel_layout.rs"
-
-[[test]]
-name = "data_models"
-path = "tests/data_models.rs"
-
-[[test]]
-name = "ui_islands"
-path = "tests/ui_islands.rs"
-
-[[test]]
-name = "regression_fixes"
-path = "tests/regression_fixes.rs"
-
-[[test]]
-name = "stress_mt08"
-path = "tests/stress_mt08.rs"
-
-[[test]]
-name = "vm01_transfer_core"
-path = "tests/vm01_transfer_core.rs"
-
-[[test]]
-name = "windows_parity"
-path = "tests/windows_parity.rs"
-
-[[test]]
-name = "base_window"
-path = "tests/base_window.rs"
-
-[[test]]
-name = "labels_and_headings"
-path = "tests/labels_and_headings.rs"
-
-[[test]]
-name = "classic_widgets"
-path = "tests/classic_widgets.rs"
-
-[[test]]
-name = "list_box_classic"
-path = "tests/list_box_classic.rs"
-
-[[test]]
-name = "menu_button"
-path = "tests/menu_button.rs"
-
-[[test]]
-name = "statusbar_classic"
-path = "tests/statusbar_classic.rs"
-
-[[test]]
-name = "toggle_button"
-path = "tests/toggle_button.rs"
-
-[[test]]
-name = "tree_view_classic"
-path = "tests/tree_view_classic.rs"
-
-[[test]]
-name = "search_entry_classic"
-path = "tests/search_entry_classic.rs"
-
-[[test]]
-name = "preferences_spacing"
-path = "tests/preferences_spacing.rs"
-
-[[test]]
-name = "rendering_perf"
-path = "tests/rendering_perf.rs"
-
-[[test]]
-name = "menu_bar_classic"
-path = "tests/menu_bar_classic.rs"
-
-[[test]]
-name = "notebook_classic"
-path = "tests/notebook_classic.rs"
-
-[[example]]
-name = "audio_gpu_visualizer"
-path = "examples/audio_gpu_visualizer.rs"
-
-[[example]]
-name = "async_search_debounce"
-path = "examples/async_search_debounce.rs"
-
-[[example]]
-name = "streaming_100k_table"
-path = "examples/streaming_100k_table.rs"
-
-[[example]]
-name = "multi_island_windows"
-path = "examples/multi_island_windows.rs"
-
-[[example]]
-name = "labels_and_headings_gallery"
-path = "examples/labels_and_headings_gallery.rs"
-
-[[example]]
-name = "classic_widgets_gallery"
-path = "examples/classic_widgets_gallery.rs"
-
-[[example]]
-name = "toggle_button_gallery"
-path = "examples/toggle_button_gallery.rs"
-
-[[example]]
-name = "tree_view_gallery"
-path = "examples/tree_view_gallery.rs"
-
-[[example]]
-name = "search_entry_gallery"
-path = "examples/search_entry_gallery.rs"
-
-[[example]]
-name = "preferences_spacing_gallery"
-path = "examples/preferences_spacing_gallery.rs"
-
-[[example]]
-name = "event_gallery"
-path = "examples/event_gallery.rs"
-
-[[example]]
-name = "paned_gallery"
-path = "examples/paned_gallery.rs"
-
-[[example]]
-name = "menu_bar_gallery"
-path = "examples/menu_bar_gallery.rs"
-
-[[example]]
-name = "notebook_gallery"
-path = "examples/notebook_gallery.rs"
-
-[[test]]
-name = "file_preview"
-path = "tests/file_preview.rs"
-
 [features]
+# Opt-in UI thread counters for the incremental rendering tests.
+render-diagnostics = []
 # Conservative spacing fallback for unpositioned Latin pairs in proportional text.
 optical-kerning = []
 
 [dependencies]
-# Provided by Ubuntu librust-serde-json-dev. No vendored crate.
-serde_json = { path = "/usr/share/cargo/registry/serde_json-1.0.145" }
+serde_json = "=1.0.145"
 libloading = "=0.8.9"
 
 harfrust = { path = "vendor/harfrust", version = "=0.14.0", default-features = false, features = ["std"] }
@@ -197,30 +42,302 @@ unsafe_code = { level = "deny", priority = -1 }
 [lints.clippy]
 all = "warn"
 
+# Behavior and runtime tests
 [[test]]
-name = "scrollbar_classic"
-path = "tests/scrollbar_classic.rs"
+name = "concurrency"
+path = "tests/concurrency.rs"
 
 [[test]]
-name = "entry_classic"
-path = "tests/entry_classic.rs"
+name = "data_models"
+path = "tests/data_models.rs"
 
 [[test]]
-name = "text_view_classic"
-path = "tests/text_view_classic.rs"
+name = "link_button"
+path = "tests/link_button.rs"
 
 [[test]]
-name = "classic_action_buttons"
-path = "tests/classic_action_buttons.rs"
+name = "menu_button"
+path = "tests/menu_button.rs"
 
 [[test]]
-name = "widget_damage"
-path = "tests/widget_damage.rs"
+name = "menu_shell"
+path = "tests/menu_shell.rs"
+
+[[test]]
+name = "observable"
+path = "tests/observable.rs"
+
+[[test]]
+name = "parallel_layout"
+path = "tests/parallel_layout.rs"
+
+[[test]]
+name = "regression_fixes"
+path = "tests/regression_fixes.rs"
+
+[[test]]
+name = "runtime_info"
+path = "tests/runtime_info.rs"
+
+[[test]]
+name = "scale_button"
+path = "tests/scale_button.rs"
+
+[[test]]
+name = "sliding_controller"
+path = "tests/sliding_controller.rs"
 
 [[test]]
 name = "spin_button_classic"
 path = "tests/spin_button_classic.rs"
 
+[[test]]
+name = "stress_mt08"
+path = "tests/stress_mt08.rs"
+
+[[test]]
+name = "ui_islands"
+path = "tests/ui_islands.rs"
+
+[[test]]
+name = "vm01_transfer_core"
+path = "tests/vm01_transfer_core.rs"
+
+[[test]]
+name = "windows_parity"
+path = "tests/windows_parity.rs"
+
+# Drawing and presentation tests
+[[test]]
+name = "app_chooser"
+path = "drawing_tests/app_chooser.rs"
+
+[[test]]
+name = "base_window"
+path = "drawing_tests/base_window.rs"
+
+[[test]]
+name = "calendar_editor"
+path = "drawing_tests/calendar_editor.rs"
+
+[[test]]
+name = "classic_action_buttons"
+path = "drawing_tests/classic_action_buttons.rs"
+
+[[test]]
+name = "classic_widgets"
+path = "drawing_tests/classic_widgets.rs"
+
+[[test]]
+name = "color_button"
+path = "drawing_tests/color_button.rs"
+
+[[test]]
+name = "color_fan"
+path = "drawing_tests/color_fan.rs"
+
+[[test]]
+name = "compositor"
+path = "drawing_tests/compositor.rs"
+
+[[test]]
+name = "covered_backgrounds"
+path = "drawing_tests/covered_backgrounds.rs"
+
+[[test]]
+name = "dialog_classic"
+path = "drawing_tests/dialog_classic.rs"
+
+[[test]]
+name = "entry_classic"
+path = "drawing_tests/entry_classic.rs"
+
+[[test]]
+name = "file_preview"
+path = "drawing_tests/file_preview.rs"
+
+[[test]]
+name = "font_button"
+path = "drawing_tests/font_button.rs"
+
+[[test]]
+name = "font_chooser"
+path = "drawing_tests/font_chooser.rs"
+
+[[test]]
+name = "frame_damage"
+path = "drawing_tests/frame_damage.rs"
+
+[[test]]
+name = "icon_view_classic"
+path = "drawing_tests/icon_view_classic.rs"
+
+[[test]]
+name = "labels_and_headings"
+path = "drawing_tests/labels_and_headings.rs"
+
+[[test]]
+name = "list_box_classic"
+path = "drawing_tests/list_box_classic.rs"
+
+[[test]]
+name = "menu_bar_classic"
+path = "drawing_tests/menu_bar_classic.rs"
+
+[[test]]
+name = "menu_visuals"
+path = "drawing_tests/menu_visuals.rs"
+
+[[test]]
+name = "native_presentation"
+path = "drawing_tests/native_presentation.rs"
+required-features = ["render-diagnostics"]
+
+[[test]]
+name = "places_sidebar"
+path = "drawing_tests/places_sidebar.rs"
+
+[[test]]
+name = "cell_view"
+path = "drawing_tests/cell_view.rs"
+
+[[test]]
+name = "recent_chooser"
+path = "drawing_tests/recent_chooser.rs"
+
+[[test]]
+name = "notebook_classic"
+path = "drawing_tests/notebook_classic.rs"
+
+[[test]]
+name = "preferences_spacing"
+path = "drawing_tests/preferences_spacing.rs"
+
+[[test]]
+name = "radio_controls"
+path = "drawing_tests/radio_controls.rs"
+
+[[test]]
+name = "render_thread"
+path = "drawing_tests/render_thread.rs"
+
+[[test]]
+name = "rendering_perf"
+path = "drawing_tests/rendering_perf.rs"
+
+[[test]]
+name = "scrollbar_classic"
+path = "drawing_tests/scrollbar_classic.rs"
+
+[[test]]
+name = "search_entry_classic"
+path = "drawing_tests/search_entry_classic.rs"
+
+[[test]]
+name = "sound_controls"
+path = "drawing_tests/sound_controls.rs"
+
+[[test]]
+name = "statusbar_classic"
+path = "drawing_tests/statusbar_classic.rs"
+
+[[test]]
+name = "text_view_classic"
+path = "drawing_tests/text_view_classic.rs"
+
+[[test]]
+name = "toggle_button"
+path = "drawing_tests/toggle_button.rs"
+
+[[test]]
+name = "tree_view_classic"
+path = "drawing_tests/tree_view_classic.rs"
+
+[[test]]
+name = "widget_damage"
+path = "drawing_tests/widget_damage.rs"
+
+# Examples
+[[example]]
+name = "async_search_debounce"
+path = "examples/async_search_debounce.rs"
+
+[[example]]
+name = "audio_gpu_visualizer"
+path = "examples/audio_gpu_visualizer.rs"
+
+[[example]]
+name = "classic_widgets_gallery"
+path = "examples/classic_widgets_gallery.rs"
+
+[[example]]
+name = "event_gallery"
+path = "examples/event_gallery.rs"
+
+[[example]]
+name = "font_button_gallery"
+path = "examples/font_button_gallery.rs"
+
+[[example]]
+name = "font_chooser_gallery"
+path = "examples/font_chooser_gallery.rs"
+
+[[example]]
+name = "labels_and_headings_gallery"
+path = "examples/labels_and_headings_gallery.rs"
+
+[[example]]
+name = "menu_bar_gallery"
+path = "examples/menu_bar_gallery.rs"
+
+[[example]]
+name = "multi_island_windows"
+path = "examples/multi_island_windows.rs"
+
+[[example]]
+name = "notebook_gallery"
+path = "examples/notebook_gallery.rs"
+
+[[example]]
+name = "paned_gallery"
+path = "examples/paned_gallery.rs"
+
+[[example]]
+name = "preferences_spacing_gallery"
+path = "examples/preferences_spacing_gallery.rs"
+
 [[example]]
 name = "progress_bar_gallery"
 path = "examples/progress_bar_gallery.rs"
+
+[[example]]
+name = "radio_gallery"
+path = "examples/radio_gallery.rs"
+
+[[example]]
+name = "recent_chooser_dialog"
+path = "examples/recent_chooser_dialog.rs"
+
+[[example]]
+name = "scale_button_gallery"
+path = "examples/scale_button_gallery.rs"
+
+[[example]]
+name = "search_entry_gallery"
+path = "examples/search_entry_gallery.rs"
+
+[[example]]
+name = "sliding_controller"
+path = "examples/sliding_controller.rs"
+
+[[example]]
+name = "streaming_100k_table"
+path = "examples/streaming_100k_table.rs"
+
+[[example]]
+name = "toggle_button_gallery"
+path = "examples/toggle_button_gallery.rs"
+
+[[example]]
+name = "tree_view_gallery"
+path = "examples/tree_view_gallery.rs"

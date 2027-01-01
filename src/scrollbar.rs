@@ -273,7 +273,7 @@ impl Scrollbar {
         self.inner.changed.emit(&kind);
         let _ = if matches!(kind, ScrollbarChangeKind::Value | ScrollbarChangeKind::Parameters) {
             self.inner.widget.queue_draw()
-        } else { self.inner.widget.queue_resize() };
+        } else { self.inner.widget.queue_resize_and_draw() };
     }
 
     fn sync_orientation_style(&self) -> Result<(), ToolkitError> {

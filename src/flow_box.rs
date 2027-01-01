@@ -483,7 +483,7 @@ impl FlowBox {
         flow.widget().set_owned_body_capture(move || weak.upgrade().map(OwnedWidget::new)).expect("fresh FlowBox body");
         let weak = flow.downgrade();
         flow.0.base_handler.set(Some(flow.widget().connect_changed(move |c| {
-            if matches!(c, WidgetChange::Destroyed) { if let Some(f) = weak.upgrade() { f.cleanup(); } }
+            if matches!(c, WidgetChange::Destroyed) && let Some(f) = weak.upgrade() { f.cleanup(); }
         }).expect("fresh flow body is live")));
         let keys = EventControllerKey::new(&flow.widget()).expect("fresh flow is live");
         keys.controller().run_as_class_handler(crate::event_controller::ClassHandlerSlot::AfterChainUp);
@@ -555,9 +555,8 @@ impl FlowBox {
 
     fn multipress_pressed(&self, press: &GesturePress) -> Result<(), ToolkitError> {
         let Some(child) = self.child_at_point(press.position) else { return Ok(()); };
-        if press.count != 1 {
-            if let Some(d) = self.0.drag.borrow().as_ref().map(GestureDrag::gesture) { d.set_state(EventSequenceState::Denied)?; }
-        }
+        if press.count != 1
+            && let Some(d) = self.0.drag.borrow().as_ref().map(GestureDrag::gesture) { d.set_state(EventSequenceState::Denied)?; }
         self.0.active_child.replace(Some(child.downgrade()));
         self.0.active_child_active.set(true);
         self.widget().queue_draw()?;
@@ -827,11 +826,10 @@ impl FlowBox {
             return Ok(self.widget().keynav_failed(if count < 0 { WidgetFocusDirection::Up } else { WidgetFocusDirection::Down })?);
         };
         let child = &children[target];
-        if !child.widget().can_focus() {
-            if let Some(body) = child.child() {
+        if !child.widget().can_focus()
+            && let Some(body) = child.child() {
                 body.widget_state().child_focus(if count < 0 { WidgetFocusDirection::TabBackward } else { WidgetFocusDirection::TabForward })?;
             }
-        }
         let (extend, modify) = self.current_selection_modifiers()?.unwrap_or((req.extend, req.modify));
         self.update_cursor(child)?;
         if !modify { self.update_selection(child, false, extend)?; }
@@ -1014,9 +1012,8 @@ impl FlowBox {
         };
         let (weak, weak_c) = (self.downgrade(), child.downgrade());
         let handler = match child.widget().connect_changed(move |c| {
-            if matches!(c, WidgetChange::Destroyed) {
-                if let (Some(f), Some(ch)) = (weak.upgrade(), weak_c.upgrade()) { let _ = f.remove_entry(&ch); }
-            }
+            if matches!(c, WidgetChange::Destroyed)
+                && let (Some(f), Some(ch)) = (weak.upgrade(), weak_c.upgrade()) { let _ = f.remove_entry(&ch); }
         }) {
             Ok(h) => h,
             Err(e) => { self.0.css_children.remove(css); return Err(e.into()); }
@@ -1364,12 +1361,16 @@ impl WidgetClass for FlowChildWidgetClass {
     fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, for_size: i32) -> WidgetAxisSize { self.measure(axis, for_size) }
     fn size_allocate(&self, w: &WidgetState, alloc: GdkRectangle, baseline: i32) -> Result<(), ToolkitError> {
         w.set_allocation(alloc)?;
-        if let Some(b) = self.0.upgrade().and_then(|i| FlowBoxChild(i).child()).map(|b| b.widget_state()) {
-            if b.is_visible() && b.is_child_visible() { b.size_allocate_with_baseline(alloc, baseline)?; }
-        }
+        if let Some(b) = self.0.upgrade().and_then(|i| FlowBoxChild(i).child()).map(|b| b.widget_state())
+            && b.is_visible() && b.is_child_visible() { b.size_allocate_with_baseline(alloc, baseline)?; }
         Ok(())
     }
-    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> { draw_container_children(draw) }
+    fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
+        if draw.widget.get_state_flags().contains(WidgetStateFlags::SELECTED) {
+            draw.widget.paint_selected_row(&draw.context)?;
+        }
+        draw_container_children(draw)
+    }
 }
 
 struct FlowWidgetClass(Weak<FlowInner>);

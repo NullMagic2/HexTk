@@ -233,6 +233,8 @@ struct MailboxState {
     last_feedback: Option<PresentedFrame>,
     unread_error: Option<String>,
     coalesced_frames: u64,
+    #[cfg(feature = "render-diagnostics")]
+    presentations: u64,
     animation_events: Vec<AnimationEvent>,
 }
 
@@ -260,6 +262,8 @@ impl SurfaceMailbox {
                 last_feedback: None,
                 unread_error: None,
                 coalesced_frames: 0,
+                #[cfg(feature = "render-diagnostics")]
+                presentations: 0,
                 animation_events: Vec::new(),
             }),
         })
@@ -467,6 +471,9 @@ impl SurfaceMailbox {
             lock_unpoison(&self.state).animation_events.extend(events);
         }
     }
+
+    #[cfg(feature = "render-diagnostics")]
+    fn record_present(&self) { lock_unpoison(&self.state).presentations += 1; }
 
     fn record_feedback(&self, feedback: PresentedFrame) {
         let mut state = lock_unpoison(&self.state);
@@ -721,6 +728,8 @@ fn render_scene_frame<E: RenderExecutor>(
         .mailbox
         .compositor_frames
         .fetch_add(1, Ordering::AcqRel);
+    #[cfg(feature = "render-diagnostics")]
+    if res.is_ok() { entry.mailbox.record_present(); }
     let active = scene.has_active_animations();
     let refresh = entry.mailbox.refresh_interval();
     entry.next_tick_at = scene.next_animation_deadline(now, refresh);
@@ -895,6 +904,8 @@ fn render_thread_loop<E: RenderExecutor>(shared: Arc<WorkerShared<E::Spec>>, mut
                                 .unwrap_or_else(|_| {
                                     Err(GpuError("render thread panicked during draw list".into()))
                                 });
+                                #[cfg(feature = "render-diagnostics")]
+                                if pass_present && step.is_ok() { entry.mailbox.record_present(); }
                                 if step.is_err() {
                                     res = step;
                                     break;
@@ -923,6 +934,8 @@ fn render_thread_loop<E: RenderExecutor>(shared: Arc<WorkerShared<E::Spec>>, mut
                             .unwrap_or_else(|_| {
                                 Err(GpuError("render thread panicked during rgba present".into()))
                             });
+                            #[cfg(feature = "render-diagnostics")]
+                            if res.is_ok() { entry.mailbox.record_present(); }
                             (serial, res)
                         }
                     };
@@ -970,10 +983,8 @@ fn render_thread_loop<E: RenderExecutor>(shared: Arc<WorkerShared<E::Spec>>, mut
             continue;
         }
 
-        if !flush_waiters.is_empty() {
-            for waiter in flush_waiters.drain(..) {
-                waiter.send(());
-            }
+        for waiter in flush_waiters.drain(..) {
+            waiter.send(());
         }
 
         // 3. Sleep until a control request, ready surface, or compositor animation tick arrives.
@@ -1090,6 +1101,10 @@ impl<Spec: Send + 'static> RenderSurfaceHandle<Spec> {
         });
         reply.wait()
     }
+
+    #[cfg(feature = "render-diagnostics")]
+    /// Successful presents only. Intermediate passes and failed calls are excluded.
+    pub fn presentation_count(&self) -> u64 { lock_unpoison(&self.mailbox.state).presentations }
 
     /// Returns the most recent presentation feedback written by the render thread.
     pub fn last_feedback(&self) -> Option<PresentedFrame> {

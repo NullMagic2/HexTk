@@ -163,6 +163,12 @@ impl ListBoxRow {
     pub fn activatable(&self) -> bool { self.0.activatable.get() }
     pub fn selectable(&self) -> bool { self.0.selectable.get() }
     pub fn is_selected(&self) -> bool { self.0.selected.get() }
+    fn sync_selection_flag(&self) -> Result<(), ToolkitError> {
+        let w = self.widget();
+        if w.is_destroyed() { return Ok(()); }
+        if self.is_selected() { w.set_state_flags(WidgetStateFlags::SELECTED, false) }
+        else { w.unset_state_flags(WidgetStateFlags::SELECTED) }
+    }
     pub fn set_activatable(&self, v: bool) -> Result<(), ToolkitError> { self.set_flag(&self.0.activatable, "activatable", false, v) }
     pub fn set_selectable(&self, v: bool) -> Result<(), ToolkitError> { self.set_flag(&self.0.selectable, "selectable", true, v) }
     pub fn set_header(&self, header: Option<OwnedWidget>) -> Result<(), ToolkitError> { self.0.header.replace(header.map(owning_body).transpose()?); Ok(()) }
@@ -492,7 +498,7 @@ impl ListBox {
     pub fn cursor_row(&self) -> Option<ListBoxRow> {
         self.0.cursor.borrow().as_ref().and_then(WeakListBoxRow::upgrade).filter(|r| self.contains(r) && shown(r))
     }
-    fn contains(&self, row: &ListBoxRow) -> bool { self.0.rows.borrow().iter().any(|e| e.row.same_row(row)) }
+    fn contains(&self, row: &ListBoxRow) -> bool { row.list_box().is_some_and(|l| Rc::ptr_eq(&l.0, &self.0)) }
     fn admitted(&self, row: &ListBoxRow) -> Result<(), ToolkitError> { if self.contains(row) { Ok(()) } else { Err(foreign_row()) } }
     fn active_row(&self) -> Option<ListBoxRow> { self.0.input.active_row.borrow().as_ref().and_then(WeakListBoxRow::upgrade) }
 
@@ -534,6 +540,8 @@ impl ListBox {
             None => { let r = ListBoxRow::new(); r.set_child(Some(child))?; r.widget().set_visible(true)?; (r.clone(), OwnedWidget::new(r)) }
         };
         if row.list_box().is_some() || row.widget().has_container_parent() { return Err(already_parented()); }
+        // A reused row must not bring a selection from a different list.
+        if row.0.selected.replace(false) { row.sync_selection_flag()?; }
         let pos = self.insertion_position(&row, position);
         let prev_css = pos.checked_sub(1).and_then(|i| Some(self.0.rows.borrow().get(i)?.css.id()));
         let (wl, wr) = (self.downgrade(), row.downgrade());
@@ -610,8 +618,31 @@ impl ListBox {
 
     fn emit_selection(&self, sel: Option<ListBoxRow>) -> Result<(), ToolkitError> {
         self.synchronize_selection_flags()?;
+        self.notify_selection(sel);
+        Ok(())
+    }
+
+    fn notify_selection(&self, sel: Option<ListBoxRow>) {
         self.0.selected.emit(&sel);
-        self.emit_selection_changed()
+        self.0.selection_changed.emit(self);
+    }
+
+    fn set_multiple_row(&self, row: &ListBoxRow, selected: bool) -> Result<(), ToolkitError> {
+        row.0.selected.set(selected);
+        row.sync_selection_flag()?;
+        self.notify_selection(selected.then(|| row.clone()));
+        Ok(())
+    }
+
+    // Commit both rows before publishing flags so observers see the new selection.
+    fn replace_single_selection(&self, row: Option<&ListBoxRow>) -> Result<(), ToolkitError> {
+        let old = self.0.selected_row.replace(row.map(ListBoxRow::downgrade)).and_then(|w| w.upgrade());
+        if let Some(prev) = &old { prev.0.selected.set(false); }
+        if let Some(next) = row { next.0.selected.set(true); }
+        if let Some(prev) = old { prev.sync_selection_flag()?; }
+        if let Some(next) = row { next.sync_selection_flag()?; }
+        self.notify_selection(row.cloned());
+        Ok(())
     }
 
     fn emit_selection_changed(&self) -> Result<(), ToolkitError> {
@@ -621,31 +652,31 @@ impl ListBox {
     }
 
     fn synchronize_selection_flags(&self) -> Result<(), ToolkitError> {
-        for r in self.rows() {
-            let w = r.widget();
-            if w.is_destroyed() { continue; }
-            if r.is_selected() { w.set_state_flags(WidgetStateFlags::SELECTED, false)?; }
-            else { w.unset_state_flags(WidgetStateFlags::SELECTED)?; }
-        }
+        for r in self.rows() { r.sync_selection_flag()?; }
         Ok(())
     }
 
     pub fn select_row(&self, row: Option<&ListBoxRow>) -> Result<(), ToolkitError> {
-        let Some(row) = row else { return if self.clear_selection() { self.emit_selection(None) } else { Ok(()) }; };
+        let Some(row) = row else {
+            if self.selection_mode() == ListSelectionMode::Multiple {
+                if self.clear_selection() { self.emit_selection(None)?; }
+            } else if self.selected_row().is_some_and(|r| r.is_selected()) {
+                self.replace_single_selection(None)?;
+            }
+            return Ok(());
+        };
         self.admitted(row)?;
         if !row.selectable() || row.is_selected() || self.selection_mode() == ListSelectionMode::None { return Ok(()); }
-        if self.selection_mode() != ListSelectionMode::Multiple { self.clear_selection(); }
-        row.0.selected.set(true);
+        if self.selection_mode() != ListSelectionMode::Multiple { return self.replace_single_selection(Some(row)); }
         self.0.selected_row.replace(Some(row.downgrade()));
-        self.emit_selection(Some(row.clone()))
+        self.set_multiple_row(row, true)
     }
 
     pub fn unselect_row(&self, row: &ListBoxRow) -> Result<(), ToolkitError> {
         self.admitted(row)?;
         if !row.is_selected() || self.selection_mode() == ListSelectionMode::None { return Ok(()); }
-        if self.selection_mode() != ListSelectionMode::Multiple { self.clear_selection(); }
-        else if row.selectable() { row.0.selected.set(false); }
-        self.emit_selection(None)
+        if self.selection_mode() != ListSelectionMode::Multiple { return self.replace_single_selection(None); }
+        self.set_multiple_row(row, false)
     }
 
     pub fn select_all(&self) -> Result<(), ToolkitError> {
@@ -655,8 +686,8 @@ impl ListBox {
     }
 
     pub fn unselect_all(&self) -> Result<(), ToolkitError> {
-        if self.selection_mode() == ListSelectionMode::Browse || !self.clear_selection() { return Ok(()); }
-        self.emit_selection(None)
+        if self.selection_mode() == ListSelectionMode::Browse { return Ok(()); }
+        self.select_row(None)
     }
 
     pub fn selected_foreach(&self, mut cb: impl FnMut(&ListBox, &ListBoxRow)) -> usize {
@@ -820,7 +851,6 @@ impl ListBox {
                 .map_err(|e| ToolkitError::message(ErrorDomain::Model, ErrorKind::InvalidArgument, format!("list box: adjustment: {e:?}")))?;
         }
         if grab { row.widget().grab_focus()?; }
-        row.widget().queue_draw()?;
         self.widget().get_accessible().map_err(accessible_error)?
             .notify_active_descendant(Some(&row.widget().get_accessible().map_err(accessible_error)?));
         Ok(())
@@ -843,20 +873,9 @@ impl ListBox {
                 self.0.selected_row.replace(Some(anchor.downgrade()));
                 self.emit_selection_changed()
             }
-            ListSelectionMode::Multiple if modify => {
-                let sel = !row.is_selected();
-                row.0.selected.set(sel);
-                self.emit_selection(sel.then(|| row.clone()))
-            }
-            ListSelectionMode::Single => {
-                let was = row.is_selected();
-                self.clear_selection();
-                let sel = !modify || !was;
-                row.0.selected.set(sel);
-                let cur = sel.then(|| row.clone());
-                self.0.selected_row.replace(cur.as_ref().map(ListBoxRow::downgrade));
-                self.emit_selection(cur)
-            }
+            ListSelectionMode::Multiple if modify => self.set_multiple_row(row, !row.is_selected()),
+            ListSelectionMode::Single if modify && row.is_selected() => self.replace_single_selection(None),
+            ListSelectionMode::Single | ListSelectionMode::Browse => self.replace_single_selection(Some(row)),
             _ => {
                 self.clear_selection();
                 row.0.selected.set(true);
@@ -928,12 +947,11 @@ impl ListBox {
 
     fn update_prelight(&self, row: Option<&ListBoxRow>) -> Result<(), ToolkitError> {
         let cur = self.0.input.prelight_row.borrow().as_ref().and_then(WeakListBoxRow::upgrade);
+        let row = row.filter(|r| r.widget().is_effectively_sensitive());
         if match (&cur, row) { (None, None) => true, (Some(a), Some(b)) => a.same_row(b), _ => false } { return Ok(()); }
         if let Some(c) = cur { c.widget().unset_state_flags(WidgetStateFlags::PRELIGHT)?; }
-        let row = row.filter(|r| r.widget().is_effectively_sensitive());
         self.0.input.prelight_row.replace(row.map(ListBoxRow::downgrade));
         if let Some(r) = row { r.widget().set_state_flags(WidgetStateFlags::PRELIGHT, false)?; }
-        self.widget().queue_draw()?;
         Ok(())
     }
 
@@ -943,7 +961,6 @@ impl ListBox {
         if self.0.input.active_row_active.replace(val) == val { return Ok(()); }
         if val { active.widget().set_state_flags(WidgetStateFlags::ACTIVE, false)?; }
         else { active.widget().unset_state_flags(WidgetStateFlags::ACTIVE)?; }
-        self.widget().queue_draw()?;
         Ok(())
     }
 
@@ -965,7 +982,6 @@ impl ListBox {
         self.0.input.active_row.replace(Some(row.downgrade()));
         self.0.input.active_row_active.set(true);
         row.widget().set_state_flags(WidgetStateFlags::ACTIVE, false)?;
-        self.widget().queue_draw()?;
         if count == 2 && !self.activate_on_single_click() { self.activate_row(row)?; }
         Ok(())
     }
@@ -991,7 +1007,6 @@ impl ListBox {
         };
         if let Some(r) = self.0.input.active_row.take().and_then(|r| r.upgrade()) {
             if self.0.input.active_row_active.replace(false) { r.widget().unset_state_flags(WidgetStateFlags::ACTIVE)?; }
-            self.widget().queue_draw()?;
         }
         res
     }
@@ -1252,7 +1267,14 @@ impl WidgetClass for ListRowWidgetClass {
     fn unmap<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> { Box::pin(w.unmap_container_default()) }
     fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         let Some(row) = self.row() else { return Ok(false); };
-        draw_css_box(&draw.widget, &draw.context, draw.widget.allocation())?;
+        fn contains_icon(child: &OwnedWidget) -> bool {
+            let w = child.widget_state();
+            w.has_style_type("GtkImage") || (w.has_style_type("GtkBox") && child.children().is_ok_and(|v| v.iter().any(contains_icon)))
+        }
+        let object = row.is_selected() && row.child().as_ref().is_some_and(contains_icon);
+        if !object || !draw.widget.paint_selected_row(&draw.context)? {
+            draw_css_box(&draw.widget, &draw.context, draw.widget.allocation())?;
+        }
         draw_container_children(draw)?;
         if !row.widget().get_state_flags().contains(WidgetStateFlags::DROP_ACTIVE) { return Ok(false); }
         let _ = draw_drag_highlight(&row, draw);

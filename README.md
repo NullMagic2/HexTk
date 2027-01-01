@@ -7,6 +7,22 @@ audio playback, capture, routing and mixing—with no native GTK dependency and 
 
 ## Highlights in 0.8.5
 
+### Revision 12
+
+- Use `CellView::compact` for a themed icon and label or `CellView::detailed`
+  for a thumbnail, two text lines and optional trailing metadata. Pass the
+  same cell area to `ComboBox::new_with_area` to reuse a row layout.
+- Browse files with `PlacesSidebar`, `IconView`, `FilePreview` and the
+  embedded file chooser. Recent file dialogs support thumbnail toggling.
+- Selected objects use the Tide highlight in Classic Light and Classic Dark.
+  Repaints stay local to the affected rows and respect reduced motion.
+- New and updated widgets include Assistant, AboutDialog, ShortcutsWindow,
+  ColorFan and ColorEditor. Dialog actions are centered by default.
+- Run the [incremental rendering checks](roadmaps/incremental_rendering.md)
+  with `cargo test --locked --features render-diagnostics --test widget_damage --test cell_view -- --test-threads=1`.
+
+### Sound and platform support
+
 - **Transparent Multi-Tier Sound Acceleration Architecture (SA01–SA08):**
   - Enabled by default (`AudioAccelPolicy::Auto`) with one-call global & per-feature runtime toggles (`set_sound_acceleration`, `toggle_sound_acceleration`, `set_simd_acceleration`, `set_gpu_audio_acceleration`, `set_hardware_dsp_offload`, `set_spatial_hardware_acceleration`, `set_sound_acceleration_policy`), reactive `Observable<AudioAccelStatus>`, and zero-allocation lock-free `AudioAccelTelemetry`.
   - **Explicit Multi-Arch SIMD DSP (`hextk-audio/src/simd/`, `audio_resample.rs`, `biquad.rs`):** Runtime-dispatched `AVX2+FMA`, `SSE4.2`, and `ARM NEON` kernels (`<= 1e-6` RMS vs scalar) for multi-stream mixing, linear gain ramping, stereo interleave/deinterleave, PCM encoding, 64-tap windowed-sinc resampling, and 8-lane `BiquadBank` EQ & distance air-absorption filtering.
@@ -84,10 +100,6 @@ audio playback, capture, routing and mixing—with no native GTK dependency and 
   No audio service or hardware is required to construct widgets or use the virtual mixer.
   The PCM convenience helpers still invoke system playback tools. The PulseAudio
   command adapter uses `pactl`.
-- **Ubuntu build prerequisite** — install `librust-serde-json-dev` 1.0.145. Cargo reads
-  `/usr/share/cargo/registry/serde_json-1.0.145` directly. If the distribution changes
-  that version, update the path in `HexTk/Cargo.toml` and refresh the lockfiles.
-  The compiled program needs no Rust source packages at runtime.
 - The existing playback API uses `AudioError`. Mixer operations return `MixerError`.
 
 - **Hardware 2D GPU widget acceleration (Vulkan default → OpenGL/EGL → CPU):**
@@ -105,6 +117,24 @@ audio playback, capture, routing and mixing—with no native GTK dependency and 
     black/blank flashes during window and menu transitions.
 - **High DPI:** Rational per-output scales, logical/physical coordinate handling, and
   density-aware rendering.
+
+## Desktop and HexTk version
+
+```rust
+use hex_toolkit::{DisplayBackend, HEXTK_VERSION, is_hexface, session_backend};
+
+let hexface = is_hexface();
+let session = session_backend();
+let wayland = session == Some(DisplayBackend::Wayland);
+let x11 = session == Some(DisplayBackend::X11);
+println!("HexTk {HEXTK_VERSION}");
+```
+
+These queries work before opening a window. A headless or unknown session
+returns `None`. Use `window.display_backend()` on a native window or
+`display.backend()` on a connected display to identify the protocol the
+application actually uses. With XWayland, the desktop session is Wayland
+while the connection uses X11.
 
 ## Programmatic GPU Acceleration
 
@@ -184,13 +214,20 @@ cargo test --locked
 
 The Cargo package is named `hex-toolkit`; its library crate is imported as `hex_toolkit`.
 
-## Debian / Ubuntu Packaging (`libhextk-dev`)
+## Ubuntu, Linux Mint and Debian packages
 
-On Ubuntu 26.04, install the development package and its system dependencies.
+Download the matching amd64 package from the [revision 12 release](https://github.com/NullMagic2/HexTk/releases/tag/v0.8.5-12).
+All three packages include an offline Rust SDK. The Ubuntu package also
+includes a prebuilt library for the matching system compiler.
+
+For Ubuntu 26.04, run the following in the download directory.
 
 ```sh
-sudo apt install ./libhextk-dev_0.8.5-1_amd64.deb
+sudo apt install ./libhextk-dev_0.8.5-12.ubuntu1_amd64.deb
 ```
+
+For Linux Mint or Debian, use the file ending in `.mint1_amd64.deb` or
+`.debian1_amd64.deb` respectively.
 
 ### Use the prebuilt library
 
@@ -240,18 +277,50 @@ discard edits on cancel. The widget itself never submits a job.
 
 ## Dialog buttons
 
-HexTk groups dialog actions at the trailing edge, with Cancel last (for example,
+HexTk centers dialog actions by default, with Cancel last (for example,
 Open then Cancel in a left-to-right interface). Use `ResponseId::CANCEL` for this
 behavior regardless of the button label or translation. Adding buttons still
 returns them in caller order. Set the default response independently.
 
+## Icon grids
+
+Use `IconView::new_with_icons(store.model(), 0, 1)?` with two string columns.
+Column 0 holds labels and column 1 holds icon names such as `folder-pictures`.
+Tiles wrap to fit the available width. Long names stay on one line and the
+tooltip shows the full name. The file chooser uses the same grid for its
+medium and large views.
+
+Classic Light uses Yaru by default. Classic Dark prefers Yaru-dark for its
+lighter orange folders and falls back to Yaru when needed. A window's explicit
+icon theme takes precedence in a standard grid. For a custom provider, call
+`set_icon_provider` on the renderer returned by `grid.pixbuf_renderer()`.
+
 ## File and folder pickers
 
-Use `FileChooserAction::Open` to pick files or `FileChooserAction::SelectFolder`
-to list only folders. With no initial path, the dialog opens in Home. The
-address bar supports Ctrl+L, and Ctrl+H toggles hidden items. Right-click a row
-for file actions or empty space for view options. Use Ctrl+Shift+N to create
-a folder when folder creation is enabled.
+Embed `FileChooserWidget` directly and supply your own actions, or use a
+`FileChooserDialog` for a window with response buttons. `dialog.chooser_widget()`
+returns the embedded browser. It shares the folder and selection with
+`dialog.chooser()`. Use `FileChooserAction::Open` to pick files or
+`FileChooserAction::SelectFolder` to list only folders. Both open in Home
+when no initial folder is specified.
+
+Click the location bar or press Ctrl+L to select the full path in a native
+`Entry`. Edit any part of the path with the usual cut, copy and paste
+shortcuts. Ctrl+L reselects the current text, Enter navigates and Escape
+discards the edit. Access the field with `widget.location_entry()`.
+
+Use the toolbar or Ctrl+wheel to switch between Details, Medium icons and
+Large icons. The Details view includes an image preview available through
+`widget.file_preview()`. Ctrl+H toggles hidden items. Right-click a row for
+file actions or empty space for view options. Use Ctrl+Shift+N to create a
+folder when folder creation is enabled.
+
+Use the same `FilePreview` independently with `FilePreview::new()?`.
+Pass decoded image data to `preview.set_pixels(Some(pixels))?` and use
+`preview.clear()?` to remove it. The preview centers the image, scales it
+down to fit and shows its original dimensions. Reusing the same
+`Arc<ImagePixels>` skips repainting. The `filepreview` style node retains
+the `.file-preview` class.
 
 Single selection is the default. To accept several files, configure the chooser
 before showing the dialog and read `get_filenames()` on acceptance.

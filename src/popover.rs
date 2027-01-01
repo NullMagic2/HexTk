@@ -59,7 +59,6 @@ fn vertical_position(p: PopoverPosition) -> bool { matches!(p, PopoverPosition::
 fn opposite_position(p: PopoverPosition) -> PopoverPosition {
     match p { PopoverPosition::Top => PopoverPosition::Bottom, PopoverPosition::Bottom => PopoverPosition::Top, PopoverPosition::Left => PopoverPosition::Right, PopoverPosition::Right => PopoverPosition::Left }
 }
-fn gtk_clamp(v: i32, low: i32, high: i32) -> i32 { if v > high { high } else if v < low { low } else { v } }
 
 fn make_menu_stack() -> Result<Stack, ToolkitError> {
     let s = Stack::new();
@@ -444,13 +443,11 @@ impl FrameStyle {
         };
         let half = POPOVER_TAIL_GAP_WIDTH / 2;
         let along = |center: i32, start_m: i32, end_m: i32, ext: i32| {
-            let low = self.radius + start_m + POPOVER_TAIL_HEIGHT;
-            let high = ext - end_m - self.radius - POPOVER_TAIL_HEIGHT;
-            (
-                gtk_clamp(center - half, low, (high - POPOVER_TAIL_GAP_WIDTH).max(0)),
-                gtk_clamp(center, 0, ext),
-                gtk_clamp(center + half, low + POPOVER_TAIL_GAP_WIDTH, high.max(0)),
-            )
+            // Keep the base symmetric even when a narrow popup only just fits it.
+            let span = (ext - start_m - end_m).max(0);
+            let inset = (self.radius + half + POPOVER_TAIL_HEIGHT).min(span / 2);
+            let mid = center.clamp(start_m + inset, start_m + span - inset);
+            (mid - half, center.clamp(0, ext), mid + half)
         };
         if vertical_position(pos) {
             let (a, t, b) = along(pointing.x + pointing.width / 2, self.margin.left, self.margin.right, width);
@@ -476,12 +473,6 @@ impl Tail {
         [at(self.initial), at(self.tip), at(self.last)]
     }
 
-    fn gap(&self, r: GdkRectangle) -> (PopoverPosition, i32, i32) {
-        let side = opposite_position(self.position);
-        if vertical_position(side) { (side, self.initial.0 - r.x, self.last.0 - r.x) }
-        else { (side, self.initial.1 - r.y, self.last.1 - r.y) }
-    }
-
     fn contains(&self, x: f64, y: f64) -> bool {
         let [a, b, c] = self.points((0, 0));
         let cross = |p: (f64, f64), q: (f64, f64)| (q.0 - p.0) * (y - p.1) - (q.1 - p.1) * (x - p.0);
@@ -489,9 +480,8 @@ impl Tail {
         !((f < 0.0 || s < 0.0 || t < 0.0) && (f > 0.0 || s > 0.0 || t > 0.0))
     }
 
-    fn border_ring(&self, off: (i32, i32), width: f64) -> Vec<(f64, f64)> {
+    fn border_ring(&self, off: (i32, i32), inset: f64) -> Vec<(f64, f64)> {
         let [initial, tip, last] = self.points(off);
-        let inset = width / 2.0;
         let shift = |a: (f64, f64), b: (f64, f64), toward: (f64, f64)| {
             let (dx, dy) = (b.0 - a.0, b.1 - a.1);
             let len = dx.hypot(dy);
@@ -651,6 +641,8 @@ impl WidgetClass for PopoverWidgetClass {
             }
             owner.install_default().map_err(native_err)?;
             owner.focus_modal_child().map_err(native_err)?;
+            // Reopening exposes the popup even when its allocation is unchanged.
+            widget.queue_draw()?;
             owner.0.map_changed.emit(&true);
             Ok(req)
         })
@@ -1456,56 +1448,33 @@ impl Popover {
             return crate::container::draw_css_style_box(css, &draw.context, a);
         }
         let (rect, tail) = self.frame_geometry(&style, a.width, a.height);
-        let off = (a.x, a.y);
-        let clip = VectorClipRect::from_rect(draw.context.clip).map_err(style_err)?;
-        let clipped = |fill: VectorPaintFill| VectorClippedPaintFill { fill, clip: Some(clip) };
-        let px = |x: i32, y: i32, rw: i32, rh: i32| {
-            let rw = u32::try_from(rw).ok().filter(|v| *v > 0)?;
-            let rh = u32::try_from(rh).ok().filter(|v| *v > 0)?;
-            PixelRect::new(i64::from(x + off.0), i64::from(y + off.1), rw, rh).ok()
+        if rect.width > 0 && rect.height > 0 {
+            let frame = PixelRect::new(
+                i64::from(a.x + rect.x), i64::from(a.y + rect.y), rect.width as u32, rect.height as u32,
+            ).map_err(style_err)?;
+            crate::css_paint::paint_css_box(&css, &draw.context, frame)?;
+        }
+        // The pointer overlaps its border. A child-only repaint never reaches it.
+        let Some(tail) = tail else { return Ok(()); };
+        let damage = draw.context.clip;
+        let x = i64::from(a.x + tail.initial.0);
+        let y = i64::from(a.y + tail.initial.1);
+        let (width, color) = match tail.position {
+            PopoverPosition::Top if damage.bottom() > y => (style.border.bottom, css.border_bottom),
+            PopoverPosition::Bottom if damage.y() < y => (style.border.top, css.border),
+            PopoverPosition::Left if damage.right() > x => (style.border.right, css.border_right),
+            PopoverPosition::Right if damage.x() < x => (style.border.left, css.border_left),
+            _ => return Ok(()),
         };
-        let mut paints = Vec::new();
-        if let Some(frame) = px(rect.x, rect.y, rect.width, rect.height) {
-            paints.extend(css.background_fills(frame, Some(clip)).map_err(style_err)?);
-        }
-        let b = style.border;
-        let mid = rect.height - b.top - b.bottom;
-        let sides = [
-            (PopoverPosition::Top, rect.x, rect.y, rect.width, b.top, css.border),
-            (PopoverPosition::Bottom, rect.x, rect.y + rect.height - b.bottom, rect.width, b.bottom, css.border_bottom),
-            (PopoverPosition::Left, rect.x, rect.y + b.top, b.left, mid, css.border_left),
-            (PopoverPosition::Right, rect.x + rect.width - b.right, rect.y + b.top, b.right, mid, css.border_right),
-        ];
-        let gap = tail.map(|t| t.gap(rect));
-        for (side, x, y, sw, sh, color) in sides {
-            let pieces = match gap.filter(|g| g.0 == side) {
-                Some((_, s, e)) if vertical_position(side) => {
-                    let s = (rect.x + s).clamp(x, x + sw);
-                    let e = (rect.x + e).clamp(s, x + sw);
-                    vec![(x, y, s - x, sh), (e, y, x + sw - e, sh)]
-                }
-                Some((_, s, e)) => {
-                    let s = (rect.y + s).clamp(y, y + sh);
-                    let e = (rect.y + e).clamp(s, y + sh);
-                    vec![(x, y, sw, s - y), (x, e, sw, y + sh - e)]
-                }
-                None => vec![(x, y, sw, sh)],
-            };
-            for (px0, py0, pw, ph) in pieces {
-                if let Some(r) = px(px0, py0, pw, ph) {
-                    let fill = crate::widget_paint::rectangle_fill(r, color, FlattenOptions::default()).map_err(style_err)?;
-                    paints.push(clipped(fill.into()));
-                }
-            }
-        }
-        if let Some(tail) = tail {
-            let pts = tail.points(off);
-            paints.push(clipped(popover_polygons(&[&pts], css.background, PathFillRule::NonZero)?));
-            if b.bottom > 0 {
-                let ring = tail.border_ring(off, f64::from(b.bottom + 1));
-                let (outer, inner) = ring.split_at(ring.len().min(pts.len()));
-                paints.push(clipped(popover_polygons(&[outer, inner], css.border, PathFillRule::EvenOdd)?));
-            }
+        let off = (a.x, a.y);
+        let clip = Some(VectorClipRect::from_rect(damage).map_err(style_err)?);
+        let clipped = |fill| VectorClippedPaintFill { fill, clip };
+        let pts = tail.points(off);
+        let mut paints = vec![clipped(popover_polygons(&[&pts], css.background, PathFillRule::NonZero)?)];
+        if width > 0 {
+            let ring = tail.border_ring(off, f64::from(width));
+            let (outer, inner) = ring.split_at(pts.len());
+            paints.push(clipped(popover_polygons(&[outer, inner], color, PathFillRule::EvenOdd)?));
         }
         draw.context.paint_vector_paints(&paints).map_err(style_err)
     }

@@ -350,6 +350,57 @@ fn save_png(dir: &Path, name: &str, surface: &CpuSurface) {
     );
 }
 
+/// Compare the same rule styles at each physical alignment.
+fn alignment_gallery(theme: Theme) -> Window {
+    let win = new_gallery_window("Section heading alignment");
+    let columns = WidgetBox::new(BoxOrientation::Horizontal, 32);
+    columns.set_homogeneous(true).unwrap();
+    let area = columns.widget();
+    area.set_margin_start(24);
+    area.set_margin_end(24);
+    area.set_margin_top(16);
+    area.set_margin_bottom(20);
+    for (name, align) in [
+        ("Left", LabelAlignment::Left),
+        ("Center", LabelAlignment::Center),
+        ("Right", LabelAlignment::Right),
+    ] {
+        let col = WidgetBox::new(BoxOrientation::Vertical, 12);
+        let label = Label::new(name);
+        label.set_alignment(LabelAlignment::Center);
+        col.pack_start(OwnedWidget::new(label), false, true, 0).unwrap();
+        for (title, style) in [
+            ("Single", LabelRuleStyle::Single),
+            ("Sunken", LabelRuleStyle::Sunken),
+            ("Raised", LabelRuleStyle::Raised),
+            ("Double", LabelRuleStyle::Double),
+            ("Dotted", LabelRuleStyle::Dotted),
+            ("Fading", LabelRuleStyle::Fading),
+            ("Accent", LabelRuleStyle::Accent),
+        ] {
+            let h = SectionHeading::new(title);
+            h.set_rule_style(style);
+            h.set_alignment(align);
+            h.widget().set_size_request(-1, 24);
+            col.pack_start(h.into_owned_widget(), false, true, 0).unwrap();
+        }
+        for (title, decoration) in [
+            ("Above and below", LabelDecoration::AboveBelow),
+            ("Rectangle", LabelDecoration::Rectangle),
+            ("Inset caption", LabelDecoration::InsetCaption),
+        ] {
+            let h = SectionHeading::new(title);
+            h.set_decoration(decoration);
+            h.set_alignment(align);
+            col.pack_start(h.into_owned_widget(), false, true, 0).unwrap();
+        }
+        columns.pack_start(OwnedWidget::new(col), true, true, 0).unwrap();
+    }
+    win.set_child(Some(&OwnedWidget::new(columns))).unwrap();
+    attach_gallery_theme(&win, theme);
+    win
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let capture_dir = args
@@ -378,6 +429,16 @@ fn main() {
         save_png(&dir, &format!("02_label_decorations_{tag}"), &s2);
     }
 
+    for (name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+        hex_toolkit::theme::set_theme(theme.clone());
+        let win = alignment_gallery(theme);
+        for (suffix, n, d) in [("1", 1, 1), ("1.5", 3, 2), ("2", 2, 1)] {
+            let image = win.render_offscreen_surface(810, 514, ScaleFactor::new(n, d).unwrap()).unwrap();
+            save_png(&dir, &format!("alignment_{name}_{suffix}x"), &image);
+        }
+        win.widget().destroy();
+    }
+    hex_toolkit::theme::set_theme(Theme::light());
     let g3 = build_relief_and_group_gallery(Theme::light());
     let s3 = g3
         .render_offscreen_surface(560, 560, ScaleFactor::new(2, 1).unwrap())

@@ -1,7 +1,7 @@
 //! Shortcuts window owning shortcut sections, filtered search results, and Window action hooks.
 
 use crate::accelerator::{
-    AcceleratorPolicy, ShortcutsSection, ShortcutsSectionValue, ShortcutsShortcut,
+    AcceleratorLabelStyle, AcceleratorPolicy, ShortcutsSection, ShortcutsSectionValue, ShortcutsShortcut,
     ShortcutsShortcutValue,
 };
 use crate::box_layout::BoxOrientation;
@@ -16,17 +16,19 @@ use crate::search_bar::SearchBar;
 use crate::search_entry::SearchEntry;
 use crate::signal::{HandlerId, Signal};
 use crate::stack::{Stack, StackChildId, StackChildProperty, StackChildPropertyValue};
-use crate::widget::{Label, ToggleButton, WidgetChange, WidgetError, WidgetState};
+use crate::{AccentColor, Entry, ScrolledWindow, ScrolledWindowPolicies, ScrolledWindowPolicy, WidgetMargins};
+use crate::widget::{Label, WidgetChange, WidgetError, WidgetState};
 use crate::widget_box::{WidgetBox, WidgetBoxChildId};
 use crate::widget_object::{OwnedWidget, WidgetObject};
 use crate::window::Window;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
+const RESULT_GAP: i32 = 9;
 const INTERNAL_SEARCH: &str = "internal-search";
 const EMPTY_SEARCH: &str = "no-search-results";
 const DEFAULT_SECTION: &str = "shortcuts";
-const SPACING: i16 = 6;
 
 fn err(kind: ErrorKind, msg: &'static str) -> ToolkitError {
     ToolkitError::new(ErrorDomain::Window, kind, msg)
@@ -64,9 +66,10 @@ impl Drop for SectionBinding {
 }
 
 struct SearchRow {
-    row: ShortcutsShortcut,
+    source: ShortcutsShortcut,
     keywords: String,
-    child: WidgetBoxChildId,
+    bounds: Cell<Option<(i32, i32)>>,
+    result: OnceCell<(ShortcutsShortcut, WidgetBoxChildId)>,
 }
 
 struct ShortcutOwnerWindow {
@@ -89,15 +92,19 @@ pub struct Inner {
     window: Window,
     bar: SearchBar,
     entry: SearchEntry,
-    search_button: ToggleButton,
+    scroll: ScrolledWindow,
+    style: Cell<Option<AcceleratorLabelStyle>>,
+    accent: Cell<Option<AccentColor>>,
     stack: Stack,
     results: WidgetBox,
+    spacer: WidgetState,
     policy: AcceleratorPolicy,
     runtime: Option<WeakEventRuntime>,
     rebuilding: Cell<bool>,
     rebuild_dirty: Cell<bool>,
     sections: RefCell<Vec<Rc<SectionBinding>>>,
-    rows: RefCell<Vec<SearchRow>>,
+    // Scroll and search callbacks can share the index without cloning every row.
+    rows: RefCell<Rc<[SearchRow]>>,
     initial_section: RefCell<Option<String>>,
     last_section: RefCell<Option<String>>,
     view: RefCell<Option<String>>,
@@ -106,8 +113,7 @@ pub struct Inner {
     notify: Signal<ShortcutsWindowNotification>,
     error: RefCell<Option<ToolkitError>>,
     entry_handler: Cell<Option<HandlerId>>,
-    bar_handler: Cell<Option<HandlerId>>,
-    button_handler: Cell<Option<HandlerId>>,
+    stop_handler: Cell<Option<HandlerId>>,
     direction_handler: Cell<Option<HandlerId>>,
     owner_window: RefCell<Option<ShortcutOwnerWindow>>,
     root_terminal: Cell<Option<HandlerId>>,
@@ -118,8 +124,7 @@ pub struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         if let Some(h) = self.entry_handler.take() { self.entry.disconnect_search_changed(h); }
-        if let Some(h) = self.bar_handler.take() { self.bar.disconnect_changed(h); }
-        if let Some(h) = self.button_handler.take() { self.search_button.disconnect_toggled(h); }
+        if let Some(h) = self.stop_handler.take() { self.entry.disconnect_stop_search(h); }
         if let Some(h) = self.direction_handler.take() { self.window.widget().disconnect_direction_changed(h); }
         if let Some(h) = self.root_terminal.take() { self.window.widget().disconnect_changed(h); }
     }
@@ -134,9 +139,9 @@ pub type WeakShortcutsWindow = crate::handle::WeakHandle<ShortcutsWindow>;
 impl WidgetObject for ShortcutsWindow {
     fn widget_state(&self) -> WidgetState { self.widget() }
     fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
-        Ok(self.0.window.child().into_iter().collect())
+        self.0.window.show_all_children()
     }
-    fn forall_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> { self.show_all_children() }
+    fn forall_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> { self.0.window.forall_children() }
 }
 
 fn with_owner(weak: &WeakShortcutsWindow, op: impl FnOnce(&ShortcutsWindow) -> Result<(), ToolkitError>) {
@@ -155,57 +160,75 @@ impl ShortcutsWindow {
     }
 
     fn build(runtime: Option<WeakEventRuntime>, policy: AcceleratorPolicy, clock: impl Fn() -> u64 + 'static) -> Result<Self, ToolkitError> {
-        let entry = SearchEntry::new(clock).map_err(svc)?;
+        // Typing does not change the dimensions of the full-width search field.
+        let entry = SearchEntry::with_entry(Entry::with_fixed_metrics("", |c| c)?, clock)?;
+        entry.entry().set_placeholder_text(Some("Search shortcuts"))?;
         let window = Window::new();
         window.widget().set_constructed_type("GtkShortcutsWindow", "window");
         window.set_resizable(false);
-        window.set_title(Some("Keyboard Shortcuts")).map_err(svc)?;
-        let body = WidgetBox::new(BoxOrientation::Vertical, SPACING);
-        let bar = SearchBar::new().map_err(svc)?;
-        let search_button = ToggleButton::new("Search");
-        let stack = Stack::new();
-        let results = WidgetBox::new(BoxOrientation::Vertical, SPACING);
-        let empty = Label::new("No search results");
-        for w in [body.widget(), bar.widget(), search_button.widget().clone(), stack.widget(), results.widget(), empty.widget().clone(), entry.widget()] {
+        window.set_title(Some("Keyboard shortcuts"))?;
+        window.set_default_size(540, 410);
+        window.request_initial_hints(Some(crate::gdk_window::GdkWindowTypeHint::Dialog), Some(true));
+        window.install_default_csd_titlebar()?;
+        let body = WidgetBox::new(BoxOrientation::Vertical, 12);
+        body.widget().set_margins(WidgetMargins { left: 12, right: 12, top: 12, bottom: 16 });
+        let bar = SearchBar::pinned()?;
+        bar.revealer().set_transition_duration(0);
+        bar.add(&OwnedWidget::new(entry.clone()))?;
+        bar.set_search_mode(true)?;
+        let stack = Stack::embedded();
+        stack.set_homogeneous(false)?;
+        stack.widget().get_style_context()?.add_class("shortcuts")?;
+        let scroll = ScrolledWindow::new()?;
+        scroll.set_overlay_scrolling(false)?;
+        scroll.set_policies(ScrolledWindowPolicies {
+            horizontal: ScrolledWindowPolicy::Never, vertical: ScrolledWindowPolicy::Automatic,
+        })?;
+        scroll.set_child(Some(OwnedWidget::new(stack.clone())))?;
+        if let Some(vp) = scroll.viewport() { vp.widget().get_style_context()?.add_class("shortcuts")?; }
+        scroll.widget().set_margin_start(6);
+        scroll.widget().set_margin_end(6);
+        let results = WidgetBox::new(BoxOrientation::Vertical, RESULT_GAP as i16);
+        let space = WidgetBox::new(BoxOrientation::Vertical, 0);
+        let spacer = space.widget();
+        spacer.set_no_show_all(true)?;
+        results.pack_start(OwnedWidget::new(space), false, true, 0)?;
+        results.widget().set_alignment(crate::WidgetLayoutAxis::Vertical, crate::WidgetAlignment::Start);
+        let empty = Label::new("No matching shortcuts");
+        for w in [body.widget(), bar.widget(), scroll.widget(), stack.widget(), results.widget(), empty.widget().clone(), entry.widget()] {
             w.show()?;
         }
-        bar.content_box().pack_start(OwnedWidget::new(entry.clone()), true, true, 0).map_err(svc)?;
-        bar.connect_search_entry(Some(&entry)).map_err(svc)?;
-        stack.add_named(OwnedWidget::new(results.clone()), INTERNAL_SEARCH.to_owned()).map_err(svc)?;
-        stack.add_named(OwnedWidget::new(empty), EMPTY_SEARCH.to_owned()).map_err(svc)?;
-        for (child, expand) in [
-            (OwnedWidget::new(search_button.clone()), false),
-            (OwnedWidget::new(bar.clone()), false),
-            (OwnedWidget::new(stack.clone()), true),
-        ] {
-            body.pack_start(child, expand, true, 0).map_err(svc)?;
-        }
-        window.set_child(Some(&OwnedWidget::new(body))).map_err(svc)?;
+        stack.add_named(OwnedWidget::new(results.clone()), INTERNAL_SEARCH.to_owned())?;
+        stack.add_named(OwnedWidget::new(empty), EMPTY_SEARCH.to_owned())?;
+        body.pack_start(OwnedWidget::new(bar.clone()), false, true, 0)?;
+        body.pack_start(OwnedWidget::new(scroll.clone()), true, true, 0)?;
+        window.set_child(Some(&OwnedWidget::new(body)))?;
         let owner = Self(Rc::new(Inner {
-            window, bar, entry, search_button, stack, results, policy, runtime,
+            window, bar, entry, scroll, stack, results, spacer, policy, runtime,
+            style: Cell::default(), accent: Cell::default(),
             rebuilding: Cell::new(false), rebuild_dirty: Cell::new(false),
-            sections: RefCell::new(Vec::new()), rows: RefCell::new(Vec::new()),
+            sections: RefCell::new(Vec::new()), rows: RefCell::default(),
             initial_section: RefCell::new(None), last_section: RefCell::new(None),
             view: RefCell::new(None), close: Signal::new(), search: Signal::new(),
             notify: Signal::new(), error: RefCell::new(None),
-            entry_handler: Cell::new(None), bar_handler: Cell::new(None),
-            button_handler: Cell::new(None), direction_handler: Cell::new(None),
+            entry_handler: Cell::new(None), stop_handler: Cell::new(None),
+            direction_handler: Cell::new(None),
             owner_window: RefCell::new(None), root_terminal: Cell::new(None),
             synchronizing_actions: Cell::new(false), actions_dirty: Cell::new(false),
         }));
+        let w = owner.downgrade();
+        owner.0.scroll.vadjustment().connect_value_changed(move |_| with_owner(&w, Self::refresh_results));
+        let w = owner.downgrade();
+        owner.0.scroll.vadjustment().connect_changed(move |_| with_owner(&w, Self::refresh_results));
         let w = owner.downgrade();
         owner.widget().set_owned_body_capture(move || w.upgrade().map(OwnedWidget::new))?;
         let w = owner.downgrade();
         owner.0.entry_handler.set(Some(owner.0.entry.connect_search_changed(move |_| with_owner(&w, Self::filter_search))));
         let w = owner.downgrade();
-        owner.0.bar_handler.set(Some(owner.0.bar.connect_changed(move |_| with_owner(&w, Self::search_mode_changed))));
-        let w = owner.downgrade();
-        owner.0.button_handler.set(Some(owner.0.search_button.connect_toggled(move |c| {
-            with_owner(&w, |o| if o.0.bar.search_mode() != c.current { o.0.bar.set_search_mode(c.current).map_err(svc) } else { Ok(()) })
-        })?));
+        owner.0.stop_handler.set(Some(owner.0.entry.connect_stop_search(move |_| with_owner(&w, Self::escape))));
         let w = owner.downgrade();
         owner.0.direction_handler.set(Some(owner.widget().connect_direction_changed(move |_| {
-            with_owner(&w, |o| if o.0.bar.search_mode() { o.filter_search() } else { Ok(()) })
+            with_owner(&w, Self::filter_search)
         })?));
         let w = owner.downgrade();
         owner.0.root_terminal.set(Some(owner.widget().connect_changed(move |c| {
@@ -236,6 +259,54 @@ impl ShortcutsWindow {
     pub fn view_name(&self) -> Option<String> { self.0.view.borrow().clone() }
     pub fn advance_search(&self, now_ns: u64) -> Result<bool, ToolkitError> { self.0.entry.advance(now_ns) }
     pub fn take_error(&self) -> Option<ToolkitError> { self.0.error.borrow_mut().take() }
+
+    pub fn style(&self) -> AcceleratorLabelStyle { self.0.style.get().unwrap_or_default() }
+    pub fn key_accent(&self) -> Option<AccentColor> { self.0.accent.get() }
+
+    /// Set the presentation of all current and future shortcuts, including search results.
+    /// Hidden leaves command names and bindings intact.
+    pub fn set_style(&self, style: AcceleratorLabelStyle) -> Result<(), ToolkitError> {
+        self.widget().ensure_live()?;
+        if self.0.style.get() == Some(style) { return Ok(()); }
+        self.0.style.set(Some(style));
+        self.update_keys(|label| {
+            label.set_style(style)?;
+            reserve_key_column(&label);
+            Ok(())
+        })?;
+        self.align_results()
+    }
+
+    /// Tint segmented chords or the last key in AccentKey. None restores the theme.
+    pub fn set_key_accent(&self, color: Option<AccentColor>) -> Result<(), ToolkitError> {
+        self.widget().ensure_live()?;
+        if self.0.accent.replace(color) == color { return Ok(()); }
+        self.update_keys(|label| label.set_key_accent(color))
+    }
+
+    // A search can span hundreds of rows. Measure once per new batch, rather
+    // than asking every key to measure every other member of a size group.
+    fn align_results(&self) -> Result<(), ToolkitError> {
+        let rows = self.0.rows.borrow().clone();
+        let keys = rows.iter().filter_map(|item| item.result.get().map(|(r, _)| r.shortcut_label().widget()));
+        let mut width = 0;
+        for key in keys.clone() { width = width.max(key.get_preferred_width()?.natural); }
+        for key in keys { key.set_size_request(width, -1); }
+        Ok(())
+    }
+
+    fn update_keys(&self, apply: impl Fn(crate::ShortcutLabel) -> Result<(), ToolkitError>) -> Result<(), ToolkitError> {
+        // Search results are deduplicated, but each section owns its own labels.
+        for section in self.sections() {
+            for group in section.groups() {
+                for row in group.rows() { apply(row.shortcut_label())?; }
+            }
+        }
+        for item in self.0.rows.borrow().clone().iter() {
+            if let Some((row, _)) = item.result.get() { apply(row.shortcut_label())?; }
+        }
+        Ok(())
+    }
 
     pub fn set_window(&self, window: Option<&Window>) -> Result<(), ToolkitError> {
         drop(self.0.owner_window.replace(None));
@@ -308,6 +379,7 @@ impl ShortcutsWindow {
     }
 
     pub fn add_section(&self, section: &ShortcutsSection) -> Result<StackChildId, ToolkitError> {
+        section.prepare_layout()?;
         let (name, title) = (section_prop(section, true)?, section_prop(section, false)?);
         let token = OwnerId::new();
         let w = self.downgrade();
@@ -321,6 +393,7 @@ impl ShortcutsWindow {
         };
         let binding = Rc::new(SectionBinding { token, section: section.clone(), page: Cell::new(None), changed, terminal });
         self.0.sections.borrow_mut().push(binding.clone());
+        let requested = self.0.initial_section.borrow().as_ref() == Some(&name);
         let page = match self.0.stack.add_titled(OwnedWidget::new(section.clone()), name, title) {
             Ok(p) => p,
             Err(e) => { self.retire_section(token); return Err(svc(e)); }
@@ -329,7 +402,7 @@ impl ShortcutsWindow {
         section.set_property("view-name", ShortcutsSectionValue::ViewName(self.view_name())).map_err(svc)?;
         section.widget().show()?;
         let visible = self.section_name();
-        if visible.as_deref() == Some(INTERNAL_SEARCH) || (visible.is_some() && *self.0.initial_section.borrow() == visible) {
+        if requested || (visible.as_deref() == Some(INTERNAL_SEARCH) && self.0.last_section.borrow().is_none()) {
             self.0.stack.set_visible_child(page).map_err(svc)?;
         }
         self.rebuild_search()?;
@@ -359,7 +432,9 @@ impl ShortcutsWindow {
     }
 
     pub(crate) fn search_default(&self) -> Result<(), ToolkitError> {
-        self.0.bar.set_search_mode(true).map_err(svc)
+        if self.0.bar.search_mode() { self.0.entry.entry().grab_focus_without_selecting()?; }
+        else { self.0.bar.set_search_mode(true)?; }
+        Ok(())
     }
 
     crate::signal_methods! {
@@ -373,15 +448,13 @@ impl ShortcutsWindow {
         self.0.close.disconnect(h) || self.0.search.disconnect(h) || self.0.notify.disconnect(h)
     }
 
-    fn search_mode_changed(&self) -> Result<(), ToolkitError> {
-        let mode = self.0.bar.search_mode();
-        if self.0.search_button.is_active() != mode { self.0.search_button.set_active(mode)?; }
-        if !mode { self.show_last_section()?; }
-        Ok(())
+    fn escape(&self) -> Result<(), ToolkitError> {
+        if self.0.entry.entry().editable().text().is_empty() { self.close().map(drop) }
+        else { self.0.entry.clear() }
     }
 
     fn show_last_section(&self) -> Result<bool, ToolkitError> {
-        let name = self.0.last_section.borrow().clone();
+        let name = self.0.last_section.take();
         let Some(name) = name.filter(|n| self.0.stack.child_by_name(n).is_some()) else { return Ok(false); };
         self.0.stack.set_visible_child_name(&name).map_err(svc)?;
         Ok(true)
@@ -391,6 +464,7 @@ impl ShortcutsWindow {
         let binding = self.0.sections.borrow().iter().find(|b| b.token == token).cloned()
             .ok_or_else(|| err(ErrorKind::ForeignChild, "shortcuts window: foreign section"))?;
         let Some(page) = binding.page.get() else { return Ok(()); };
+        binding.section.prepare_layout()?;
         for (prop, val) in [
             (StackChildProperty::Name, section_prop(&binding.section, true)?),
             (StackChildProperty::Title, section_prop(&binding.section, false)?),
@@ -420,7 +494,7 @@ impl ShortcutsWindow {
     }
 
     fn rebuild_search_once(&self) -> Result<(), ToolkitError> {
-        let (mut staged, mut seen) = (Vec::new(), Vec::new());
+        let (mut staged, mut seen) = (Vec::new(), HashSet::new());
         let sections = self.0.sections.borrow().clone();
         for b in sections.iter().filter(|b| b.page.get().is_some()) {
             for g in b.section.groups() {
@@ -434,64 +508,111 @@ impl ShortcutsWindow {
                         ShortcutsShortcutValue::Kind(v) => v,
                         _ => return Err(err(ErrorKind::InvalidProperty, "shortcuts window: wrong property")),
                     };
-                    let key = (title.clone(), kind, accel.clone());
-                    if seen.contains(&key) { continue; }
-                    seen.push(key);
-                    let kw = format!("{} {}", accel.as_deref().unwrap_or_default(), title).to_lowercase();
-                    staged.push((self.duplicate_row(&row, accel.as_deref(), &title)?, kw));
+                    let label = row.shortcut_label();
+                    if let Some(style) = self.0.style.get() { label.set_style(style)?; }
+                    reserve_key_column(&label);
+                    if self.key_accent().is_some() { label.set_key_accent(self.key_accent())?; }
+                    if !seen.insert((title.clone(), kind, accel.clone())) { continue; }
+                    let raw = accel.as_deref().unwrap_or_default();
+                    let keys = raw.split_whitespace().filter_map(|c| self.0.policy.parse(c).ok())
+                        .map(crate::accelerator::accelerator_get_label).collect::<Vec<_>>().join(" ");
+                    let keywords = format!("{title} {raw} {keys}").to_lowercase();
+                    staged.push(SearchRow { source: row, keywords, bounds: Cell::new(None), result: OnceCell::new() });
                 }
             }
         }
-        for row in std::mem::take(&mut *self.0.rows.borrow_mut()) {
-            self.0.results.remove(row.child).map_err(svc)?;
+        for row in self.0.rows.replace(staged.into()).iter() {
+            if let Some((_, id)) = row.result.get() { self.0.results.remove(*id)?; }
         }
-        for (row, keywords) in staged {
-            row.widget().show()?;
-            let child = self.0.results.pack_start(OwnedWidget::new(row.clone()), false, true, 0).map_err(svc)?;
-            self.0.rows.borrow_mut().push(SearchRow { row, keywords, child });
-        }
-        if self.0.bar.search_mode() { self.filter_search()?; }
-        Ok(())
-    }
-
-    fn duplicate_row(&self, row: &ShortcutsShortcut, accel: Option<&str>, title: &str) -> Result<ShortcutsShortcut, ToolkitError> {
-        let dup = ShortcutsShortcut::new(accel, title, self.0.policy.clone()).map_err(svc)?;
-        dup.set_translation_context(&row.translation_context()).map_err(svc)?;
-        for name in ["direction", "shortcut-type", "action-name"] {
-            dup.set_property(name, row.property(name).map_err(svc)?).map_err(svc)?;
-        }
-        for (flag, prop) in [("icon-set", "icon"), ("subtitle-set", "subtitle")] {
-            if !matches!(row.property(flag).map_err(svc)?, ShortcutsShortcutValue::Boolean(true)) { continue; }
-            if prop == "icon" { dup.icon_image().set_icon_provider(row.icon_image().icon_provider()).map_err(svc)?; }
-            dup.set_property(prop, row.property(prop).map_err(svc)?).map_err(svc)?;
-        }
-        dup.set_filter_direction(Some(self.widget().direction())).map_err(svc)?;
-        dup.widget().set_no_show_all(true)?;
-        Ok(dup)
+        self.filter_search()
     }
 
     fn filter_search(&self) -> Result<(), ToolkitError> {
-        let query = self.0.entry.entry().get_text().map_err(svc)?.to_lowercase();
-        if query.is_empty() && self.show_last_section()? { return Ok(()); }
+        let query = self.0.entry.entry().get_text()?.trim().to_lowercase();
+        if query.is_empty() {
+            if self.show_last_section()? { self.0.scroll.vadjustment().set_value(0.0)?; }
+            return Ok(());
+        }
         let prev = self.section_name();
         if prev.as_deref().is_some_and(|n| n != INTERNAL_SEARCH && n != EMPTY_SEARCH) {
-            self.0.last_section.replace(prev);
+            self.0.last_section.replace(prev.clone());
         }
-        let rows: Vec<_> = self.0.rows.borrow().iter().map(|r| (r.row.clone(), r.keywords.clone())).collect();
-        let mut any = false;
-        for (row, kw) in rows {
-            row.set_filter_direction(Some(self.widget().direction())).map_err(svc)?;
-            let vis = kw.contains(&query) && row.widget().is_child_visible();
-            row.widget().set_visible(vis)?;
-            any |= vis;
+        let direction = self.widget().direction();
+        let mut height = 0;
+        let mut changed = false;
+        for item in self.0.rows.borrow().iter() {
+            let bounds = if item.keywords.contains(&query) && item.source.matches_direction(direction) {
+                let start = height;
+                let end = start + item.source.widget().get_preferred_height()?.natural;
+                height = end + RESULT_GAP;
+                Some((start, end))
+            } else { None };
+            changed |= item.bounds.replace(bounds) != bounds;
         }
-        self.0.stack.set_visible_child_name(if any { INTERNAL_SEARCH } else { EMPTY_SEARCH }).map_err(svc)?;
+        let page = if height > 0 { INTERNAL_SEARCH } else { EMPTY_SEARCH };
+        if !changed && prev.as_deref() == Some(page) { return Ok(()); }
+        self.0.scroll.vadjustment().set_value(0.0)?;
+        if height > 0 {
+            self.0.results.widget().set_size_request(-1, height - RESULT_GAP);
+            self.show_results()?;
+        }
+        if prev.as_deref() != Some(page) { self.0.stack.set_visible_child_name(page)?; }
+        Ok(())
+    }
+
+    fn refresh_results(&self) -> Result<(), ToolkitError> {
+        if self.section_name().as_deref() == Some(INTERNAL_SEARCH) { self.show_results()?; }
+        Ok(())
+    }
+
+    // Keep the native scroll range for all matches, but only build the rows
+    // near the viewport. The spacer preserves their positions on jumps.
+    fn show_results(&self) -> Result<(), ToolkitError> {
+        let view = self.0.scroll.vadjustment().snapshot();
+        let top = view.value as i32 - RESULT_GAP;
+        let bottom = (view.value + view.page_size).ceil() as i32 + RESULT_GAP;
+        let mut offset = None;
+        let mut count = 1; // spacer
+        let mut added = false;
+        for item in self.0.rows.borrow().clone().iter() {
+            let bounds = item.bounds.get().filter(|&(start, end)| start < bottom && end > top);
+            if let Some((start, _)) = bounds { offset.get_or_insert(start); }
+            let visible = bounds.is_some();
+            if let Some((row, _)) = item.result.get() {
+                let widget = row.widget();
+                if widget.is_visible() != visible {
+                    widget.set_visible(visible)?;
+                    // Reusing the same allocation for a different hit skips layout damage.
+                    if visible { widget.queue_draw()?; }
+                }
+            } else if visible {
+                let row = item.source.search_result()?;
+                reserve_key_column(&row.shortcut_label());
+                row.widget().show()?;
+                let id = self.0.results.pack_start(OwnedWidget::new(row.clone()), false, true, 0)?;
+                self.0.results.reorder_child(id, count)?;
+                let _ = item.result.set((row, id));
+                added = true;
+            }
+            if item.result.get().is_some() { count += 1; }
+        }
+        let offset = offset.unwrap_or_default();
+        if offset > 0 { self.0.spacer.set_size_request(-1, offset - RESULT_GAP); }
+        self.0.spacer.set_visible(offset > 0)?;
+        if added { self.align_results()?; }
         Ok(())
     }
 
     fn notify(&self, property: ShortcutsWindowProperty) {
         self.0.notify.emit(&ShortcutsWindowNotification { property, value: self.property(property) });
     }
+}
+
+// Keep command names stationary between Segmented and AccentKey. Longer
+// chords and sequences can still request their full natural width.
+fn reserve_key_column(label: &crate::ShortcutLabel) {
+    let width = if label.style() == AcceleratorLabelStyle::Hidden { -1 } else { 76 };
+    label.widget().set_size_request(width, -1);
 }
 
 struct ShortcutsKeyController(WeakShortcutsWindow);
@@ -505,7 +626,7 @@ impl EventControllerClass for ShortcutsKeyController {
             & !(crate::accelerator::ACCEL_LOCK | crate::accelerator::ACCEL_MOD2);
         let kv = event.get_keyval();
         let res = if kv == Some(crate::keysym::keyval_from_name("Escape")) && mods == 0 {
-            if owner.0.bar.search_mode() { owner.0.bar.set_search_mode(false).map_err(svc) } else { owner.close().map(drop) }
+            owner.escape()
         } else if kv == Some(crate::keysym::keyval_from_name("f")) && mods == crate::accelerator::ACCEL_CONTROL {
             owner.search()
         } else {

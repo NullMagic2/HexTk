@@ -25,7 +25,7 @@ use crate::vector_render::{VectorClipRect, VectorClippedPaintFill, VectorFill, V
 use crate::widget::WidgetState;
 use crate::widget_layout::WidgetLayoutDirection;
 use crate::widget_paint::{
-    WidgetIndicatorKind, WidgetIndicatorMetrics, WidgetPaintSnapshot, WidgetPaintStyle,
+    WidgetIndicatorKind, WidgetIndicatorMetrics, WidgetPaintStyle,
 };
 use crate::widget_path::WidgetPathState;
 use std::cell::{Cell, RefCell};
@@ -353,6 +353,9 @@ pub struct CellLeadingIconMetrics {
 }
 
 pub trait CellRendererClass {
+    /// Whether this renderer represents an object icon in a list.
+    fn is_icon(&self) -> bool { false }
+
     fn get_request_mode(&self, _renderer: &CellRenderer) -> CellRequestMode {
         CellRequestMode::HeightForWidth
     }
@@ -699,6 +702,8 @@ impl CellRenderer {
     pub fn get_request_mode(&self) -> CellRequestMode {
         self.inner.class.get_request_mode(self)
     }
+
+    pub(crate) fn is_icon(&self) -> bool { self.inner.class.is_icon() }
 
     pub(crate) fn is_effectively_visible(&self) -> bool {
         self.get_visible() && !self.inner.class.is_collapsed_empty(self)
@@ -1821,8 +1826,11 @@ impl CellRendererClass for TextClass {
             height: checked_extent(measured.height())?.min(cell_h).saturating_add(u32::from(base.ypad) * 2),
         };
         let (x, y) = offsets(&base, context.direction, activation.cell_area, size);
-        let layout = if state.ellipsize_set && state.ellipsize != TextEllipsizeMode::None {
-            let avail = f64::from(width.saturating_sub(x.max(0) as u32));
+        let avail = f64::from(width.saturating_sub(x.max(0) as u32));
+        // Keep the measured layout when a single-line label already fits.
+        let layout = if state.ellipsize_set && state.ellipsize != TextEllipsizeMode::None
+            && (state.wrap_width >= 0 || measured.width() > avail)
+        {
             self.layout(&state, context, Some(avail), placeholder)?
         } else {
             measured
@@ -2202,6 +2210,10 @@ impl CellLayout {
     fn area_layout_changed(&self) -> Result<(), ToolkitError> {
         if let Some(area) = self.get_area() { area.layout_changed().map_err(source)?; }
         Ok(())
+    }
+
+    pub(crate) fn has_icon(&self) -> bool {
+        self.state.borrow().entries.iter().any(|e| e.packing.renderer.is_icon())
     }
 
     pub fn get_cells(&self) -> Vec<CellRenderer> {
@@ -3310,6 +3322,8 @@ impl PixbufCellClass {
 }
 
 impl CellRendererClass for PixbufCellClass {
+    fn is_icon(&self) -> bool { true }
+
     fn is_collapsed_empty(&self, renderer: &CellRenderer) -> bool {
         let s = self.state.borrow();
         let base = renderer.snapshot();
@@ -3401,12 +3415,20 @@ impl CellRendererClass for PixbufCellClass {
             w,
             h,
         ).map_err(source)?;
-        let paint = WidgetPaintSnapshot::capture_image(&image, bounds).map_err(source)?.paint_image_clipped(activation.cell_area, context.flatten).map_err(source)?;
-        let fills = paint.fills().iter().enumerate().map(|(i, fill)| VectorClippedPaintFill {
-            fill: fill.clone().into(),
-            clip: paint.clips().and_then(|c| c.get(i)).copied().flatten(),
-        }).collect();
-        Ok(CellPaint { clipped_fills: fills })
+        // An unparented cell can still display its label before a theme is available.
+        if image.icon_provider().is_none() && matches!(image.storage_type(),
+            crate::image::ImageStorageType::IconName | crate::image::ImageStorageType::Gicon) {
+            return Ok(CellPaint::default());
+        }
+        // Keep the bitmap as one image, even for small icons and thumbnails.
+        let snapshot = image.prepare_snapshot()?;
+        let Some(pixels) = snapshot.storage.pixels() else { return Ok(CellPaint::default()); };
+        let rect = crate::geometry::LogicalRect::from_native(bounds, Default::default());
+        // These pixels are already fitted to the cell.
+        let fill = crate::css_paint::css_icon_pixel_fill(
+            pixels.clone(), rect.x, rect.y, rect, crate::vector_render::VectorImageFilter::Nearest, context.flatten,
+        )?;
+        Ok(CellPaint::from_paints(vec![fill]).clipped(VectorClipRect::from_rect(activation.cell_area)?))
     }
 
     fn get_property(&self, name: &str) -> Result<Option<CellValue>, ToolkitError> {
@@ -3497,57 +3519,5 @@ impl CellTextServices {
 }
 
 #[cfg(test)]
-mod pixbuf_unit_tests {
-    use super::*;
-    use crate::geometry::PixelDimensions;
-    use crate::image::ImagePixels;
-    use crate::surface::{CpuSurface, RgbaPixel};
-
-    #[test]
-    fn standard_sizes_aspect_fit_transparency_and_cache_reuse() {
-        assert_eq!(CellRendererPixbuf::STANDARD_ICON_SIZES, [16, 24, 32, 48]);
-        assert_eq!(aspect_fit_dimensions(48, 24, 24), (24, 12));
-        assert_eq!(aspect_fit_dimensions(24, 48, 32), (16, 32));
-        assert_eq!(aspect_fit_dimensions(48, 48, 16), (16, 16));
-
-        let mut surface = CpuSurface::new(
-            PixelDimensions::new(48, 24).unwrap(),
-            RgbaPixel::TRANSPARENT,
-        )
-        .unwrap();
-        for y in 4..20 {
-            for x in 8..40 {
-                surface.set_pixel(x, y, RgbaPixel::new(40, 120, 220, 255)).unwrap();
-            }
-        }
-        let img = Arc::new(ImagePixels::new(surface, RgbProfile::Srgb));
-
-        let renderer = CellRendererPixbuf::new();
-        renderer.set_pixbuf(Some(img.clone())).unwrap();
-        renderer.set_standard_size(CellRendererPixbuf::ICON_SIZE_STANDARD).unwrap();
-        assert_eq!(renderer.get_pixel_size(), 24);
-
-        let scaled_a = scale_image_pixels(&img, 24).unwrap();
-        assert_eq!(scaled_a.dimensions(), PixelDimensions::new(24, 12).unwrap());
-        assert_eq!(scaled_a.surface().pixel(0, 0).unwrap().alpha, 0);
-        assert!(scaled_a.surface().pixel(12, 6).unwrap().alpha > 240);
-
-        let scaled_first = renderer.class.scaled_pixels(&img, 24).unwrap();
-        let scaled_second = renderer.class.scaled_pixels(&img, 24).unwrap();
-        assert!(Arc::ptr_eq(&scaled_first, &scaled_second));
-        assert_eq!(renderer.scaled_cache_len(), 1);
-    }
-
-    #[test]
-    fn hidden_or_collapsed_empty_pixbuf_reserves_zero_size() {
-        let renderer = CellRendererPixbuf::new();
-        renderer.set_standard_size(CellRendererPixbuf::ICON_SIZE_STANDARD).unwrap();
-        renderer.renderer().set_padding(7, 4).unwrap();
-        renderer.renderer().set_visible(false).unwrap();
-        assert!(!renderer.renderer().is_effectively_visible());
-
-        renderer.renderer().set_visible(true).unwrap();
-        renderer.set_collapse_when_empty(true).unwrap();
-        assert!(!renderer.renderer().is_effectively_visible());
-    }
-}
+#[path = "../drawing_tests/unit/cell_renderer_pixbuf_unit.rs"]
+mod pixbuf_unit_tests;

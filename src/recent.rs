@@ -2,7 +2,8 @@
 //! Purpose: Recent-resource metadata, manager with XBEL storage, and chooser widget/menu/dialog.
 
 use crate::box_layout::BoxOrientation;
-use crate::cell_renderer::{CellRendererPixbuf, CellRendererText, CellValue};
+mod timeline;
+use crate::cell_renderer::{CellRendererText, CellValue};
 use crate::column_store::{ColumnIter, ColumnListStore, ColumnModel, ColumnObject, ColumnType, ColumnValue};
 use crate::combo_box::ComboBoxText;
 use crate::context::{MainContext, MainLoop, MainSourceId, TaskId, WeakMainLoop};
@@ -10,7 +11,6 @@ use crate::dialog::{DialogWindow, ResponseId};
 use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::file_filter::{FilterMimeDatabase, RecentFilter, RecentFilterFlags, RecentFilterInfo};
 use crate::frame::FrameShadowType;
-use crate::gdk_desktop::{GdkCursor, GdkCursorTheme};
 use crate::gdk_drag::{GdkDragAction, GdkDragActions};
 use crate::gdk_event::{GdkEvent, GDK_BUTTON1_MASK};
 use crate::gdk_program::GdkProgram;
@@ -24,7 +24,6 @@ use crate::menu::{CheckMenuItem, Menu, MenuEnvironment, MenuItem, SeparatorMenuI
 use crate::scrolled_window::ScrolledWindow;
 use crate::settings::{SettingValue, Settings};
 use crate::signal::{HandlerId, NotifySignal, PropertyNotify, Signal};
-use crate::style_context::StylePropertyValue;
 use crate::text_layout::TextEllipsizeMode;
 use crate::tree_path::TreePath;
 use crate::tree_view::{TreeSelectionChange, TreeView};
@@ -264,11 +263,9 @@ impl RecentInfo {
     pub fn get_icon(&self, size: i32, db: &FilterMimeDatabase, theme: &IconTheme) -> Result<Arc<ImagePixels>, ToolkitError> {
         if size <= 0 { return Err(err_m(ErrorKind::InvalidGeometry, "recent icon: invalid size")); }
         let flags = IconLookupFlags { allow_builtin: true, ..Default::default() };
-        if let Some(icon) = self.get_gicon(db) {
-            if let Ok(Some(info)) = theme.lookup_by_gicon(&icon, size as u32, flags) {
-                if let Ok(px) = info.load_icon() { return Ok(px); }
-            }
-        }
+        if let Some(icon) = self.get_gicon(db)
+            && let Ok(Some(info)) = theme.lookup_by_gicon(&icon, size as u32, flags)
+                && let Ok(px) = info.load_icon() { return Ok(px); }
         let fb = if self.metadata.mime_type.as_deref() == Some("x-directory/normal") { "folder" } else { "text-x-generic" };
         theme.load_icon(fb, size as u32, flags).map_err(|e| ToolkitError::message(ErrorDomain::Model, ErrorKind::Style, format!("recent icon: theme: {e:?}")))
     }
@@ -507,14 +504,13 @@ impl RecentManager {
                 None => svc.storage.read().map_err(err_st)?.await.map_err(err_st)?.contents,
             };
             if self.revision() != rev || svc.dirty.get() { return Err(err_stale()); }
-            let res = if *svc.observed.borrow() == contents { Ok(()) } else {
+            if *svc.observed.borrow() != contents {
                 let items = contents.as_deref().map(parse_xbel).transpose()?.unwrap_or_default();
                 self.store_items(items.into_iter().rev(), true);
                 svc.observed.replace(contents);
-                Ok(())
-            };
+            }
             self.publish_size();
-            return res;
+            return Ok(());
         }
         let mut items = self.get_items();
         let enabled = setting_bool(svc.settings.as_ref(), "gtk-recent-files-enabled", true);
@@ -537,15 +533,14 @@ impl RecentManager {
         svc.running.set(true);
         let (mgr, rev, run) = (self.clone(), self.revision(), ChangedRun { svc, mgr: self.downgrade() });
         ml.context().spawn_local(async move {
-            if let Ok(out) = read.await {
-                if mgr.revision() == rev && !run.svc.dirty.get()
+            if let Ok(out) = read.await
+                && mgr.revision() == rev && !run.svc.dirty.get()
                     && *run.svc.observed.borrow() != out.contents
                     && run.svc.pending_external.borrow().as_ref() != Some(&out.contents)
                 {
                     run.svc.pending_external.replace(Some(out.contents));
                     let _ = mgr.queue_changed();
                 }
-            }
             drop(run);
         });
     }
@@ -710,7 +705,7 @@ impl RecentChooser {
                 let ch = RecentChooserChange { property: RecentChooserProperty::Filter, settings: st.settings.clone() };
                 drop(st); self.0.changed.emit(&ch); return Ok(());
             }
-            if let Some(f) = f { if !st.filters.is_empty() && !st.filters.iter().any(|x| x.same_filter(f)) { return Err(err_inv()); } }
+            if let Some(f) = f && !st.filters.is_empty() && !st.filters.iter().any(|x| x.same_filter(f)) { return Err(err_inv()); }
             st.current_filter = f.cloned();
         }
         self.filter_changed()
@@ -723,6 +718,8 @@ impl RecentChooser {
         let (s, filter, sort) = { let st = self.0.state.borrow(); (st.settings.clone(), st.current_filter.clone(), st.sort.clone()) };
         if s.limit == 0 { return Ok(Vec::new()); }
         let mut items = self.0.manager.get_items();
+        items.retain(|info| (!s.local_only || info.is_local()) && (s.show_private || !info.metadata.is_private)
+            && (s.show_not_found || info.exists()));
         if let Some(filter) = &filter {
             let needed = filter.get_needed();
             let mut acc = Vec::new();
@@ -736,7 +733,7 @@ impl RecentChooser {
                     groups: needed.contains(RecentFilterFlags::GROUP).then_some(grps.as_slice()),
                     age: needed.contains(RecentFilterFlags::AGE).then(|| info.age()),
                 }, &self.0.mime);
-                if ok && (!s.local_only || info.is_local()) && (s.show_private || !info.metadata.is_private) && (s.show_not_found || info.exists()) {
+                if ok {
                     acc.push(info);
                 }
             }
@@ -749,11 +746,13 @@ impl RecentChooser {
             RecentSortType::Lru => a.metadata.modified.cmp(&b.metadata.modified),
             RecentSortType::Custom => sort.as_ref().map_or(Ordering::Equal, |f| f(a, b)),
         };
-        for i in 1..items.len() { let mut j = i; while j > 0 && cmp(&items[j - 1], &items[j]) == Ordering::Greater { items.swap(j - 1, j); j -= 1; } }
+        items.sort_by(cmp);
         if s.limit >= 0 { items.truncate(s.limit as usize); }
         Ok(items)
     }
     pub fn get_uris(&self) -> Result<Vec<String>, ToolkitError> { Ok(self.get_items()?.iter().map(|i| i.get_uri().to_owned()).collect()) }
+    /// The current selection in either single or multiple selection mode.
+    pub fn selected_uris(&self) -> Vec<String> { self.0.state.borrow().selected.clone() }
     pub fn get_current_uri(&self) -> Option<String> {
         let st = self.0.state.borrow();
         if st.settings.select_multiple { None } else { st.cursor.clone().filter(|u| st.selected.contains(u)) }
@@ -807,15 +806,13 @@ pub struct RecentChooserRow { pub uri: String, pub info: RecentInfo, pub path: R
 
 struct WidgetInner {
     chooser: RecentChooser, root: WidgetBox, scrolled: ScrolledWindow, tree: TreeView,
-    icon_col: TreeViewColumn, icon_ren: CellRendererPixbuf, meta_col: TreeViewColumn,
+    timeline: timeline::Timeline, search: crate::SearchEntry, meta_col: TreeViewColumn,
     filter_box: WidgetBox, filter_combo: ComboBoxText, popup: Menu, show_private: CheckMenuItem,
     rows: RefCell<Vec<RecentChooserRow>>, dirty: Cell<bool>, shown_rev: Cell<Option<u64>>,
     syncing: Cell<bool>, handlers: RefCell<Vec<HandlerId>>, mgr_handler: Cell<Option<HandlerId>>,
-    load_task: RefCell<Option<(MainContext, TaskId)>>,
 }
 impl Drop for WidgetInner {
     fn drop(&mut self) {
-        if let Some((c, t)) = self.load_task.get_mut().take() { c.cancel(t); }
         for h in self.handlers.get_mut().drain(..) { self.chooser.disconnect(h); }
         if let Some(h) = self.mgr_handler.take() { self.chooser.0.manager.disconnect_changed(h); }
         self.popup.widget().destroy(); self.root.widget().destroy();
@@ -834,30 +831,36 @@ fn model_str(m: &ColumnModel, it: &ColumnIter, col: usize) -> Result<Option<Stri
     match m.get_value(it, col).map_err(err_w)? { ColumnValue::String(s) => Ok(s), _ => Err(err_inv()) }
 }
 fn recent_store() -> Result<ColumnListStore, ToolkitError> {
-    ColumnListStore::new(&[ColumnType::String, ColumnType::String, ColumnType::String, ColumnType::Object(Some(TypeId::of::<Arc<ImageGicon>>()))]).map_err(err_w)
+    ColumnListStore::new(&[ColumnType::String, ColumnType::String, ColumnType::String, ColumnType::Object(Some(TypeId::of::<Arc<ImageGicon>>())), ColumnType::String]).map_err(err_w)
 }
 
 impl RecentChooserWidget {
     pub async fn new(env: &RecentEnvironment, mime: FilterMimeDatabase) -> Result<Self, ToolkitError> {
         let mgr = env.get_default().await?;
-        let v = Self::from_chooser(RecentChooser::new(&mgr, mime))?;
+        let v = Self::from_chooser(RecentChooser::new(&mgr, mime), env)?;
         v.widget().set_settings(env.0.settings.clone()).map_err(err_w)?;
         Ok(v)
     }
-    fn from_chooser(chooser: RecentChooser) -> Result<Self, ToolkitError> {
+    fn from_chooser(chooser: RecentChooser, env: &RecentEnvironment) -> Result<Self, ToolkitError> {
+        chooser.apply_default_limit(i32::try_from(setting_int(env.0.settings.as_ref(), "gtk-recent-files-limit", 50)).unwrap_or(50));
+        chooser.set_property(RecentChooserProperty::SortType, RecentChooserValue::SortType(RecentSortType::Mru))?;
+        let origin = std::time::Instant::now();
+        let search = crate::SearchEntry::new(move || origin.elapsed().as_nanos() as u64)?;
+        search.entry().set_placeholder_text(Some("Search recent files"))?;
+        search.widget().set_visible(true)?;
         let root = WidgetBox::new(BoxOrientation::Vertical, 6);
         root.widget().set_constructed_type("GtkRecentChooserWidget", "box");
+        root.pack_start(OwnedWidget::new(search.clone()), false, true, 0).map_err(err_w)?;
         let scrolled = ScrolledWindow::new().map_err(err_w)?;
         scrolled.set_shadow_type(FrameShadowType::In).map_err(err_w)?;
+        scrolled.widget().get_style_context()?.add_class("rounded-list")?;
+        scrolled.set_min_content_width(280);
+        scrolled.set_min_content_height(210);
         let tree = TreeView::new().map_err(err_w)?;
-        let icon_ren = CellRendererPixbuf::new();
-        icon_ren.renderer().set_property("stock-size", CellValue::U32(IconSize::BUTTON.0 as u32)).map_err(err_w)?;
-        let icon_col = TreeViewColumn::new().map_err(err_w)?;
-        icon_col.set_expand(false); icon_col.set_resizable(false);
-        icon_col.pack_start(&icon_ren.renderer(), false).map_err(err_w)?;
-        icon_col.add_attribute(&icon_ren.renderer(), "gicon", 3).map_err(err_w)?;
-        tree.append_column(&icon_col).map_err(err_w)?;
+        tree.set_show_expanders(false)?;
+        tree.set_row_separator_func(Some(Rc::new(|m, it| matches!(m.get_value(it, 1), Ok(ColumnValue::String(None))))))?;
         let txt_ren = CellRendererText::new().renderer();
+        txt_ren.set_fixed_size(180, 50)?;
         txt_ren.set_property("ellipsize", CellValue::I32(3)).map_err(err_w)?;
         let meta_col = TreeViewColumn::new().map_err(err_w)?;
         meta_col.set_expand(true);
@@ -865,9 +868,7 @@ impl RecentChooserWidget {
         meta_col.add_attribute(&txt_ren, "text", 0).map_err(err_w)?;
         tree.append_column(&meta_col).map_err(err_w)?;
         tree.set_headers_visible(false).map_err(err_w)?;
-        tree.set_enable_search(true);
-        tree.set_search_column(0).map_err(err_w)?;
-        tree.set_search_equal_closure(Rc::new(|m, _, k, it| !model_str(m, it, 0).ok().flatten().is_some_and(|n| n.starts_with(k))));
+        tree.set_enable_search(false);
         tree.widget().set_has_tooltip(true).map_err(err_w)?;
         tree.widget().set_visible(true).map_err(err_w)?;
         scrolled.set_child(Some(OwnedWidget::new(tree.clone()))).map_err(err_w)?;
@@ -891,10 +892,11 @@ impl RecentChooserWidget {
         }
         popup.attach_to_widget(&tree.widget(), None).map_err(err_w)?;
         let view = Self(Rc::new(WidgetInner {
-            chooser, root, scrolled, tree, icon_col, icon_ren, meta_col, filter_box, filter_combo, popup, show_private,
+            chooser, root, scrolled, tree, search, timeline: timeline::Timeline::new(env.0.main_loop.context())?, meta_col, filter_box, filter_combo, popup, show_private,
             rows: RefCell::new(Vec::new()), dirty: Cell::new(true), shown_rev: Cell::new(None),
-            syncing: Cell::new(false), handlers: RefCell::new(Vec::new()), mgr_handler: Cell::new(None), load_task: RefCell::new(None),
+            syncing: Cell::new(false), handlers: RefCell::new(Vec::new()), mgr_handler: Cell::new(None),
         }));
+        view.wire_timeline();
         view.wire(copy, remove, clear)?;
         view.sync_filters()?;
         view.refresh()?;
@@ -929,7 +931,7 @@ impl RecentChooserWidget {
         self.0.tree.connect_row_activated(move |ev| {
             if let Some(i) = w1.upgrade() {
                 let v = Self(i);
-                if !v.is_dirty() { if let Ok(Some(uri)) = model_str(&ev.model, &ev.iter, 1) { v.0.chooser.0.activated.emit(&uri); } }
+                if !v.is_dirty() && let Ok(Some(uri)) = model_str(&ev.model, &ev.iter, 1) { v.0.chooser.0.activated.emit(&uri); }
             }
         });
         self.0.tree.get_selection().connect_changed(move |ev| {
@@ -969,12 +971,9 @@ impl RecentChooserWidget {
                 let _ = i.chooser.update(RecentChooserProperty::ShowPrivate, |s| s.show_private = it.get_active());
             }
         });
-        let (wm, wc) = (Rc::downgrade(&self.0), Rc::downgrade(&self.0.chooser.0));
-        self.widget().connect_mapping_changed(move |c| {
-            if c.current { if let Some(i) = wm.upgrade() { let v = Self(i); v.adopt_limit(); let _ = v.reload().and_then(|()| v.set_default_size()); } }
-        }).map_err(err_w)?;
+        let wc = Rc::downgrade(&self.0.chooser.0);
         self.widget().connect_changed(move |c| {
-            if matches!(c, WidgetChange::Destroyed) { if let Some(i) = wc.upgrade() { RecentChooser(i).retire(); } }
+            if matches!(c, WidgetChange::Destroyed) && let Some(i) = wc.upgrade() { RecentChooser(i).retire(); }
         }).map_err(err_w)?;
         Ok(())
     }
@@ -985,7 +984,11 @@ impl RecentChooserWidget {
     pub fn scrolled_window(&self) -> ScrolledWindow { self.0.scrolled.clone() }
     pub fn filter_combo(&self) -> ComboBoxText { self.0.filter_combo.clone() }
     pub fn filter_box(&self) -> WidgetBox { self.0.filter_box.clone() }
-    pub fn set_icon_provider(&self, p: Option<Rc<dyn ImageIconProvider>>) { self.0.icon_ren.set_icon_provider(p); }
+    pub fn search_entry(&self) -> crate::Entry { self.0.search.entry().clone() }
+    pub fn set_icon_provider(&self, p: Option<Rc<dyn ImageIconProvider>>) {
+        self.0.timeline.provider.replace(p);
+        let _ = self.0.tree.widget().queue_draw();
+    }
     fn is_dirty(&self) -> bool {
         self.0.dirty.get() || self.widget().is_destroyed() || self.0.shown_rev.get() != self.0.chooser.get_filter().as_ref().map(RecentFilter::revision)
     }
@@ -1001,7 +1004,7 @@ impl RecentChooserWidget {
         if matches!(c.property, P::LocalOnly | P::ShowNotFound | P::ShowPrivate | P::SortType | P::Filter) { self.adopt_limit(); }
         match c.property {
             P::ShowTips => self.widget().notify_property("show-tips"),
-            P::ShowIcons => { self.0.icon_col.set_visible(c.settings.show_icons); self.widget().notify_property("show-icons"); }
+            P::ShowIcons => { self.0.tree.widget().queue_draw()?; self.widget().notify_property("show-icons"); }
             P::SelectMultiple => {
                 self.0.tree.get_selection().set_mode(sel_mode(c.settings.select_multiple)).map_err(err_w)?;
                 self.widget().notify_property("select-multiple");
@@ -1027,70 +1030,34 @@ impl RecentChooserWidget {
     }
     fn sync_selection(&self) -> Result<(), ToolkitError> {
         if self.0.syncing.get() || self.is_dirty() { return Ok(()); }
-        let (sel, rows) = (self.0.chooser.0.state.borrow().selected.clone(), self.0.rows.borrow().clone());
+        let sel = self.0.chooser.0.state.borrow().selected.clone();
+        // Release the rows before emitting selection callbacks.
+        let rows = self.0.rows.borrow().iter().map(|r| (r.path.clone(), sel.contains(&r.uri))).collect::<Vec<_>>();
         self.0.syncing.set(true);
         let res = (|| {
             let ts = self.0.tree.get_selection();
-            ts.unselect_all().map_err(err_w)?;
-            for r in rows.iter().filter(|r| sel.contains(&r.uri)) { ts.select_path(&r.path).map_err(err_w)?; }
+            for (path, selected) in rows {
+                if selected != ts.path_is_selected(&path)? {
+                    if selected { ts.select_path(&path)?; } else { ts.unselect_path(&path)?; }
+                }
+            }
             Ok(())
         })();
         self.0.syncing.set(false); res
     }
     pub fn refresh(&self) -> Result<(), ToolkitError> {
         self.widget().ensure_live().map_err(err_w)?;
-        if let Some((c, t)) = self.0.load_task.take() { c.cancel(t); self.set_busy(false); }
         self.0.dirty.set(true);
         let store = recent_store()?;
-        let mut rows = Vec::new();
-        for info in self.0.chooser.get_items()? { self.append_row(&store, info, &mut rows)?; }
+        let rows = self.populate(&store)?;
         self.install_store(&store, rows)
     }
-    pub fn reload(&self) -> Result<(), ToolkitError> {
-        self.widget().ensure_live().map_err(err_w)?;
-        if self.0.load_task.borrow().is_some() { return Ok(()); }
-        let Some(rt) = self.widget().current_event_runtime().map_err(err_w)? else { return self.refresh(); };
-        self.0.dirty.set(true);
-        self.0.tree.set_model(None).map_err(err_w)?;
-        let items = self.0.chooser.get_items()?;
-        self.set_busy(true);
-        let (ctx, w) = (rt.context(), Rc::downgrade(&self.0));
-        let task = ctx.spawn_local(async move {
-            let Ok(store) = recent_store() else { return; };
-            let mut rows = Vec::new();
-            for info in items {
-                YieldTurn(false).await;
-                let Some(i) = w.upgrade() else { return; };
-                let v = Self(i);
-                if v.append_row(&store, info, &mut rows).is_err() { v.0.load_task.replace(None); v.set_busy(false); return; }
-            }
-            if let Some(i) = w.upgrade() { let v = Self(i); let _ = v.install_store(&store, rows); v.0.load_task.replace(None); v.set_busy(false); }
-        });
-        self.0.load_task.replace(Some((ctx, task)));
-        Ok(())
-    }
-    fn set_busy(&self, busy: bool) {
-        let Some(win) = self.widget().get_toplevel().ok().filter(|t| t.get_realized()).and_then(|t| t.get_window()) else { return; };
-        let cur = busy.then(|| GdkCursor::new_from_name(&win.get_display(), "progress", &GdkCursorTheme::default()).ok()).flatten();
-        let (worker, target) = (win.native_display().worker(), win.clone());
-        let _ = worker.wait_native(async move { target.set_cursor(cur.as_ref()).await });
-    }
-    fn append_row(&self, store: &ColumnListStore, info: RecentInfo, rows: &mut Vec<RecentChooserRow>) -> Result<(), ToolkitError> {
-        let uri = info.get_uri().to_owned();
-        let icon = info.get_gicon(&self.0.chooser.0.mime).map(Arc::new);
-        let it = store.insert_with_values(-1, &[
-            (0, ColumnValue::String(Some(info.get_display_name()))),
-            (1, ColumnValue::String(Some(uri.clone()))),
-            (2, ColumnValue::String(info.uri_display())),
-            (3, ColumnValue::Object { type_: Some(TypeId::of::<Arc<ImageGicon>>()), value: icon.map(ColumnObject::new) }),
-        ]).map_err(err_w)?;
-        rows.push(RecentChooserRow { uri, info, path: Rc::new(store.model().get_path(&it).map_err(err_w)?) });
-        Ok(())
-    }
+    // The rows are in memory. Only image decoding needs a background task.
+    pub fn reload(&self) -> Result<(), ToolkitError> { self.refresh() }
     fn install_store(&self, store: &ColumnListStore, rows: Vec<RecentChooserRow>) -> Result<(), ToolkitError> {
         let s = self.0.chooser.settings();
         let rev = self.0.chooser.get_filter().as_ref().map(RecentFilter::revision);
-        self.0.icon_col.set_visible(s.show_icons);
+        self.0.timeline.reset();
         self.0.tree.set_model(Some(store.model())).map_err(err_w)?;
         let ts = self.0.tree.get_selection();
         ts.set_mode(sel_mode(s.select_multiple)).map_err(err_w)?;
@@ -1101,6 +1068,11 @@ impl RecentChooserWidget {
         ts.unselect_all().map_err(err_w)?;
         for r in rows.iter().filter(|r| sel.contains(&r.uri)) { ts.select_path(&r.path).map_err(err_w)?; }
         self.0.rows.replace(rows); self.0.shown_rev.set(rev); self.0.dirty.set(false);
+        if !sel.is_empty() {
+            let mut visible = sel;
+            visible.retain(|uri| self.0.rows.borrow().iter().any(|r| &r.uri == uri));
+            self.0.chooser.replace_selection(visible);
+        }
         Ok(())
     }
     fn adopt_selection(&self, ev: &TreeSelectionChange) -> Result<(), ToolkitError> {
@@ -1124,6 +1096,7 @@ impl RecentChooserWidget {
         let Some(pt) = ev.get_coords() else { return Ok(false); };
         let (x, y) = self.0.tree.convert_widget_to_bin_window_coords(pt.x as i64, pt.y as i64).map_err(err_w)?;
         let Some((p, ..)) = self.0.tree.get_path_at_pos(x, y).map_err(err_w)? else { return Ok(false); };
+        if !self.0.rows.borrow().iter().any(|r| *r.path == p) { return Ok(false); }
         self.0.tree.get_selection().select_path(&p).map_err(err_w)?;
         self.popup_context_menu(Some(ev))?;
         Ok(true)
@@ -1145,26 +1118,6 @@ impl RecentChooserWidget {
         let fut = cb.set_text(&uri);
         rt.context().spawn_local(async move { let _ = fut.await; });
         Ok(())
-    }
-    fn set_default_size(&self) -> Result<(), ToolkitError> {
-        let ctx = self.widget().get_style_context().map_err(err_w)?;
-        let fs = match ctx.get_property("font-size", ctx.get_state()) { Ok(StylePropertyValue::Length(s)) => s, _ => 0.0 };
-        let (min, _) = self.widget().get_preferred_size().map_err(err_w)?;
-        let (mut w, mut h) = (((16.0 + fs * 40.0 + 0.5) as i32).max(min.width), (((16.0 + fs) * 9.0 + 0.5) as i32).max(min.height));
-        if let Some(wa) = self.widget().get_toplevel().ok().and_then(|t| t.get_window()).and_then(|win| {
-            let d = win.get_display().native_display()?;
-            win.native_display().worker().wait_native(d.get_monitor_at_window(&win)).ok()?.ok()?.map(|m| m.get_workarea())
-        }) { w = w.min(wa.width as i32 * 3 / 4); h = h.min(wa.height as i32 * 3 / 4); }
-        self.0.scrolled.set_min_content_width(w); self.0.scrolled.set_min_content_height(h);
-        Ok(())
-    }
-}
-
-struct YieldTurn(bool);
-impl Future for YieldTurn {
-    type Output = ();
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if self.0 { Poll::Ready(()) } else { self.0 = true; cx.waker().wake_by_ref(); Poll::Pending }
     }
 }
 
@@ -1219,7 +1172,7 @@ impl RecentChooserMenu {
         })));
         res.0.chooser.apply_default_limit(10);
         res.0.menu.widget().connect_changed(move |c| {
-            if matches!(c, WidgetChange::Destroyed) { if let Some(i) = wc.upgrade() { RecentChooser(i).retire(); } }
+            if matches!(c, WidgetChange::Destroyed) && let Some(i) = wc.upgrade() { RecentChooser(i).retire(); }
         }).map_err(err_w)?;
         res.refresh()?;
         Ok(res)
@@ -1284,14 +1237,12 @@ impl RecentChooserMenu {
     }
 }
 
-struct DialogInner { dialog: DialogWindow, view: RecentChooserWidget, act_handler: Cell<Option<HandlerId>> }
+struct DialogInner { dialog: DialogWindow, view: RecentChooserWidget }
 impl Drop for DialogInner {
-    fn drop(&mut self) {
-        if let Some(h) = self.act_handler.take() { self.view.chooser().disconnect(h); }
-        self.dialog.window().widget().destroy();
-    }
+    fn drop(&mut self) { self.dialog.window().widget().destroy(); }
 }
 
+/// A date-grouped recent-file chooser with a search field and centered actions.
 #[derive(Clone)]
 pub struct RecentChooserDialog(Rc<DialogInner>);
 impl WidgetObject for RecentChooserDialog {
@@ -1302,38 +1253,118 @@ impl WidgetObject for RecentChooserDialog {
 impl std::ops::Deref for RecentChooserDialog { type Target = RecentChooser; fn deref(&self) -> &RecentChooser { &self.0.view.0.chooser } }
 
 impl RecentChooserDialog {
+    /// Build the standard picker using the application's display, event loop
+    /// and desktop history. A parent is optional, even for native windows.
+    pub async fn for_application(
+        runtime: &crate::application::ApplicationRuntime,
+        parent: Option<&Window>,
+    ) -> Result<Self, ToolkitError> {
+        let settings = runtime.display_manager().get_default_settings()?;
+        let env = RecentEnvironment::new(runtime.main_loop(), settings, None)?;
+        let windows = parent.map(Window::environment).unwrap_or_else(|| runtime.window_environment());
+        Self::build(None, parent, &env, FilterMimeDatabase::default(), &[], Some(&windows)).await
+    }
+
+    /// Pass an empty button list for Open (ACCEPT) and Cancel. A nonempty list
+    /// replaces the standard actions and retains the supplied response IDs.
     pub async fn new(title: Option<&str>, parent: Option<&Window>, env: &RecentEnvironment, mime: FilterMimeDatabase, buttons: &[(&str, ResponseId)]) -> Result<Self, ToolkitError> {
+        Self::build(title, parent, env, mime, buttons, parent.map(Window::environment).as_ref()).await
+    }
+
+    async fn build(
+        title: Option<&str>, parent: Option<&Window>, env: &RecentEnvironment,
+        mime: FilterMimeDatabase, buttons: &[(&str, ResponseId)],
+        environment: Option<&crate::window_group::WindowEnvironment>,
+    ) -> Result<Self, ToolkitError> {
         let mgr = env.get_default().await?;
-        let view = RecentChooserWidget::from_chooser(RecentChooser::new(&mgr, mime))?;
-        let ps = parent.map(|p| p.widget().bound_settings()).transpose().map_err(err_w)?.flatten();
-        let dialog = DialogWindow::with_preferences(title, None, None, ps.as_ref().or(env.0.settings.as_ref())).map_err(err_w)?;
-        let res = Self(Rc::new(DialogInner { dialog, view, act_handler: Cell::new(None) }));
-        res.window().widget().set_constructed_type("GtkRecentChooserDialog", "window");
-        res.window().set_transient_for(parent).map_err(err_w)?;
-        let pad = |w: &WidgetState| { w.set_margin_start(5); w.set_margin_end(5); w.set_margin_top(5); w.set_margin_bottom(5); };
-        if let Some(b) = res.window().child() { pad(&b.widget_state()); }
-        pad(&res.0.dialog.get_action_area().widget());
-        let content = res.0.dialog.get_content_area();
-        content.set_spacing(2);
-        pad(&res.0.view.widget());
-        content.pack_start(OwnedWidget::new(res.0.view.clone()), true, true, 0).map_err(err_w)?;
-        res.0.view.widget().show().map_err(err_w)?;
-        res.0.dialog.add_buttons(buttons).map_err(err_w)?;
-        let w = Rc::downgrade(&res.0);
-        res.0.act_handler.set(Some(res.0.view.chooser().connect_item_activated(move |_| {
-            if let Some(i) = w.upgrade() {
-                let d = Self(i);
-                if d.window().activate_default() { return; }
-                let aff = [ResponseId::ACCEPT, ResponseId::OK, ResponseId::YES, ResponseId::APPLY];
-                if let Ok(ch) = d.0.dialog.get_action_area().show_all_children() {
-                    if let Some(r) = ch.iter().filter_map(|c| d.0.dialog.get_response_for_widget(&c.widget_state())).find(|r| aff.contains(r)) {
-                        let _ = d.0.dialog.response(r);
-                    }
+        let view = RecentChooserWidget::from_chooser(RecentChooser::new(&mgr, mime), env)?;
+        let settings = parent.map(|p| p.widget().bound_settings()).transpose()?.flatten();
+        let dialog = DialogWindow::with_preferences(
+            title.or(Some("Open recent file")), Some(false), environment,
+            settings.as_ref().or(env.0.settings.as_ref()),
+        )?;
+        let window = dialog.window();
+        window.widget().set_constructed_type("GtkRecentChooserDialog", "window");
+        window.set_transient_for(parent)?;
+        window.request_initial_hints(Some(crate::gdk_window::GdkWindowTypeHint::Dialog), None);
+        if let Some(bar) = window.titlebar().as_ref().and_then(|t| t.downcast_ref::<crate::HeaderBar>()) {
+            bar.update_window_buttons()?;
+        }
+        window.set_default_size(456, 560);
+        dialog.get_vbox().widget().set_margins(crate::widget_layout::WidgetMargins {
+            left: 14, right: 14, top: 12, bottom: 16,
+        });
+        dialog.get_vbox().set_spacing(14);
+        let content = dialog.get_content_area();
+        content.set_spacing(14);
+        content.pack_start(OwnedWidget::new(view.clone()), true, true, 0)?;
+        view.widget().show()?;
+        let rule = crate::separator::Separator::new(BoxOrientation::Horizontal);
+        rule.widget().show()?;
+        content.pack_start(OwnedWidget::new(rule), false, true, 0)?;
+
+        let chooser = view.chooser();
+        if buttons.is_empty() {
+            let open = dialog.add_button("_Open", ResponseId::ACCEPT)?;
+            dialog.add_button("_Cancel", ResponseId::CANCEL)?;
+            dialog.set_default_response(ResponseId::ACCEPT)?;
+            open.widget().set_sensitive(false)?;
+            let action = open.downgrade();
+            let owner = Rc::downgrade(&chooser.0);
+            let handler = chooser.0.selection_changed.connect(move |_| {
+                if let (Some(chooser), Some(open)) = (owner.upgrade(), action.upgrade()) {
+                    let enabled = !chooser.state.borrow().selected.is_empty();
+                    let _ = open.widget().set_sensitive(enabled);
+                }
+            });
+            view.0.handlers.borrow_mut().push(handler);
+        } else {
+            dialog.add_buttons(buttons)?;
+        }
+        // SearchEntry consumes Escape before it reaches the dialog's key binding.
+        let weak = dialog.downgrade();
+        view.0.search.connect_stop_search(move |_| {
+            if let Some(dialog) = weak.upgrade() { let _ = dialog.close(); }
+        });
+        let weak = dialog.downgrade();
+        let handler = chooser.connect_item_activated(move |_| {
+            let Some(dialog) = weak.upgrade() else { return };
+            let action = dialog.window().get_default_widget().map(|w| w.widget_state()).or_else(|| {
+                [ResponseId::ACCEPT, ResponseId::OK, ResponseId::YES, ResponseId::APPLY]
+                    .into_iter().find_map(|id| dialog.get_widget_for_response(id)).map(|w| w.widget_state())
+            });
+            if let Some(button) = action.filter(WidgetState::is_effectively_sensitive) {
+                if let Some(id) = dialog.get_response_for_widget(&button) {
+                    let _ = dialog.response(id);
+                } else {
+                    let _ = button.activate();
                 }
             }
-        })));
-        Ok(res)
+        });
+        view.0.handlers.borrow_mut().push(handler);
+        Ok(Self(Rc::new(DialogInner { dialog, view })))
     }
+
+    /// Show the native picker, returning the selected URIs on Open and
+    /// an empty list on dismissal. For custom responses use `dialog().run_default()`.
+    pub fn choose(&self) -> Result<Vec<String>, ToolkitError> {
+        let window = self.window();
+        window.set_focus(Some(&OwnedWidget::new(self.0.view.search_entry())))?;
+        let response = self.0.dialog.run_default()?;
+        if !window.widget().is_destroyed() { window.widget().hide()?; }
+        Ok(if matches!(response, ResponseId::ACCEPT | ResponseId::OK | ResponseId::YES | ResponseId::APPLY) {
+            self.selected_uris()
+        } else { Vec::new() })
+    }
+
+    pub fn chooser_widget(&self) -> RecentChooserWidget { self.0.view.clone() }
+    /// Choose local PNG and JPEG previews or file-type icons, before showing
+    /// the dialog or while it is open. The current selection is preserved.
+    pub fn set_show_thumbnails(&self, show: bool) { self.0.view.set_show_thumbnails(show); }
+    /// Whether thumbnail previews are enabled. Defaults to true.
+    pub fn show_thumbnails(&self) -> bool { self.0.view.show_thumbnails() }
+    /// Switch previews on or off and return the new setting.
+    pub fn toggle_thumbnails(&self) -> bool { self.0.view.toggle_thumbnails() }
     pub fn dialog(&self) -> DialogWindow { self.0.dialog.clone() }
     pub fn window(&self) -> Window { self.0.dialog.window() }
 }
@@ -1528,7 +1559,6 @@ fn bm_unquote(t: &str) -> Result<String, ToolkitError> {
     while let Some(c) = cs.next() {
         match (q, c) {
             (Some('\''), '\'') | (Some('"'), '"') => q = None,
-            (Some('\''), c) => o.push(c),
             (Some('"'), '\\') => {
                 let n = cs.next().ok_or_else(|| err_bm("unterminated command escape"))?;
                 if matches!(n, '$' | '`' | '"' | '\\') { o.push(n); } else if n != '\n' { o.push('\\'); o.push(n); }
@@ -1647,7 +1677,7 @@ struct ChangedRun { svc: Rc<ManagerServices>, mgr: WeakRecentManager }
 impl Drop for ChangedRun {
     fn drop(&mut self) {
         self.svc.running.set(false);
-        if self.svc.again.replace(false) { if let Some(m) = self.mgr.upgrade() { let _ = m.queue_changed(); } }
+        if self.svc.again.replace(false) && let Some(m) = self.mgr.upgrade() { let _ = m.queue_changed(); }
     }
 }
 

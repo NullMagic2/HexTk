@@ -495,7 +495,7 @@ impl Paned {
             self.sync_orientation_style(orientation)?;
             if let Some(pan) = self.inner.pointer.borrow().gestures.first() { pan.set_orientation(box_axis(orientation)); }
             self.update_handle_cursor()?;
-            self.widget().queue_resize()?;
+            self.widget().queue_resize_and_draw()?;
         }
         self.emit_change(change);
         Ok(())
@@ -829,7 +829,9 @@ impl Paned {
         let w = self.widget();
         let mut flags = WidgetPathState::from_bits(w.get_state_flags().bits()).map_err(|_| style_err())?;
         if w.is_focus() { flags = flags.union(WidgetPathState::SELECTED); }
-        if self.inner.pointer.borrow().prelit { flags = flags.union(WidgetPathState::PRELIGHT); }
+        let pointer = self.inner.pointer.borrow();
+        if pointer.prelit { flags = flags.union(WidgetPathState::PRELIGHT); }
+        if pointer.panning { flags = flags.union(WidgetPathState::ACTIVE); }
         let classes: Vec<_> = node.classes().iter().map(String::as_str).collect();
         let style = w.get_style_context()?.capture()?.child(node.name(), &classes, flags)?.with_siblings(&obs.nodes, pos, flags)?;
         Ok(style.computed())
@@ -1007,9 +1009,7 @@ impl Paned {
         let layout = self.measure_context()?.allocate(bounds, &mut |q| self.class_request(q))?;
         let prev = std::mem::replace(&mut self.inner.pointer.borrow_mut().handle, layout.handle);
         self.configure_native(&layout)?;
-        if prev != layout.handle && let Some(h) = layout.handle {
-            self.widget().queue_draw_region(&[gdk_rect(h.x() - i64::from(alloc.x), h.y() - i64::from(alloc.y), h)?])?;
-        }
+        if prev != layout.handle { self.queue_handle_draw()?; }
         let owner = self.inner.state.borrow().owner;
         for (slot, placed) in [(PanedSlot::First, layout.first), (PanedSlot::Second, layout.second)] {
             let Some(c) = self.child(slot) else { continue };
@@ -1057,11 +1057,23 @@ impl Paned {
         })
     }
 
+    fn child_covers_clip(&self, clip: PixelRect) -> bool {
+        // Realized panes route children to separate native windows.
+        !self.inner.widget.get_realized() && self.inner.state.borrow().snapshot.children.iter()
+            .flatten().any(|child| child.widget.covers_clip(clip))
+    }
+
     fn draw_class(&self, ctx: &WidgetDrawContext) -> Result<(), ToolkitError> {
-        let a = self.widget().allocation();
-        let style = self.widget().get_style_context().map_err(paint_err)?.capture().map_err(paint_err)?.computed();
-        let bounds = PixelRect::new(i64::from(a.x), i64::from(a.y), u32::try_from(a.width).unwrap_or(0), u32::try_from(a.height).unwrap_or(0)).map_err(paint_err)?;
-        paint_margin_box(ctx, bounds, style)?;
+        if !ctx.can_skip_background() || !self.child_covers_clip(ctx.clip) {
+            let a = self.widget().allocation();
+            let style = self.widget().get_style_context().map_err(paint_err)?.capture().map_err(paint_err)?.computed();
+            let bounds = PixelRect::new(i64::from(a.x), i64::from(a.y), u32::try_from(a.width).unwrap_or(0), u32::try_from(a.height).unwrap_or(0)).map_err(paint_err)?;
+            #[cfg(feature = "render-diagnostics")]
+            if style.background.alpha() > 0.0 || style.background_image.is_some() {
+                crate::widget::RenderCounts::record(|c| c.paned_backgrounds += 1);
+            }
+            paint_margin_box(ctx, bounds, style)?;
+        }
         if let Some(h) = self.inner.pointer.borrow().handle {
             paint_margin_box(ctx, h, self.handle_style().map_err(paint_err)?)?;
         }
@@ -1081,14 +1093,24 @@ impl Paned {
             let (o, wg) = (self.downgrade(), g.downgrade());
             g.connect_drag_begin(move |pt| if let (Some(o), Some(g)) = (o.upgrade(), wg.upgrade()) { o.retain(o.drag_begin(&g, *pt)); });
             let (o, wg) = (self.downgrade(), g.downgrade());
-            g.connect_drag_update(move |off| if let (Some(o), Some(g)) = (o.upgrade(), wg.upgrade()) { o.inner.pointer.borrow_mut().panning = true; o.retain(o.track_drag(&g, *off)); });
+            g.connect_drag_update(move |off| {
+                if let (Some(o), Some(g)) = (o.upgrade(), wg.upgrade()) {
+                    if !std::mem::replace(&mut o.inner.pointer.borrow_mut().panning, true) {
+                        o.retain(o.queue_handle_draw());
+                    }
+                    o.retain(o.track_drag(&g, *off));
+                }
+            });
             let (o, wg) = (self.downgrade(), g.downgrade());
             g.connect_drag_end(move |off| {
                 let (Some(o), Some(g)) = (o.upgrade(), wg.upgrade()) else { return };
-                if !o.inner.pointer.borrow().panning {
+                if !std::mem::take(&mut o.inner.pointer.borrow_mut().panning) {
                     o.retain(g.set_state(EventSequenceState::Denied).map(|_| ()).map_err(paint_err));
-                } else if g.get_last_event(g.get_current_sequence()).is_some_and(|e| matches!(e.get_event_type(), GdkEventType::ButtonRelease | GdkEventType::TouchEnd)) {
-                    o.retain(o.track_drag(&g, *off));
+                } else {
+                    if g.get_last_event(g.get_current_sequence()).is_some_and(|e| matches!(e.get_event_type(), GdkEventType::ButtonRelease | GdkEventType::TouchEnd)) {
+                        o.retain(o.track_drag(&g, *off));
+                    }
+                    o.retain(o.queue_handle_draw());
                 }
             });
         }
@@ -1180,13 +1202,21 @@ impl Paned {
         Ok(())
     }
 
+    fn queue_handle_draw(&self) -> Result<(), ToolkitError> {
+        if let Some(h) = self.inner.pointer.borrow().handle {
+            let alloc = self.widget().allocation();
+            self.widget().queue_draw_region(&[gdk_rect(h.x() - i64::from(alloc.x), h.y() - i64::from(alloc.y), h)?])?;
+        }
+        Ok(())
+    }
+
     fn crossing_handle(&self, ev: &GdkEvent, entered: bool) -> Result<(), ToolkitError> {
         let (Some(h), Some(t)) = (self.get_handle_window(), ev.get_window()) else { return Ok(()) };
         if t.native_id() != u64::from(h.native_window().id()) || self.inner.pointer.borrow().gestures.iter().any(Gesture::is_active) {
             return Ok(());
         }
         if std::mem::replace(&mut self.inner.pointer.borrow_mut().prelit, entered) != entered {
-            self.widget().queue_draw()?;
+            self.queue_handle_draw()?;
         }
         Ok(())
     }
@@ -1217,6 +1247,19 @@ impl PanedWidgetClass {
 }
 
 impl WidgetClass for PanedWidgetClass {
+    fn covers_clip(&self, w: &WidgetState, clip: PixelRect) -> bool {
+        let Ok(pane) = self.owner() else { return false };
+        let Ok(style) = w.get_style_context().and_then(|s| s.capture()) else { return false };
+        let css = style.computed();
+        if css.background.alpha() == 1.0 && css.background_image.is_none()
+            && css.background_clip == crate::css::CssBackgroundBox::Border
+            && css.margin == CssInsets::default() && css.border_radii.is_right_angled()
+            && css.border_image_source.is_none()
+        {
+            return true;
+        }
+        pane.child_covers_clip(clip)
+    }
     fn realize(&self, _: &WidgetState) -> Result<(), ToolkitError> {
         let o = self.owner()?;
         o.realize_native()?;
@@ -1311,27 +1354,5 @@ fn collect_panes(body: &OwnedWidget, panes: &mut Vec<Paned>) -> Result<(), Toolk
 }
 
 #[cfg(test)]
-mod drag_tests {
-    use super::*;
-    use crate::frame_pacing::GdkFrameClock;
-
-    #[test]
-    fn drag_commits_the_latest_position_once_per_frame() {
-        for pane in [Paned::horizontal(), Paned::vertical()] {
-            let clock = GdkFrameClock::with_source(|| 0);
-            pane.widget().show().unwrap();
-            pane.widget().attach_frame_clock(&clock, None).unwrap();
-            pane.set_position(30);
-            pane.inner.pointer.borrow_mut().drag_offset = 3;
-            for n in 34..=83 { pane.update_drag(n, n).unwrap(); }
-            assert_eq!(pane.position(), 30);
-            clock.drive_at(clock.next_wakeup_us().unwrap()).unwrap();
-            assert_eq!(pane.position(), 80);
-            assert!(pane.inner.pointer.borrow().pending_drag.is_none());
-            pane.update_drag(100, 100).unwrap();
-            pane.update_drag(83, 83).unwrap();
-            clock.drive_at(clock.next_wakeup_us().unwrap()).unwrap();
-            assert_eq!(pane.position(), 80);
-        }
-    }
-}
+#[path = "../drawing_tests/unit/paned_drag.rs"]
+mod drag_tests;

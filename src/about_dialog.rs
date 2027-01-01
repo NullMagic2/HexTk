@@ -1,6 +1,9 @@
 //! About dialog owning metadata, concrete dialog pages, credits grid, and URI link activation.
 
+mod appearance;
 use crate::box_layout::BoxOrientation;
+use crate::geometry::PixelDimensions;
+use crate::separator::Separator;
 use crate::dialog::{Dialog, ResponseId};
 use crate::dialog_actions::{
     DEFAULT_DIALOG_BUTTON_HEIGHT, DEFAULT_DIALOG_BUTTON_WIDTH, DialogAction, DialogActionRole,
@@ -149,6 +152,16 @@ impl Metadata {
     }
 }
 
+/// The shared page model is preserved across both presentations.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AboutDialogStyle {
+    /// Folder tabs and a leading text column beside the application artwork.
+    #[default]
+    Tabs,
+    /// Linked buttons and a centered application icon.
+    Buttons,
+}
+
 #[derive(Clone)]
 pub struct AboutContent {
     pub root: WidgetBox,
@@ -177,6 +190,7 @@ pub struct Inner {
     dialog: Dialog,
     defaults: AboutDefaults,
     metadata: RefCell<Metadata>,
+    style: Cell<AboutDialogStyle>,
     content: RefCell<Option<Rc<AboutContent>>>,
     credits_page: RefCell<Option<Rc<CreditsPage>>>,
     translations: TranslationContext,
@@ -211,6 +225,7 @@ macro_rules! about_text_props {
     ($($get:ident, $set:ident => $field:ident, $prop:literal;)*) => {$(
         pub fn $get(&self) -> Option<Arc<str>> { self.metadata().$field.clone() }
         pub fn $set(&self, value: Option<&str>) -> Result<(), ToolkitError> {
+            if self.metadata().$field.as_deref() == value { return Ok(()); }
             self.edit(&[$prop], |s| s.$field = value.map(Arc::from))
         }
     )*};
@@ -221,6 +236,7 @@ macro_rules! about_people_props {
         pub fn $get(&self) -> People { self.metadata().$field.clone() }
         pub fn $set(&self, people: Option<&[&str]>) -> Result<(), ToolkitError> {
             let owned = people.map(|p| p.iter().copied().map(Arc::from).collect());
+            if self.metadata().$field == owned { return Ok(()); }
             self.edit(&[$prop], |s| s.$field = owned)
         }
     )*};
@@ -241,6 +257,8 @@ impl AboutDialog {
             defaults.program = Some(GdkProgram::from_process()?);
         }
         window.widget().set_constructed_type("GtkAboutDialog", "window");
+        window.request_initial_hints(Some(crate::gdk_window::GdkWindowTypeHint::Dialog), Some(true));
+        window.install_default_csd_titlebar()?;
         let dialog = Dialog::new();
         let close = DialogAction::new(DialogActionRole::Close, ResponseId::DELETE_EVENT, "Close", DEFAULT_DIALOG_BUTTON_WIDTH, DEFAULT_DIALOG_BUTTON_HEIGHT)?;
         let mut actions = DialogActions::new(vec![close])?;
@@ -253,7 +271,7 @@ impl AboutDialog {
         };
         let about = Self {
             inner: Rc::new(Inner {
-                window, dialog, defaults, metadata: RefCell::new(metadata),
+                window, dialog, defaults, style: Cell::default(), metadata: RefCell::new(metadata),
                 content: RefCell::new(None), credits_page: RefCell::new(None),
                 translations: TranslationContext::new(), activate_link: HandledSignal::new(),
                 base_handler: Cell::new(None), icon_theme: RefCell::new(None),
@@ -280,6 +298,14 @@ impl AboutDialog {
     pub fn dialog(&self) -> Dialog { self.inner.dialog.clone() }
     pub fn downgrade(&self) -> WeakAboutDialog { crate::handle::RcHandle::downgrade(self) }
     pub fn content(&self) -> Option<Rc<AboutContent>> { self.inner.content.borrow().clone() }
+    pub fn style(&self) -> AboutDialogStyle { self.inner.style.get() }
+
+    pub fn set_style(&self, style: AboutDialogStyle) -> Result<(), ToolkitError> {
+        if self.style() == style { return Ok(()); }
+        self.inner.style.set(style);
+        self.synchronize_content()
+    }
+
     pub fn application_program(&self) -> Option<GdkProgram> { self.inner.defaults.program.clone() }
     pub fn credit_translations(&self) -> TranslationContext { self.inner.translations.clone() }
     pub fn credits_initialized(&self) -> bool {
@@ -338,6 +364,9 @@ impl AboutDialog {
 
     fn edit(&self, props: &[&'static str], change: impl FnOnce(&mut Metadata)) -> Result<(), ToolkitError> {
         change(&mut self.inner.metadata.borrow_mut());
+        if props.iter().any(|p| matches!(*p, "authors" | "documenters" | "artists" | "translator-credits" | "credit-sections")) {
+            self.inner.credits_page.take();
+        }
         let rebuilt = self.synchronize_content();
         for p in props { self.widget().notify_property(p); }
         rebuilt
@@ -346,6 +375,7 @@ impl AboutDialog {
     pub fn get_program_name(&self) -> Option<Arc<str>> { self.metadata().program_name.clone() }
     pub fn set_program_name(&self, value: Option<&str>) -> Result<(), ToolkitError> {
         let value = value.map(Arc::from).or_else(|| default_program_name(&self.inner.defaults));
+        if self.metadata().program_name == value { return Ok(()); }
         self.edit(&["program-name"], |s| s.program_name = value)
     }
 
@@ -366,6 +396,7 @@ impl AboutDialog {
 
     pub fn get_license(&self) -> Option<Arc<str>> { self.metadata().license.clone() }
     pub fn set_license(&self, license: Option<&str>) -> Result<(), ToolkitError> {
+        if self.get_license().as_deref() == license && matches!(self.get_license_type(), AboutLicense::Custom | AboutLicense::Unknown) { return Ok(()); }
         self.edit(&["license", "license-type"], |s| {
             s.license_type = if license.is_some() { AboutLicense::Custom } else { AboutLicense::Unknown };
             s.license = license.map(Arc::from);
@@ -425,7 +456,7 @@ impl AboutDialog {
 
     pub fn add_credit_section(&self, name: &str, people: &[&str]) -> Result<(), ToolkitError> {
         let sec = CreditSection { name: Arc::from(name), people: people.iter().copied().map(Arc::from).collect() };
-        self.edit(&[], |s| s.credit_sections.push(sec))
+        self.edit(&["credit-sections"], |s| s.credit_sections.push(sec))
     }
 
     fn translate(&self, message: &str) -> Result<String, ToolkitError> {
@@ -447,28 +478,58 @@ impl AboutDialog {
     }
 
     fn build_content(&self, m: &Metadata) -> Result<AboutContent, ToolkitError> {
-        let root = WidgetBox::new(BoxOrientation::Vertical, CONTENT_SPACING);
+        let tabs = self.style() == AboutDialogStyle::Tabs;
+        let root = WidgetBox::new(BoxOrientation::Vertical, 0);
+        root.widget().set_margins(WidgetMargins { left: 16, right: 16, top: 16, bottom: 16 });
+        let stack = Stack::embedded();
+        stack.widget().get_style_context()?.add_class("about-pages")?;
+        let switcher = StackSwitcher::with_button_setup(Some(if tabs { appearance::tab } else { appearance::segment }))?;
         let main = WidgetBox::new(BoxOrientation::Vertical, CONTENT_SPACING);
-        let stack = Stack::new();
-        let switcher = StackSwitcher::new()?;
+        let text = WidgetBox::new(BoxOrientation::Vertical, 4);
         let logo = self.build_logo(&m.logo)?;
-        pack(&main, OwnedWidget::new(logo.clone()))?;
+        let has_logo = !matches!(m.logo, AboutLogo::Empty | AboutLogo::Cleared);
+        let align = if tabs { WidgetAlignment::Start } else { WidgetAlignment::Center };
+        let x = if tabs { 0.0 } else { 0.5 };
+        if tabs {
+            main.widget().set_margins(WidgetMargins { left: 20, right: 20, top: 16, bottom: 14 });
+            let row = WidgetBox::new(BoxOrientation::Horizontal, 12);
+            row.pack_start(OwnedWidget::new(text.clone()), true, true, 0)?;
+            if has_logo { pack(&row, OwnedWidget::new(logo.clone()))?; }
+            row.widget().set_visible(true)?;
+            main.pack_start(OwnedWidget::new(row), true, true, 0)?;
+        } else {
+            if has_logo { pack(&main, OwnedWidget::new(logo.clone()))?; }
+            pack(&main, OwnedWidget::new(text.clone()))?;
+        }
+        text.widget().set_visible(true)?;
+        text.widget().set_alignment(WidgetLayoutAxis::Vertical, WidgetAlignment::Center);
         let name_label = Label::new("");
-        let program = m.program_name.as_deref().unwrap_or("(null)");
-        name_label.set_markup(format!("<span weight=\"bold\">{}</span>", crate::text_markup::escape_text(program)))?;
-        name_label.set_selectable(true)?;
-        pack(&main, OwnedWidget::new(name_label.clone()))?;
+        let program = m.program_name.as_deref().unwrap_or("");
+        name_label.set_markup(format!("<span size='x-large' weight='bold'>{}</span>", crate::text_markup::escape_text(program)))?;
         let version_label = Label::new("");
         if let Some(v) = m.version.as_deref() { allow_invalid_markup(version_label.set_markup(v))?; }
-        version_label.set_selectable(true)?;
-        pack(&main, OwnedWidget::new(version_label.clone()))?;
+        for label in [&name_label, &version_label] {
+            label.set_xalign(x);
+            label.set_selectable(true)?;
+            pack(&text, OwnedWidget::new(label.clone()))?;
+        }
+        version_label.widget().set_no_show_all(true)?;
         version_label.widget().set_visible(m.version.is_some())?;
-        for text in [&m.comments, &m.copyright].into_iter().flatten() { pack_label(&main, text)?; }
+        if let Some(comment) = &m.comments {
+            let label = pack_label(&text, comment, x)?;
+            label.widget().set_margin_top(8);
+        }
         let mut links = Vec::new();
         if let Some(uri) = m.website.as_deref() {
-            links.push(self.pack_link(&main, uri, m.website_label.as_deref().unwrap_or("Website"))?);
+            let link = self.pack_link(&text, uri, m.website_label.as_deref().unwrap_or("Website"))?;
+            link.widget().set_alignment(WidgetLayoutAxis::Horizontal, align);
+            links.push(link);
         } else if let Some(label) = m.website_label.as_deref() {
-            pack_label(&main, label)?;
+            pack_label(&text, label, x)?;
+        }
+        if let Some(copyright) = &m.copyright {
+            if tabs { pack(&main, OwnedWidget::new(Separator::new(BoxOrientation::Horizontal)))?; }
+            pack_label(&main, copyright, x)?;
         }
         let license_label = Label::new("license");
         license_label.set_use_markup(true)?;
@@ -486,13 +547,12 @@ impl AboutDialog {
         main.pack_start(OwnedWidget::new(license_label.clone()), false, false, 0)?;
         license_label.widget().set_visible(license_visible)?;
         main.widget().set_visible(true)?;
-        stack.add_titled(OwnedWidget::new(main), MAIN_PAGE.to_owned(), "About".to_owned())?;
+        stack.add_titled(OwnedWidget::new(main), MAIN_PAGE.to_owned(), self.translate("About")?)?;
 
         let selected = self.content().and_then(|c| c.stack.visible_child_name());
         let credits = self.credits_page()?;
-        if let Some((owner, id)) = credits.attached.take() {
-            if let Some(owner) = owner.upgrade() { owner.remove(id)?; }
-        }
+        if let Some((owner, id)) = credits.attached.take()
+            && let Some(owner) = owner.upgrade() { owner.remove(id)?; }
         credits.root.widget().set_visible(m.has_credits())?;
         let id = stack.add_titled(OwnedWidget::new(credits.root.clone()), CREDITS_PAGE.to_owned(), self.translate("Credits")?)?;
         credits.attached.replace(Some((stack.downgrade(), id)));
@@ -501,29 +561,65 @@ impl AboutDialog {
             label.set_line_wrap(m.wrap_license)?;
             label.set_selectable(true)?;
             label.widget().set_visible(true)?;
-            stack.add_titled(OwnedWidget::new(label.clone()), LICENSE_PAGE.to_owned(), "License".to_owned())?;
+            label.set_xalign(0.0);
+            label.set_yalign(0.0);
+            let scroll = ScrolledWindow::new()?;
+            scroll.set_policies(ScrolledWindowPolicies {
+                horizontal: if m.wrap_license { ScrolledWindowPolicy::Never } else { ScrolledWindowPolicy::Automatic },
+                vertical: ScrolledWindowPolicy::Automatic,
+            })?;
+            scroll.set_child(Some(OwnedWidget::new(label.clone())))?;
+            if let Some(vp) = scroll.viewport() { vp.widget().get_style_context()?.add_class("about-pages")?; }
+            scroll.widget().set_margins(WidgetMargins { left: 18, right: 18, top: 14, bottom: 14 });
+            scroll.widget().set_visible(true)?;
+            stack.add_titled(OwnedWidget::new(scroll), LICENSE_PAGE.to_owned(), self.translate("License")?)?;
             Some(label)
         } else { None };
-        if let Some(sel) = selected.filter(|n| stack.child_by_name(n).is_some()) { stack.set_visible_child_name(&sel)?; }
-        let (weak, obs) = (self.downgrade(), stack.downgrade());
-        stack.connect_changed(move |_| {
-            if let (Some(a), Some(s)) = (weak.upgrade(), obs.upgrade()) {
-                if s.visible_child_name().as_deref() == Some(CREDITS_PAGE) { let _ = a.populate_credits_once(); }
+        // Keep application-defined sections when changing the presentation or metadata.
+        if let Some(old) = self.content() {
+            for page in old.stack.snapshot().children {
+                if let (Some(name), Some(title)) = (page.name, page.title)
+                    && !matches!(name.as_str(), MAIN_PAGE | CREDITS_PAGE | LICENSE_PAGE)
+                {
+                    old.stack.remove(page.id)?;
+                    stack.add_titled(page.object, name, title)?;
+                }
             }
-        });
+        }
+        if let Some(sel) = selected.filter(|n| stack.child_by_name(n).is_some_and(|c| c.public_visible)) { stack.set_visible_child_name(&sel)?; }
         switcher.set_stack(Some(&stack))?;
-        switcher.widget().set_visible(m.has_credits() || m.has_custom_license())?;
+        switcher.widget().set_no_show_all(true)?;
+        switcher.widget().set_visible(stack.snapshot().children.iter().filter(|p| p.public_visible).count() > 1)?;
+        switcher.widget().set_alignment(WidgetLayoutAxis::Horizontal, align);
+        if tabs {
+            switcher.widget().set_margin_start(crate::notebook::tab::START_INSET as i16);
+            appearance::install_card(&root, &stack, &switcher)?;
+        } else {
+            switcher.widget().set_margin_bottom(14);
+        }
+        let (weak, obs, nav) = (self.downgrade(), stack.downgrade(), switcher.downgrade());
+        stack.connect_changed(move |kind| {
+            use crate::stack::StackChangeKind::*;
+            let Some(s) = obs.upgrade() else { return; };
+            if matches!(kind, Children | ChildVisibility | ChildMetadata) && let Some(nav) = nav.upgrade() {
+                let _ = nav.widget().set_visible(s.snapshot().children.iter().filter(|p| p.public_visible).count() > 1);
+            }
+            if *kind == Selection && s.visible_child_name().as_deref() == Some(CREDITS_PAGE)
+                && let Some(a) = weak.upgrade() { let _ = a.populate_credits_once(); }
+        });
         root.pack_start(OwnedWidget::new(switcher.clone()), false, true, 0)?;
-        pack(&root, OwnedWidget::new(stack.clone()))?;
+        stack.widget().set_visible(true)?;
+        stack.widget().set_size_request(if tabs { 438 } else { 344 }, if tabs { 178 } else { 250 });
+        root.pack_start(OwnedWidget::new(stack.clone()), true, true, 0)?;
 
         let close_button = Button::new("Close");
         let weak = self.downgrade();
         close_button.connect_clicked(move |_| { if let Some(a) = weak.upgrade() { a.close(); } })?;
         close_button.widget().set_visible(true)?;
-        let action_row = WidgetBox::new(BoxOrientation::Horizontal, 0);
-        action_row.pack_end(OwnedWidget::new(close_button.clone()), false, false, 0)?;
-        action_row.widget().set_visible(true)?;
-        root.pack_end(OwnedWidget::new(action_row), false, true, 0)?;
+        close_button.widget().set_size_request(112, 36);
+        close_button.widget().set_margin_top(20);
+        close_button.widget().set_alignment(WidgetLayoutAxis::Horizontal, WidgetAlignment::Center);
+        root.pack_end(OwnedWidget::new(close_button.clone()), false, true, 0)?;
         root.widget().set_visible(true)?;
         Ok(AboutContent {
             root, stack, switcher, logo, name_label, version_label, license_label,
@@ -547,7 +643,14 @@ impl AboutDialog {
                 });
             }
             AboutLogo::Cleared => return Ok(Image::new()),
-            AboutLogo::Pixels(p) => return Ok(Image::new_from_pixels(p.clone())),
+            AboutLogo::Pixels(p) => {
+                let d = p.dimensions();
+                let (w, h) = if self.style() == AboutDialogStyle::Tabs { (172., 116.) } else { (100., 100.) };
+                let fit = (w / f64::from(d.width())).min(h / f64::from(d.height())).min(1.);
+                let logical = |v| (f64::from(v) * fit).round().max(1.) as u32;
+                let size = PixelDimensions::new(logical(d.width()), logical(d.height()))?;
+                return Ok(Image::new_from_scaled_pixels(p.clone(), size)?);
+            }
             AboutLogo::DefaultIcons(list) => {
                 let target = crate::icon_set::IconSizes::new().lookup(IconSize::DIALOG)
                     .and_then(|(_, h)| u32::try_from(h).ok()).unwrap_or(48);
@@ -587,9 +690,9 @@ impl AboutDialog {
         grid.widget().set_visible(true)?;
         let scrolled = ScrolledWindow::new()?;
         scrolled.set_policies(ScrolledWindowPolicies { horizontal: ScrolledWindowPolicy::Never, vertical: ScrolledWindowPolicy::Automatic })?;
-        scrolled.set_shadow_type(crate::frame::FrameShadowType::In)?;
         scrolled.set_child(Some(OwnedWidget::new(grid.clone())))?;
-        if let Some(vp) = scrolled.viewport() { vp.widget().get_style_context()?.add_class("view")?; }
+        if let Some(vp) = scrolled.viewport() { vp.widget().get_style_context()?.add_class("about-pages")?; }
+        scrolled.widget().set_margins(WidgetMargins { left: 18, right: 18, top: 14, bottom: 14 });
         scrolled.widget().set_visible(true)?;
         let root = WidgetBox::new(BoxOrientation::Vertical, CREDITS_PAGE_SPACING);
         root.widget().set_no_show_all(true)?;
@@ -682,10 +785,14 @@ fn pack(parent: &WidgetBox, obj: OwnedWidget) -> Result<(), ToolkitError> {
     Ok(())
 }
 
-fn pack_label(parent: &WidgetBox, text: &str) -> Result<(), ToolkitError> {
+fn pack_label(parent: &WidgetBox, text: &str, x: f32) -> Result<Label, ToolkitError> {
     let label = Label::new(text.to_owned());
     label.set_selectable(true)?;
-    pack(parent, OwnedWidget::new(label))
+    label.set_line_wrap(true)?;
+    label.set_xalign(x);
+    if x == 0.5 { label.set_justify(LabelJustification::Center)?; }
+    pack(parent, OwnedWidget::new(label.clone()))?;
+    Ok(label)
 }
 
 fn format_about_translation(format: &str, values: &[&str]) -> Result<String, ToolkitError> {

@@ -4,7 +4,7 @@
 use crate::{
     accessibility::AccessibleRole, box_layout::BoxOrientation,
     button_box::{ButtonBox, ButtonBoxStyle}, context::{EventRuntime, MainLoop, NestedMainLoop},
-    dialog_actions::{DEFAULT_DIALOG_ACTION_GAP, DialogActions, alternative_dialog_button_order, place_cancel_last, settings_alternative_button_order},
+    dialog_actions::{DialogActions, alternative_dialog_button_order, place_cancel_last, settings_alternative_button_order},
     error::{ErrorDomain, ErrorKind, ToolkitError},
     event_controller::{ClassHandlerSlot, ControllerError, EventController, EventControllerClass, PropagationPhase},
     gdk_device::GdkDeviceWindow, gdk_event::{GdkEvent, GdkEventMask, GdkEventType},
@@ -13,7 +13,7 @@ use crate::{
     settings::{SettingValue, Settings}, signal::{HandlerId, Signal},
     size_group::{SizeGroup, SizeGroupMode, SizeGroupRegistry}, text_attributes::{TextTagStyle, TextTagValue},
     widget::{Button, Label, LabelAttribute, LabelAttributes, WidgetChange, WidgetError, WidgetEventKind, WidgetNativeLifecycleKind, WidgetState},
-    widget_box::{WidgetBox, WidgetBoxChildId, WidgetBoxPack}, widget_layout::{WidgetAlignment, WidgetLayoutAxis},
+    widget_box::{WidgetBox, WidgetBoxChildId, WidgetBoxPack}, widget_layout::{WidgetAlignment, WidgetLayoutAxis, WidgetMargins},
     widget_object::{OwnedWidget, WidgetActivationConnection, WidgetObject},
     window::{Window, WindowChangeKind, WindowNative}, window_group::{WindowEnvironment, WindowGroup},
 };
@@ -249,11 +249,47 @@ struct WindowAction {
     _activation: Option<WidgetActivationConnection>,
 }
 
+/// Position of a dialog's footer buttons as a group.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DialogButtonAlignment {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+/// Optional artwork next to the dialog content, independent of the message type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DialogIcon {
+    Info,
+    Question,
+    Warning,
+    Error,
+}
+
+impl DialogIcon {
+    fn image(self) -> Result<OwnedWidget, ToolkitError> {
+        let svg: &[u8] = match self {
+            Self::Info => include_bytes!("../icons/ocaso/svg/dialog-information.svg"),
+            Self::Question => include_bytes!("../icons/ocaso/svg/dialog-question.svg"),
+            Self::Warning => include_bytes!("../icons/ocaso/svg/dialog-warning.svg"),
+            Self::Error => include_bytes!("../icons/ocaso/svg/edit-delete-permanent.svg"),
+        };
+        let pixels = crate::svg::SvgDocument::parse(svg).map_err(win_err)?
+            .render(96, 96, None).map_err(win_err)?;
+        let image = Image::new_from_scaled_pixels(Arc::new(pixels), crate::geometry::PixelDimensions::new(48, 48)?)?;
+        image.widget().set_visible(true)?;
+        Ok(OwnedWidget::new(image))
+    }
+}
+
 #[doc(hidden)]
 pub struct DialogWindowInner {
     window: Window,
     model: Dialog,
     body: WidgetBox,
+    content_row: WidgetBox,
+    image: RefCell<Option<(OwnedWidget, WidgetBoxChildId)>>,
     content: WidgetBox,
     button_box: ButtonBox,
     actions: WidgetBox,
@@ -355,6 +391,51 @@ impl DialogWindow {
     pub fn model(&self) -> Dialog { self.0.model.clone() }
     pub fn get_action_area(&self) -> WidgetBox { self.0.actions.clone() }
     pub fn get_action_button_box(&self) -> ButtonBox { self.0.button_box.clone() }
+    /// Align the footer without changing response order or header bar actions.
+    pub fn set_button_alignment(&self, alignment: DialogButtonAlignment) -> Result<(), ToolkitError> {
+        let rtl = self.0.actions.widget().direction() == crate::widget_layout::WidgetLayoutDirection::RightToLeft;
+        use DialogButtonAlignment::{Center, Left, Right};
+        self.0.button_box.set_layout(match (alignment, rtl) {
+            (Center, _) => ButtonBoxStyle::Center,
+            (Left, false) | (Right, true) => ButtonBoxStyle::Start,
+            (Right, false) | (Left, true) => ButtonBoxStyle::End,
+        })
+    }
+
+    /// Set a built-in icon, or remove the icon and its spacing with `None`.
+    pub fn set_icon(&self, icon: Option<DialogIcon>) -> Result<(), ToolkitError> {
+        self.set_image(icon.map(DialogIcon::image).transpose()?)
+    }
+
+    pub fn get_image(&self) -> Option<OwnedWidget> {
+        if self.0.window.widget().is_destroyed() { return None; }
+        self.0.image.borrow().as_ref().map(|(image, _)| image.clone())
+    }
+
+    /// Install a custom widget in the icon slot. The dialog owns the widget
+    /// and destroys it when it is replaced or removed.
+    pub fn set_image(&self, image: Option<OwnedWidget>) -> Result<(), ToolkitError> {
+        let row = &self.0.content_row;
+        row.widget().ensure_live()?;
+        let next = if let Some(img) = image {
+            let w = img.widget_state();
+            if self.get_image().is_some_and(|old| old.widget_state().shares_state_with(&w)) {
+                return Ok(());
+            }
+            let id = row.pack_start(img.clone(), false, false, 0).map_err(win_err)?;
+            w.set_alignment(WidgetLayoutAxis::Horizontal, WidgetAlignment::Center);
+            w.set_alignment(WidgetLayoutAxis::Vertical, WidgetAlignment::Center);
+            row.reorder_child(id, 0).map_err(win_err)?;
+            Some((img, id))
+        } else { None };
+        let old = self.0.image.replace(next);
+        if let Some((img, id)) = old {
+            row.remove(id).map_err(win_err)?;
+            img.widget_state().destroy();
+        }
+        Ok(())
+    }
+
     pub fn get_vbox(&self) -> WidgetBox { self.0.body.clone() }
     pub fn get_content_area(&self) -> WidgetBox { self.0.content.clone() }
     pub fn get_header_bar(&self) -> Option<HeaderBar> { self.0.header.clone() }
@@ -395,30 +476,34 @@ impl DialogWindow {
     }
 
     fn with_window(title: Option<&str>, use_header_bar: bool, window: Window) -> Result<Self, ToolkitError> {
-        let gap = DEFAULT_DIALOG_ACTION_GAP as i16;
         window.widget().set_constructed_type("GtkDialog", "window");
         window.set_title(title).map_err(win_err)?;
-        let body = WidgetBox::new(BoxOrientation::Vertical, gap);
+        // Both action placements share Window's title, controls and final corner clip.
+        let chrome = window.install_base_header_bar(title, true)?;
+        let body = WidgetBox::new(BoxOrientation::Vertical, 18);
+        body.widget().set_margins(WidgetMargins { left: 20, right: 20, top: 18, bottom: 18 });
+        let content_row = WidgetBox::new(BoxOrientation::Horizontal, 16);
         let content = WidgetBox::new(BoxOrientation::Vertical, 0);
         let button_box = ButtonBox::horizontal();
-        button_box.set_layout(ButtonBoxStyle::End).map_err(win_err)?;
+        button_box.set_layout(ButtonBoxStyle::Center)?;
         let actions = button_box.body();
-        actions.set_spacing(gap);
-        body.pack_start(OwnedWidget::new(content.clone()), true, true, 0).map_err(win_err)?;
+        actions.set_spacing(10);
+        body.pack_start(OwnedWidget::new(content_row.clone()), true, true, 0).map_err(win_err)?;
+        content_row.pack_start(OwnedWidget::new(content.clone()), true, true, 0).map_err(win_err)?;
         body.pack_end(OwnedWidget::new(button_box.clone()), false, true, 0).map_err(win_err)?;
-        for w in [body.widget(), content.widget(), actions.widget()] { w.set_visible(true)?; }
+        for w in [body.widget(), content_row.widget(), content.widget(), actions.widget()] { w.set_visible(true)?; }
+        actions.widget().set_no_show_all(use_header_bar)?;
         actions.widget().set_visible(!use_header_bar)?;
         window.set_child(Some(&OwnedWidget::new(body.clone()))).map_err(win_err)?;
         window.set_dialog_action_area(&actions.widget());
         let (header, header_size_group) = if use_header_bar {
-            let h = window.install_base_header_bar(title, true).map_err(win_err)?;
             let g = SizeGroupRegistry::new().create_group(SizeGroupMode::Horizontal).map_err(win_err)?;
-            (Some(h), Some(g))
+            (Some(chrome), Some(g))
         } else {
             (None, None)
         };
         let owner = Self(Rc::new(DialogWindowInner {
-            window, model: Dialog::new(), body, content, button_box, actions,
+            window, model: Dialog::new(), body, content_row, image: RefCell::new(None), content, button_box, actions,
             header, header_size_group, items: RefCell::new(Vec::new()),
             close: Signal::new(), close_after: Signal::new(),
             destroy_handler: Cell::new(None), delete_handler: Cell::new(None),
@@ -537,6 +622,7 @@ impl DialogWindow {
     pub fn add_button(&self, label: &str, response: ResponseId) -> Result<Button, ToolkitError> {
         check_text(Some(label))?;
         let button = Button::new_with_mnemonic(label);
+        if !self.use_header_bar() { button.widget().set_size_request(104, 36); }
         button.widget().set_can_default(true)?;
         button.widget().show()?;
         self.add_action_widget(OwnedWidget::new(button.clone()), response)?;
@@ -1067,13 +1153,10 @@ struct MessageState {
     has_primary_markup: bool,
     has_secondary_text: bool,
     kind: MessageType,
-    image: Option<OwnedWidget>,
-    image_admission: Option<WidgetBoxChildId>,
 }
 
 struct MessageInner {
     dialog: DialogWindow,
-    row: WidgetBox,
     area: WidgetBox,
     primary: Label,
     secondary: Label,
@@ -1092,6 +1175,24 @@ impl WidgetObject for MessageDialog {
 }
 
 impl MessageDialog {
+    /// A modal deletion prompt. Only an explicit Delete returns OK. The application
+    /// owns the data and decides what to remove in its response handler.
+    pub fn confirm_delete(parent: Option<&Window>, question: &str, explanation: &str) -> Result<Self, ToolkitError> {
+        let msg = Self::with_flags(
+            parent, DialogFlags { modal: true, destroy_with_parent: true, ..Default::default() },
+            MessageType::Warning, MessageButtons::None, question,
+        )?;
+        msg.set_secondary_text(Some(explanation))?;
+        let dialog = msg.dialog();
+        let tr = TranslationContext::new();
+        let translated = |s: &str| tr.translate(Some(GTK_COMPAT_TRANSLATION_DOMAIN), s).unwrap_or_else(|_| s.to_owned());
+        dialog.add_button(&translated("_Delete"), ResponseId::OK)?;
+        let cancel = dialog.add_button(&translated("_Cancel"), ResponseId::CANCEL)?;
+        dialog.set_default_response(ResponseId::CANCEL)?;
+        dialog.window().set_focus(Some(&OwnedWidget::new(cancel)))?;
+        Ok(msg)
+    }
+
     pub fn new(parent: Option<&Window>, kind: MessageType, buttons: MessageButtons, text: &str) -> Result<Self, ToolkitError> {
         Self::with_flags(parent, DialogFlags::default(), kind, buttons, text)
     }
@@ -1129,36 +1230,22 @@ impl MessageDialog {
         win.set_resizable(false);
         win.request_initial_hints(Some(GdkWindowTypeHint::Dialog), Some(true));
         win.widget().get_style_context().map_err(win_err)?.add_class("message-dialog").map_err(win_err)?;
-        if header_pref(&win.widget())? {
-            let tb = WidgetBox::new(BoxOrientation::Horizontal, 0);
-            tb.widget().set_size_request(-1, 16);
-            tb.widget().set_visible(true)?;
-            win.set_titlebar(Some(&OwnedWidget::new(tb))).map_err(win_err)?;
-        }
         win.set_transient_for(parent).map_err(win_err)?;
-        for vbox in [dialog.get_vbox(), dialog.get_content_area()] { vbox.set_spacing(20); }
-        if matches!(buttons, MessageButtons::Ok | MessageButtons::Close | MessageButtons::YesNo) {
-            dialog.get_action_button_box().set_layout(ButtonBoxStyle::Expand).map_err(win_err)?;
-        }
-        let row = WidgetBox::new(BoxOrientation::Horizontal, 30);
-        row.widget().set_margin_start(30);
-        row.widget().set_margin_end(30);
-        let area = WidgetBox::new(BoxOrientation::Vertical, 10);
+        let area = WidgetBox::new(BoxOrientation::Vertical, 8);
+        area.widget().set_alignment(WidgetLayoutAxis::Vertical, WidgetAlignment::Center);
         let (primary, secondary) = (Label::new(text), Label::new(""));
         for l in [&primary, &secondary] {
             l.set_line_wrap(true)?;
             l.set_selectable(true)?;
             l.set_max_width_chars(60);
-            l.widget().set_alignment(WidgetLayoutAxis::Horizontal, WidgetAlignment::Center);
+            l.set_xalign(0.0);
             l.widget().set_alignment(WidgetLayoutAxis::Vertical, WidgetAlignment::Start);
         }
-        secondary.widget().set_margin_bottom(2);
         secondary.widget().set_no_show_all(true)?;
         area.pack_start(OwnedWidget::new(primary.clone()), false, true, 0).map_err(win_err)?;
-        area.pack_start(OwnedWidget::new(secondary.clone()), true, true, 0).map_err(win_err)?;
-        row.pack_start(OwnedWidget::new(area.clone()), true, true, 0).map_err(win_err)?;
-        dialog.get_content_area().pack_start(OwnedWidget::new(row.clone()), false, false, 0).map_err(win_err)?;
-        for w in [primary.widget().clone(), area.widget(), row.widget()] { w.set_visible(true)?; }
+        area.pack_start(OwnedWidget::new(secondary.clone()), false, true, 0).map_err(win_err)?;
+        dialog.get_content_area().pack_start(OwnedWidget::new(area.clone()), true, true, 0).map_err(win_err)?;
+        for w in [primary.widget().clone(), area.widget()] { w.set_visible(true)?; }
         let actions: &[(&str, ResponseId)] = match buttons {
             MessageButtons::None => &[],
             MessageButtons::Ok => &[("_OK", ResponseId::OK)],
@@ -1177,13 +1264,15 @@ impl MessageDialog {
             MessageButtons::OkCancel => dialog.set_alternative_button_order(&[ResponseId::OK, ResponseId::CANCEL])?,
             _ => {}
         }
+        // An empty placeholder must never take up an icon column after show_all().
         let image = OwnedWidget::new(Image::new());
-        let img_id = Self::admit_image(&row, &image)?;
+        image.widget_state().set_no_show_all(true)?;
+        dialog.set_image(Some(image))?;
         let msg = Self(Rc::new(MessageInner {
-            dialog, row, area, primary, secondary, buttons,
+            dialog, area, primary, secondary, buttons,
             state: RefCell::new(MessageState {
                 has_primary_markup: false, has_secondary_text: false,
-                kind: MessageType::Other, image: Some(image), image_admission: Some(img_id),
+                kind: MessageType::Other,
             }),
         }));
         msg.set_message_type(kind)?;
@@ -1194,20 +1283,11 @@ impl MessageDialog {
     pub fn dialog(&self) -> DialogWindow { self.0.dialog.clone() }
     pub fn get_message_area(&self) -> WidgetBox { self.0.area.clone() }
     pub fn get_image(&self) -> Option<OwnedWidget> {
-        (!self.is_destroyed()).then(|| self.0.state.borrow().image.clone()).flatten()
+        self.0.dialog.get_image()
     }
     fn is_destroyed(&self) -> bool { self.0.dialog.window().widget().is_destroyed() }
     fn live(&self) -> Result<(), ToolkitError> {
         if self.is_destroyed() { Err(dlg_err(ErrorKind::Stale, "dialog window: stale")) } else { Ok(()) }
-    }
-
-    fn admit_image(row: &WidgetBox, image: &OwnedWidget) -> Result<WidgetBoxChildId, ToolkitError> {
-        let w = image.widget_state();
-        w.set_alignment(WidgetLayoutAxis::Horizontal, WidgetAlignment::Center);
-        w.set_alignment(WidgetLayoutAxis::Vertical, WidgetAlignment::Start);
-        let id = row.pack_start(image.clone(), false, false, 0).map_err(win_err)?;
-        row.reorder_child(id, 0).map_err(win_err)?;
-        Ok(id)
     }
 
     fn setup_primary_label_font(&self) -> Result<(), ToolkitError> {
@@ -1263,18 +1343,18 @@ impl MessageDialog {
 
     pub fn set_image(&self, image: Option<OwnedWidget>) -> Result<(), ToolkitError> {
         self.live()?;
-        let (old, old_id) = {
-            let mut s = self.0.state.borrow_mut();
-            (std::mem::replace(&mut s.image, image.clone()), s.image_admission.take())
-        };
-        if let Some(id) = old_id { self.0.row.remove(id).map_err(win_err)?; }
-        if let Some(old) = old { old.widget_state().destroy(); }
-        if let Some(img) = image {
-            let id = Self::admit_image(&self.0.row, &img)?;
-            self.0.state.borrow_mut().image_admission = Some(id);
-        }
+        self.0.dialog.set_image(image)?;
         self.0.state.borrow_mut().kind = MessageType::Other;
         Ok(())
+    }
+
+    /// Change the artwork without changing the title or message type.
+    pub fn set_icon(&self, icon: Option<DialogIcon>) -> Result<(), ToolkitError> {
+        self.0.dialog.set_icon(icon)
+    }
+
+    pub fn set_button_alignment(&self, alignment: DialogButtonAlignment) -> Result<(), ToolkitError> {
+        self.0.dialog.set_button_alignment(alignment)
     }
 
     pub fn set_message_type(&self, kind: MessageType) -> Result<(), ToolkitError> {
@@ -1288,7 +1368,9 @@ impl MessageDialog {
             MessageType::Error => Some("Error"),
             MessageType::Other => None,
         };
-        if let Ok(acc) = self.0.dialog.window().widget().get_accessible() {
+        let win = self.0.dialog.window();
+        if win.snapshot().title.is_none() { win.set_title(name)?; }
+        if let Ok(acc) = win.widget().get_accessible() {
             acc.set_role(AccessibleRole(2));
             if let Some(n) = name { acc.set_name(Some(n)); }
         }
@@ -1316,7 +1398,7 @@ impl MessageDialog {
             "secondary-use-markup" => MessageValue::Bool(s.has_secondary_text && self.0.secondary.use_markup()),
             "message-type" => MessageValue::Type(s.kind),
             "buttons" => MessageValue::Buttons(self.0.buttons),
-            "image" => MessageValue::Image(s.image.clone().filter(|_| !self.is_destroyed())),
+            "image" => MessageValue::Image(self.get_image()),
             "message-area" => MessageValue::Area(self.get_message_area()),
             _ => return None,
         })
@@ -1324,99 +1406,5 @@ impl MessageDialog {
 }
 
 #[cfg(test)]
-mod action_order_tests {
-    use super::*;
-
-    fn responses(dialog: &DialogWindow) -> Vec<ResponseId> {
-        dialog
-            .get_action_area()
-            .snapshot()
-            .children
-            .iter()
-            .map(|child| dialog.get_response_for_widget(&child.widget).unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn translated_cancel_stays_last_without_changing_actions() {
-        let dialog = DialogWindow::new(None, false).unwrap();
-        let buttons = dialog
-            .add_buttons(&[
-                ("Cancelar", ResponseId::CANCEL),
-                ("Preview", ResponseId::APPLY),
-                ("Print", ResponseId::OK),
-            ])
-            .unwrap();
-        dialog.set_default_response(ResponseId::OK).unwrap();
-        assert_eq!(
-            responses(&dialog),
-            [ResponseId::APPLY, ResponseId::OK, ResponseId::CANCEL]
-        );
-        assert!(
-            dialog
-                .window()
-                .get_default_button()
-                .unwrap()
-                .widget()
-                .shares_state_with(&buttons[2].widget())
-        );
-        let received = Rc::new(Cell::new(ResponseId::NONE));
-        let result = received.clone();
-        dialog.connect_response(move |(_, response)| result.set(*response));
-        buttons[0].clicked().unwrap();
-        assert_eq!(received.get(), ResponseId::CANCEL);
-        buttons[2].clicked().unwrap();
-        assert_eq!(received.get(), ResponseId::OK);
-    }
-
-    #[test]
-    fn header_places_cancel_at_outer_edge_even_when_added_last() {
-        use crate::header_bar::HeaderBarPack;
-        let dialog = DialogWindow::new_with_buttons(
-            None,
-            true,
-            &[("Open", ResponseId::ACCEPT), ("Cancel", ResponseId::CANCEL)],
-        )
-        .unwrap();
-        let snapshot = dialog.get_header_bar().unwrap().snapshot();
-        let end: Vec<_> = snapshot
-            .children
-            .iter()
-            .filter(|child| child.pack == HeaderBarPack::End)
-            .filter_map(|child| dialog.get_response_for_widget(&child.body.widget))
-            .collect();
-        assert_eq!(end, [ResponseId::CANCEL, ResponseId::ACCEPT]);
-    }
-
-    #[test]
-    fn message_and_info_bar_group_actions_at_end() {
-        let message = MessageDialog::new(
-            None,
-            MessageType::Question,
-            MessageButtons::OkCancel,
-            "Continue?",
-        )
-        .unwrap();
-        let dialog = message.dialog();
-        assert_eq!(responses(&dialog), [ResponseId::OK, ResponseId::CANCEL]);
-        assert_eq!(
-            dialog.get_action_button_box().get_layout(),
-            crate::button_box::ButtonBoxStyle::End
-        );
-        let bar = crate::info_bar::InfoBar::new().unwrap();
-        let (_, cancel) = bar.add_button("Cancel", ResponseId::CANCEL).unwrap();
-        bar.add_button("Retry", ResponseId::OK).unwrap();
-        let row = bar.get_action_area().snapshot();
-        assert_eq!(
-            row.orientation,
-            crate::box_layout::BoxOrientation::Horizontal
-        );
-        assert!(
-            row.children
-                .last()
-                .unwrap()
-                .widget
-                .shares_state_with(&cancel.widget())
-        );
-    }
-}
+#[path = "../tests/unit/dialog_action_order.rs"]
+mod action_order_tests;

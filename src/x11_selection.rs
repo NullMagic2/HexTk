@@ -1524,10 +1524,7 @@ impl X11SelectionSession {
                 .connection
                 .change_peer_property(peer, property, kind, &data)?;
             let length = bytes.len();
-            return Ok(match self.accepted(&[write])? {
-                true => Conversion::Direct(length),
-                false => Conversion::Refused,
-            });
+            return Ok(if self.accepted(&[write])? { Conversion::Direct(length) } else { Conversion::Refused });
         }
         if self.sends.len() >= X11_SELECTION_SEND_SLOTS
             || chunk == 0
@@ -2412,10 +2409,8 @@ fn run(shared: &Shared, mut session: X11SelectionSession) {
                 session.finish_multiple(X11MultipleStatus::Failed(error.clone()));
             }
             waiting.deliver(&mut session);
-            for responder in [waiting.receive, waiting.store, waiting.time] {
-                if let Some(responder) = responder {
-                    responder.finish(Err(error.clone()));
-                }
+            for responder in [waiting.receive, waiting.store, waiting.time].into_iter().flatten() {
+                responder.finish(Err(error.clone()));
             }
             return terminate(shared, error);
         }

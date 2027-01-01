@@ -339,7 +339,7 @@ fn font_setting_number(number: &str, minimum_exponent: i64, maximum_exponent: i6
     Some(f64::from_bits((u64::from(negative) << 63) | ((bin_exp + 1023) as u64) << 52 | (sig & ((1u64 << 52) - 1))))
 }
 
-fn font_size_string(size: i32) -> String {
+pub(crate) fn font_size_string(size: i32) -> String {
     let value = f64::from(size) / f64::from(TEXT_FONT_SCALE);
     let eps = 0.5 / f64::from(TEXT_FONT_SCALE);
     let (lower, upper) = (value - eps, value + eps);

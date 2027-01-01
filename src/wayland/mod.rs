@@ -73,7 +73,8 @@ use ffi::{
     ZWLR_LAYER_SURFACE_ANCHOR_RIGHT, ZWLR_LAYER_SURFACE_ANCHOR_TOP,
     ZWLR_LAYER_SURFACE_V1_INTERFACE, ZXDG_DECORATION_MANAGER_V1_INTERFACE,
     ZXDG_OUTPUT_MANAGER_V1_INTERFACE, ZXDG_OUTPUT_V1_INTERFACE,
-    ZXDG_TOPLEVEL_DECORATION_V1_INTERFACE, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE,
+    ZXDG_TOPLEVEL_DECORATION_V1_INTERFACE, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE,
+    ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE,
     adopt_nonblocking_fd, close, create_nonblocking_pipe, mmap, munmap, poll, wl_fixed_to_f64,
 };
 use shm::{ShmSlot, ShmSurface};
@@ -144,6 +145,8 @@ struct WaylandSurfaceRegistryInner {
     shadowed: HashSet<u32>,
     server_decorations: bool,
     frame_depth: usize,
+    #[cfg(feature = "render-diagnostics")]
+    commits: HashMap<u32, u64>,
 }
 
 #[derive(Clone, Default)]
@@ -176,12 +179,22 @@ impl WaylandSurfaceRegistry {
     pub fn remove(&self, id: u32) {
         if let Ok(mut g) = self.inner.lock() {
             g.handles.remove(&id);
+            #[cfg(feature = "render-diagnostics")]
+            g.commits.remove(&id);
             g.gpu_bound.remove(&id);
             g.shadowed.remove(&id);
         }
     }
     pub fn get(&self, id: u32) -> Option<WaylandSurfaceHandles> {
         self.inner.lock().ok()?.handles.get(&id).copied()
+    }
+    #[cfg(feature = "render-diagnostics")]
+    fn record_commit(&self, id: u32) {
+        if let Ok(mut g) = self.inner.lock() { *g.commits.entry(id).or_default() += 1; }
+    }
+    #[cfg(feature = "render-diagnostics")]
+    pub(crate) fn commits(&self, id: u32) -> u64 {
+        self.inner.lock().ok().and_then(|g| g.commits.get(&id).copied()).unwrap_or(0)
     }
     pub(crate) fn mark_gpu_bound(&self, id: u32) {
         if let Ok(mut g) = self.inner.lock() { g.gpu_bound.insert(id); }
@@ -577,7 +590,7 @@ struct WindowEntry {
     geometry: X11WindowGeometry,
     events: X11EventMask,
     input_only: bool, pass_through: bool, override_redirect: bool,
-    menu: bool, alpha: bool, mapped: bool,
+    menu: bool, decorated: bool, alpha: bool, mapped: bool,
     cursor: Option<u32>,
     children: Vec<u32>,
     role: Option<WlSurfaceRole>,
@@ -588,7 +601,7 @@ impl WindowEntry {
            input_only: bool, override_redirect: bool, alpha: bool, mapped: bool) -> Self {
         Self {
             transient_for: None, _id: id, parent, geometry, events, input_only,
-            pass_through: false, override_redirect, menu: false, alpha, mapped,
+            pass_through: false, override_redirect, menu: false, decorated: true, alpha, mapped,
             cursor: None, children: Vec::new(), role: None,
         }
     }
@@ -1278,9 +1291,6 @@ impl WaylandState {
                     self.wl.create(self.decoration_mgr, 1, &ZXDG_TOPLEVEL_DECORATION_V1_INTERFACE,
                         &mut [WlArgument::new_id(), WlArgument::obj(xdg_toplevel.cast())])
                 };
-                if !decoration.is_null() {
-                    unsafe { self.wl.call(decoration, 1, &mut [WlArgument::uint(ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE)]) };
-                }
             }
         }
         self.surface_to_win.insert(wl_surface as usize, win_id);
@@ -1471,9 +1481,33 @@ impl WaylandState {
             .draw(&self.wl, &globals, (size[0], size[1], scale, role.activated));
     }
 
+    fn set_window_decorated(&mut self, win_id: u32, decorated: bool) {
+        let Some(entry) = self.windows.get_mut(&win_id) else { return };
+        if entry.decorated == decorated { return; }
+        entry.decorated = decorated;
+        let Some(role) = entry.role.as_ref() else { return };
+        if role.decoration.is_null() { return; }
+        let mode = if decorated {
+            ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE
+        } else {
+            ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+        };
+        unsafe {
+            self.wl.call(role.decoration, 1, &mut [WlArgument::uint(mode)]);
+            if entry.mapped && !role.wl_surface.is_null() {
+                self.wl.call(role.wl_surface, 6, &mut []);
+                (self.wl.display_flush)(self.display);
+            }
+        }
+    }
+
     fn synthesize_property_reply(&mut self, win_id: u32, prop_name: &[u8]) -> Option<X11PropertyReply> {
         let owner = self.owner;
         let (prop_type, words) = match prop_name {
+            b"_MOTIF_WM_HINTS" => {
+                let decorated = self.windows.get(&win_id)?.decorated;
+                (self.intern_atom_bytes(b"_MOTIF_WM_HINTS"), vec![2, 0, u32::from(decorated), 0, 0])
+            }
             b"WM_TRANSIENT_FOR" | b"_NET_ACTIVE_WINDOW" => {
                 let id = if prop_name == b"WM_TRANSIENT_FOR" {
                     self.windows.get(&win_id)?.transient_for?
@@ -2896,11 +2930,10 @@ impl WaylandConnection {
                 || Self::drain_display_once(wl, disp, closed),
                 WAYLAND_PIPE_CHUNKS_PER_TURN,
             );
-            if self.state.closed { return; }
         } else {
             let _ = Self::drain_display_once(&self.state.wl, self.state.display, &mut self.state.closed);
-            if self.state.closed { return; }
         }
+        if self.state.closed { return; }
 
         let focus = self.state.keyboard_grab_win.or(self.state.keyboard_focus_win);
         let mods = self.state.current_modifiers();
@@ -2913,6 +2946,8 @@ impl WaylandConnection {
         for (&id, entry) in &mut state.windows {
             if let Some(role) = &mut entry.role && entry.mapped && role.configured && !state.surfaces.is_gpu_bound(id) {
                 if role.shm.retry_pending(&state.wl, state.shm, role.wl_surface, role.scale).unwrap_or(false) {
+                    #[cfg(feature = "render-diagnostics")]
+                    state.surfaces.record_commit(id);
                     committed = true;
                 }
                 if let Some(shadow) = role.shadow.as_mut() && shadow.retry(&state.wl, state.shm) {
@@ -3024,7 +3059,7 @@ impl WaylandConnection {
                 }))
             }
             O::WindowHint { window, operation } => {
-                use crate::x11::X11WindowHintOperation::{Delete, Replace};
+                use crate::x11::X11WindowHintOperation::{Delete, EditWords, Replace};
                 match &operation {
                     Replace { name, data, .. } if name.as_bytes() == b"_NET_WM_NAME" => {
                         if let Ok(title) = std::str::from_utf8(data.encoded()) { self.state.set_toplevel_title(window.id(), title); }
@@ -3032,6 +3067,27 @@ impl WaylandConnection {
                     }
                     Delete { name } if name.as_bytes() == b"_NET_WM_NAME" => {
                         self.state.set_toplevel_title(window.id(), "");
+                        return Ok(R::WindowHintSet);
+                    }
+                    EditWords { name, edits, flags, clear_flags, .. } if name.as_bytes() == b"_MOTIF_WM_HINTS" => {
+                        if (flags & 2) != 0 && let Some(&(_, v)) = edits.iter().rev().find(|(i, _)| *i == 2) {
+                            self.state.set_window_decorated(window.id(), v != 0);
+                        } else if (clear_flags & 2) != 0 {
+                            self.state.set_window_decorated(window.id(), true);
+                        }
+                        return Ok(R::WindowHintSet);
+                    }
+                    Replace { name, data, .. } if name.as_bytes() == b"_MOTIF_WM_HINTS" => {
+                        let b = data.encoded();
+                        if b.len() >= 12 {
+                            let flags = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                            let dec = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+                            if (flags & 2) != 0 { self.state.set_window_decorated(window.id(), dec != 0); }
+                        }
+                        return Ok(R::WindowHintSet);
+                    }
+                    Delete { name } if name.as_bytes() == b"_MOTIF_WM_HINTS" => {
+                        self.state.set_window_decorated(window.id(), true);
                         return Ok(R::WindowHintSet);
                     }
                     _ => {}
@@ -3134,15 +3190,28 @@ impl WaylandConnection {
                     role.publish_app_id(&self.state.wl);
                     self.state.sync_toplevel_parent(id);
                 }
-                let (mut needs_commit, mut override_redirect, mut was_configured) = (ptr::null_mut(), false, false);
+                let (mut needs_commit, mut override_redirect, mut was_configured, mut dec_mode) = (ptr::null_mut(), false, false, None);
                 if let Some(entry) = self.state.windows.get_mut(&id) {
                     entry.mapped = true;
                     override_redirect = entry.override_redirect;
                     if let Some(role) = entry.role.as_ref() {
                         (needs_commit, was_configured) = (role.wl_surface, role.configured);
+                        if !role.decoration.is_null() {
+                            dec_mode = Some((
+                                role.decoration,
+                                if entry.decorated {
+                                    ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE
+                                } else {
+                                    ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+                                },
+                            ));
+                        }
                     }
                 }
                 if !needs_commit.is_null() {
+                    if let Some((decoration, mode)) = dec_mode {
+                        unsafe { self.state.wl.call(decoration, 1, &mut [WlArgument::uint(mode)]) };
+                    }
                     self.state.apply_surface_scale_and_geometry(id, was_configured);
                     self.state.sync_shadow(id);
                     unsafe {
@@ -3394,11 +3463,13 @@ impl WaylandConnection {
                 let (win_w, win_h) = (u32::from(entry.geometry.width).max(1), u32::from(entry.geometry.height).max(1));
                 let alpha = entry.alpha || entry.override_redirect || s.surfaces.has_shadow(anc_id);
                 let role = entry.role.as_mut().ok_or_else(|| err_invalid("Wayland window has no surface role"))?;
-                role.shm.present_rect(
+                let _committed = role.shm.present_rect(
                     &s.wl, shm_proxy, role.wl_surface, win_w, win_h, role.scale, alpha,
                     !role.configured || s.surfaces.in_frame(), window.id() != anc_id && !entry.override_redirect,
                     upload_pixels, upload_w, upload_h, upload_x, upload_y,
                 ).map_err(|_| err_unsupported("wl_shm surface presentation failed"))?;
+                #[cfg(feature = "render-diagnostics")]
+                if _committed { s.surfaces.record_commit(anc_id); }
                 Ok(R::SurfaceUploaded(Some(self.state.next_request(72))))
             }
         }
@@ -3676,259 +3747,13 @@ fn fallback_evdev_keysym(x11_kc: u8) -> (u32, u32) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::ffi::WaylandClientLib;
-    use super::probe_wayland_display;
-    use std::ffi::CStr;
-
-    #[test]
-    fn wayland_client_interfaces_resolve_to_valid_structs() {
-        let Ok(wl) = WaylandClientLib::load() else {
-            return;
-        };
-        unsafe {
-            let check = |ptr: *const super::ffi::WlInterface, expected: &str| {
-                assert!(!ptr.is_null(), "interface {expected} pointer was null");
-                let name = CStr::from_ptr((*ptr).name).to_str().expect("utf8 iface name");
-                assert_eq!(name, expected);
-            };
-            check(wl.wl_registry_interface, "wl_registry");
-            check(wl.wl_compositor_interface, "wl_compositor");
-            check(wl.wl_shm_interface, "wl_shm");
-            check(wl.wl_shm_pool_interface, "wl_shm_pool");
-            check(wl.wl_buffer_interface, "wl_buffer");
-            check(wl.wl_surface_interface, "wl_surface");
-            check(wl.wl_seat_interface, "wl_seat");
-            check(wl.wl_pointer_interface, "wl_pointer");
-            check(wl.wl_keyboard_interface, "wl_keyboard");
-            check(wl.wl_output_interface, "wl_output");
-            check(
-                wl.wl_data_device_manager_interface,
-                "wl_data_device_manager",
-            );
-            check(wl.wl_data_device_interface, "wl_data_device");
-            check(wl.wl_data_source_interface, "wl_data_source");
-            check(wl.wl_data_offer_interface, "wl_data_offer");
-        }
-        // Non-existent socket cleanly returns false without crashing.
-        assert!(!probe_wayland_display(Some("hextk-nonexistent-wayland-socket-999")));
-    }
-
-    #[test]
-    fn wayland_configure_never_double_scales_physical_geometry() {
-        // 1420x860 logical at scale 2 => 2840x1720 physical.
-        // Compositor sends (0, 0) ("client chooses size"): must stay 2840x1720, NOT 5680x3440!
-        assert_eq!(
-            super::resolve_configured_physical_size((2840, 1720), (0, 0), 2),
-            (2840, 1720)
-        );
-        // Compositor sends explicit logical size 1200x700 at scale 2 => 2400x1400 physical.
-        assert_eq!(
-            super::resolve_configured_physical_size((2840, 1720), (1200, 700), 2),
-            (2400, 1400)
-        );
-        // Subsequent unmaximize configure with (0, 0) keeps current physical size untouched.
-        assert_eq!(
-            super::resolve_configured_physical_size((2400, 1400), (0, 0), 2),
-            (2400, 1400)
-        );
-        // Scale 1x preserves exact logical dimensions.
-        assert_eq!(
-            super::resolve_configured_physical_size((1420, 860), (1024, 768), 1),
-            (1024, 768)
-        );
-    }
-
-    #[test]
-    fn wayland_surface_registry_tracks_server_decorations() {
-        let reg = super::WaylandSurfaceRegistry::default();
-        assert!(!reg.supports_server_decorations());
-        reg.set_server_decorations(true);
-        assert!(reg.supports_server_decorations());
-        reg.set_server_decorations(false);
-        assert!(!reg.supports_server_decorations());
-    }
-}
+#[path = "../../tests/unit/wayland.rs"]
+mod tests;
 
 #[cfg(test)]
-mod frame_batch_tests {
-    use super::*;
+#[path = "../../drawing_tests/unit/wayland_frame_batch.rs"]
+mod frame_batch_tests;
 
-    #[test]
-    fn nested_frames_defer_release_until_outer_drop() {
-        let surfaces = WaylandSurfaceRegistry::default();
-        let outer = surfaces.begin_frame().unwrap();
-        let inner = surfaces.begin_frame().unwrap();
-        drop(inner);
-        assert!(surfaces.in_frame());
-        drop(outer);
-        assert!(!surfaces.in_frame());
-    }
-}
-
-#[test]
-fn key_repeat_obeys_delay_release_focus_and_rate() {
-    use std::time::{Duration, Instant};
-    let mut repeat = KeyRepeat::default();
-    let now = Instant::now();
-    let at = |ms| now + Duration::from_millis(ms);
-    let mut key = X11InputEvent {
-        kind: X11InputKind::KeyPress, detail: 116, window: 8, root: 1, child: 0,
-        time_ms: 10, root_x: 0, root_y: 0, x: 0, y: 0, state: 0, same_screen: true,
-    };
-    repeat.configure(25, 400);
-    repeat.key(key, true, 0, now);
-    assert!(repeat.due(at(399), Some(8), 0).is_none());
-    let event = repeat.due(at(400), Some(8), 1).unwrap();
-    assert_eq!((event.time_ms, event.state), (410, 1));
-    assert!(repeat.due(at(439), Some(8), 0).is_none());
-    assert!(repeat.due(at(440), Some(8), 0).is_some());
-    assert!(repeat.due(at(900), Some(8), 0).is_some());
-    assert!(repeat.due(at(901), Some(8), 0).is_none());
-    repeat.key(X11InputEvent { kind: X11InputKind::KeyRelease, ..key }, false, 0, at(902));
-    assert!(repeat.due(at(960), Some(8), 0).is_none());
-    for detail in [22, 38, 65, 111, 113, 114, 116, 119] {
-        key.detail = detail;
-        repeat.key(key, true, 0, now);
-        assert!(repeat.due(at(400), Some(8), 0).is_some());
-        assert!(repeat.due(at(450), None, 0).is_none());
-        assert!(repeat.due(at(500), Some(8), 0).is_none());
-    }
-    key.detail = 38;
-    repeat.key(key, false, 0, now);
-    assert!(repeat.due(at(400), Some(8), 0).is_none());
-    repeat.key(X11InputEvent { state: 4, ..key }, true, 0, now);
-    assert!(repeat.due(at(400), Some(8), 4).is_none());
-    repeat.key(X11InputEvent { state: 4, detail: 22, ..key }, true, 0, now);
-    assert!(repeat.due(at(400), Some(8), 4).is_some());
-    for (detail, sym) in [(113, 0xff51), (114, 0xff53)] {
-        key.detail = detail;
-        key.state = ACCEL_ALT as u16;
-        repeat.key(key, true, sym, now);
-        assert!(repeat.due(at(400), Some(8), key.state).is_some());
-        assert!(repeat.due(at(440), Some(8), key.state | ACCEL_SHIFT as u16).is_some());
-        assert!(repeat.due(at(480), Some(8), 0).is_none());
-    }
-    repeat.key(key, true, 0xff52, now);
-    assert!(repeat.due(at(400), Some(8), key.state).is_none());
-    repeat.configure(0, 400);
-    repeat.key(key, true, 0, now);
-    assert!(repeat.due(at(500), Some(8), 0).is_none());
-}
-
-#[test]
-fn history_shortcuts_repeat_until_the_chord_changes() {
-    use crate::accelerator::ACCEL_LOCK;
-    use std::time::{Duration, Instant};
-    let mut repeat = KeyRepeat::default();
-    repeat.configure(25, 400);
-    let now = Instant::now();
-    let at = |ms| now + Duration::from_millis(ms);
-    // A remapped key should follow its symbol, not its physical position.
-    let mut key = X11InputEvent {
-        kind: X11InputKind::KeyPress, detail: 38, window: 8, root: 1, child: 0,
-        time_ms: 10, root_x: 0, root_y: 0, x: 0, y: 0, state: 0, same_screen: true,
-    };
-    for (symbol, extra) in [('z', 0), ('y', 0), ('z', ACCEL_SHIFT), ('Y', ACCEL_LOCK)] {
-        key.state = (ACCEL_CONTROL | extra) as u16;
-        repeat.key(key, true, symbol.into(), now);
-        assert!(repeat.due(at(399), Some(8), key.state).is_none());
-        for ms in [400, 440] {
-            let event = repeat.due(at(ms), Some(8), key.state).unwrap();
-            assert_eq!((event.detail, event.state), (key.detail, key.state));
-        }
-        assert!(repeat.due(at(480), Some(8), 0).is_none());
-        assert!(repeat.due(at(520), Some(8), key.state).is_none());
-    }
-    for (symbol, extra) in [('s', 0), ('v', 0), ('y', ACCEL_SHIFT), ('z', ACCEL_ALT), ('z', ACCEL_MOD4)] {
-        key.state = (ACCEL_CONTROL | extra) as u16;
-        repeat.key(key, true, symbol.into(), now);
-        assert!(repeat.due(at(400), Some(8), key.state).is_none());
-    }
-    key.state = (ACCEL_CONTROL | ACCEL_SHIFT) as u16;
-    repeat.key(key, true, 'z'.into(), now);
-    assert!(repeat.due(at(400), Some(8), ACCEL_CONTROL as u16).is_none());
-}
-
-#[test]
-fn wayland_dnd_bridge_fans_out_to_multiple_listeners_and_caps_queue() {
-    let bridge = WaylandDndBridge::default();
-    let seen_a = Arc::new(Mutex::new(Vec::new()));
-    let seen_b = Arc::new(Mutex::new(Vec::new()));
-    let seen_cb = Arc::new(Mutex::new(Vec::new()));
-
-    let a_clone = Arc::clone(&seen_a);
-    let id_a = bridge.add_event_listener(Arc::new(move |ev| {
-        a_clone.lock().unwrap().push(ev);
-    }));
-    let b_clone = Arc::clone(&seen_b);
-    let id_b = bridge.add_event_listener(Arc::new(move |ev| {
-        b_clone.lock().unwrap().push(ev);
-    }));
-    let cb_clone = Arc::clone(&seen_cb);
-    bridge.set_event_callback(Some(Arc::new(move |ev| {
-        cb_clone.lock().unwrap().push(ev);
-    })));
-    assert_ne!(id_a, 0);
-    assert_ne!(id_b, 0);
-    assert_ne!(id_a, id_b);
-
-    let seq = vec![
-        WaylandDndEvent::Enter {
-            window_id: 7,
-            serial: 99,
-            x: 12.5,
-            y: 34.25,
-            mimes: vec!["text/uri-list".to_owned()],
-            source_actions: WL_DND_ACTION_COPY,
-            selected_action: WL_DND_ACTION_COPY,
-        },
-        WaylandDndEvent::Motion {
-            window_id: 7,
-            time_ms: 120,
-            x: 20.0,
-            y: 40.0,
-        },
-        WaylandDndEvent::Drop { window_id: 7 },
-        WaylandDndEvent::Leave { window_id: 7 },
-    ];
-    for ev in &seq {
-        bridge.emit_event(ev.clone());
-    }
-
-    assert_eq!(*seen_a.lock().unwrap(), seq);
-    assert_eq!(*seen_b.lock().unwrap(), seq);
-    assert_eq!(*seen_cb.lock().unwrap(), seq);
-    assert_eq!(bridge.poll_events(), seq);
-    assert!(bridge.poll_events().is_empty());
-
-    assert!(bridge.remove_event_listener(id_a));
-    assert!(!bridge.remove_event_listener(id_a));
-    bridge.emit_event(WaylandDndEvent::Leave { window_id: 7 });
-    assert_eq!(seen_a.lock().unwrap().len(), 4);
-    assert_eq!(seen_b.lock().unwrap().len(), 5);
-    assert_eq!(seen_cb.lock().unwrap().len(), 5);
-    let _ = bridge.poll_events();
-
-    assert!(bridge.remove_event_listener(id_b));
-    bridge.set_event_callback(None);
-    for i in 0..1200u32 {
-        bridge.emit_event(WaylandDndEvent::Motion {
-            window_id: 7,
-            time_ms: i,
-            x: f64::from(i),
-            y: 0.0,
-        });
-    }
-    let drained = bridge.poll_events();
-    assert_eq!(drained.len(), 1024);
-    assert_eq!(
-        drained.first(),
-        Some(&WaylandDndEvent::Motion {
-            window_id: 7,
-            time_ms: 176,
-            x: 176.0,
-            y: 0.0,
-        })
-    );
-}
+#[cfg(test)]
+#[path = "../../tests/unit/wayland_input.rs"]
+mod input_tests;

@@ -505,9 +505,8 @@ impl PriorityPipeScheduler {
 
             if pump.pos < pump.len {
                 match pump.stream.try_write(&pump.buf[pump.pos..pump.len]) {
-                    Ok(Some(0)) => {
+                    Ok(Some(0)) | Err(_) => {
                         report.failed_pumps += 1;
-                        continue;
                     }
                     Ok(Some(wrote)) => {
                         pump.pos += wrote;
@@ -519,9 +518,6 @@ impl PriorityPipeScheduler {
                     }
                     Ok(None) => {
                         self.pumps.push_back(pump);
-                    }
-                    Err(_) => {
-                        report.failed_pumps += 1;
                     }
                 }
             }

@@ -330,6 +330,7 @@ impl WidgetClass for ViewportWidgetClass {
     fn adjust_size_request(&self, w: &WidgetState, a: WidgetLayoutAxis, r: WidgetAxisSize) -> Result<WidgetAxisSize, ToolkitError> {
         adjust_container_size_request(w, a, r)
     }
+    fn raster_child_clip(&self) -> Option<PixelRect> { Some(self.owner()?.allocation()?.clip) }
     fn raster_child_window_origin(&self, _: &WidgetState, _: &WidgetState) -> Option<WidgetWindowOrigin> {
         let (view, bin) = self.owner()?.native_geometry().ok()?;
         Some(WidgetWindowOrigin { x: view.x.checked_add(bin.x)?, y: view.y.checked_add(bin.y)? })
@@ -503,6 +504,15 @@ impl Viewport {
         let Some(clip) = draw.context.clip.intersection(geometry.clip) else { return Ok(()); };
         let mut ctx = draw.context.clone();
         ctx.clip = clip;
+        // Native scrolling moves the bin window. On a shared surface the container
+        // adds the viewport's origin, so apply just the content offset here.
+        if self.inner.native.borrow().is_none() {
+            let outer = draw.widget.allocation();
+            ctx = ctx.translated(
+                geometry.content.x() - i64::from(outer.x),
+                geometry.content.y() - i64::from(outer.y),
+            )?;
+        }
         self.as_container().propagate_draw(&child, &ctx, None)
             .map_err(|e| ToolkitError::message(ErrorDomain::Layout, ErrorKind::Render, format!("viewport: child draw: {:?}", Box::new(e))))
     }
@@ -705,7 +715,7 @@ impl Viewport {
 
     fn move_native_bin(&self) -> Result<(), ToolkitError> {
         if !self.child().is_some_and(|c| c.widget_state().is_visible()) { return Ok(()); }
-        let Some((_, view, bin)) = self.native_windows() else { return Ok(()); };
+        let Some((_, view, bin)) = self.native_windows() else { return self.widget().queue_draw(); };
         let coord = |v: f64| -> Result<f64, ToolkitError> {
             if !v.is_finite() || v < f64::from(i32::MIN) || v > f64::from(i32::MAX) {
                 Err(ToolkitError::new(ErrorDomain::Window, ErrorKind::InvalidGeometry, "gdk window: coordinate range"))

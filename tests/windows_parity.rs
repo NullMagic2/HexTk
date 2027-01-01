@@ -14,16 +14,13 @@ use hex_toolkit::effects::{
 };
 use hex_toolkit::gdk_drag::{GdkDragOffer, GdkDragProtocol};
 use hex_toolkit::gdk_program::GdkProgram;
-use hex_toolkit::geometry::PixelDimensions;
 use hex_toolkit::gpu::{GpuPreference, available_gpu_backends, gpu_preference, probe_gpu};
 use hex_toolkit::motion::{MotionSettings, current_motion_settings, set_motion_settings};
-use hex_toolkit::scaling::ScaleFactor;
-use hex_toolkit::surface::RgbaPixel;
 use hex_toolkit::theme::{AccentColor, Theme, ThemeVariant, current_theme, set_theme};
-use hex_toolkit::widget::Button;
-use hex_toolkit::widget_object::{OwnedWidget, WidgetObject};
-use hex_toolkit::window_group::WindowEnvironment;
-use hex_toolkit::{HeaderBar, OffscreenWindow, Win32SurfaceHandles, Window, probe_win32_display};
+use hex_toolkit::{Win32SurfaceHandles, probe_win32_display};
+
+#[path = "../drawing_tests/windows_parity.rs"]
+mod drawing;
 
 #[test]
 fn win32_backend_selection_and_display_probe_are_well_defined() {
@@ -73,35 +70,6 @@ fn gpu_probe_and_preference_tiers_succeed_without_panicking() {
     ] {
         let _ = probe_gpu(tier);
     }
-}
-
-#[test]
-fn hidpi_fractional_offscreen_render_and_csd_titlebar_work_at_100_to_200_percent() {
-    let env = WindowEnvironment::new();
-    let offscreen = OffscreenWindow::with_environment(&env).expect("create offscreen window");
-    let button = Button::new("Windows Parity");
-    button.widget().show_all().expect("show button");
-    offscreen.add_child(&OwnedWidget::new(button)).expect("add button");
-    offscreen.widget().show_all().expect("show offscreen");
-
-    for (num, den) in [(1, 1), (5, 4), (3, 2), (7, 4), (2, 1)] {
-        let scale = ScaleFactor::new(num, den).expect("valid fractional scale");
-        offscreen.render_at_scale(scale).expect("render at fractional DPI scale");
-        let pixbuf = offscreen.get_pixbuf().expect("pixbuf").expect("surface present");
-        assert!(pixbuf.surface().dimensions().width() > 0);
-        assert!(pixbuf.surface().dimensions().height() > 0);
-        let _ = RgbaPixel::TRANSPARENT;
-    }
-
-    let csd = Window::new();
-    csd.set_title(Some("HexTk Win11 CSD")).expect("set title");
-    let header = HeaderBar::new().expect("create HeaderBar");
-    let _ = header.set_title(Some("HexTk Win11 CSD"));
-    csd.set_titlebar(Some(&OwnedWidget::new(header)))
-        .expect("install CSD HeaderBar");
-    assert!(csd.snapshot().client_decorations_requested());
-    assert_eq!(csd.snapshot().title.as_deref(), Some("HexTk Win11 CSD"));
-    let _ = PixelDimensions::new(640, 480).expect("valid dims");
 }
 
 #[test]

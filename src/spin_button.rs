@@ -180,6 +180,13 @@ struct SpinPanelIcon {
 }
 
 #[derive(Default)]
+struct SpinMetricCache {
+    panel_styles: [Option<(WidgetPathState, crate::css::CssComputedStyle)>; 2],
+    widget_insets: Option<(WidgetPathState, [i64; 4])>,
+    numeric_width: Option<(WidgetPathState, u64, u64, u32, u32)>,
+}
+
+#[derive(Default)]
 struct SpinPanels {
     outer: Cell<[Option<GdkRectangle>; 2]>,
     windows: RefCell<Vec<(SpinButtonPanel, GdkWindow)>>,
@@ -189,6 +196,7 @@ struct SpinPanels {
     need_timer: Cell<bool>,
     timer: RefCell<Option<RuntimeTimer>>,
     icons: RefCell<[Option<SpinPanelIcon>; 2]>,
+    metrics: RefCell<SpinMetricCache>,
     swipe: RefCell<Option<crate::gesture::Gesture>>,
     error: Cell<Option<ToolkitError>>,
 }
@@ -253,7 +261,7 @@ impl SpinButton {
         let locale = SpinButtonNumericLocale::current();
         let link: Rc<OnceCell<WeakSpinButton>> = Rc::new(OnceCell::new());
         let class_link = link.clone();
-        let entry = Entry::with_class_wrapper(&format_value(numeric.value, digits, &locale), move |parent| {
+        let entry = Entry::with_fixed_metrics(&format_value(numeric.value, digits, &locale), move |parent| {
             Rc::new(SpinWidgetClass { parent, spin: class_link })
         })?;
         entry.widget().set_constructed_type("GtkSpinButton", "spinbutton");
@@ -525,6 +533,7 @@ impl SpinButton {
             return Err(spin_err(ErrorKind::InvalidText, "invalid spin button numeric locale"));
         }
         self.inner.numeric_locale.replace(locale);
+        self.inner.panels.metrics.borrow_mut().numeric_width = None;
         Ok(())
     }
 
@@ -666,7 +675,7 @@ impl SpinButton {
         if self.inner.orientation.replace(orientation) == orientation { return Ok(()); }
         self.synchronize_orientation_style();
         self.widget().notify_property("orientation");
-        Ok(self.widget().queue_resize()?)
+        Ok(self.widget().queue_resize_and_draw()?)
     }
 
     fn install_swipe(&self) -> Result<(), ToolkitError> {
@@ -732,9 +741,15 @@ impl SpinButton {
     }
 
     fn panel_style(&self, panel: SpinButtonPanel) -> Result<crate::css::CssComputedStyle, ToolkitError> {
+        let state = self.panel_state(panel);
+        if let Some((cached, style)) = &self.inner.panels.metrics.borrow().panel_styles[panel.index()] {
+            if *cached == state { return Ok(style.clone()); }
+        }
         let ctx = self.entry().editable_style_context().map_err(render_failure)?;
-        let cap = ctx.capture().and_then(|c| c.child(SPIN_PANEL_NODE, &[panel.style_class()], self.panel_state(panel))).map_err(render_failure)?;
-        Ok(cap.computed())
+        let cap = ctx.capture().and_then(|c| c.child(SPIN_PANEL_NODE, &[panel.style_class()], state)).map_err(render_failure)?;
+        let css = cap.computed();
+        self.inner.panels.metrics.borrow_mut().panel_styles[panel.index()] = Some((state, css.clone()));
+        Ok(css)
     }
 
     fn panel_size(&self, panel: SpinButtonPanel) -> Result<[i64; 2], ToolkitError> {
@@ -746,8 +761,15 @@ impl SpinButton {
     }
 
     fn widget_insets(&self) -> Result<[i64; 4], ToolkitError> {
-        let cap = self.entry().editable_style_context().map_err(render_failure)?.capture().map_err(render_failure)?;
-        Ok(box_insets(&cap.computed()))
+        let ctx = self.entry().editable_style_context().map_err(render_failure)?;
+        let state = ctx.get_state();
+        if let Some((cached, insets)) = self.inner.panels.metrics.borrow().widget_insets {
+            if cached == state { return Ok(insets); }
+        }
+        let cap = ctx.capture().map_err(render_failure)?;
+        let insets = box_insets(&cap.computed());
+        self.inner.panels.metrics.borrow_mut().widget_insets = Some((state, insets));
+        Ok(insets)
     }
 
     fn panel_layout(&self, content: GdkRectangle) -> Result<(GdkRectangle, [GdkRectangle; 2]), ToolkitError> {
@@ -772,15 +794,21 @@ impl SpinButton {
     pub fn numeric_text_width(&self) -> Result<u32, ToolkitError> {
         let fail = || spin_err(ErrorKind::Render, "spin button panel render failed");
         let w = self.widget();
+        let ctx = self.entry().editable_style_context()?;
+        let state = ctx.get_state();
+        let ((lo, hi), digits) = (self.range(), self.digits());
+        let (lo_bits, hi_bits) = (lo.to_bits(), hi.to_bits());
+        if let Some((cs, cl, ch, cd, width)) = self.inner.panels.metrics.borrow().numeric_width {
+            if cs == state && cl == lo_bits && ch == hi_bits && cd == digits { return Ok(width); }
+        }
         let services = w.effective_text_render_services()?.ok_or_else(fail)?;
         let map = w.effective_font_map()?.ok_or_else(fail)?;
-        let ctx = self.entry().editable_style_context()?;
-        let desc = ctx.get_font_for_render(ctx.get_state()).map_err(render_failure)?.ok_or_else(fail)?;
+        let desc = ctx.get_font_for_render(state).map_err(render_failure)?.ok_or_else(fail)?;
         let size = f64::from(desc.size) / f64::from(crate::text_attributes::TEXT_FONT_SCALE);
         if !desc.absolute_size || !size.is_finite() || size <= 0.0 { return Err(fail()); }
         let font = map.resolve(&desc).map_err(render_failure)?.font();
         let origin = crate::vector_path::PathPoint::new(0.0, 0.0).map_err(render_failure)?;
-        let ((lo, hi), digits, locale) = (self.range(), self.digits(), self.numeric_locale());
+        let locale = self.numeric_locale();
         let mut width = MIN_SPIN_BUTTON_WIDTH;
         for val in [hi, lo] {
             let text = format_value(val.clamp(-SPIN_TEXT_WIDTH_VALUE_LIMIT, SPIN_TEXT_WIDTH_VALUE_LIMIT), digits, &locale);
@@ -793,6 +821,7 @@ impl SpinButton {
             }
             width = width.max(meas as u32);
         }
+        self.inner.panels.metrics.borrow_mut().numeric_width = Some((state, lo_bits, hi_bits, digits, width));
         Ok(width)
     }
 
@@ -1138,7 +1167,10 @@ impl WidgetClass for SpinWidgetClass {
         Ok(h)
     }
     fn style_updated(&self, w: &WidgetState) {
-        if let Some(s) = self.spin() { *s.inner.panels.icons.borrow_mut() = [None, None]; }
+        if let Some(s) = self.spin() {
+            *s.inner.panels.icons.borrow_mut() = [None, None];
+            *s.inner.panels.metrics.borrow_mut() = SpinMetricCache::default();
+        }
         self.parent.style_updated(w)
     }
     fn button_press_event(&self, e: &WidgetEvent) -> bool { self.spin().and_then(|s| s.panel_press(&e.event)).unwrap_or_else(|| self.parent.button_press_event(e)) }

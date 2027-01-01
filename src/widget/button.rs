@@ -276,6 +276,10 @@ impl Drop for ButtonInner {
 pub struct Button { pub(super) inner: Rc<ButtonInner> }
 
 pub trait ButtonClass {
+    /// Return true when the subclass supplies its own face, keeping Button's layout and input.
+    fn draw_face(&self, _button: &Button, _ctx: &WidgetDrawContext, _frame: PixelRect) -> Result<bool, ToolkitError> {
+        Ok(false)
+    }
     fn clicked(&self, _button: &Button) {}
     fn activate(&self, button: &Button) { let _ = button.begin_activation(); }
     fn enter(&self, button: &Button) { let _ = button.widget().queue_draw(); }
@@ -900,7 +904,7 @@ impl Button {
         if reconstruct { self.install_caption_child()?; } else { self.update_image_visibility()?; }
         if let Some(t) = removed { t.publish_now().map_err(content_error)?; }
         if let Some(t) = admitted { t.publish_now().map_err(content_error)?; }
-        self.widget().queue_resize()?;
+        self.widget().queue_resize_and_draw()?;
         if reconstruct { self.widget().notify_property("image"); }
         Ok(())
     }
@@ -1062,7 +1066,7 @@ impl Button {
         self.inner.label_present.set(false);
         self.inner.text.text.borrow_mut().clear();
         drop(retired);
-        self.widget().queue_resize()
+        self.widget().queue_resize_and_draw()
     }
 
     pub(crate) fn use_link_caption(&self, caption: &str) -> Result<(), WidgetError> {
@@ -1079,7 +1083,7 @@ impl Button {
         Ok(())
     }
 
-    fn caption_object(&self) -> Option<OwnedWidget> { self.inner.caption.borrow().as_ref().map(|c| c.child.object.clone()) }
+    pub(crate) fn caption_object(&self) -> Option<OwnedWidget> { self.inner.caption.borrow().as_ref().map(|c| c.child.object.clone()) }
     pub fn caption_label(&self) -> Option<Label> { self.inner.caption.borrow().as_ref().map(|c| c.label.clone()) }
     fn caption_is_visible(&self) -> bool {
         self.inner.caption_visible.get()
@@ -1150,7 +1154,7 @@ impl Button {
             self.inner.caption_visible.set(false);
             self.update_image_visibility()?;
             self.install_managed_content()?;
-            self.widget().queue_resize()?;
+            self.widget().queue_resize_and_draw()?;
             return Ok(());
         }
         let underline = self.use_underline();
@@ -1224,7 +1228,7 @@ impl Button {
         if let Some(caption) = self.caption_label() { caption.synchronize_mnemonic_registration()?; }
         self.update_image_visibility()?;
         self.install_managed_content()?;
-        self.widget().queue_resize()?;
+        self.widget().queue_resize_and_draw()?;
         Ok(())
     }
 
@@ -1336,7 +1340,6 @@ impl Button {
         }
         self.inner.content_build.set(false);
         root_w.show_all()?;
-        self.widget().queue_resize()?;
         self.schedule_native_content();
         Ok(())
     }
@@ -1467,6 +1470,10 @@ impl Button {
                 &resolved
             }
         };
+        let w = self.widget();
+        if w.get_state_flags().contains(WidgetStateFlags::SELECTED)
+            && (self.image_widget().is_some() || w.name().as_deref() == Some("placeRow") || w.get_style_context()?.has_class("app-row"))
+            && w.paint_object_selection(ctx, frame)? { return Ok(()); }
         crate::css_paint::paint_css_box(style, ctx, frame).map_err(class_error)
     }
 
@@ -1831,7 +1838,10 @@ impl ButtonLayout {
             if let Some((flags, visual)) = special_face {
                 content_dy = paint_classic_toggle_button(&ctx, frame, flags, &visual, &ToggleStyle::current())?;
             } else {
-                button.paint_face(&ctx, frame, Some(&self.style))?;
+                let class = button.inner.class.borrow().clone();
+                if !class.map(|c| c.draw_face(button, &ctx, frame)).transpose()?.unwrap_or(false) {
+                    button.paint_face(&ctx, frame, Some(&self.style))?;
+                }
             }
         }
         let content_ctx = if content_dy != 0 {
@@ -2081,20 +2091,16 @@ impl ToggleButton {
         }
     }
 
-    fn emit_toggled_signal(&self, change: &PropertyChange<bool>) {
-        let _ = self.widget().queue_draw();
-        self.inner.toggled.emit(change);
-    }
     pub(crate) fn notify_active(&self) { self.widget().notify_property("active"); }
     pub(crate) fn emit_active(&self, change: &PropertyChange<bool>) {
-        self.emit_toggled_signal(change);
+        self.inner.toggled.emit(change);
         self.widget().notify_property("active");
     }
 
     pub fn toggled(&self) -> Result<(), WidgetError> {
         self.widget().ensure_live()?;
         let active = self.is_active();
-        self.emit_toggled_signal(&PropertyChange { previous: active, current: active });
+        self.inner.toggled.emit(&PropertyChange { previous: active, current: active });
         Ok(())
     }
 

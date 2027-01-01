@@ -187,7 +187,7 @@ impl ModelButton {
             }
         };
         self.synchronize()?;
-        if prop == "active" { self.widget().queue_draw().map_err(source)?; } else { self.widget().queue_resize().map_err(source)?; }
+        if prop == "active" { self.widget().queue_draw().map_err(source)?; } else { self.widget().queue_resize_and_draw().map_err(source)?; }
         self.widget().notify_property(prop);
         Ok(())
     }

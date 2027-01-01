@@ -67,6 +67,8 @@ impl ThemeColor {
 
     pub fn mix(self, other: Self, factor: f64) -> Self {
         let t = clamp_finite(factor, 0.0, 0.0, 1.0);
+        if t == 0.0 { return self; }
+        if t == 1.0 { return other; }
         let ch = |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round().clamp(0.0, 255.0) as u8;
         Self::rgba(ch(self.0.red, other.0.red), ch(self.0.green, other.0.green), ch(self.0.blue, other.0.blue), ch(self.0.alpha, other.0.alpha))
     }
@@ -518,11 +520,67 @@ impl Theme {
         }
     }
 
-    // Use the same Button tokens in the fallback and settings stylesheets
-    // even when no StyleEngine has been attached to the screen.
-    pub(crate) fn with_button_defaults(&self, css: &str) -> String {
-        format!("@define-color button_face {};\n@define-color border_default {};\n{css}",
-            self.button_face(), self.palette.borders.default) + &self.link_button_css()
+    const CHOOSER_CSS: &'static str = "
+scrolledwindow.places { background-color: @surface_window; border: 1px solid @border_default; border-radius: 6px; }
+button.flat#placeRow, button.flat#placeEject { min-width: 0; min-height: 0; padding: 4px 8px; background-color: transparent; background-image: none; border: 1px solid transparent; border-radius: 7px; color: @text_primary; }
+button.flat#placeRow.quick { padding: 4px 2px; }
+button.flat#placeRow:hover, button.flat#placeEject:hover { background-color: @accent_soft_hover; }
+button.flat#placeRow:selected { background-color: @accent_soft; color: @on_accent_soft; }
+button.flat#placeRow:focus, button.flat#placeEject:focus { border-color: @focus_ring; }
+button.flat.app-row { background-image: none; background-color: transparent; border: 1px solid transparent; border-radius: 7px; padding: 2px 12px; color: @text_primary; }
+button.flat.app-row:hover { background-color: @accent_soft_hover; }
+button.flat.app-row:selected, button.flat.app-row:selected:hover { background-color: @accent_soft; color: @on_accent_soft; }
+button.flat.app-row:focus { border-color: @focus_ring; }
+label.app-title { font-size: 17px; font-weight: bold; }
+label.app-heading { font-size: 15px; font-weight: bold; }
+label.app-description { color: @text_muted; }
+viewport.app-list { background-color: transparent; border: none; }
+";
+
+    pub(crate) fn level_bar_colors(&self) -> (ThemeColor, ThemeColor, ThemeColor) {
+        let p = self.palette;
+        let (track, rim) = if self.variant.is_dark() {
+            (p.surfaces.elevated.mix(p.text.muted, 0.15), p.borders.strong.mix(p.text.muted, 0.55))
+        } else {
+            (p.borders.default.mix(p.borders.strong, 0.10), p.borders.strong.mix(p.borders.default, 0.27))
+        };
+        let fill = if self.accent == AccentColor::BLUE { ThemeColor::from_hex(0x007aff) } else { self.accent.base() };
+        (fill, track, rim)
+    }
+
+    fn level_bar_css(&self) -> String {
+        let (fill, track, rim) = self.level_bar_colors();
+        format!("levelbar {{ color: {fill}; background-color: {track}; border-color: {rim}; }}\n")
+    }
+
+    fn paned_css(&self) -> String {
+        // The Classic Light hairline needs extra contrast against the window gradient.
+        let divider = self.palette.borders.divider;
+        let line = if self.variant == ThemeVariant::Light && divider == ThemePalette::light().borders.divider {
+            divider.mix(ThemeColor::BLACK, 0.10).to_css()
+        } else {
+            "@border_divider".to_owned()
+        };
+        format!("
+paned > separator {{ background-color: {line}; min-width: 1px; min-height: 1px; margin: 0; }}
+paned > separator:hover {{ background-color: @accent_hover; }}
+paned > separator:selected {{ background-color: @focus_ring; }}
+paned > separator:active {{ background-color: @accent; }}
+")
+    }
+
+    fn css_tokens(&self) -> String {
+        let mut css = String::with_capacity(4864);
+        for (name, color) in self.defined_colors() {
+            let _ = writeln!(css, "@define-color {name} {};", color.to_css());
+        }
+        css
+    }
+
+    // Share control styling with the fallback and settings providers when
+    // applications don't attach a StyleEngine to their screen.
+    pub(crate) fn with_control_defaults(&self, css: &str) -> String {
+        self.css_tokens() + css + &self.link_button_css() + &self.paned_css() + &self.level_bar_css() + Self::CHOOSER_CSS
     }
 
     fn link_button_css(&self) -> String {
@@ -585,6 +643,12 @@ button.link:disabled, button.link:disabled label, button.link:disabled image {{ 
         let list_pad = pad_h + pad_v;
         let (font_family, mono_family) = (escape_css_string(&ty.font_family), escape_css_string(&ty.mono_family));
         let (base_pt, title_pt, dim_pt) = (format_css_num(ty.base_size_pt), format_css_num(ty.title_size_pt), format_css_num((ty.base_size_pt * 0.88).max(6.0)));
+        let (paper, rule) = if self.variant.is_dark() {
+            (self.button_face().mix(ThemeColor::from_hex(0x3b525c), 0.55), self.palette.text.primary.mix(self.button_face(), 0.52))
+        } else {
+            (self.button_face().mix(ThemeColor::from_hex(0xfff9e9), 0.79), self.palette.text.primary.mix(self.button_face(), 0.78))
+        };
+        let (paper, rule) = (paper.to_css(), rule.to_css());
         let spin_top = self.button_face().mix(ThemeColor::WHITE, if self.variant.is_dark() { 0.06 } else { 0.55 });
         let spin_bottom = self.button_face().mix(ThemeColor::BLACK, 0.025);
         let track = if self.variant.is_dark() { "#252b39, #414a5e 46%, #4e576c" } else { "#b6c2d2, #cbd2de 46%, #e2e8f1" };
@@ -596,13 +660,11 @@ button.link:disabled, button.link:disabled label, button.link:disabled image {{ 
         let lock_pt = format_css_num(ty.base_size_pt + 1.0);
         let on_destructive = readable_foreground(self.palette.status.destructive).to_css();
 
-        let mut css = String::with_capacity(4864);
-        for (name, color) in self.defined_colors() {
-            let _ = writeln!(css, "@define-color {name} {};", color.to_css());
-        }
+        let mut css = self.css_tokens();
         let _ = write!(
             css,
             r#"window, dialog, messagedialog, viewport, stack {{ background-color: @surface_window; color: @text_primary; font-family: "{font_family}"; font-size: {base_pt}pt; }}
+stack.about-pages, viewport.about-pages, stack.shortcuts, viewport.shortcuts {{ background-color: transparent; }}
 window.popup, .glass-popup {{ background-color: transparent; }}
 .hextk-canvas {{ background-color: @surface_canvas; color: @text_primary; }}
 .hextk-panel {{ background-color: @surface_panel; color: @text_primary; }}
@@ -626,10 +688,16 @@ treeview {{ background-color: @surface_card; color: @text_primary; }}
 dialog.message, messagedialog {{ background-color: @surface_elevated; background-image: none; color: @text_primary; border: {bw}px solid @border_default; border-radius: {dialog_r}px; }}
 button, combobox button {{ background-color: @button_face; background-image: none; color: @text_primary; border: {bw}px solid @border_default; border-radius: {r}px; padding: {pad_v}px {pad_h}px; min-height: {min_h}px; min-width: {min_w}px; outline-color: @focus_ring; outline-width: {fw}px; outline-offset: {fo}px; }}
 button label {{ color: @text_primary; }}
+button.scale {{ min-width: 24px; min-height: 22px; padding: 7px 10px; }}
+button.scale.volume {{ padding: 6px 10px; }}
+button.font-specimen {{ padding: 9px 15px; background-color: {paper}; }}
+separator.assistant-footer {{ margin: 0; background-color: @border_default; }}
+button.font-specimen separator {{ background-color: {rule}; margin: 8px 0; }}
 button.lock {{ min-width: 134px; min-height: 30px; }}
 button.lock label {{ font-weight: bold; font-size: {lock_pt}pt; }}
-button.lock image {{ color: @text_primary; }}
-button.lock:disabled image {{ color: @text_disabled; }}
+button.scale image, button.scale-step image, button.lock image {{ color: @text_primary; }}
+button.scale:disabled image, button.scale-step:disabled image, button.lock:disabled image {{ color: @text_disabled; }}
+button.assistant-next {{ background-color: @accent_soft; border-color: @accent; color: @on_accent_soft; }}
 button:hover, combobox button:hover {{ background-color: @accent_soft_hover; border-color: @accent_hover; }}
 button:active {{ background-color: @accent_soft; border-color: @accent_active; color: @on_accent_soft; }}
 button:checked {{ background-color: @accent_soft; border-color: @accent; color: @on_accent_soft; }}
@@ -655,12 +723,13 @@ button:focus, button.suggested-action:focus, button.warning-action:focus, button
 .success {{ background-color: @status_success_bg; border-color: @status_success; color: @status_success; }}
 spinbutton, text {{ background-color: @surface_inset; background-image: none; color: @text_primary; caret-color: @accent; border: {bw}px solid @border_default; border-radius: {r}px; padding: {pad_v}px {pad_h}px; min-height: {min_h}px; }}
 spinbutton.horizontal {{ border-radius: {pill_r}px; padding: 5px; }}
-spinbutton.horizontal button {{ background-image: linear-gradient(to bottom, {spin_top}, {spin_bottom}); border-radius: {pill_r}px; min-width: 16px; min-height: 16px; padding: 7px; }}
-spinbutton.horizontal button:hover, spinbutton.horizontal button:active, spinbutton.horizontal button:disabled {{ background-image: none; }}
+spinbutton.horizontal button, button.scale-step {{ background-image: linear-gradient(to bottom, {spin_top}, {spin_bottom}); border-radius: {pill_r}px; min-width: 16px; min-height: 16px; padding: 7px; }}
+spinbutton.horizontal button:hover, spinbutton.horizontal button:active, spinbutton.horizontal button:disabled, button.scale-step:hover, button.scale-step:active, button.scale-step:disabled {{ background-image: none; }}
 spinbutton:disabled {{ background-color: @surface_window; border-color: @border_subtle; color: @text_disabled; }}
 entry selection, textview selection, text selection, label selection {{ background-color: @accent_soft; color: @on_accent_soft; }}
 menu, popover, tooltip {{ background-color: @surface_popup; color: @text_primary; border: {bw}px solid @border_default; border-radius: {r}px; padding: 6px; }}
 menu {{ min-width: 144px; }}
+popover.scale-popup {{ margin: 0px 10px; }}
 popover.menu {{ margin: 2px 12px; }}
 popover.menu stack {{ background-color: transparent; }}
 menuitem, modelbutton {{ background-color: transparent; color: @text_primary; border-radius: {item_r}px; padding: 4px 10px; min-height: 24px; }}
@@ -669,7 +738,7 @@ modelbutton:hover label, modelbutton:focus label, modelbutton:active label {{ co
 modelbutton arrow {{ min-width: 12px; min-height: 12px; margin: 0 3px; color: @text_primary; }}
 modelbutton:disabled {{ background-color: transparent; }}
 modelbutton:disabled label, modelbutton:disabled arrow {{ color: @text_disabled; }}
-menuitem accelerator {{ color: @text_secondary; }}
+accelerator {{ font-size: 13px; min-height: 21px; color: @text_secondary; }}
 menuitem arrow {{ min-width: 12px; min-height: 12px; margin-left: 8px; color: @text_primary; }}
 menuitem arrow.left {{ margin-left: 0; margin-right: 8px; }}
 menuitem:disabled, menuitem:disabled label, menuitem:disabled accelerator, menuitem:disabled arrow {{ color: @text_disabled; }}
@@ -697,6 +766,7 @@ scale highlight {{ background-color: @accent; border-radius: {pill_r}px; }}
 progressbar progress {{ background-color: {progress_fill}; border-radius: {pill_r}px; }}
 scale slider {{ background-color: @surface_card; border: {bw}px solid @accent; border-radius: {pill_r}px; min-width: 18px; min-height: 18px; }}
 scale slider:hover, scale:focus slider {{ background-color: @accent_hover; border-color: @focus_ring; }}
+scale.popup-scale slider, scale.popup-scale slider:hover, scale.popup-scale:focus slider {{ background-color: @on_accent; }}
 switch {{ background-color: @border_strong; border-radius: {pill_r}px; padding: 2px; }}
 switch:checked {{ background-color: @accent; }}
 switch slider {{ background-color: @surface_card; border-radius: {pill_r}px; min-width: 20px; min-height: 20px; }}
@@ -709,11 +779,15 @@ menuitem:disabled radio, modelbutton:disabled radio, modelbutton:disabled check 
 menuitem:disabled radio:checked, modelbutton:disabled radio:checked, modelbutton:disabled check:checked {{ background-color: @text_disabled; border-color: @text_disabled; }}
 notebook > header {{ background-color: transparent; border-width: 0px; padding: 0px; }}
 notebook > stack {{ background-color: @surface_card; color: @text_primary; border: {bw}px solid @border_default; border-radius: {r}px; }}
-notebook tab {{ background-color: @surface_panel; color: @text_primary; border-radius: 3px 3px 0px 0px; padding: 8px 18px; border-width: 0px; }}
+notebook tab {{ background-color: @surface_panel; color: @text_primary; border-radius: 9px 9px 0px 0px; padding: 8px 18px; border-width: 0px; }}
 notebook tab label {{ color: @text_primary; }}
 notebook tab:hover {{ background-color: @accent_soft_hover; color: @text_primary; }}
 notebook tab:checked, notebook tab:checked label {{ background-color: @surface_card; color: @text_primary; font-weight: bold; }}
 headerbar, .titlebar {{ background-color: @surface_elevated; background-image: none; color: @text_primary; border-bottom: {bw}px solid @border_divider; }}
+headerbar > button {{ min-width: 20px; min-height: 20px; padding: 6px; border: 1px solid transparent; border-radius: 7px; background-image: none; background-color: transparent; }}
+headerbar > button:hover {{ background-color: @accent_soft_hover; border-color: transparent; }}
+headerbar > button:active, headerbar > button:checked {{ background-color: @accent_soft; border-color: transparent; color: @on_accent_soft; }}
+headerbar > button:focus {{ border-color: @focus_ring; }}
 headerbar:backdrop, .titlebar:backdrop {{ background-color: @surface_window; color: @text_muted; }}
 button.titlebutton {{ min-width: 24px; min-height: 24px; padding: 4px; border-radius: {pill_r}px; background-color: transparent; border-color: transparent; }}
 button.titlebutton:hover {{ background-color: @accent_soft_hover; border-color: @border_default; }}
@@ -736,6 +810,9 @@ button.titlebutton:hover {{ background-color: @accent_soft_hover; border-color: 
         };
         css.push_str(&crate::toggle_style::toggle_button_css(is_dark, &toggle_accent));
         css.push_str(&self.link_button_css());
+        css.push_str(&self.paned_css());
+        css.push_str(&self.level_bar_css());
+        css.push_str(Self::CHOOSER_CSS);
         let default_palette = if is_dark { ThemePalette::dark() } else { ThemePalette::light() };
         if self.palette.text.primary != default_palette.text.primary {
             let _ = writeln!(
@@ -784,23 +861,17 @@ button.titlebutton:hover {{ background-color: @accent_soft_hover; border-color: 
         let custom_border = self.palette.borders.default != default_palette.borders.default;
         let custom_surface = self.palette.surfaces.card != default_palette.surfaces.card;
         let gradients_on = crate::effects::current_effect_settings().effective_gradients().enabled;
-        let tree_bg = if custom_surface {
-            self.palette.surfaces.card.to_css()
-        } else if is_dark {
+        let tree_bg = if custom_surface || is_dark {
             self.palette.surfaces.card.to_css()
         } else {
             "#ffffff".to_owned()
         };
-        let tree_fg = if custom_text {
-            self.palette.text.primary.to_css()
-        } else if is_dark {
+        let tree_fg = if custom_text || is_dark {
             self.palette.text.primary.to_css()
         } else {
             "#233049".to_owned()
         };
-        let tree_frame_border = if custom_border {
-            self.palette.borders.default.to_css()
-        } else if is_dark {
+        let tree_frame_border = if custom_border || is_dark {
             self.palette.borders.default.to_css()
         } else {
             "#bdc6d4".to_owned()
@@ -876,9 +947,7 @@ scrollbar slider:disabled {{ background-color: {muted_arrow}; }}
                 active,
             )
         };
-        let field_placeholder = if is_dark {
-            self.palette.text.muted.to_css()
-        } else if self.palette.text.muted != default_palette.text.muted {
+        let field_placeholder = if is_dark || self.palette.text.muted != default_palette.text.muted {
             self.palette.text.muted.to_css()
         } else {
             "#7c8696".to_owned()
@@ -939,6 +1008,8 @@ scrollbar slider:disabled {{ background-color: {muted_arrow}; }}
              entry.read-only {{ background-color: {readonly_bg}; }}\n\
              entry:focus {{ border: {focus_border}px solid {field_focus}; padding: {focus_v}px {focus_h}px; }}\n\
              entry:disabled {{ background-color: {field_dis_bg}; color: {field_dis_fg}; border: {bw}px solid {field_dis_border}; padding: {pad_v}px {pad_h}px; }}\n\
+             entry.numeric-readout {{ background-color: transparent; border: 1px solid transparent; border-radius: 4px; padding: 1px 4px; min-height: 20px; color: @text_secondary; }}\n\
+             entry.numeric-readout:focus {{ background-color: {field_bg}; border: 1px solid {field_focus}; padding: 1px 4px; color: {field_fg}; }}\n\
              entry.combo-entry {{ background-color: transparent; background-image: none; border-width: 0px; border-radius: 0px; padding: 0px 12px; min-height: 0px; font-family: Ubuntu, Cantarell, \"Noto Sans\", sans-serif; font-size: 14px; font-weight: 400; color: {entry_fg}; }}\n\
              entry.combo-entry:focus {{ border-width: 0px; outline-width: 0px; }}\n\
              entry.combo-entry:disabled {{ background-color: transparent; border-width: 0px; color: {radio_dis}; }}\n\
@@ -953,8 +1024,6 @@ scrollbar slider:disabled {{ background-color: {muted_arrow}; }}
              textview:disabled, textview:disabled text {{ background-color: @surface_window; color: @text_disabled; }}\n\
              scrolledwindow.rounded-list {{ border-radius: {r}px; padding: 4px; }}\n\
              treeview.rounded-list:selected {{ background-color: {tree_sel_bg}; border-radius: {item_r}px; margin: 1px 0px; }}\n\
-             paned > separator {{ background-color: {tree_frame_border}; min-width: 1px; min-height: 1px; margin: 0; }}\n\
-             paned > separator:hover, paned > separator:selected {{ background-color: @accent; }}\n\
              paned.file-browser {{ background-color: {tree_bg}; border-bottom: 1px solid {tree_frame_border}; }}\n\
              image.thumbnail {{ border-radius: {r}px; }}\n\
              treeview.preview-list {{ background-color: {list_tint}; color: {tree_fg}; font-size: 16px; }}\n\
@@ -962,6 +1031,8 @@ scrollbar slider:disabled {{ background-color: {muted_arrow}; }}
              treeview.preview-list header button.treeview-header {{ background-image: none; background-color: {list_tint}; border: 0px solid transparent; padding: 0px 15px; min-height: 46px; }}\n\
              treeview.preview-list header button.treeview-header:hover {{ background-color: {tree_hdr_hover}; }}\n\
              treeview.preview-list header button.treeview-header label {{ font-size: 17px; color: {tree_fg}; }}\n\
+             iconview {{ background-color: {tree_bg}; color: {tree_fg}; }}\n\
+             iconview:selected {{ background-color: {tree_sel_bg}; color: {tree_sel_fg}; border-radius: {item_r}px; }}\n\
              treeview {{ background-color: {tree_bg}; color: {tree_fg}; font-size: 15px; }}\n\
              treeview:selected {{ background-color: {tree_sel_bg}; color: {tree_sel_fg}; }}\n\
              treeview header button, button.treeview-header {{ background-color: {tree_hdr_bg}; background-image: {tree_hdr_grad}; color: {tree_fg}; border: 0px solid transparent; border-right: 1px solid {tree_hdr_sep}; border-bottom: 1px solid {tree_hdr_bot}; border-radius: 0px; min-height: 38px; min-width: 0px; padding: 0px 14px; }}\n\
@@ -1125,6 +1196,7 @@ pub fn default_style_engine() -> StyleEngine {
 }
 
 pub fn current_theme() -> Theme { global_store().read().unwrap_or_else(|e| e.into_inner()).clone() }
+pub(crate) fn classic_dark() -> bool { global_store().read().unwrap_or_else(|e| e.into_inner()).variant.is_dark() }
 pub fn theme_generation() -> u64 { GLOBAL_GENERATION.load(Ordering::Acquire) }
 
 pub fn set_theme(next: Theme) -> bool {
@@ -1184,243 +1256,5 @@ pub(crate) fn global_theme_test_lock() -> &'static std::sync::Mutex<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::css::CssState;
-    use crate::gdk_desktop::GdkDisplay;
-    use crate::style_context::StylePropertyValue;
-    use crate::widget::{Button, WidgetState};
-    use crate::widget_layout::WidgetLayoutAxis;
-    use crate::widget_path::WidgetPathState;
-    use std::sync::Mutex;
-
-    pub(super) static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn make_screen() -> (GdkScreen, StyleEnvironment) {
-        let display = GdkDisplay::new(":99").unwrap();
-        (GdkScreen::new(&display, 0, ":99.0").unwrap(), StyleEnvironment::new())
-    }
-
-    fn bound_context(screen: &GdkScreen, env: &StyleEnvironment, node: &str, classes: &[&str]) -> (WidgetState, StyleContext) {
-        let widget = WidgetState::new();
-        let ctx = StyleContext::new(&widget, node, None, classes, CssState::default()).unwrap();
-        ctx.set_screen(Some(screen), Some(env));
-        (widget, ctx)
-    }
-
-    #[test]
-    fn fx06_single_surface_and_text_token_change_propagates_to_rust_and_css() {
-        let (screen, env) = make_screen();
-        let engine = StyleEngine::new(Theme::light());
-        engine.bind_screen(&env, &screen);
-        assert!(engine.css_provider().take_unhandled_error().is_none());
-
-        let (_dw, dialog_ctx) = bound_context(&screen, &env, "messagedialog", &[]);
-        let (_cw, cal_ctx) = bound_context(&screen, &env, "calendar", &["calendar"]);
-        let (_pw, panel_ctx) = bound_context(&screen, &env, "box", &["hextk-panel"]);
-
-        let (elevated, popup, panel, ink) = (
-            ThemeColor::from_hex(0xe5daf7),
-            ThemeColor::from_hex(0xfbf0f6),
-            ThemeColor::from_hex(0xe8effa),
-            ThemeColor::from_hex(0x13294b),
-        );
-        engine.update_theme(|mut t| {
-            t.palette.surfaces.elevated = elevated;
-            t.palette.surfaces.popup = popup;
-            t.palette.surfaces.panel = panel;
-            t.palette.text.primary = ink;
-            t
-        });
-
-        let resolved = engine.theme();
-        assert_eq!(resolved.token_color("surface_elevated"), Some(elevated));
-        assert_eq!(resolved.token_color("text.primary"), Some(ink));
-        let css = resolved.to_css();
-        assert!(css.contains("@define-color surface_elevated #e5daf7;"));
-        assert!(css.contains("@define-color text_primary #13294b;"));
-
-        assert_eq!(dialog_ctx.get_background_color(WidgetPathState::NORMAL).unwrap(), elevated.profiled());
-        assert_eq!(cal_ctx.get_background_color(WidgetPathState::NORMAL).unwrap(), popup.profiled());
-        assert_eq!(panel_ctx.get_background_color(WidgetPathState::NORMAL).unwrap(), panel.profiled());
-        for ctx in [&dialog_ctx, &cal_ctx, &panel_ctx] {
-            assert_eq!(ctx.get_color(WidgetPathState::NORMAL).unwrap().to_pixel(), ink.pixel());
-            assert_eq!(ctx.theme_pixel("surface_panel").unwrap(), Some(panel.pixel()));
-        }
-    }
-
-    #[test]
-    fn fx07_accent_resolution_guarantees_contrast_and_preserves_warning_destructive() {
-        let accents = [
-            AccentColor::BLUE,
-            AccentColor::ROSE,
-            AccentColor::VIOLET,
-            AccentColor::CRIMSON,
-            AccentColor::from_hex(0xf4fc66),
-            AccentColor::from_hex(0x161233),
-        ];
-        for variant in ThemeVariant::ALL {
-            let (screen, env) = make_screen();
-            let base_theme = Theme::for_variant(variant);
-            let baseline_status = base_theme.palette.status;
-            let engine = StyleEngine::new(base_theme);
-            engine.bind_screen(&env, &screen);
-
-            let (_cw, cta_ctx) = bound_context(&screen, &env, "button", &["suggested-action"]);
-            let (_dw, danger_ctx) = bound_context(&screen, &env, "button", &["destructive-action"]);
-            let (_ww, warn_ctx) = bound_context(&screen, &env, "button", &["warning-action"]);
-            let (_rw, row_ctx) = bound_context(&screen, &env, "row", &[]);
-
-            for accent in accents {
-                engine.set_accent(accent);
-                let theme = engine.theme();
-                let ra = theme.resolved_accent;
-                assert!(ra.on_accent.contrast_ratio(ra.base) >= 4.5);
-                assert!(ra.on_soft.contrast_ratio(ra.soft) >= 4.5);
-                assert!(ra.focus_ring.contrast_ratio(theme.palette.surfaces.window) >= 3.0);
-                assert_eq!(theme.palette.status, baseline_status);
-                assert_ne!(theme.palette.status.warning, theme.palette.status.destructive);
-
-                assert_eq!(cta_ctx.get_background_color(WidgetPathState::NORMAL).unwrap().to_pixel(), ra.base.pixel());
-                assert_eq!(cta_ctx.get_color(WidgetPathState::NORMAL).unwrap().to_pixel(), ra.on_accent.pixel());
-                assert_eq!(cta_ctx.get_border_color(WidgetPathState::FOCUSED).unwrap().to_pixel(), ra.focus_ring.pixel());
-                assert_eq!(row_ctx.get_background_color(WidgetPathState::SELECTED).unwrap().to_pixel(), ra.soft.pixel());
-                assert_eq!(danger_ctx.get_background_color(WidgetPathState::NORMAL).unwrap().to_pixel(), baseline_status.destructive.pixel());
-                assert_eq!(warn_ctx.get_background_color(WidgetPathState::NORMAL).unwrap().to_pixel(), baseline_status.warning_bg.pixel());
-            }
-        }
-    }
-
-    #[test]
-    fn fx08_light_and_dark_presets_keep_accent_and_metrics_orthogonal() {
-        assert_eq!(ThemeVariant::ALL.len(), 2);
-        assert_eq!(ThemeVariant::parse("dark"), Some(ThemeVariant::Dark));
-        assert_eq!(ThemeVariant::parse("light"), Some(ThemeVariant::Light));
-
-        let custom_metrics = ThemeMetrics::compact().with_corner_radius(14.0).with_border_width(2.0);
-        let custom_typo = ThemeTypography {
-            font_family: "Noto Sans".to_owned(),
-            base_size_pt: 12.0,
-            title_size_pt: 17.0,
-            mono_family: "JetBrains Mono".to_owned(),
-        };
-        let light = Theme::light()
-            .with_accent(AccentColor::TEAL)
-            .with_metrics(custom_metrics)
-            .with_typography(custom_typo.clone());
-        let dark = light.clone().with_variant(ThemeVariant::Dark);
-        assert_eq!(dark.accent, AccentColor::TEAL);
-        assert_eq!(dark.metrics, custom_metrics);
-        assert_eq!(dark.typography, custom_typo);
-        assert_eq!(dark.clone().with_variant(ThemeVariant::Light), light);
-        assert!(light.palette.surfaces.window.relative_luminance() > dark.palette.surfaces.window.relative_luminance());
-        for preset in [&light, &dark] {
-            assert!(preset.palette.text.primary.contrast_ratio(preset.palette.surfaces.window) >= 7.0);
-            assert_ne!(preset.palette.text.disabled, preset.palette.text.primary);
-        }
-    }
-
-    #[test]
-    fn fx09_density_fractional_scales_and_corner_radii_preserve_hit_targets() {
-        let (screen, env) = make_screen();
-        let engine = StyleEngine::new(Theme::light());
-        engine.bind_screen(&env, &screen);
-
-        let button = Button::new("OK");
-        button.widget().show_all().unwrap();
-        button.widget().get_style_context().unwrap().set_screen(Some(&screen), Some(&env));
-
-        for density in [ThemeDensity::Regular, ThemeDensity::Compact] {
-            let expected_min = density.min_hit_target_px();
-            for raw_radius in [-8.0, 0.0, 8.0, 24.0, 72.0] {
-                let metrics = ThemeMetrics::regular().with_density(density).with_corner_radius(raw_radius);
-                assert!((0.0..=MAX_THEME_CORNER_RADIUS_PX).contains(&metrics.corner_radius));
-                if raw_radius <= 0.0 {
-                    assert_eq!((metrics.corner_radius, metrics.card_radius(), metrics.dialog_radius()), (0.0, 0.0, 0.0));
-                }
-                assert!(metrics.effective_hit_target() >= expected_min);
-                for (scale_f64, ratio) in [
-                    (1.0, ScaleFactor::new(1, 1).unwrap()),
-                    (1.25, ScaleFactor::new(5, 4).unwrap()),
-                    (1.5, ScaleFactor::new(3, 2).unwrap()),
-                    (2.0, ScaleFactor::new(2, 1).unwrap()),
-                ] {
-                    let s1 = metrics.scaled(scale_f64);
-                    assert_eq!(s1, metrics.scaled_for(ratio));
-                    assert!(s1.logical_min_hit_target >= expected_min);
-                    assert!(s1.min_hit_target_px >= (f64::from(expected_min) * scale_f64).round() as i32);
-                    assert!(s1.focus_ring_width_px >= 1.0);
-                }
-
-                engine.set_metrics(metrics);
-                let size = button.widget().preferred_axis(WidgetLayoutAxis::Vertical, -1).unwrap();
-                assert!(
-                    size.minimum >= expected_min && size.natural >= expected_min,
-                    "button size ({}, {}) < {expected_min}",
-                    size.minimum,
-                    size.natural
-                );
-                let ctx = button.widget().get_style_context().unwrap();
-                assert_eq!(
-                    ctx.get_property("border-radius", WidgetPathState::NORMAL).unwrap(),
-                    StylePropertyValue::Length(metrics.corner_radius.round())
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn fx10_live_light_dark_light_updates_in_place_and_notifies_subscribers() {
-        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = set_theme(Theme::light());
-
-        let (screen, env) = make_screen();
-        let engine = default_style_engine();
-        env.bind_style_engine(&screen, &engine);
-
-        let (entry_widget, entry_ctx) = bound_context(&screen, &env, "entry", &[]);
-        let (_menu_widget, menu_ctx) = bound_context(&screen, &env, "menu", &[]);
-        entry_ctx.set_state_flags(WidgetPathState::DIR_LTR.union(WidgetPathState::FOCUSED));
-        let entry_id_before = entry_ctx.id();
-
-        let invalidations = Rc::new(Cell::new(0_u32));
-        let inv_clone = invalidations.clone();
-        let _ctx_handler = entry_ctx.connect_changed(move |_| inv_clone.set(inv_clone.get() + 1));
-
-        let observed = Rc::new(RefCell::new(Vec::new()));
-        let obs_clone = observed.clone();
-        let sub_id = subscribe(move |c| {
-            obs_clone.borrow_mut().push((c.generation, c.previous.variant, c.current.variant));
-        });
-
-        let gen0 = theme_generation();
-        assert!(!set_theme(current_theme()));
-        assert_eq!((theme_generation(), observed.borrow().len()), (gen0, 0));
-
-        assert!(set_theme_variant(ThemeVariant::Dark));
-        let gen1 = theme_generation();
-        assert_eq!(gen1, gen0 + 1);
-        assert_eq!(menu_ctx.get_background_color(WidgetPathState::NORMAL).unwrap().to_pixel(), ThemePalette::dark().surfaces.popup.pixel());
-        assert_eq!(entry_ctx.get_background_color(WidgetPathState::FOCUSED).unwrap().to_pixel(), ThemePalette::dark().surfaces.inset.pixel());
-        assert!(!entry_widget.is_destroyed());
-        assert_eq!(entry_ctx.id(), entry_id_before);
-        assert!(entry_ctx.get_state().contains(WidgetPathState::FOCUSED));
-
-        assert!(set_theme_variant(ThemeVariant::Light));
-        let gen2 = theme_generation();
-        assert_eq!(gen2, gen1 + 1);
-        assert_eq!(menu_ctx.get_background_color(WidgetPathState::NORMAL).unwrap().to_pixel(), ThemePalette::light().surfaces.popup.pixel());
-        assert_eq!(
-            *observed.borrow(),
-            vec![(gen1, ThemeVariant::Light, ThemeVariant::Dark), (gen2, ThemeVariant::Dark, ThemeVariant::Light)]
-        );
-        assert!(invalidations.get() >= 2);
-
-        assert!(unsubscribe(sub_id));
-        assert!(!unsubscribe(sub_id));
-        assert!(set_accent(AccentColor::VIOLET));
-        assert_eq!((theme_generation(), observed.borrow().len()), (gen2 + 1, 2));
-
-        let _ = set_theme(Theme::light());
-    }
-}
+#[path = "../drawing_tests/unit/theme.rs"]
+mod tests;

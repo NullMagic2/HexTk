@@ -40,7 +40,7 @@ pub(crate) const FONTCONFIG_TIMESTAMP_SETTING: &str = "gtk-fontconfig-timestamp"
 pub(crate) const PRINT_BACKENDS_SETTING: &str = "gtk-print-backends";
 pub(crate) const PRINT_PREVIEW_COMMAND_SETTING: &str = "gtk-print-preview-command";
 pub(crate) const DEFAULT_THEME_NAME: &str = "Adwaita";
-pub(crate) const DEFAULT_ICON_THEME_NAME: &str = "Adwaita";
+pub(crate) const DEFAULT_ICON_THEME_NAME: &str = "Yaru";
 pub const DEFAULT_PRINT_BACKENDS: &str = "file,cups";
 pub const DEFAULT_PRINT_PREVIEW_COMMAND: &str = "evince --unlink-tempfile --preview --print-settings %s %f";
 pub(crate) const STYLE_PROVIDER_PRIORITY_THEME: u32 = 200;
@@ -803,11 +803,10 @@ impl Settings {
 
     pub(crate) fn load_default_files(&self, directories: &SettingsDirectories) {
         for path in directories.settings_files() {
-            if path.exists() {
-                if let Err(err) = self.load_from_key_file(&path, SettingSource::Default) {
+            if path.exists()
+                && let Err(err) = self.load_from_key_file(&path, SettingSource::Default) {
                     warn_settings_file(&format!("{}: {err}", path.display()));
                 }
-            }
         }
     }
 
@@ -865,9 +864,8 @@ impl Settings {
         apply_icon_theme_name(self, theme)?;
         let (weak, reg, theme) = (Rc::downgrade(&self.0), self.1.clone(), theme.clone());
         let handler = self.connect_changed(move |c| {
-            if c.name == ICON_THEME_NAME_SETTING {
-                if let Some(i) = weak.upgrade() { let _ = apply_icon_theme_name(&Settings(i, reg.clone()), &theme); }
-            }
+            if c.name == ICON_THEME_NAME_SETTING
+                && let Some(i) = weak.upgrade() { let _ = apply_icon_theme_name(&Settings(i, reg.clone()), &theme); }
         });
         Ok(SettingsIconThemeBinding { settings: self.clone(), handler })
     }
@@ -876,9 +874,8 @@ impl Settings {
         apply_im_module(self, registry);
         let (weak, reg, im_reg) = (Rc::downgrade(&self.0), self.1.clone(), registry.clone());
         let handler = self.connect_changed(move |c| {
-            if c.name == IM_MODULE_SETTING {
-                if let Some(i) = weak.upgrade() { apply_im_module(&Settings(i, reg.clone()), &im_reg); }
-            }
+            if c.name == IM_MODULE_SETTING
+                && let Some(i) = weak.upgrade() { apply_im_module(&Settings(i, reg.clone()), &im_reg); }
         });
         SettingsImModuleBinding { settings: self.clone(), handler }
     }
@@ -890,8 +887,11 @@ fn warn_settings_file(msg: &str) {
 }
 
 fn apply_icon_theme_name(settings: &Settings, theme: &crate::icon_theme::IconTheme) -> Result<(), crate::icon_theme::IconThemeError> {
-    let name = settings.text_setting(ICON_THEME_NAME_SETTING).filter(|n| !n.is_empty()).unwrap_or_else(|| DEFAULT_ICON_THEME_NAME.to_owned());
-    theme.set_custom_theme(Some(&name))
+    let name = settings.text_setting(ICON_THEME_NAME_SETTING).filter(|n| !n.is_empty());
+    // Leave the default unpinned so a live Classic theme switch also changes icons.
+    let automatic = name.as_deref() == Some(DEFAULT_ICON_THEME_NAME)
+        && settings.observation(ICON_THEME_NAME_SETTING).is_ok_and(|s| s.source != SettingSource::Application);
+    theme.set_custom_theme(if automatic { None } else { name.as_deref() })
 }
 
 fn apply_im_module(settings: &Settings, registry: &crate::im_context::ImModuleRegistry) {
@@ -1066,8 +1066,8 @@ label.section-heading { font-family: Ubuntu, Cantarell, "Noto Sans", sans-serif;
 fn builtin_theme_css(variant: Option<&str>) -> &'static str {
     use crate::theme::Theme;
     use std::sync::LazyLock;
-    static LIGHT: LazyLock<String> = LazyLock::new(|| Theme::light().with_button_defaults(BUILTIN_GTK4_LIGHT_CSS));
-    static DARK: LazyLock<String> = LazyLock::new(|| Theme::dark().with_button_defaults(BUILTIN_GTK4_DARK_CSS));
+    static LIGHT: LazyLock<String> = LazyLock::new(|| Theme::light().with_control_defaults(BUILTIN_GTK4_LIGHT_CSS));
+    static DARK: LazyLock<String> = LazyLock::new(|| Theme::dark().with_control_defaults(BUILTIN_GTK4_DARK_CSS));
     if variant == Some("dark") { &DARK } else { &LIGHT }
 }
 
@@ -1104,11 +1104,10 @@ impl StyleBindingInner {
         let (name, variant) = self.settings.theme_name();
         let (provider, dir) = self.load_named(&name, variant.as_deref());
         self.replace(&self.theme, Some(provider));
-        if let Some(path) = dir.map(|d| d.join("settings.ini")).filter(|p| p.exists()) {
-            if let Err(err) = self.settings.load_from_key_file(&path, SettingSource::Theme) {
+        if let Some(path) = dir.map(|d| d.join("settings.ini")).filter(|p| p.exists())
+            && let Err(err) = self.settings.load_from_key_file(&path, SettingSource::Theme) {
                 warn_settings_file(&format!("{}: {err}", path.display()));
             }
-        }
     }
 
     fn update_key_theme(&self) {
@@ -1132,14 +1131,5 @@ pub(crate) struct SettingsImModuleBinding { settings: Settings, handler: Handler
 impl Drop for SettingsImModuleBinding { fn drop(&mut self) { self.settings.disconnect(self.handler); } }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn builtin_light_and_dark_themes_parse_cleanly() {
-        let light = crate::css::CssStylesheet::parse(builtin_theme_css(None), STYLE_PROVIDER_PRIORITY_THEME).expect("valid built-in light CSS");
-        let dark = crate::css::CssStylesheet::parse(builtin_theme_css(Some("dark")), STYLE_PROVIDER_PRIORITY_THEME).expect("valid built-in dark CSS");
-        assert!(light.rule_count() > 0);
-        assert!(dark.rule_count() > 0);
-    }
-}
+#[path = "../tests/unit/settings.rs"]
+mod tests;

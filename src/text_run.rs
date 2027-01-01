@@ -1703,3 +1703,7 @@ fn optical_tuck(font: &Font, left: ShapedGlyphInput, right: ShapedGlyphInput, em
     }
     gap.is_finite().then(|| (gap - box_gap.max(0.085 * em)).clamp(0.0, 0.04 * em))
 }
+
+#[cfg(all(test, feature = "optical-kerning"))]
+#[path = "../drawing_tests/unit/optical_kerning.rs"]
+mod optical_kerning_tests;

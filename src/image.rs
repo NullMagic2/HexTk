@@ -135,9 +135,9 @@ impl ImageAlign {
     pub fn from_fraction(value: f32) -> Result<Self, ImageError> {
         if !value.is_finite() { return Err(img_err(ErrorKind::InvalidArgument, "image: invalid source")); }
         Ok(match value.clamp(0.0, 1.0) {
-            v if v == 0.0 => Self::Start,
-            v if v == 0.5 => Self::Center,
-            v if v == 1.0 => Self::End,
+            0.0 => Self::Start,
+            0.5 => Self::Center,
+            1.0 => Self::End,
             v => Self::Fractional(v),
         })
     }
@@ -157,7 +157,7 @@ pub enum ImageIcon {
     Gicon(Arc<ImageGicon>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ImageIconRequest {
     pub icon: ImageIcon,
     pub semantic_size: IconSize,
@@ -179,6 +179,11 @@ impl ImageIconProvider for ButtonSymbol {
     fn load_for_scale(&self, request: &ImageIconRequest, scale: ScaleFactor) -> Result<Option<Arc<ImagePixels>>, ImageError> {
         let ImageIcon::Name(name) = &request.icon else { return Ok(None); };
         let path = match name.as_ref() {
+            "places-recent-symbolic" => "M8 1a7 7 0 1 1 0 14A7 7 0 0 1 8 1M8 4v4h3",
+            "places-home-symbolic" => "M1 7.5L8 1l7 6.5M2.5 6.5V15H6v-5h4v5h3.5V6.5",
+            "places-pin-symbolic" => "M8 1l6 3-2.5 1.5L10 9l.5 3-8-4L6 7l2-3.5zM6.5 10L4 15",
+            "places-eject-symbolic" => "M2 10l6-7 6 7zM2 13.5h12",
+            "places-add-symbolic" => "M4.5 8h7M8 4.5v7",
             "external-link-symbolic" => "M7 2.5H3A1.5 1.5 0 0 0 1.5 4v9A1.5 1.5 0 0 0 3 14.5h9a1.5 1.5 0 0 0 1.5-1.5V9M7 9L14.5 1.5M9.5 1.5h5v5",
             "pan-down-symbolic" => "M3 5.5 L8 10.5 L13 5.5",
             "pan-up-symbolic" => "M3 10.5 L8 5.5 L13 10.5",
@@ -186,23 +191,39 @@ impl ImageIconProvider for ButtonSymbol {
             "pan-end-symbolic" => "M5.5 3 L10.5 8 L5.5 13",
             "changes-prevent-symbolic" => "M4.5 7V4.5a3.5 3.5 0 0 1 7 0V7",
             "changes-allow-symbolic" => "M4.5 7V4.5a3.5 3.5 0 0 1 6.9-.9",
+            "scale-symbolic" => "M1 4.5h2m4 0h8M1 11.5h8m4 0h2M3 4.5a2 2 0 1 0 4 0a2 2 0 1 0-4 0M9 11.5a2 2 0 1 0 4 0a2 2 0 1 0-4 0",
+            "list-add-symbolic" => "M2 8h12M8 2v12",
+            "list-remove-symbolic" => "M2 8h12",
+            "audio-volume-muted-symbolic" => "M10.5 6.3l3.5 3.5M14 6.3l-3.5 3.5",
+            "audio-volume-low-symbolic" => "M10 6q1.5 2 0 4",
+            "audio-volume-medium-symbolic" => "M10 6q1.5 2 0 4M12 4q3 4 0 8",
+            "audio-volume-high-symbolic" => "M9 6q1.5 2 0 4M11 4.5q2.5 3.5 0 7M13 2.5q4 5.5 0 11",
             "open-menu-symbolic" => "M2 3 H14 M2 8 H14 M2 13 H14",
             _ => return Ok(None),
         };
         let size = i64::from(request.width.min(request.height).max(1));
         let px = scale.snap_edge(size).unwrap_or(size).clamp(1, 256) as u32;
-        let ink = request.symbolic.as_ref()
+        let ink = if name.as_ref() == "places-add-symbolic" { crate::theme::ThemeColor::WHITE.pixel() } else { request.symbolic.as_ref()
             .map(|s| s.foreground.convert(crate::color::RgbProfile::Srgb).color.to_pixel())
-            .unwrap_or_else(|| crate::toggle_style::ToggleStyle::current().off_ink);
+            .unwrap_or_else(|| crate::toggle_style::ToggleStyle::current().off_ink) };
         let (body, stroke) = match name.as_ref() {
             "changes-prevent-symbolic" | "changes-allow-symbolic" => (
                 "M4 7h8q1.5 0 1.5 1.5v5q0 1.5-1.5 1.5H4q-1.5 0-1.5-1.5v-5Q2.5 7 4 7z ",
                 1.3,
             ),
+            n if n.starts_with("places-") => ("", 1.35),
+            "scale-symbolic" => ("", 1.5),
+            n if n.starts_with("audio-volume-") => ("", 1.25),
             _ => ("", 1.8),
         };
+        let speaker = if name.as_ref() == "places-add-symbolic" {
+            r##"<circle cx="8" cy="8" r="7.6" fill="#38a52c"/>"##.to_owned()
+        } else if name.starts_with("audio-volume-") {
+            format!(r##"<path d="M1 5.5h2.3L7.4 2.2v11.6l-4.1-3.3H1z" fill="#{:02x}{:02x}{:02x}" fill-opacity="{}"/>"##,
+                ink.red, ink.green, ink.blue, f64::from(ink.alpha) / 255.0)
+        } else { String::new() };
         let svg = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="{body}{path}" fill="none" stroke="#{:02x}{:02x}{:02x}" stroke-opacity="{}" stroke-width="{stroke}" stroke-linecap="round" stroke-linejoin="round"/></svg>"##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">{speaker}<path d="{body}{path}" fill="none" stroke="#{:02x}{:02x}{:02x}" stroke-opacity="{}" stroke-width="{stroke}" stroke-linecap="round" stroke-linejoin="round"/></svg>"##,
             ink.red, ink.green, ink.blue, f64::from(ink.alpha) / 255.0
         );
         let doc = crate::svg::SvgDocument::parse(svg.as_bytes())
@@ -406,6 +427,11 @@ impl ImageSnapshot {
             let first = (y - image.y()) as usize * stride + (painted.x() - image.x()) as usize;
             let row = surface.pixels().get(first..first + width).ok_or_else(bounds_err)?;
             let out_row = target.row_mut(painted.x() as u32, y as u32, width).ok_or_else(bounds_err)?;
+            // Rounded thumbnails still have fully opaque interior rows.
+            if direct && RgbaPixel::all_opaque(row) {
+                out_row.copy_from_slice(row);
+                continue;
+            }
             for (dst, &pixel) in out_row.iter_mut().zip(row) {
                 if pixel.alpha == 0 { continue; }
                 if direct && pixel.alpha == u8::MAX { *dst = pixel; continue; }
@@ -549,6 +575,7 @@ impl Drop for ImageCacheLease {
 pub struct ImageInner {
     widget: WidgetState,
     snapshot: RefCell<Rc<ImageSnapshot>>,
+    thumbnail: RefCell<Option<Box<Thumbnail>>>,
     icon_provider: RefCell<Option<Rc<dyn ImageIconProvider>>>,
     icon_sizes: IconSizes,
     animation: RefCell<Option<Arc<ImageAnimation>>>,
@@ -648,11 +675,12 @@ impl Image {
     }
 
     fn with_content(storage: ImageStorage, origin: Option<ImageOrigin>) -> Self {
-        let class = Rc::new(ImageWidgetClass(RefCell::new(Weak::new()), RefCell::new(None)));
+        let class = Rc::new(ImageWidgetClass(RefCell::new(Weak::new())));
         let image = Self {
             inner: Rc::new(ImageInner {
                 widget: WidgetState::with_builtin_class(class.clone(), "GtkImage", "image"),
                 snapshot: RefCell::new(Rc::new(ImageSnapshot::from_storage(storage, origin))),
+                thumbnail: RefCell::new(None),
                 icon_provider: RefCell::new(None),
                 icon_sizes: IconSizes::new(),
                 animation: RefCell::new(None),
@@ -736,12 +764,11 @@ impl Image {
             return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Destroyed, "widget: destroyed"));
         }
         let Some(frame) = frame else {
-            self.inner.dmabuf.replace(None);
             return self.clear();
         };
         self.clear()?;
         self.inner.dmabuf.replace(Some(frame));
-        self.widget().queue_resize()
+        self.widget().queue_resize_and_draw()
     }
 
     pub fn set_from_png(&self, bytes: &[u8], options: PngDecodeOptions) -> Result<(), ImageError> {
@@ -955,10 +982,15 @@ impl Image {
         if is_content || after.origin != before.origin || after.pixel_size != before.pixel_size || after.icon_size != before.icon_size {
             after.pending_icon_dimensions = self.pending_icon_dimensions(&after)?;
         }
-        after.measure()?;
+        let measured = after.measure()?;
         if !is_content && after == *before { return Ok(()); }
         let after = Rc::new(after);
         self.inner.snapshot.replace(after.clone());
+        // Content setters still replace the snapshot and publish their notifications.
+        // A DMA buffer lives outside the snapshot and can look like an empty image.
+        let same_pixels = is_content && matches!(after.origin, None | Some(ImageOrigin::Pixels))
+            && before.origin == after.origin && before.storage == after.storage
+            && before.logical_dimensions == after.logical_dimensions && self.inner.dmabuf.borrow().is_none();
         if let Some(anim) = animation {
             self.inner.animation.replace(Some(anim));
         } else if is_content {
@@ -966,14 +998,18 @@ impl Image {
             self.inner.dmabuf.replace(None);
         }
         let notifications = changed_properties(kind, &before, &after);
-        if !matches!(kind, ImageChangeKind::Capture | ImageChangeKind::AnimationFrame) {
+        // Updating pixels in a fixed-size image only needs paint.
+        if !same_pixels && !matches!(kind, ImageChangeKind::Capture | ImageChangeKind::AnimationFrame)
+            && (!is_content || before.measure().ok() != Some(measured)) {
             let _ = self.widget().queue_resize();
         }
-        if kind != ImageChangeKind::Capture {
-            let _ = self.widget().queue_draw();
-        }
-        if is_content {
-            let _ = self.synchronize_animation();
+        if !same_pixels && kind != ImageChangeKind::Capture {
+            if is_content && let Some(cached) = self.inner.thumbnail.take() {
+                self.update_thumbnail(cached, &before.storage, &after.storage);
+            } else {
+                let _ = self.widget().queue_draw();
+            }
+            if is_content { let _ = self.synchronize_animation(); }
         }
         {
             let _freeze = self.widget().freeze_notify();
@@ -1038,12 +1074,16 @@ impl Image {
         let ImageIcon::Gicon(gicon) = &request.icon else {
             return resolve_named_icon(provider, request.clone(), scale);
         };
-        if let Some(pixels) = provider.load_for_scale(request, scale)? { return Ok(Some(pixels)); }
+        // With explicit fallbacks, exhaust the theme hierarchy for each name
+        // before trying the next one. A generic icon can otherwise hide an
+        // installed application's own icon in an inherited theme.
+        let ordered = request.use_fallback && matches!(gicon.as_ref(), ImageGicon::Themed(_));
+        if !ordered && let Some(pixels) = provider.load_for_scale(request, scale)? { return Ok(Some(pixels)); }
         let pixels = match gicon.as_ref() {
             ImageGicon::Custom(_) => return Ok(None),
             ImageGicon::Themed(names) => {
                 for name in names.iter() {
-                    let named = ImageIconRequest { icon: ImageIcon::Name(name.clone()), ..request.clone() };
+                    let named = ImageIconRequest { icon: ImageIcon::Name(name.clone()), use_fallback: false, ..request.clone() };
                     if let Some(pixels) = resolve_named_icon(provider, named, scale)? { return Ok(Some(pixels)); }
                 }
                 return Ok(None);
@@ -1148,7 +1188,7 @@ pub(crate) fn scaled_icon_dimensions(logical: PixelDimensions, scale: ScaleFacto
     PixelDimensions::new(physical.width(), physical.height())
 }
 
-fn fit_icon_pixels(pixels: Arc<ImagePixels>, side: u32, cap: bool) -> Result<Arc<ImagePixels>, ImageError> {
+pub(crate) fn fit_icon_pixels(pixels: Arc<ImagePixels>, side: u32, cap: bool) -> Result<Arc<ImagePixels>, ImageError> {
     let dims = pixels.dimensions();
     let longest = dims.width().max(dims.height());
     if longest == side || (cap && longest < side) { return Ok(pixels); }
@@ -1294,6 +1334,24 @@ fn read_image_bytes(reader: impl Read, options: PngDecodeOptions) -> Result<Vec<
     Ok(bytes)
 }
 
+// Trim unchanged rows and columns. Stop checking the sides once the
+// difference spans the width, as it typically does for unrelated photos.
+fn changed_pixels(old: &CpuSurface, new: &CpuSurface) -> Option<crate::geometry::GdkRectangle> {
+    let width = old.dimensions().width() as usize;
+    let mut rows = old.pixels().chunks_exact(width).zip(new.pixels().chunks_exact(width)).enumerate();
+    let (top, first) = rows.find(|(_, (a, b))| a != b)?;
+    let (bottom, last) = rows.rfind(|(_, (a, b))| a != b).unwrap_or((top, first));
+    let (mut left, mut right) = (width, 0);
+    for (a, b) in [first, last].into_iter().chain(rows.map(|(_, row)| row)) {
+        if let Some(x) = a[..left].iter().zip(b).position(|(p, q)| p != q) { left = x; }
+        if let Some(x) = a[right..].iter().zip(&b[right..]).rposition(|(p, q)| p != q) { right += x + 1; }
+        if left == 0 && right == width { break; }
+    }
+    Some(crate::geometry::GdkRectangle {
+        x: left as i32, y: top as i32, width: (right - left) as i32, height: (bottom - top + 1) as i32,
+    })
+}
+
 // Keep only the current thumbnail. Window exposures should not resample the source.
 struct Thumbnail {
     source: SyncWeak<ImagePixels>,
@@ -1316,10 +1374,36 @@ impl Thumbnail {
     }
 }
 
-struct ImageWidgetClass(RefCell<Weak<ImageInner>>, RefCell<Option<Box<Thumbnail>>>);
+struct ImageWidgetClass(RefCell<Weak<ImageInner>>);
 
 impl ImageWidgetClass {
     fn image(&self) -> Option<Image> { self.0.borrow().upgrade().map(|inner| Image { inner }) }
+}
+
+impl Image {
+    fn update_thumbnail(&self, mut cached: Box<Thumbnail>, before: &ImageStorage, after: &ImageStorage) {
+        let widget = self.widget();
+        // Only native-size thumbnails map source pixels directly to damage.
+        // Drop the cache on clear, even when the empty image never draws again.
+        if let (Some(old), Some(new)) = (before.pixels(), after.pixels())
+            && cached.source.as_ptr() == Arc::as_ptr(old)
+            && cached.pixels.dimensions() == old.dimensions()
+            && new.dimensions() == old.dimensions() && new.profile() == old.profile()
+            // Bound comparisons for distinct buffers to small, unscaled previews.
+            && new.surface().pixels().len() <= 256 * 256
+            && widget.allocated_width() == new.dimensions().width() as i32
+            && widget.allocated_height() == new.dimensions().height() as i32
+        {
+            if let Some(r) = changed_pixels(old.surface(), new.surface()) {
+                let _ = widget.queue_draw_area(r.x, r.y, r.width, r.height);
+            } else {
+                cached.source = Arc::downgrade(new);
+                self.inner.thumbnail.replace(Some(cached));
+            }
+        } else {
+            let _ = widget.queue_draw();
+        }
+    }
 
     fn draw_thumbnail(&self, draw: &WidgetDraw, bounds: PixelRect, source: &Arc<ImagePixels>) -> Result<(), ImageError> {
         let scale = draw.context.device_scale();
@@ -1330,7 +1414,7 @@ impl ImageWidgetClass {
         let logical = style.border_radii.top_left.x.resolve(f64::from(bounds.width()));
         let radius = crate::effects::current_effect_settings().effective_corners().resolve_logical_radius(logical as f32);
         let radius = (f64::from(radius) * f64::from(scale.numerator()) / f64::from(scale.denominator())).min(f64::from(w.min(h) / 2));
-        let mut cache = self.1.borrow_mut();
+        let mut cache = self.inner.thumbnail.borrow_mut();
         if cache.as_ref().is_none_or(|t| t.source.as_ptr() != Arc::as_ptr(source)
             || t.radius != radius || t.pixels.dimensions().width() != w || t.pixels.dimensions().height() != h) {
             *cache = Some(Box::new(Thumbnail::render(source, w, h, radius)?));
@@ -1373,9 +1457,9 @@ impl WidgetClass for ImageWidgetClass {
         } else if let Ok(snapshot) = image.prepare_snapshot() {
             if let Some(pixels) = snapshot.storage.pixels()
                 && draw.widget.get_style_context().is_ok_and(|s| s.has_class("thumbnail")) {
-                let _ = self.draw_thumbnail(draw, bounds, pixels);
+                let _ = image.draw_thumbnail(draw, bounds, pixels);
             } else {
-                self.1.take();
+                image.inner.thumbnail.take();
                 let _ = draw.context.paint_image(&snapshot, bounds);
             }
         }

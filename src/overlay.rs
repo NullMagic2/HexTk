@@ -276,7 +276,8 @@ impl Overlay {
             st.children.get(off + first..=off + last).unwrap_or_default().iter().map(|c| c.widget.clone()).collect()
         };
         for w in ws { w.child_notify("index")?; }
-        if widget.is_visible() && self.widget().is_visible() { self.widget().queue_resize()?; }
+        // Reordering affects only the pixels under the moved child.
+        if widget.is_visible() && self.widget().is_visible() { widget.queue_draw()?; }
         Ok(())
     }
 

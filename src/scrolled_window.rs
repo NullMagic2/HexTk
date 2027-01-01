@@ -1337,9 +1337,8 @@ impl ScrolledWindow {
         let mut sz = self.sizing(axis);
         let other = sz.stored[1 - idx];
         let mut v = if value <= UNSET_SCROLLED_WINDOW_CONTENT_SIZE { UNSET_SCROLLED_WINDOW_CONTENT_SIZE } else { value.min(MAX_PIXEL_COUNT as i32) };
-        if v != UNSET_SCROLLED_WINDOW_CONTENT_SIZE && other >= 0 {
-            if idx == 0 && v > other { v = other; }
-            else if idx == 1 && v < other { v = other; }
+        if v != UNSET_SCROLLED_WINDOW_CONTENT_SIZE && other >= 0 && ((idx == 0 && v > other) || (idx == 1 && v < other)) {
+            v = other;
         }
         let lim = u32::try_from(v).ok();
         if idx == 0 { sz.minimum = lim; } else { sz.maximum = lim; }

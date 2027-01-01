@@ -317,6 +317,10 @@ impl crate::widget::WidgetClass for TextViewWidgetClass {
     }
     fn draw(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> { Ok(self.0.borrow().upgrade().is_some_and(|v| v.draw_children(draw).is_ok())) }
     fn scroll_event(&self, event: &crate::widget::WidgetEvent) -> bool { self.0.borrow().upgrade().is_some_and(|v| v.handle_standalone_scroll(&event.event)) }
+    fn popup_menu(&self, _: &WidgetState) -> Result<bool, WidgetError> {
+        let Some(view) = self.0.borrow().upgrade() else { return Ok(false); };
+        Ok(view.schedule_popup(TextViewPopupKind::Menu).is_ok())
+    }
 }
 
 struct TextViewSelectionClipboard { buffer: Option<TextBuffer>, clipboard: Clipboard }
@@ -362,7 +366,8 @@ pub struct Inner {
     first_validated: Cell<bool>, blink: RefCell<Option<crate::cursor_blink::CursorBlink>>,
     blink_explicit: Cell<bool>, blink_settings_handler: Cell<Option<HandlerId>>,
     popup_cancel: RefCell<Rc<Cell<bool>>>, popup_task: RefCell<Option<TextViewPopupTask>>,
-    popup: RefCell<Option<Rc<TextViewPopup>>>, populate_popup: ActionSignal<TextViewPopupRequest>,
+    popup: RefCell<Option<Rc<TextViewPopup>>>, popup_trigger: RefCell<Option<crate::gdk_event::GdkEvent>>,
+    populate_popup: ActionSignal<TextViewPopupRequest>,
     pending_scroll: RefCell<Option<TextViewPendingScroll>>, emoji_chooser: RefCell<Option<TextViewEmojiChooser>>,
 }
 
@@ -530,7 +535,8 @@ impl TextView {
             gpu_frame: RefCell::new(None), rows_tick: Cell::new(false), text_window_size: Cell::new((TEXT_WINDOW_INITIAL_SIZE, TEXT_WINDOW_INITIAL_SIZE)),
             first_validated: Cell::new(false), blink: RefCell::new(None), blink_explicit: Cell::new(false),
             blink_settings_handler: Cell::new(None), popup_cancel: RefCell::new(Rc::new(Cell::new(false))),
-            popup_task: RefCell::new(None), popup: RefCell::new(None), populate_popup: ActionSignal::new(),
+            popup_task: RefCell::new(None), popup: RefCell::new(None), popup_trigger: RefCell::new(None),
+            populate_popup: ActionSignal::new(),
             pending_scroll: RefCell::new(None), emoji_chooser: RefCell::new(None),
         }));
         let weak = view.downgrade();
@@ -4475,7 +4481,10 @@ impl TextView {
         widget.grab_focus()?;
         gesture.set_sequence_state(seq, crate::gesture::EventSequenceState::Claimed).map_err(source)?;
         if press.count == 1 { self.reset_im_context()?; }
-        if popup { return self.schedule_popup(TextViewPopupKind::Menu); }
+        if popup {
+            self.0.popup_trigger.replace(Some(event));
+            return self.schedule_popup(TextViewPopupKind::Menu);
+        }
         let (bx, by) = self.scroll_origin();
         let hit = self.current_navigation_layout()?.iter_after_position(x + f64::from(bx), y + f64::from(by))?;
         if primary {
@@ -4593,9 +4602,9 @@ impl TextViewPopup {
             _ => Ok(()),
         }
     }
-    fn show(&self) -> Result<(), ToolkitError> {
+    fn show(&self, anchor: &WidgetState, trigger: Option<&crate::gdk_event::GdkEvent>) -> Result<(), ToolkitError> {
         match (&self.container, &self.popover) {
-            (TextViewPopupContainer::Menu(m), _) => { m.widget().show()?; m.shell().select_first(false).map_err(source) }
+            (TextViewPopupContainer::Menu(m), _) => crate::menu::present_context_menu(m, anchor, trigger).map_err(source),
             (_, Some(p)) => p.popup().map_err(source),
             _ => Ok(()),
         }
@@ -4648,6 +4657,7 @@ impl TextView {
 
     pub fn request_popup(&self, kind: TextViewPopupKind) -> Result<TextViewPopupFuture, ToolkitError> {
         self.widget().ensure_live()?;
+        let trigger = self.0.popup_trigger.take();
         self.cancel_popup_request();
         let cancelled = self.0.popup_cancel.borrow().clone();
         let clipboard = self.clipboard_services().map(|s| s.clipboard).ok_or_else(|| source("popup clipboard services are not configured"))?;
@@ -4659,7 +4669,7 @@ impl TextView {
             };
             let view = weak.upgrade().filter(|_| !cancelled.get()).ok_or_else(stale)?;
             let has_text = crate::selection_data::targets_include_text(&targets, None).map_err(source)?;
-            view.build_popup(kind, has_text)
+            view.build_popup(kind, has_text, trigger)
         }))
     }
 
@@ -4683,7 +4693,7 @@ impl TextView {
         }
     }
 
-    fn build_popup(&self, kind: TextViewPopupKind, clipboard_text: bool) -> Result<Rc<TextViewPopup>, ToolkitError> {
+    fn build_popup(&self, kind: TextViewPopupKind, clipboard_text: bool, trigger: Option<crate::gdk_event::GdkEvent>) -> Result<Rc<TextViewPopup>, ToolkitError> {
         let buffer = self.get_buffer();
         let (img, editable) = (buffer.snapshot(), self.get_editable());
         let sel = img.selection_bounds();
@@ -4719,7 +4729,7 @@ impl TextView {
             move || { if let Some(v) = weak.upgrade() { let _ = v.activate_popup_action(action); } }
         };
         let popup = if kind == TextViewPopupKind::Menu {
-            let menu = crate::menu::Menu::new(&crate::menu::MenuEnvironment::default()).map_err(source)?;
+            let menu = crate::menu::Menu::new(&crate::menu::MenuEnvironment::for_widget(&self.widget())).map_err(source)?;
             for (action, label, sensitive) in items {
                 if matches!(action, PopupAction::SelectAll) {
                     let sep = crate::menu::MenuItem::new().map_err(source)?;
@@ -4762,7 +4772,7 @@ impl TextView {
         };
         let popup = Rc::new(popup);
         if let Some(retired) = self.0.popup.replace(Some(popup.clone())) { retired.widget().destroy(); }
-        let shown = self.present_popup(&popup);
+        let shown = self.present_popup(&popup, trigger.as_ref());
         if shown.is_err() {
             if self.0.popup.borrow().as_ref().is_some_and(|a| Rc::ptr_eq(a, &popup)) { drop(self.0.popup.take()); }
             popup.widget().destroy();
@@ -4770,7 +4780,7 @@ impl TextView {
         shown.map(|()| popup)
     }
 
-    fn present_popup(&self, popup: &Rc<TextViewPopup>) -> Result<(), ToolkitError> {
+    fn present_popup(&self, popup: &Rc<TextViewPopup>, trigger: Option<&crate::gdk_event::GdkEvent>) -> Result<(), ToolkitError> {
         if popup.kind == TextViewPopupKind::Menu || self.get_populate_all() {
             let stopped = Rc::new(Cell::new(false));
             let req = TextViewPopupRequest { view: self.clone(), popup: popup.clone(), stopped: stopped.clone() };
@@ -4778,7 +4788,7 @@ impl TextView {
             self.0.populate_popup.run_with(&req, stopped, || class.populate_popup_content(&req))?;
         }
         if popup.kind == TextViewPopupKind::Touch { self.position_touch_popup(popup)?; }
-        popup.show()
+        popup.show(&self.widget(), trigger)
     }
 
     fn position_touch_popup(&self, popup: &TextViewPopup) -> Result<(), ToolkitError> {
@@ -4907,337 +4917,13 @@ impl TextView {
 }
 
 #[cfg(test)]
-mod key_binding_tests {
-    use super::*;
-    use crate::accelerator::{ACCEL_ALT, ACCEL_CONTROL, ACCEL_SHIFT};
+#[path = "../tests/unit/text_view_key_binding.rs"]
+mod key_binding_tests;
 
-    #[test]
-    fn alt_arrows_move_and_extend_by_word() {
-        let view = TextView::new().unwrap();
-        let buffer = view.get_buffer();
-        buffer.set_text("one  café").unwrap();
-        buffer.place_cursor(buffer.start_iter()).unwrap();
-        let key = |symbol, mods| view.key_pressed(symbol, mods).unwrap().unwrap();
-        key(0xff53, ACCEL_ALT);
-        assert_eq!(buffer.cursor_position(), 3);
-        key(0xff53, ACCEL_ALT | ACCEL_SHIFT);
-        let selection = buffer.selection_bounds();
-        assert_eq!((selection.start, selection.end), (3, 9));
-        buffer.place_cursor(buffer.end_iter()).unwrap();
-        key(0xff51, ACCEL_ALT);
-        assert_eq!(buffer.cursor_position(), 5);
-        key(0xff51, ACCEL_CONTROL);
-        assert_eq!(buffer.cursor_position(), 0);
-        view.set_editable(false).unwrap();
-        view.set_cursor_visible(false).unwrap();
-        assert!(view.key_pressed(0xff52, ACCEL_ALT).is_none());
-        assert!(!view.get_cursor_visible());
-        key(0xff53, ACCEL_ALT | ACCEL_SHIFT);
-        assert!(view.get_cursor_visible());
-        assert!(!view.get_editable());
-        assert_eq!(buffer.selection_bounds().end, 3);
-        assert!(view.key_pressed(0xff53, ACCEL_ALT | ACCEL_CONTROL).is_none());
-    }
+#[cfg(test)]
+#[path = "../tests/unit/text_view_input.rs"]
+mod input_tests;
 
-    #[test]
-    fn held_alt_arrows_land_on_near_word_edges_across_lines() {
-        let view = TextView::new().unwrap();
-        let buffer = view.get_buffer();
-        buffer.set_text("one café!  \r\n\n  \n  next word").unwrap();
-        let start = buffer.iter_at_line(3).offset() + 2;
-        buffer.place_cursor(buffer.iter_at_offset(start as i64).unwrap()).unwrap();
-        for expected in [8, 4, 0, 0] {
-            view.key_pressed(0xff51, ACCEL_ALT).unwrap().unwrap();
-            assert_eq!(buffer.cursor_position(), expected);
-        }
-        for expected in [3, 8, start, start + 4, start + 9, start + 9] {
-            view.key_pressed(0xff53, ACCEL_ALT | ACCEL_SHIFT).unwrap().unwrap();
-            assert_eq!(buffer.cursor_position(), expected);
-            assert_eq!(buffer.selection_bounds().start, 0);
-        }
-    }
-
-    #[test]
-    fn zoom_is_local_even_for_read_only_views_of_a_shared_buffer() {
-        let view = TextView::new().unwrap();
-        let other = TextView::new().unwrap();
-        let buffer = view.get_buffer();
-        buffer.set_text("hello").unwrap();
-        other.set_buffer(Some(buffer.clone())).unwrap();
-        view.set_editable(false).unwrap();
-        let key = |symbol, mods| view.key_pressed(symbol, mods).unwrap().unwrap();
-        key(0x2b, ACCEL_CONTROL | ACCEL_SHIFT);
-        key(0x3d, ACCEL_CONTROL);
-        key(0xffab, ACCEL_CONTROL);
-        assert_eq!(view.get_zoom(), 130);
-        assert_eq!(view.base_attributes().font_scale, 1.3);
-        assert_eq!(other.get_zoom(), 100);
-        key(0x2d, ACCEL_CONTROL);
-        key(0xffad, ACCEL_CONTROL);
-        assert_eq!(view.get_zoom(), 110);
-        key(0x30, ACCEL_CONTROL);
-        assert_eq!(view.get_zoom(), 100);
-        assert!(view.key_pressed(0x2b, 0).is_none());
-        assert!(view.key_pressed(0x2d, ACCEL_CONTROL | ACCEL_ALT).is_none());
-        view.set_zoom(400);
-        key(0x2b, ACCEL_CONTROL);
-        assert_eq!(view.get_zoom(), 400);
-        view.set_zoom(0);
-        assert_eq!(view.get_zoom(), 25);
-        assert_eq!(buffer.text(), "hello");
-    }
-}
-
-#[test]
-fn blank_clicks_collapse_a_read_only_selection() {
-    let view = TextView::new().unwrap();
-    view.set_editable(false).unwrap();
-    view.set_cursor_visible(false).unwrap();
-    let buffer = view.get_buffer();
-    buffer.set_text("Agent ready.").unwrap();
-    let layout = view.styled_layout(320.0).unwrap();
-    let below = layout.iter_after_position(30., 200.).unwrap();
-    assert_eq!(below, (buffer.end_iter(), false));
-    for count in 1..=3 {
-        buffer.select_range(buffer.end_iter(), buffer.start_iter()).unwrap();
-        view.select_from_click(below, count, false).unwrap();
-        assert!(!buffer.has_selection());
-    }
-    view.select_from_click((buffer.start_iter(), true), 1, true).unwrap();
-    assert!(buffer.has_selection());
-}
-
-#[test]
-fn clicking_another_text_field_preserves_the_insertion_point() {
-    let window = crate::window::Window::new();
-    let fields = crate::widget_box::WidgetBox::new(crate::box_layout::BoxOrientation::Vertical, 0);
-    let view = TextView::new().unwrap();
-    let entry = crate::entry::Entry::new("find").unwrap();
-    let first = OwnedWidget::new(view.clone());
-    let second = OwnedWidget::new(entry.clone());
-    fields.add(first.clone()).unwrap();
-    fields.add(second.clone()).unwrap();
-    window.set_child(Some(&OwnedWidget::new(fields))).unwrap();
-
-    let buffer = view.get_buffer();
-    buffer.set_text("Agent ready.").unwrap();
-    window.set_focus(Some(&first)).unwrap();
-    let insert = buffer.iter_at_offset(6).unwrap();
-    buffer.select_range(insert, buffer.end_iter()).unwrap();
-    view.widget().deselect_previous_text();
-    assert!(buffer.has_selection());
-    entry.widget().deselect_previous_text();
-    assert!(!buffer.has_selection());
-    assert_eq!(buffer.iter_at_mark(buffer.insert_mark()).unwrap(), insert);
-
-    window.set_focus(Some(&second)).unwrap();
-    entry.editable().select_region(4, Some(1));
-    view.widget().deselect_previous_text();
-    assert!(entry.editable().selection_bounds().is_empty());
-    assert_eq!(entry.editable().get_position(), 1);
-}
-
-#[test]
-fn editor_width_change_only_reuses_width_independent_layout() {
-    let view = TextView::new().unwrap();
-    view.set_monospace(true).unwrap();
-    view.set_wrap_mode(TextAttributeWrap::None).unwrap();
-    view.set_viewport_only(true);
-    view.get_buffer().set_text("some long source code here").unwrap();
-    let wide = view.styled_layout(640.0).unwrap();
-    assert!(Rc::ptr_eq(&wide, &view.styled_layout(80.0).unwrap()));
-    // Force a fresh viewport through the paragraph cache at its new width.
-    view.0.styled_layout.take();
-    let narrow = view.styled_layout(80.0).unwrap();
-    assert!(Rc::ptr_eq(&wide.row_tokens[0].1, &narrow.row_tokens[0].1));
-    view.set_wrap_mode(TextAttributeWrap::WordCharacter).unwrap();
-    let wrapped = view.styled_layout(640.0).unwrap();
-    assert!(!Rc::ptr_eq(&wrapped, &view.styled_layout(80.0).unwrap()));
-    view.set_wrap_mode(TextAttributeWrap::None).unwrap();
-    view.set_justification(TextJustification::Center).unwrap();
-    let centered = view.styled_layout(640.0).unwrap();
-    assert!(!Rc::ptr_eq(&centered, &view.styled_layout(80.0).unwrap()));
-}
-
-#[test]
-fn viewport_drag_reuses_wrapped_rows_and_recolors_utf8_glyphs() {
-    let view = TextView::new().unwrap();
-    view.set_viewport_only(true);
-    view.set_wrap_mode(TextAttributeWrap::WordCharacter)
-        .unwrap();
-    let buffer = view.get_buffer();
-    buffer
-        .set_text("aébc\n\nwrapped text in the transcript with several words")
-        .unwrap();
-    let layout = view.styled_layout(96.0).unwrap();
-    assert!(layout.lines.len() > 3);
-    // The default headless theme can use the same foreground for both states.
-    let mut services = view.derived_render_services().unwrap();
-    services.selection_foreground = crate::color::GdkRgba::new(0.87, 0.13, 0.23, 1.0)
-        .to_profiled(crate::color::RgbProfile::Srgb)
-        .unwrap();
-    for (end, anchor) in [(2, 1), (1, 2), (8, 1), (1, 8), (1, 1)] {
-        buffer
-            .select_range(
-                buffer.iter_at_offset(end).unwrap(),
-                buffer.iter_at_offset(anchor).unwrap(),
-            )
-            .unwrap();
-        assert!(Rc::ptr_eq(&layout, &view.styled_layout(96.0).unwrap()));
-        let fills = layout.vector_fills(&view, &services).unwrap();
-        let selected = fills
-            .iter()
-            .filter(|f| f.color == services.selection_background)
-            .count();
-        let range = buffer.selection_bounds();
-        let rows = layout.display_line_index(range.end).unwrap()
-            - layout.display_line_index(range.start).unwrap();
-        assert_eq!(selected, if end == anchor { 0 } else { rows + 1 });
-        assert_eq!(
-            fills
-                .iter()
-                .any(|f| f.color == services.selection_foreground),
-            end != anchor
-        );
-    }
-    buffer.set_text("changed").unwrap();
-    assert!(!Rc::ptr_eq(&layout, &view.styled_layout(96.0).unwrap()));
-}
-
-#[test]
-fn wide_gpu_selection_and_caret_after_buffer_restore_use_solid_rects() {
-    use crate::gdk_event::{GdkEvent, GdkEventPayload, GdkEventType};
-    use crate::geometry::PixelDimensions;
-    use crate::gpu::{GpuDrawList, GpuDrawOp};
-    use crate::scaling::ScaleFactor;
-    use crate::surface::{CpuSurface, RgbaPixel};
-    use crate::widget::WidgetDrawContext;
-
-    let view = TextView::new().unwrap();
-    view.set_viewport_only(true);
-    view.get_buffer().set_text("replacement").unwrap();
-    let buffer = TextBuffer::new();
-    buffer.set_text("MAX_CHUNK = 24_000\n\n# Wiki constants\nINVALID_PAGE = 1").unwrap();
-    view.set_buffer(Some(buffer.clone())).unwrap();
-    let mut services = view.derived_render_services().unwrap();
-    let blue = RgbaPixel::new(191, 214, 251, 255);
-    services.selection_background = crate::color::ProfiledColor::from_pixel(
-        blue, crate::color::RgbProfile::Srgb,
-    );
-    view.set_render_services(Some(Rc::new(services))).unwrap();
-
-    let bounds = PixelDimensions::new(1300, 120).unwrap().bounds();
-    let phys = PixelDimensions::new(2600, 240).unwrap();
-    let target = Rc::new(RefCell::new(CpuSurface::new(phys, RgbaPixel::TRANSPARENT).unwrap()));
-    let list = Rc::new(RefCell::new(GpuDrawList::new(2600, 240, phys.bounds())));
-    let ctx = WidgetDrawContext::new(target, bounds)
-        .with_scale(ScaleFactor::new(2, 1).unwrap()).unwrap()
-        .with_direct_surface(true).with_gpu_list(list.clone());
-    for (end, anchor) in [(45, 2), (2, 45)] {
-        buffer.select_range(buffer.iter_at_offset(end).unwrap(), buffer.iter_at_offset(anchor).unwrap()).unwrap();
-        list.borrow_mut().ops.clear();
-        assert!(view.draw_text_viewport(&ctx, bounds).unwrap());
-        let ops = &list.borrow().ops;
-        assert!(ops.iter().any(|op| matches!(op, GpuDrawOp::GlyphQuad { .. })));
-        assert!(!ops.iter().any(|op| matches!(op, GpuDrawOp::ImageQuad { .. })));
-        let bands = ops.iter().filter(|op| matches!(op, GpuDrawOp::FillRect { color, .. } if *color == blue)).count();
-        assert_eq!(bands, 4);
-    }
-
-    let mut focus = GdkEvent::new(GdkEventType::FocusChange);
-    focus.set_payload(GdkEventPayload::Focus { in_: true }).unwrap();
-    view.widget().send_focus_change(&focus, true);
-    buffer.place_cursor(buffer.iter_at_offset(1).unwrap()).unwrap();
-    list.borrow_mut().ops.clear();
-    assert!(view.draw_text_viewport(&ctx, bounds).unwrap());
-    let ops = &list.borrow().ops;
-    assert!(!ops.iter().any(|op| matches!(op, GpuDrawOp::ImageQuad { .. })));
-    assert!(ops.iter().any(|op| matches!(op,
-        GpuDrawOp::FillRect { rect, .. } if rect.width() == 2 && rect.height() > 2
-    )));
-}
-
-#[test]
-fn horizontal_scroll_only_damages_occupied_rows() {
-    let view = TextView::new().unwrap();
-    view.set_wrap_mode(TextAttributeWrap::None).unwrap();
-    view.set_viewport_only(true);
-    view.get_buffer().set_text(&"abc".repeat(200)).unwrap();
-    let layout = view.layout_rows(480.0, 0, 400, None).unwrap();
-    let rows = view.frame_rows(&layout, 0, 400).unwrap();
-    let (start, end) = rows[0].band(0, 400).unwrap();
-    assert!(end < 400);
-    assert_eq!(changed_bands(&rows, &rows, (0, 0), (18, 0), 400), [(start, end - start)]);
-    assert!(changed_bands(&rows, &rows, (18, 0), (18, 0), 400).is_empty());
-}
-
-#[test]
-fn editing_one_line_keeps_the_rows_above_and_below() {
-    let view = TextView::new().unwrap();
-    view.set_monospace(true).unwrap();
-    view.set_wrap_mode(TextAttributeWrap::None).unwrap();
-    view.set_viewport_only(true);
-    let buffer = view.get_buffer();
-    buffer.set_text("first\nsecond\nthird").unwrap();
-    let rows = || {
-        let layout = view.layout_rows(480.0, 0, 400, None).unwrap();
-        view.frame_rows(&layout, 0, 400).unwrap()
-    };
-    let initial = rows();
-    let at = buffer.iter_at_line_offset(1, 3);
-    let end = buffer.replace(at, at, "é").unwrap();
-    let edited = rows();
-    let (start, bottom) = initial[1].band(0, 400).unwrap();
-    let expected = [(start, bottom - start)];
-    assert_eq!(changed_bands(&initial, &edited, (0, 0), (0, 0), 400), expected);
-    buffer.replace(buffer.iter_at_line_offset(1, 3), end, "").unwrap();
-    assert_eq!(changed_bands(&edited, &rows(), (0, 0), (0, 0), 400), expected);
-}
-
-#[test]
-fn reflow_and_deletion_cover_both_old_and_new_rows() {
-    let view = TextView::new().unwrap();
-    view.set_viewport_only(true);
-    view.set_wrap_mode(TextAttributeWrap::WordCharacter).unwrap();
-    let buffer = view.get_buffer();
-    buffer.set_text("first\nmid\nlast").unwrap();
-    let rows = || {
-        let layout = view.layout_rows(100.0, 0, 500, None).unwrap();
-        view.frame_rows(&layout, 0, 500).unwrap()
-    };
-    let initial = rows();
-    let at = buffer.iter_at_line(1);
-    buffer.replace(at, at, "more words to force a second line ").unwrap();
-    let wrapped = rows();
-    assert!(wrapped[2].end > initial[2].end);
-    let start = initial[1].band(0, 500).unwrap().0;
-    let bottom = wrapped[2].band(0, 500).unwrap().1;
-    let expected = [(start, bottom - start)];
-    assert_eq!(changed_bands(&initial, &wrapped, (0, 0), (0, 0), 500), expected);
-    buffer.replace(buffer.iter_at_line(1), buffer.iter_at_line(2), "").unwrap();
-    assert_eq!(changed_bands(&wrapped, &rows(), (0, 0), (0, 0), 500), expected);
-}
-
-#[test]
-fn insertion_caret_has_solid_pixel_edges_at_each_position() {
-    use crate::gdk_event::{GdkEvent, GdkEventPayload, GdkEventType};
-
-    let view = TextView::new().unwrap();
-    let buffer = view.get_buffer();
-    buffer.set_text("def is_wiki(link):\n\n").unwrap();
-    let mut focus = GdkEvent::new(GdkEventType::FocusChange);
-    focus.set_payload(GdkEventPayload::Focus { in_: true }).unwrap();
-    view.widget().send_focus_change(&focus, true);
-    let services = view.derived_render_services().unwrap();
-
-    for offset in 0..=buffer.end_iter().offset() {
-        let pos = buffer.iter_at_offset(offset as i64).unwrap();
-        buffer.place_cursor(pos).unwrap();
-        let layout = view.styled_layout(480.0).unwrap();
-        let x = layout.cursor_locations(pos).unwrap()[0][0];
-        let fills = layout.vector_fills(&view, &services).unwrap();
-        let stem = fills.last().unwrap().path.bounds().unwrap();
-        assert_eq!(stem.minimum().x(), x.round());
-        assert!(stem.maximum().x() >= stem.minimum().x() + 1.0);
-    }
-}
+#[cfg(test)]
+#[path = "../drawing_tests/unit/text_view_drawing.rs"]
+mod drawing_tests;

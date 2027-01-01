@@ -475,6 +475,7 @@ impl Expander {
         let op = Operation {
             children: [self.child(ExpanderSlot::Content), self.child(ExpanderSlot::Label)],
             expanded: self.expanded(),
+            label_fill: self.label_fill(),
             direction: self.direction(),
             arrow_h: arrow_req(WidgetLayoutAxis::Horizontal, styles.arrow.minimum_width)?,
             arrow_v: arrow_req(WidgetLayoutAxis::Vertical, styles.arrow.minimum_height)?,
@@ -641,6 +642,7 @@ enum Node { Root, Title, Arrow, Child(ExpanderSlot) }
 struct Operation {
     children: [Option<OwnedWidget>; EXPANDER_SLOT_COUNT],
     expanded: bool,
+    label_fill: bool,
     direction: WidgetLayoutDirection,
     arrow_h: Req,
     arrow_v: Req,
@@ -698,7 +700,8 @@ impl Operation {
                             (sz, (b.minimum >= 0).then_some(b))
                         }
                     };
-                    let expand = w.layout_properties().expansion(axis).resolve(w.compute_expand(axis).map_err(|_| invalid_req())?);
+                    let expand = (self.label_fill && slot == ExpanderSlot::Label && axis == WidgetLayoutAxis::Horizontal)
+                        || w.layout_properties().expansion(axis).resolve(w.compute_expand(axis).map_err(|_| invalid_req())?);
                     Req { minimum: sz.minimum.max(0) as u32, natural: sz.natural.max(sz.minimum).max(0) as u32, baselines, expand }
                 }
                 _ => Req::ZERO,
@@ -807,7 +810,9 @@ impl Operation {
     fn geometry(&mut self, bounds: PixelRect) -> Result<Geometry, ToolkitError> {
         let heights = self.distribute(Node::Root, Some(bounds.width()), bounds.height())?;
         let th = heights[0];
-        let tw = self.query(Node::Title, WidgetLayoutAxis::Horizontal, Some(th))?.natural.min(bounds.width());
+        let tw = if self.label_fill { bounds.width() } else {
+            self.query(Node::Title, WidgetLayoutAxis::Horizontal, Some(th))?.natural.min(bounds.width())
+        };
         let tx = if self.rtl() { add_origin(bounds.x(), bounds.width() - tw)? } else { bounds.x() };
         let outer = PixelRect::new(tx, bounds.y(), tw, th)?;
         let widths = self.distribute(Node::Title, Some(outer.height()), outer.width())?;

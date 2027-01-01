@@ -1603,6 +1603,8 @@ impl GdkNativeDisplay {
     }
 
     pub fn worker(&self) -> crate::x11_worker::X11Worker { self.0.worker.clone() }
+    /// Actual display protocol, including X11 for XWayland clients.
+    pub fn backend(&self) -> crate::DisplayBackend { crate::DisplayBackend::for_worker(&self.0.worker) }
     pub fn is_wayland(&self) -> bool { self.0.worker.is_wayland() }
 
     #[cfg(target_os = "linux")]
@@ -2366,7 +2368,7 @@ impl GdkNativeDisplayManager {
                             let identity = GdkDisplay::new(&win_name).map_err(nd_desktop)?;
                             return self.finish_open(worker, &identity, opening).await;
                         }
-                        Err(err) => { last_error = Some(nd_worker(err)); if has_fallback { continue; } }
+                        Err(err) => last_error = Some(nd_worker(err)),
                     }
                 }
                 crate::gdk_program::GdkBackendKind::Wayland => {
@@ -2384,7 +2386,7 @@ impl GdkNativeDisplayManager {
                                 let identity = GdkDisplay::new(&wl_name).map_err(nd_desktop)?;
                                 return self.finish_open(worker, &identity, opening).await;
                             }
-                            Err(err) => { last_error = Some(nd_worker(err)); if has_fallback { continue; } }
+                            Err(err) => last_error = Some(nd_worker(err)),
                         }
                     }
                     #[cfg(not(target_os = "linux"))]
@@ -2406,7 +2408,7 @@ impl GdkNativeDisplayManager {
                     }).map_err(nd_worker)?;
                     match self.finish_open(worker, &identity, opening).await {
                         Ok(display) => return Ok(display),
-                        Err(err) => { last_error = Some(err); if has_fallback { continue; } }
+                        Err(err) => last_error = Some(err),
                     }
                 }
             }
@@ -3776,13 +3778,9 @@ pub(crate) fn wayland_cursor_size(value: Option<&std::ffi::OsStr>) -> (i32, GdkC
     }
 }
 
-#[test]
-fn wayland_cursor_defaults_are_logical_and_respect_the_environment() {
-    use std::ffi::OsStr;
-    assert_eq!(wayland_cursor_size(None).0, 24);
-    assert_eq!(wayland_cursor_size(Some(OsStr::new("0"))).0, 24);
-    assert_eq!(wayland_cursor_size(Some(OsStr::new("32"))).0, 32);
-}
+#[cfg(test)]
+#[path = "../tests/unit/gdk_desktop_input.rs"]
+mod input_tests;
 
 fn cursor_integer_bytes(bytes: &[u8]) -> Result<i32, ToolkitError> {
     let range = || err_new(ErrorKind::InvalidArgument, "gdk cursor defaults: integer range");
@@ -4056,7 +4054,6 @@ impl XrmCodeset {
     fn character_width(self, bytes: &[u8], i: usize) -> usize {
         let (lead, next) = (bytes[i], bytes.get(i + 1).copied());
         let w = match self {
-            Self::Bytes => 1,
             Self::ShiftJis if matches!(lead, 0x81..=0x9f | 0xe0..=0xfc) => 2,
             Self::DoubleByte if matches!(lead, 0x81..=0xfe) => 2,
             Self::Gb18030 if matches!(lead, 0x81..=0xfe) => if next.is_some_and(|b| b.is_ascii_digit()) { 4 } else { 2 },

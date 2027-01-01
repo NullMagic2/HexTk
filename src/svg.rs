@@ -1049,7 +1049,6 @@ fn parse_declarations(text: &str, ids: &HashMap<String, usize>) -> Vec<Declarati
     for (i, ch) in text.char_indices() {
         match (quote, ch) {
             (Some(q), _) if ch == q => quote = None,
-            (Some(_), _) => {}
             (None, '"' | '\'') => quote = Some(ch),
             (None, '(') => depth += 1,
             (None, ')') => depth = depth.saturating_sub(1),

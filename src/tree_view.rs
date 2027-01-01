@@ -138,7 +138,7 @@ struct TreePendingScroll { model: ColumnModel, row: Option<ColumnIter>, column: 
 #[derive(Clone, Copy)]
 struct TreeRowPress { x: i64, y: i64, state: u32, time: u32, double: bool }
 #[derive(Clone)]
-struct TreeViewFrame { context: CellRenderContext, bounds: PixelRect, heights: TreeRowHeights, header_height: u32 }
+struct TreeViewFrame { icons: bool, context: CellRenderContext, theme_generation: u64, bounds: PixelRect, heights: TreeRowHeights, header_height: u32 }
 
 #[derive(Default)]
 struct TreeRowCache {
@@ -215,6 +215,14 @@ pub struct TreeCellAllocation { pub iter: ColumnIter, pub column: TreeViewColumn
 pub struct TreeViewAllocation {
     pub bounds: PixelRect, pub header_height: u32, pub row_height: u32,
     pub content_width: u32, pub content_height: u32, pub cells: Vec<TreeCellAllocation>,
+}
+
+impl TreeViewAllocation {
+    fn visible_cells(&self, rect: PixelRect) -> impl Iterator<Item = &TreeCellAllocation> {
+        let first = self.cells.partition_point(|c| c.background.bottom() <= rect.y());
+        self.cells[first..].iter().take_while(move |c| c.background.y() < rect.bottom())
+            .filter(move |c| c.background.intersection(rect).is_some())
+    }
 }
 
 struct TreeSearchMenuWatch { popover: WeakPopover, closed: HandlerId, lifecycle: HandlerId }
@@ -578,12 +586,18 @@ struct ViewState {
     separator: Option<TreeRowSeparatorFunction>, search_equal: TreeSearchEqualFunction,
     search_equal_data: Option<Rc<dyn Any>>, search_equal_destroy: Option<TreeSearchDestroyFunction>,
     destroy_rows: Vec<(ColumnIter, Rc<TreePath>)>, expander_column: Option<TreeViewColumn>,
-    allocation: Option<TreeViewAllocation>, tree_lines: bool, fixed_height: bool, draw_keyfocus: bool,
+    allocation: Option<Rc<TreeViewAllocation>>, tree_lines: bool, fixed_height: bool, draw_keyfocus: bool,
     hadjustment: Adjustment, vadjustment: Adjustment,
 }
 
+// Single-column views can decorate a whole row while retaining native hit testing,
+// scrolling, selection and keyboard handling (including nonselectable headings).
+type RowPainter = dyn Fn(&CellRenderContext, &crate::widget::WidgetDrawContext,
+    &ColumnModel, &ColumnIter, PixelRect, bool) -> Result<(), ToolkitError>;
+
 #[doc(hidden)]
 pub struct ViewInner {
+    row_painter: std::cell::OnceCell<(u32, Box<RowPainter>)>,
     body: WidgetBox, headers: WidgetBox, rows: WidgetBox, state: RefCell<ViewState>,
     selection: TreeSelection, syncing: Cell<bool>,
     columns_changed: Signal<TreeView>, cursor_changed: Signal<TreeView>,
@@ -691,6 +705,7 @@ impl TreeView {
         let hadjustment = Adjustment::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0).map_err(service)?;
         let vadjustment = Adjustment::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0).map_err(service)?;
         let view = Self(Rc::new_cyclic(|weak| ViewInner {
+            row_painter: Default::default(),
             body, headers, rows,
             state: RefCell::new(ViewState {
                 model: None, is_list: false, columns: Vec::new(), visible: None, row_cache: TreeRowCache::default(),
@@ -850,7 +865,6 @@ impl TreeView {
         self.synchronize()?;
         self.notify_property(TreeViewProperty::Model);
         self.get_selection().emit_changed()?;
-        if self.widget().get_realized() { self.widget().queue_resize().map_err(service)?; }
         Ok(())
     }
 
@@ -1023,7 +1037,7 @@ impl TreeView {
         let visible = self.shared_visible_rows()?;
         self.0.state.borrow_mut().destroy_rows = visible.iter().map(|(i, p)| (*i, Rc::new(p.clone()))).collect();
         self.get_selection().reconcile(&visible)?;
-        self.widget().queue_resize().map_err(service)
+        self.widget().queue_resize_and_draw().map_err(service)
     }
 
     pub fn get_columns(&self) -> Vec<TreeViewColumn> {
@@ -1847,7 +1861,7 @@ impl TreeView {
         if self.get_fixed_height_mode() != v {
             self.invalidate();
             self.0.state.borrow_mut().fixed_height = v;
-            self.widget().queue_resize().map_err(service)?;
+            self.widget().queue_resize_and_draw().map_err(service)?;
             self.notify_property(TreeViewProperty::FixedHeightMode);
         }
         Ok(())
@@ -1879,7 +1893,7 @@ impl TreeView {
         self.invalidate();
         self.0.state.borrow_mut().headers_visible = v;
         self.0.headers.widget().set_child_visible(v).map_err(service)?;
-        self.widget().queue_resize().map_err(service)?;
+        self.widget().queue_resize_and_draw().map_err(service)?;
         self.notify_property(TreeViewProperty::HeadersVisible);
         Ok(())
     }
@@ -1896,7 +1910,7 @@ impl TreeView {
         self.invalidate();
         self.0.state.borrow_mut().show_expanders = v;
         self.synchronize()?;
-        self.widget().queue_resize().map_err(service)?;
+        self.widget().queue_resize_and_draw().map_err(service)?;
         self.notify_property(TreeViewProperty::ShowExpanders);
         Ok(())
     }
@@ -1977,6 +1991,10 @@ impl TreeView {
         Ok(None)
     }
 
+    pub(crate) fn set_row_painter(&self, separator_height: u32, paint: Box<RowPainter>) {
+        assert!(self.0.row_painter.set((separator_height, paint)).is_ok());
+    }
+
     pub fn get_row_separator_func(&self) -> Option<TreeRowSeparatorFunction> { self.0.state.borrow().separator.clone() }
     pub fn set_row_separator_func(&self, f: Option<TreeRowSeparatorFunction>) -> Result<(), ToolkitError> {
         self.ensure_writable()?;
@@ -1985,7 +2003,7 @@ impl TreeView {
         let retired = std::mem::replace(&mut self.0.state.borrow_mut().separator, f);
         drop(retired);
         self.synchronize()?;
-        self.widget().queue_resize().map_err(service)
+        self.widget().queue_resize_and_draw().map_err(service)
     }
 
     pub fn get_tooltip_column(&self) -> i32 { self.0.state.borrow().tooltip_column }
@@ -2205,7 +2223,22 @@ impl TreeSelection {
     fn commit_selected(&self, selected: Vec<ColumnIter>) -> bool {
         let mut s = self.0.state.borrow_mut();
         if s.selected == selected { return false; }
-        s.selected = selected;
+        let old = std::mem::replace(&mut s.selected, selected);
+        // Programmatic selection changes have no pointer event to invalidate the row.
+        if let Some(view) = self.get_tree_view()
+            && let Ok(layout) = view.stored_layout()
+            && let Ok(visible) = view.visible_pixel_rect()
+        {
+            let mut last = None;
+            for cell in layout.visible_cells(visible) {
+                if last == Some(cell.iter) { continue; }
+                last = Some(cell.iter);
+                if old.contains(&cell.iter) != s.selected.contains(&cell.iter) {
+                    let y = cell.background.y() - visible.y() + i64::from(layout.header_height);
+                    let _ = view.widget().queue_draw_area(0, y as i32, layout.bounds.width() as i32, cell.background.height() as i32);
+                }
+            }
+        }
         true
     }
 
@@ -2515,9 +2548,10 @@ impl TreeView {
         self.cache_vertical_origin();
         let alloc = TreeViewAllocation { bounds, header_height: header, row_height, content_width: width, content_height: height, cells };
         if header > 0 { self.allocate_headers(&visual, header)?; }
-        self.0.state.borrow_mut().allocation = Some(alloc.clone());
+        self.0.state.borrow_mut().allocation = Some(Rc::new(alloc.clone()));
         self.allocate_editor()?;
-        *self.0.frame.borrow_mut() = Some(TreeViewFrame { context: ctx.clone(), bounds, heights, header_height });
+        let icons = visual.iter().any(|(col, _)| col.layout().get_cells().iter().any(|c| c.get_visible() && c.is_icon()));
+        *self.0.frame.borrow_mut() = Some(TreeViewFrame { icons, context: ctx.clone(), theme_generation: crate::theme::theme_generation(), bounds, heights, header_height });
         self.sync_vertical_origin();
         if self.0.native_busy.get() { self.widget().queue_allocate().map_err(service)?; }
         else { self.update_native_geometry(TreeNativeUpdate::Allocate).map_err(service)?; }
@@ -2639,7 +2673,7 @@ impl TreeView {
         for (iter, _) in pending {
             let mut h = 0_u32;
             if self.is_separator(model, iter) {
-                h = TREE_SEPARATOR_LINE_HEIGHT + 2 * TREE_FOCUS_PADDING;
+                h = self.0.row_painter.get().map_or(TREE_SEPARATOR_LINE_HEIGHT + 2 * TREE_FOCUS_PADDING, |p| p.0);
             } else {
                 let expanded = self.0.state.borrow().expanded.contains(iter);
                 let has_child = model.iter_has_child(iter).map_err(service)?;
@@ -2747,6 +2781,10 @@ impl TreeView {
     }
 
     pub fn allocation(&self) -> Result<TreeViewAllocation, ToolkitError> {
+        Ok((*self.stored_layout()?).clone())
+    }
+
+    fn stored_layout(&self) -> Result<Rc<TreeViewAllocation>, ToolkitError> {
         self.0.state.borrow().allocation.clone().ok_or_else(no_alloc)
     }
     fn effective_header_height(&self) -> u32 { if self.get_headers_visible() { self.0.header_extent.get() } else { 0 } }
@@ -3158,10 +3196,20 @@ impl TreeView {
     }
 
     pub fn render(&self, ctx: &CellRenderContext) -> Result<CellPaint, ToolkitError> {
-        let alloc = self.allocation()?;
+        self.render_region(ctx, None)
+    }
+
+    fn render_region(&self, ctx: &CellRenderContext, draw: Option<&crate::widget::WidgetDrawContext>) -> Result<CellPaint, ToolkitError> {
+        let alloc = self.stored_layout()?;
         let model = self.get_model().ok_or_else(no_model)?;
         let mut paint = CellPaint::default();
-        let visible = self.visible_pixel_rect()?;
+        let mut visible = self.visible_pixel_rect()?;
+        if let Some(draw) = draw {
+            let damage = draw.clip.translated(visible.x() - alloc.bounds.x(),
+                visible.y() - alloc.bounds.y() - i64::from(alloc.header_height))?;
+            let Some(area) = visible.intersection(damage) else { return Ok(paint); };
+            visible = area;
+        }
         let clip = VectorClipRect::from_rect(PixelRect::new(
             alloc.bounds.x(), alloc.bounds.y() + i64::from(alloc.header_height),
             alloc.bounds.width(), alloc.bounds.height() - alloc.header_height,
@@ -3170,6 +3218,13 @@ impl TreeView {
             let (x, y) = self.convert_tree_to_widget_coords(r.x(), r.y())?;
             PixelRect::new(x + alloc.bounds.x(), y + alloc.bounds.y(), r.width(), r.height()).map_err(service)
         };
+        if let (Some((_, painter)), Some(draw)) = (self.0.row_painter.get(), draw) {
+            for cell in alloc.visible_cells(visible) {
+                painter(ctx, draw, &model, &cell.iter, to_widget(cell.background)?,
+                    self.get_selection().iter_is_selected(&cell.iter))?;
+            }
+            return Ok(paint);
+        }
         // In the single-column browser, inset the highlight without shrinking the hit area.
         let style = self.widget().get_style_context()?;
         let selection = if (style.has_class("preview-list") || style.has_class("rounded-list"))
@@ -3177,8 +3232,9 @@ impl TreeView {
             Some(style.capture()?.computed_for_state_classes(
                 ctx.state.union(crate::widget_path::WidgetPathState::SELECTED), &[], &[])?)
         } else { None };
-        for cell in &alloc.cells {
-            if cell.background.intersection(visible).is_none() { continue; }
+        let icons = self.0.frame.borrow().as_ref().is_some_and(|frame| frame.icons);
+        let mut glass_row = None;
+        for cell in alloc.visible_cells(visible) {
             if self.is_separator(&model, &cell.iter) {
                 let area = to_widget(cell.cell)?;
                 if area.width() > 0 && area.height() > 0 {
@@ -3194,7 +3250,14 @@ impl TreeView {
             if self.get_selection().iter_is_selected(&cell.iter) {
                 flags = flags.union(CellRendererFlags::SELECTED);
                 let pal = if ctx.widget.is_effectively_sensitive() { ctx.style.active } else { ctx.style.active_disabled };
-                if let Some(css) = &selection {
+                if icons && glass_row != Some(cell.iter) && let Some(draw) = draw {
+                    let mut area = PixelRect::new(alloc.bounds.x(), bg.y(), alloc.bounds.width(), bg.height())?;
+                    if let Some(css) = &selection { area = css.margin.inner_box(area)?; }
+                    if ctx.widget.paint_object_selection(draw, area)? { glass_row = Some(cell.iter); }
+                }
+                if glass_row == Some(cell.iter) {
+                    // The single continuous highlight spans all columns.
+                } else if let Some(css) = &selection {
                     let area = css.margin.inner_box(bg)?;
                     let mut fills = crate::css_paint::CssBoxPainter::rounded_fills(css, area, bg, 0)?;
                     for fill in &mut fills {
@@ -3229,8 +3292,8 @@ impl TreeView {
         if !self.get_show_expanders() { return Ok(()); }
         let Some(expander) = self.get_expander_column() else { return Ok(()); };
         let seps = self.tree_separators()?;
-        for cell in &alloc.cells {
-            if cell.background.intersection(visible).is_none() || !Self::same_column(&expander, &cell.column)
+        for cell in alloc.visible_cells(visible) {
+            if !Self::same_column(&expander, &cell.column)
                 || self.is_separator(model, &cell.iter) { continue; }
             let (tx, ty) = self.convert_tree_to_widget_coords(cell.background.x(), cell.background.y())?;
             let row = PixelRect::new(tx + alloc.bounds.x(), ty + alloc.bounds.y(), cell.background.width(), cell.background.height()).map_err(service)?;
@@ -3815,7 +3878,14 @@ impl TreeViewWidgetClass {
 
     fn draw_frame(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
         let view = self.view().ok_or_else(class_stale)?;
-        let frame = view.0.frame.borrow().clone().ok_or_else(|| drawing_error(no_alloc()))?;
+        let mut frame = view.0.frame.borrow().clone().ok_or_else(|| drawing_error(no_alloc()))?;
+        // Reuse the layout when switching themes, but refresh its cell colors.
+        let generation = crate::theme::theme_generation();
+        if frame.theme_generation != generation {
+            frame.context = view.layout_context().map_err(drawing_error)?;
+            frame.theme_generation = generation;
+            view.0.frame.replace(Some(frame.clone()));
+        }
         let actual = draw.widget.allocation();
         if frame.bounds.x() != i64::from(actual.x) || frame.bounds.y() != i64::from(actual.y)
             || i64::from(frame.bounds.width()) != i64::from(actual.width)
@@ -3837,7 +3907,7 @@ impl TreeViewWidgetClass {
         ctx.state = crate::widget_path::WidgetPathState::from_bits(draw.widget.get_state_flags().bits()).map_err(drawing_error)?;
         let pal = if draw.widget.is_effectively_sensitive() { ctx.style.normal } else { ctx.style.disabled };
         if is_target(TREE_NATIVE_BIN) {
-            let alloc = view.allocation().map_err(drawing_error)?;
+            let alloc = view.stored_layout().map_err(drawing_error)?;
             let rect = PixelRect::new(
                 alloc.bounds.x(), alloc.bounds.y() + i64::from(alloc.header_height),
                 alloc.bounds.width(), alloc.bounds.height().saturating_sub(alloc.header_height),
@@ -3845,9 +3915,14 @@ impl TreeViewWidgetClass {
             let clip = VectorClipRect::from_rect(rect).map_err(drawing_error)?;
             let mut paint = CellPaint::default();
             append_tree_rectangle(&mut paint, rect, pal.background, &ctx, clip).map_err(drawing_error)?;
-            if view.get_model().is_some() { paint.clipped_fills.extend(view.render(&ctx).map_err(drawing_error)?.clipped_fills); }
-            for batch in paint.clipped_fills.chunks(crate::vector_render::MAX_VECTOR_FILL_JOBS) {
-                draw.context.paint_vector_paints(batch).map_err(drawing_error)?;
+            draw.context.paint_vector_paints(&paint.clipped_fills).map_err(drawing_error)?;
+            if let Some(damage) = rect.intersection(draw.context.clip) && view.get_model().is_some() {
+                let mut bin = draw.context.clone();
+                bin.clip = damage;
+                let cells = view.render_region(&ctx, Some(&bin)).map_err(drawing_error)?;
+                for batch in cells.clipped_fills.chunks(crate::vector_render::MAX_VECTOR_FILL_JOBS) {
+                    bin.paint_vector_paints(batch).map_err(drawing_error)?;
+                }
             }
             self.draw_bin_children(&view, &draw.context, &frame)?;
         } else if is_target(TREE_NATIVE_MAIN) {
@@ -4045,8 +4120,7 @@ fn tree_key_binding(event: &GdkEvent) -> Option<(TreeViewAction, TreeViewActionA
         0xffaa if mods == 0 => exp(true, true, true),
         0xffab if mods == 0 => exp(true, true, false),
         0xffab if mods == ACCEL_SHIFT => exp(true, true, true),
-        0x2f | 0xffaf if mods == 0 => exp(true, false, false),
-        0x2d | 0xffad if mods == 0 => exp(true, false, false),
+        0x2f | 0xffaf | 0x2d | 0xffad if mods == 0 => exp(true, false, false),
         0x2d | 0xffad if mods == ACCEL_SHIFT => exp(true, false, true),
         0xff08 if plain_or(&[ACCEL_CONTROL]) => Some((TreeViewAction::SelectCursorParent, TreeViewActionArguments { modify_selection: ctrl, ..plain })),
         _ => None,
@@ -4312,56 +4386,5 @@ impl EventControllerClass for TreeHeaderResizeController {
 }
 
 #[cfg(test)]
-mod branch_tests {
-    use super::*;
-
-    #[test]
-    fn default_tree_has_connected_branches_and_distinct_nested_arrow_targets() {
-        let tree = TreeView::new().unwrap();
-        assert!(tree.get_show_expanders());
-        assert!(tree.get_enable_tree_lines());
-        let root = tree.expander_slot(1, 200).unwrap();
-        let child = tree.expander_slot(2, 200).unwrap();
-        assert!(!root.is_empty());
-        assert_eq!(root.end, child.start);
-        assert_eq!(tree.expander_slot(3, 200).unwrap().start, child.end);
-        tree.set_enable_tree_lines(false).unwrap();
-        assert!(tree.get_show_expanders());
-    }
-
-    #[test]
-    fn curved_guide_axis_snapping_and_theme_colors_are_deterministic() {
-        assert_eq!(snap_guide_axis(37.0, 1.0, 1.0), 37.5);
-        assert!((snap_guide_axis(37.0, 2.0, 1.5) * 1.5 - 56.0).abs() < 1.0e-9);
-        assert_eq!(snap_guide_axis(37.0, 2.0, 2.0), 37.0);
-
-        let to_u8_rgb = |c: crate::color::ProfiledColor| {
-            let [r, g, b] = c.channels();
-            (
-                (r * 255.0).round() as u8,
-                (g * 255.0).round() as u8,
-                (b * 255.0).round() as u8,
-            )
-        };
-        let pal_for = |t: &crate::theme::Theme| crate::widget_paint::WidgetPaintPalette {
-            background: t.palette.surfaces.canvas.profiled_in(crate::color::RgbProfile::Srgb),
-            border: t.palette.borders.strong.profiled_in(crate::color::RgbProfile::Srgb),
-            text: t.palette.text.primary.profiled_in(crate::color::RgbProfile::Srgb),
-        };
-
-        let light = crate::theme::Theme::light();
-        crate::theme::set_theme(light.clone());
-        let light_guide = to_u8_rgb(tree_guide_color(false, true, pal_for(&light)).unwrap());
-        assert_eq!(light_guide, (0x92, 0xa4, 0xbc));
-
-        let dark = crate::theme::Theme::dark();
-        crate::theme::set_theme(dark.clone());
-        let dark_guide = to_u8_rgb(tree_guide_color(false, true, pal_for(&dark)).unwrap());
-        let dark_bg = to_u8_rgb(dark.palette.surfaces.canvas.profiled_in(crate::color::RgbProfile::Srgb));
-        let lift = (i32::from(dark_guide.0) - i32::from(dark_bg.0))
-            + (i32::from(dark_guide.1) - i32::from(dark_bg.1))
-            + (i32::from(dark_guide.2) - i32::from(dark_bg.2));
-        assert!(lift >= 45, "dark guide should be subtly brighter than canvas, got lift {lift}");
-        crate::theme::set_theme(light);
-    }
-}
+#[path = "../drawing_tests/unit/tree_view_branch.rs"]
+mod branch_tests;

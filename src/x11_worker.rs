@@ -275,7 +275,7 @@ struct Completion {
 }
 type SharedCompletion = Arc<Mutex<Completion>>;
 
-struct Job { id: u64, operation: X11Operation, completion: SharedCompletion, retirement: Option<RetirementResource> }
+struct Job { id: u64, operation: X11Operation, completion: Option<SharedCompletion>, retirement: Option<RetirementResource> }
 
 struct QueueState {
     next_id: u64,
@@ -357,7 +357,7 @@ impl Shared {
             status: X11OperationStatus::Queued, result: None, waker: None, abandoned: false, queue: Arc::downgrade(self),
         }));
         if retirement.is_none() { state.unfinished.insert(id, Arc::clone(&completion)); }
-        state.queued.push_back(Job { id, operation, completion: Arc::clone(&completion), retirement });
+        state.queued.push_back(Job { id, operation, completion: Some(Arc::clone(&completion)), retirement });
         drop(state);
         self.notify();
         X11OperationFuture { id, queue: Arc::downgrade(self), completion, cancel_on_drop: retirement.is_none() }
@@ -537,7 +537,7 @@ fn terminate(shared: &Shared, error: X11WorkerError) {
         (std::mem::take(&mut st.unfinished), std::mem::take(&mut st.queued))
     };
     shared.publish_admission();
-    for job in queued { complete(&job.completion, Err(error.clone())); }
+    for job in queued { if let Some(c) = &job.completion { complete(c, Err(error.clone())); } }
     for comp in unfinished.into_values() { complete(&comp, Err(error.clone())); }
 }
 
@@ -710,23 +710,27 @@ fn run_worker(shared: &Shared, receiver: Receiver<()>, mut conn: NativeConnectio
         loop {
             if shared.closing.load(Ordering::Acquire) { terminate(shared, closed_err()); return; }
             let Some(job) = lock(&shared.state).queued.pop_front() else { break; };
-            let queued = {
-                let mut c = lock(&job.completion);
-                let q = c.status == X11OperationStatus::Queued;
-                if q { c.status = X11OperationStatus::Running; }
-                q
-            };
-            if !queued { shared.retire(job.id); continue; }
+            if let Some(completion) = &job.completion {
+                let mut c = lock(completion);
+                if c.status != X11OperationStatus::Queued {
+                    drop(c);
+                    shared.retire(job.id);
+                    continue;
+                }
+                c.status = X11OperationStatus::Running;
+            }
             let (result, terminal) = conn.execute(job.operation);
             if job.retirement.is_some_and(|r| r.must_close(&result)) { shared.close(); }
             if terminal { shared.closing.store(true, Ordering::Release); }
-            shared.retire(job.id);
             let terminal_error = terminal.then(|| match &result {
                 Err(e) => Some(e.clone()),
                 Ok(X11OperationResult::MessagesPolled(r)) => r.failure.as_ref().map(|e| conn_err(Arc::clone(e))),
                 _ => None,
             }).flatten();
-            complete(&job.completion, result);
+            if let Some(completion) = &job.completion {
+                shared.retire(job.id);
+                complete(completion, result);
+            }
             if let Some(err) = terminal_error { terminate(shared, err); return; }
         }
         if !shared.push_active.load(Ordering::Acquire) {
@@ -945,7 +949,6 @@ impl X11Worker {
         #[cfg(target_os = "linux")] { self.handle.wayland_surfaces.is_some() }
         #[cfg(not(target_os = "linux"))] { false }
     }
-    #[allow(dead_code)]
     pub(crate) fn is_win32(&self) -> bool { self.handle.win32_surfaces.is_some() }
     #[allow(dead_code)]
     pub(crate) fn win32_surface(&self, id: u32) -> Option<crate::win32::Win32SurfaceHandles> { self.handle.win32_surfaces.as_ref()?.get(id) }
@@ -961,6 +964,10 @@ impl X11Worker {
     pub(crate) fn win32_dnd(&self) -> Option<crate::win32::Win32DndBridge> { self.handle.win32_dnd.clone() }
     #[allow(dead_code)]
     pub(crate) fn win32_theme_sync(&self) -> Option<crate::win32::Win32ThemeSyncBridge> { self.handle.win32_theme_sync.clone() }
+    #[cfg(all(target_os = "linux", feature = "render-diagnostics"))]
+    pub(crate) fn wayland_commits(&self, id: u32) -> Option<u64> {
+        Some(self.handle.wayland_surfaces.as_ref()?.commits(id))
+    }
     #[cfg(target_os = "linux")]
     pub(crate) fn begin_wayland_frame(&self) -> Option<crate::wayland::WaylandFrameBatch> { self.handle.wayland_surfaces.as_ref()?.begin_frame() }
     #[cfg(target_os = "linux")]
@@ -999,6 +1006,16 @@ impl X11Worker {
             return Ok(shared.push(state, operation, None));
         };
         Err(X11SubmissionError { error, operation })
+    }
+
+    pub(crate) fn submit_queued(&self, operation: X11Operation) -> Result<(), X11WorkerError> {
+        let shared = &self.handle.shared;
+        let mut state = lock(&shared.state);
+        if shared.closing.load(Ordering::Acquire) { return Err(closed_err()); }
+        state.queued.push_back(Job { id: 0, operation, completion: None, retirement: None });
+        drop(state);
+        shared.notify();
+        Ok(())
     }
 
     pub(crate) fn retire_window(&self, w: X11Window) -> Result<X11DetachedOperation, X11WorkerError> {

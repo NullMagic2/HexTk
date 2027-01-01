@@ -1,4 +1,5 @@
-//! Activity spinner widget with clock-driven tick animation and faded spoke vector primitives.
+//! Wellspring activity indicator. The widget clock drives the water and spray together.
+mod wellspring;
 
 use crate::box_layout::BoxMeasurement;
 use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
@@ -11,7 +12,7 @@ use crate::vector_stroke::{StrokeGeometry, StrokeOptions};
 use crate::widget::{WidgetChange, WidgetClass, WidgetState};
 use crate::widget_layout::{WidgetAxisSize, WidgetLayoutAxis, WidgetRequestMode};
 use crate::widget_object::WidgetObject;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::f64::consts::TAU;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -49,6 +50,8 @@ pub struct Inner {
     tick: Cell<Option<crate::widget::WidgetTickId>>,
     next_animation: Cell<u64>,
     anchor_ns: Cell<Option<u64>>,
+    water: RefCell<wellspring::Water>,
+    damage: Cell<Option<GdkRectangle>>,
     base_handler: Cell<Option<HandlerId>>,
 }
 impl Drop for Inner {
@@ -58,6 +61,9 @@ impl Drop for Inner {
     }
 }
 
+/// A transparent, square activity indicator centered in its allocation.
+/// Use `widget().set_size_request(28, 28)` beside a label, or request a larger
+/// size for a detailed current. Stopped spinners reserve their layout space.
 #[derive(Clone)]
 pub struct Spinner { inner: Rc<Inner> }
 crate::impl_rc_handle!(Spinner => Inner, inner);
@@ -80,10 +86,13 @@ impl SpinnerWidgetClass {
     }
 }
 impl WidgetClass for SpinnerWidgetClass {
+    fn style_updated(&self, _: &WidgetState) {
+        if let Some(s) = self.spinner() { let _ = s.synchronize_tick(); }
+    }
     fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode { WidgetRequestMode::ConstantSize }
     fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, _: i32) -> WidgetAxisSize { self.measure(axis) }
     fn size_allocate(&self, w: &WidgetState, a: GdkRectangle, _: i32) -> Result<(), ToolkitError> { w.set_allocation(a)?; w.set_clip(a) }
-    fn draw(&self, d: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> { if let Some(s) = self.spinner() { let _ = s.draw_styled(&d.context); } Ok(false) }
+    fn draw(&self, d: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> { if let Some(s) = self.spinner() { s.draw_styled(&d.context)?; } Ok(false) }
 }
 
 impl Spinner {
@@ -93,6 +102,7 @@ impl Spinner {
                 owner: OwnerId::new(),
                 widget: WidgetState::with_builtin_class(Rc::new(SpinnerWidgetClass(weak.clone())), "GtkSpinner", "spinner"),
                 snapshot: Cell::new(SpinnerSnapshot { running: false, animations_enabled: true, period_ns: DEFAULT_SPINNER_PERIOD_NS, animation_id: None, phase_ns: 0, last_observed_time_ns: None }),
+                water: RefCell::default(), damage: Cell::new(None),
                 tick: Cell::new(None), next_animation: Cell::new(0), anchor_ns: Cell::new(None), base_handler: Cell::new(None),
             }),
         };
@@ -100,8 +110,23 @@ impl Spinner {
         let body = s.downgrade();
         s.widget().set_owned_body_capture(move || body.upgrade().map(crate::widget_object::OwnedWidget::new)).expect("fresh Spinner body");
         let weak = s.downgrade();
-        let h = s.widget().connect_changed(move |c| { if let (WidgetChange::Destroyed, Some(sp)) = (c, weak.upgrade()) { sp.destroyed(); } }).expect("new spinner base is live");
+        let h = s.widget().connect_changed(move |c| {
+            let Some(sp) = weak.upgrade() else { return; };
+            match c {
+                WidgetChange::Destroyed => sp.destroyed(),
+                WidgetChange::Visible(_) | WidgetChange::ChildVisible(_) => { let _ = sp.synchronize_tick(); }
+                _ => {}
+            }
+        }).expect("new spinner base is live");
         s.inner.base_handler.set(Some(h));
+        let weak = s.downgrade();
+        s.widget().connect_settings_changed(move |_| {
+            if let Some(s) = weak.upgrade() { let _ = s.synchronize_tick(); }
+        }).expect("fresh spinner");
+        let weak = s.downgrade();
+        s.widget().connect_mapping_changed(move |_| {
+            if let Some(s) = weak.upgrade() { let _ = s.synchronize_tick(); }
+        }).expect("fresh spinner");
         s
     }
 
@@ -113,7 +138,7 @@ impl Spinner {
     pub fn needs_frame(&self) -> bool {
         let snap = self.snapshot();
         !self.widget().is_destroyed() && snap.running && snap.animations_enabled
-            && self.widget().setting_boolean("gtk-enable-animations", true) && self.widget().is_effectively_visible()
+            && crate::motion::effective_motion_enabled() && self.widget().setting_boolean("gtk-enable-animations", true) && self.widget().is_effectively_visible()
     }
     fn live(&self) -> Result<(), ToolkitError> {
         if self.widget().is_destroyed() { Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Destroyed, "widget: destroyed")) } else { Ok(()) }
@@ -137,6 +162,10 @@ impl Spinner {
         if before.running == running { return Ok(()); }
         let animation_id = (running && !self.widget().is_destroyed()).then(|| self.next_identity());
         self.inner.anchor_ns.set(None);
+        if !running {
+            self.inner.water.take();
+            self.inner.damage.set(None);
+        }
         self.inner.snapshot.set(SpinnerSnapshot { running, animation_id, phase_ns: 0, ..before });
         self.widget().notify_property("active");
         let f = crate::widget::WidgetStateFlags::CHECKED;
@@ -173,7 +202,11 @@ impl Spinner {
         let phase_ns = (now_ns - anchor) % before.period_ns;
         self.inner.anchor_ns.set(Some(anchor));
         self.inner.snapshot.set(SpinnerSnapshot { phase_ns, last_observed_time_ns: Some(now_ns), ..before });
-        self.publish(before.phase_ns != phase_ns);
+        // Keep the full elapsed time for the independently moving droplets.
+        // Only the public clock phase wraps at the requested period.
+        if now_ns != anchor && let Some(r) = self.inner.damage.get() {
+            self.inner.widget.queue_draw_area(r.x, r.y, r.width, r.height)?;
+        }
         Ok(())
     }
 
@@ -213,39 +246,31 @@ impl Spinner {
     }
 
     pub fn draw_styled(&self, ctx: &crate::widget::WidgetDrawContext) -> Result<(), ToolkitError> {
-        use crate::vector_render::{VectorClipRect, VectorClippedPaintFill, VectorPaint, VectorPaintFill};
-        let (style, metrics) = self.styled_metrics()?;
-        let a = self.widget().allocation();
-        let lim = || ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "spinner: extent limit");
-        let (w, h) = (u32::try_from(a.width).map_err(|_| lim())?, u32::try_from(a.height).map_err(|_| lim())?);
-        if w == 0 || h == 0 { return Ok(()); }
-        let bounds = PixelRect::new(i64::from(a.x), i64::from(a.y), w, h)?;
+        let w = &self.inner.widget;
+        let a = w.allocation();
+        if a.width <= 0 || a.height <= 0 { return Ok(()); }
+        let bounds = PixelRect::new(a.x.into(), a.y.into(), a.width as u32, a.height as u32)?;
         if bounds.intersection(ctx.clip).is_none() { return Ok(()); }
+        let (style, metrics) = self.styled_metrics()?;
+        crate::css_paint::paint_css_box_in_allocation(&style, ctx, a)?;
         let geom = self.allocate(bounds, metrics)?;
-        style.check_uniform_border_paint()?;
-        let fills = geom.vector_fills(style.color, FlattenOptions::default()).map_err(render_err)?;
-        if !style.border_radii.is_right_angled() || style.icon_effect != crate::css::CssIconEffect::None {
-            return Err(ToolkitError::new(ErrorDomain::Style, ErrorKind::Unsupported, "Spinner rounded borders and icon effects are not implemented"));
-        }
-        let m = style.margin;
-        let nofit = || ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "spinner: insets do not fit");
-        let bg = PixelRect::new(bounds.x() + i64::from(m.left), bounds.y() + i64::from(m.top), u32::try_from(i64::from(w) - m.horizontal()).map_err(|_| nofit())?, u32::try_from(i64::from(h) - m.vertical()).map_err(|_| nofit())?)?;
-        let clip = VectorClipRect::from_rect(bounds).map_err(render_err)?;
-        let mut paints = style.background_fills(bg, Some(clip)).map_err(render_err)?;
-        let border = style.border_width.min(bg.width() / 2).min(bg.height() / 2);
-        if border != 0 {
-            let (x, y, bw, bh, edge) = (bg.x(), bg.y(), bg.width(), bg.height(), i64::from(border));
-            let side = bh - border * 2;
-            for (rx, ry, rw, rh) in [(x, y, bw, border), (x, bg.bottom() - edge, bw, border), (x, y + edge, border, side), (bg.right() - edge, y + edge, border, side)] {
-                if rw > 0 && rh > 0 {
-                    let mut f = VectorPaintFill::from(crate::widget_paint::rectangle_fill(PixelRect::new(rx, ry, rw, rh)?, style.background, FlattenOptions::default()).map_err(render_err)?);
-                    f.paint = VectorPaint::Solid(style.border);
-                    paints.push(f.with_clip(clip));
-                }
-            }
-        }
-        paints.extend(fills.into_iter().map(|f| VectorClippedPaintFill { fill: f.fill.into(), clip: f.clip }));
-        ctx.paint_vector_paints(&paints).map_err(render_err)
+        if !geom.drawable || geom.icon.is_empty() { return Ok(()); }
+        let size = geom.icon.width().min(geom.icon.height());
+        let square = PixelRect::new(
+            geom.icon.x() + i64::from((geom.icon.width() - size) / 2),
+            geom.icon.y() + i64::from((geom.icon.height() - size) / 2), size, size)?;
+        self.inner.damage.set(Some(GdkRectangle {
+            x: (square.x() - bounds.x()) as i32, y: (square.y() - bounds.y()) as i32,
+            width: size as i32, height: size as i32,
+        }));
+        if square.intersection(ctx.clip).is_none() { return Ok(()); }
+        let snap = geom.snapshot;
+        let elapsed = self.inner.anchor_ns.get().zip(snap.last_observed_time_ns)
+            .map_or(0, |(start, now)| now - start);
+        let time = 0.72 + 0.9 * elapsed as f64 / snap.period_ns as f64;
+        let dark = w.get_style_context()?.theme_pixel("surface_window")?
+            .is_some_and(|c| crate::theme::ThemeColor(c).relative_luminance() < 0.18);
+        self.inner.water.borrow_mut().paint(ctx, square, dark, time)
     }
 
     pub fn allocate(&self, bounds: PixelRect, metrics: SpinnerLayoutMetrics) -> Result<SpinnerGeometry, ToolkitError> {
@@ -266,7 +291,7 @@ impl Spinner {
     }
 
     fn synchronize_tick(&self) -> Result<(), ToolkitError> {
-        if !self.is_running() || self.widget().is_destroyed() {
+        if !self.inner.widget.is_drawable() || !self.needs_frame() {
             if let Some(id) = self.inner.tick.take() { self.widget().remove_tick_callback(id); }
             return Ok(());
         }
@@ -274,14 +299,14 @@ impl Spinner {
         let weak = self.downgrade();
         let id = self.widget().add_tick_callback(move |ev| {
             let Some(s) = weak.upgrade() else { return false; };
-            if s.needs_frame() {
-                if let (Some(anim), Some(t)) = (s.animation_id(), ev.clock.get_frame_time().ok().and_then(|t| u64::try_from(t).ok()?.checked_mul(1000))) {
-                    let _ = s.advance_frame(anim, t);
-                }
+            if !s.needs_frame() {
+                s.inner.tick.set(None);
+                return false;
             }
-            let running = s.is_running() && !s.widget().is_destroyed();
-            if !running { s.inner.tick.set(None); }
-            running
+            if let (Some(anim), Some(t)) = (s.animation_id(), ev.clock.get_frame_time().ok().and_then(|t| u64::try_from(t).ok()?.checked_mul(1000))) {
+                let _ = s.advance_frame(anim, t);
+            }
+            true
         })?;
         self.inner.tick.set(Some(id));
         Ok(())
@@ -315,14 +340,7 @@ pub struct SpinnerGeometry { pub snapshot: SpinnerSnapshot, pub bounds: PixelRec
 pub struct SpinnerPrimitive { pub path: Arc<FlattenedPath>, pub opacity: f64 }
 
 impl SpinnerGeometry {
-    pub(crate) fn vector_fills(self, fg: crate::color::ProfiledColor, flatten: FlattenOptions) -> Result<Vec<crate::vector_render::VectorClippedFill>, ToolkitError> {
-        let clip = crate::vector_render::VectorClipRect::from_rect(self.bounds)?;
-        self.primitives(flatten)?.into_iter().map(|p| {
-            let color = crate::color::ProfiledColor::new(fg.channels(), fg.alpha() * p.opacity, fg.profile())?;
-            Ok(crate::vector_render::VectorClippedFill { fill: crate::vector_render::VectorFill { path: p.path, color, rule: crate::vector_path::PathFillRule::NonZero }, clip: Some(clip) })
-        }).collect()
-    }
-
+    /// Monochrome paths for CellRendererSpinner and vector-only consumers.
     pub fn primitives(self, flatten: FlattenOptions) -> Result<Vec<SpinnerPrimitive>, ToolkitError> {
         if !self.drawable || !self.snapshot.running || self.icon.is_empty() { return Ok(Vec::new()); }
         if self.snapshot.period_ns == 0 || self.snapshot.phase_ns >= self.snapshot.period_ns {

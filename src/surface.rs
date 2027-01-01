@@ -27,6 +27,9 @@ impl RgbaPixel {
 
     #[inline]
     pub(crate) fn all_opaque(pixels: &[Self]) -> bool {
+        // Text and icon layers typically start transparent. Keep the vectorized
+        // reduction for long, opaque rows.
+        if pixels.first().is_some_and(|p| p.alpha != u8::MAX) { return false; }
         let bits = pixels.iter().fold(u32::MAX, |b, p| b & u32::from_ne_bytes([p.red, p.green, p.blue, p.alpha]));
         bits.to_ne_bytes()[RGBA_CHANNEL_COUNT - 1] == u8::MAX
     }
@@ -34,7 +37,7 @@ impl RgbaPixel {
     #[inline]
     pub fn source_over(self, dst: Self) -> Self {
         if self.alpha == 0 { return dst; }
-        if self.alpha == u8::MAX { return self; }
+        if self.alpha == u8::MAX || dst.alpha == 0 { return self; }
         let sa = u32::from(self.alpha);
         let dw = u32::from(dst.alpha) * (MAX_COLOR_CHANNEL - sa);
         let sw = sa * MAX_COLOR_CHANNEL;
@@ -304,18 +307,5 @@ fn surface_pixel_count(d: PixelDimensions) -> Result<usize, SurfaceError> {
 }
 
 #[cfg(test)]
-mod deferred_tests {
-    use super::*;
-
-    #[test]
-    fn gpu_clear_keeps_backing_lazy_until_software_access() {
-        let size = PixelDimensions::new(2000, 1400).unwrap();
-        let bg = RgbaPixel::new(34, 45, 56, 255);
-        let mut s = CpuSurface::deferred(size, bg).unwrap();
-        assert_eq!(s.fill_rect(size.bounds(), bg), 2_800_000);
-        assert!(s.pixels.get().is_none());
-        s.set_pixel(3, 2, RgbaPixel::TRANSPARENT).unwrap();
-        assert_eq!(s.pixel(3, 2), Some(RgbaPixel::TRANSPARENT));
-        assert_eq!(s.pixel(2, 2), Some(bg));
-    }
-}
+#[path = "../drawing_tests/unit/surface_deferred.rs"]
+mod deferred_tests;

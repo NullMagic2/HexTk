@@ -1,5 +1,7 @@
 //! GTK3-style tabbed Notebook widget: page/tab ownership, CSS gadget layout, input, and painting.
 
+pub(crate) mod tab;
+
 use crate::context::{RuntimeTimer, WeakRuntimeTimingService};
 use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::gdk_event::{GdkEvent, GdkEventMask, GdkEventType};
@@ -31,9 +33,8 @@ const NOTEBOOK_TIMEOUT_INITIAL_MS: u64 = 500;
 const NOTEBOOK_TIMEOUT_REPEAT_MS: u64 = 250;
 const NOTEBOOK_SCROLL_THRESHOLD: u32 = 12;
 const NOTEBOOK_INACTIVE_TAB_RECESS_PX: u32 = 3;
-const NOTEBOOK_TAB_RADIUS_PX: f64 = 3.0;
+const NOTEBOOK_TAB_RADIUS_PX: f64 = 9.0;
 const NOTEBOOK_PAGE_RADIUS_PX: f64 = 8.0;
-const NOTEBOOK_ACCENT_RIM_PX: f64 = 2.0;
 const NOTEBOOK_MIN_TAB_LABEL_PX: u32 = 48;
 const NOTEBOOK_HEADER_EVENTS: GdkEventMask = GdkEventMask::BUTTON_PRESS
     .union(GdkEventMask::BUTTON_RELEASE).union(GdkEventMask::POINTER_MOTION)
@@ -435,10 +436,17 @@ impl Notebook {
         if !after.destroyed {
             let w = self.widget();
             if before.show_tabs != after.show_tabs { self.retain(w.set_can_focus(after.show_tabs)); }
-            self.retain(self.update_automatic_labels());
+            if !matches!(kind, CommitKind::Current) { self.retain(self.update_automatic_labels()); }
             self.sync_nodes();
-            self.retain(w.queue_resize());
-            self.retain(w.queue_draw());
+            if matches!(kind, CommitKind::Current) && let Some(g) = self.inner.geometry.borrow().as_ref() {
+                // The new page may wrap differently. Keep the tab labels' cached sizes.
+                w.discard_request_cache();
+                w.invalidate_local_measurement();
+                self.retain(w.queue_layout_request(false));
+                self.queue_part(g, g.stack);
+            } else {
+                self.retain(w.queue_resize_and_draw());
+            }
         }
         match kind {
             CommitKind::Added(id) => self.emit_page_event(NotebookPageEventKind::Added, &after, id),
@@ -568,8 +576,8 @@ impl Notebook {
     pub fn set_current(&self, id: NotebookPageId) -> Result<(), ToolkitError> {
         self.live()?;
         let snap = self.snapshot();
-        let index = self.index(&snap, id)?;
         if snap.current == Some(id) { return Ok(()); }
+        let index = self.index(&snap, id)?;
         let req = NotebookSwitchRequest { page: snap.pages[index].content.object.clone(), id, index };
         self.inner.switch_requested.emit(&req);
         self.live()?;
@@ -1027,6 +1035,7 @@ impl Notebook {
             main = main.max(min_main);
         }
         let wrap = |m: u32, c: u32| -> Result<(u32, u32), ToolkitError> {
+            let m = if tabs.is_empty() { m } else { add_extent(m, tab::START_INSET)? };
             Ok((boxes.header.wrap(h, boxes.tabs.wrap(h, m)?)?, boxes.header.wrap(!h, boxes.tabs.wrap(!h, c)?)?))
         };
         let (hm, hc) = wrap(main, cross)?;
@@ -1088,12 +1097,14 @@ impl Notebook {
             .filter(|p| p.content.visible && p.content.widget.is_child_visible())
             .map(|p| (p.id, content))
             .collect();
-        let (mut tabs, mut scroll_arrows, mut tabs_area) = (Vec::new(), Vec::new(), None);
+        let (mut tabs, mut scroll_arrows) = (Vec::new(), Vec::new());
         if let Some(hr) = header_rect {
             let area = boxes.header.content_box(hr)?;
-            tabs_area = Some(area);
-            let mut strip = boxes.tabs.content_box(area)?;
-            let mut avail = along_rect(h, strip);
+            let track = boxes.tabs.content_box(area)?;
+            let length = along_rect(h, track);
+            let inset = tab::START_INSET.min(length.saturating_sub(NOTEBOOK_MIN_TAB_LABEL_PX));
+            let mut avail = length - inset;
+            let mut strip = span(track, h, if rtl { 0 } else { inset }, avail)?;
             let mut admitted = htabs.as_slice();
             let total_req = extent_sum(admitted.iter().map(|&(_, w, ht, ..)| along(h, (w, ht))))?;
             if let Some(arr) = arrows.filter(|_| total_req > avail) {
@@ -1165,9 +1176,29 @@ impl Notebook {
                 off = add_extent(off, ext)?;
             }
         }
-        let _ = tabs_area;
         let geom = Arc::new(NotebookGeometry { bounds, header: header_rect, stack, pages, tabs, scroll_arrows, boxes });
-        self.inner.geometry.replace(Some(geom.clone()));
+        // A selection can move the viewport or change tab widths. Otherwise
+        // only the two changed faces (including their overhangs) need paint.
+        if let Some(old) = self.inner.geometry.replace(Some(geom.clone()))
+            && old.bounds == bounds && old.pages.first().map(|p| p.0) != geom.pages.first().map(|p| p.0)
+        {
+            if old.header != geom.header {
+                self.retain(self.widget().queue_draw());
+            } else if !geom.scroll_arrows.is_empty() || !old.scroll_arrows.is_empty() {
+                self.queue_header_draw();
+            } else {
+                let side = snap.tab_position.effective(snap.direction);
+                for (i, t) in geom.tabs.iter().enumerate() {
+                    if old.tabs.get(i).is_none_or(|a| a.id != t.id || a.selected != t.selected || a.slot != t.slot) {
+                        self.queue_part(&geom, tab::overlap(t.slot, side, rtl, i + 1 == geom.tabs.len())?);
+                    }
+                }
+                // Erase the exposed end if the strip shrank.
+                if let Some(t) = old.tabs.last() && geom.tabs.last().is_none_or(|end| end.slot != t.slot) {
+                    self.queue_part(&geom, t.slot);
+                }
+            }
+        }
         self.inner.scroll_window.replace(Some(geom.tabs.iter().map(|t| t.id).collect()));
         let mut events = Vec::new();
         for p in &snap.pages { self.gate(&p.tab.widget, geom.tabs.iter().any(|t| t.id == p.id), &mut events); }
@@ -1300,7 +1331,7 @@ impl Notebook {
             _ => Ok(()),
         };
         self.sync_nodes();
-        self.retain(w.queue_draw());
+        self.queue_header_draw();
         res
     }
 
@@ -1336,18 +1367,41 @@ impl Notebook {
     }
 
     fn queue_header_draw(&self) {
-        let w = self.widget();
-        if let Some(geom) = self.inner.geometry.borrow().as_ref()
-            && let Some(hr) = geom.header
-        {
-            let x = (hr.x() - geom.bounds.x()).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-            let y = (hr.y() - geom.bounds.y()).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-            let width = hr.width().min(i32::MAX as u32) as i32;
-            let height = hr.height().min(i32::MAX as u32) as i32;
-            self.retain(w.queue_draw_area(x, y, width, height));
-            return;
+        if let Some(g) = self.inner.geometry.borrow().as_ref()
+            && let Some(header) = g.header {
+            self.queue_part(g, header);
         }
-        self.retain(w.queue_draw());
+    }
+
+    fn queue_part(&self, g: &NotebookGeometry, rect: PixelRect) {
+        self.retain(self.widget().queue_draw_area(
+            (rect.x() - g.bounds.x()) as i32, (rect.y() - g.bounds.y()) as i32,
+            rect.width() as i32, rect.height() as i32,
+        ));
+    }
+
+    fn update_hover(&self, arrow: Option<NotebookArrow>, tab: Option<NotebookPageId>) {
+        let old = self.inner.pointer.get();
+        if (old.in_arrow, old.prelight) == (arrow, tab) { return; }
+        self.set_pointer(|p| { p.in_arrow = arrow; p.prelight = tab; });
+        let Some(g) = self.inner.geometry.borrow().clone() else { return; };
+        if old.in_arrow != arrow {
+            self.sync_nodes();
+            for a in &g.scroll_arrows {
+                if Some(a.arrow) == old.in_arrow || Some(a.arrow) == arrow { self.queue_part(&g, a.bounds); }
+            }
+        }
+        for id in [old.prelight, tab].into_iter().flatten() {
+            let ctx = self.inner.nodes.pages.borrow().get(&id).cloned();
+            if let Some(ctx) = ctx {
+                ctx.set_state_flags(with_flag(ctx.get_state(), WidgetPathState::PRELIGHT, tab == Some(id)));
+            }
+            if let Some(t) = g.tabs.iter().find(|t| t.id == id && !t.selected) {
+                let snap = self.snapshot();
+                let side = snap.tab_position.effective(snap.direction);
+                self.queue_part(&g, recess_outer_edge(t.slot, side, NOTEBOOK_INACTIVE_TAB_RECESS_PX));
+            }
+        }
     }
 
     fn button_press(&self, event: &GdkEvent) -> Result<bool, ToolkitError> {
@@ -1383,11 +1437,8 @@ impl Notebook {
             self.stop_reorder()?; self.stop_scrolling();
         }
         let (Some(pt), Some(geom)) = (self.event_point(event), self.inner.geometry.borrow().clone()) else { return Ok(false); };
-        let (arrow, prelight, ptr) = (geom.arrow_at(pt.0, pt.1), geom.tab_at(pt.0, pt.1), self.inner.pointer.get());
-        if ptr.in_arrow != arrow || ptr.prelight != prelight {
-            self.set_pointer(|p| { p.in_arrow = arrow; p.prelight = prelight; });
-            self.sync_nodes(); self.queue_header_draw();
-        }
+        self.update_hover(geom.arrow_at(pt.0, pt.1), geom.tab_at(pt.0, pt.1));
+        let ptr = self.inner.pointer.get();
         let Some(mut press) = ptr.press else { return Ok(false); };
         if self.snapshot().current != Some(press.id) || !self.inner.page_policy.borrow().get(&press.id).is_some_and(|p| p.reorderable) { return Ok(true); }
         let clamp = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
@@ -1397,6 +1448,7 @@ impl Notebook {
             self.set_pointer(|p| p.press = Some(press));
             self.update_drag_scroll(&geom, press.position);
             self.retain(self.widget().queue_allocate());
+            self.queue_header_draw();
         }
         Ok(true)
     }
@@ -1436,6 +1488,7 @@ impl Notebook {
             self.inner.scroll_origin.set(Some(tabs[next]));
         }
         self.widget().queue_allocate()?;
+        self.queue_header_draw();
         Ok(())
     }
 
@@ -1462,6 +1515,7 @@ impl Notebook {
         }
         let index = self.index(&self.snapshot(), press.id)?;
         if scrolled || index != press.index { self.finish_reorder(press.id, press.index, index)?; }
+        self.queue_header_draw();
         self.widget().queue_resize()?;
         Ok(())
     }
@@ -1474,13 +1528,7 @@ impl Notebook {
         Ok(false)
     }
 
-    fn leave(&self) {
-        let ptr = self.inner.pointer.get();
-        if ptr.in_arrow.is_some() || ptr.prelight.is_some() {
-            self.set_pointer(|p| { p.in_arrow = None; p.prelight = None; });
-            self.sync_nodes(); self.queue_header_draw();
-        }
-    }
+    fn leave(&self) { self.update_hover(None, None); }
 
     fn key_press(&self, event: &GdkEvent) -> Result<Option<bool>, ToolkitError> {
         use crate::accelerator::{ACCEL_ALT, ACCEL_CONTROL, ACCEL_SHIFT};
@@ -1519,9 +1567,7 @@ impl Notebook {
         let scale = draw.context.device_scale();
         let fx = crate::effects::current_effect_settings();
         let corners_on = fx.effective_corners().enabled;
-        let gradients_on = fx.effective_gradients().needs_gradient_pass();
         let theme = crate::theme::current_theme();
-        let dark = theme.variant.is_dark();
 
         let stack_computed = nodes.stack.capture().map_err(debug_rejected)?.computed();
         let page_bg = {
@@ -1532,22 +1578,33 @@ impl Notebook {
             let c = stack_computed.border.convert(crate::color::RgbProfile::Srgb).color.to_pixel();
             if c.alpha > 0 { c } else { theme.palette.borders.default.0 }
         };
-        let accent_col = if dark {
-            theme.resolved_accent.hover.0
-        } else {
-            theme.resolved_accent.base.0
-        };
         let s = crate::frame::snap_thickness(1.0, scale);
-        let tab_r = if corners_on { NOTEBOOK_TAB_RADIUS_PX } else { 0.0 };
-        let page_r = if corners_on { NOTEBOOK_PAGE_RADIUS_PX } else { 0.0 };
-        let tab_radii = match pos {
-            NotebookTabPosition::Top => [tab_r, tab_r, 0.0, 0.0],
-            NotebookTabPosition::Bottom => [0.0, 0.0, tab_r, tab_r],
-            NotebookTabPosition::Left => [tab_r, 0.0, 0.0, tab_r],
-            NotebookTabPosition::Right => [0.0, tab_r, tab_r, 0.0],
+        let css_corner_px = |c: crate::css::CssCornerRadius| {
+            let px = |l: crate::css::CssRadiusLength| match l {
+                crate::css::CssRadiusLength::Pixels(v) if v.is_finite() => v.max(0.0),
+                crate::css::CssRadiusLength::Mixed(m) if m.pixels.is_finite() => m.pixels.max(0.0),
+                _ => 0.0,
+            };
+            px(c.x).max(px(c.y))
         };
+        let css_box_radius = |comp: &crate::css::CssComputedStyle, fallback: f64| {
+            if !corners_on { return 0.0; }
+            let r = comp.border_radii;
+            let max_r = [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
+                .into_iter()
+                .map(css_corner_px)
+                .fold(0.0, f64::max);
+            let styled = max_r > 0.0
+                || comp.background.convert(crate::color::RgbProfile::Srgb).color.to_pixel().alpha > 0;
+            if styled { max_r } else { fallback }
+        };
+        let css_tab_radius = |id: NotebookPageId| -> f64 {
+            if !corners_on { return 0.0; }
+            let Some(ctx) = nodes.pages.borrow().get(&id).cloned() else { return NOTEBOOK_TAB_RADIUS_PX; };
+            ctx.capture().map_or(NOTEBOOK_TAB_RADIUS_PX, |cap| css_box_radius(&cap.computed(), NOTEBOOK_TAB_RADIUS_PX))
+        };
+        let page_r = css_box_radius(&stack_computed, NOTEBOOK_PAGE_RADIUS_PX);
 
-        let selected_tab = geom.tabs.iter().find(|t| t.selected);
         let tab_bw = if snap.show_border { s } else { 0.0 };
         let tab_bc = if snap.show_border { border_col } else { crate::surface::RgbaPixel::TRANSPARENT };
 
@@ -1579,191 +1636,38 @@ impl Notebook {
             let _ = draw.context.fill_rounded_box_radii(stack_rect, page_radii, page_bg, tab_bw, tab_bc).map_err(debug_rejected)?;
         }
 
-        // 2. Selected raised tab (open inner edge merged seamlessly into the page + slim outer accent rim).
-        // Painted before inactive tabs so neighboring inactive tabs can curve smoothly with 3 px outer
-        // corners into the selected tab's paper surface along the page seam.
         let focus = w.has_visible_focus()?;
-        if let Some(sel) = selected_tab {
-            let sel_clip = extend_inner_edge(sel.slot, pos, 1);
-            let sel_ext = extend_inner_edge(sel.slot, pos, 8);
-            if let Some(tab_vis) = vis.intersection(sel_clip) {
-                let mut tab_ctx = draw.context.clone();
-                tab_ctx.clip = tab_vis;
-                let _ = tab_ctx.fill_rounded_box_radii(sel_ext, tab_radii, page_bg, tab_bw, tab_bc).map_err(debug_rejected)?;
-                let extra_join = s.ceil() as u32;
-                if extra_join > 1 && sel.slot.width() > 2 && sel.slot.height() > 2 {
-                    let bridge = match pos {
-                        NotebookTabPosition::Top => PixelRect::new(sel.slot.x() + 1, sel.slot.bottom(), sel.slot.width() - 2, extra_join),
-                        NotebookTabPosition::Bottom => PixelRect::new(sel.slot.x() + 1, sel.slot.y() - i64::from(extra_join), sel.slot.width() - 2, extra_join),
-                        NotebookTabPosition::Left => PixelRect::new(sel.slot.right(), sel.slot.y() + 1, extra_join, sel.slot.height() - 2),
-                        NotebookTabPosition::Right => PixelRect::new(sel.slot.x() - i64::from(extra_join), sel.slot.y() + 1, extra_join, sel.slot.height() - 2),
-                    };
-                    if let Ok(br) = bridge {
-                        let _ = draw.context.fill_rounded_box_radii(br, [0.0; 4], page_bg, 0.0, crate::surface::RgbaPixel::TRANSPARENT).map_err(debug_rejected)?;
-                    }
-                }
-                let accent_s = crate::frame::snap_thickness(NOTEBOOK_ACCENT_RIM_PX, scale);
-                let accent_h = (tab_r.ceil() as u32).max(accent_s.ceil() as u32);
-                let accent_band = match pos {
-                    NotebookTabPosition::Top => PixelRect::new(sel.slot.x(), sel.slot.y(), sel.slot.width(), accent_h.min(sel.slot.height())),
-                    NotebookTabPosition::Bottom => {
-                        let h = accent_h.min(sel.slot.height());
-                        PixelRect::new(sel.slot.x(), sel.slot.bottom() - i64::from(h), sel.slot.width(), h)
-                    }
-                    NotebookTabPosition::Left => PixelRect::new(sel.slot.x(), sel.slot.y(), accent_h.min(sel.slot.width()), sel.slot.height()),
-                    NotebookTabPosition::Right => {
-                        let w = accent_h.min(sel.slot.width());
-                        PixelRect::new(sel.slot.right() - i64::from(w), sel.slot.y(), w, sel.slot.height())
-                    }
-                };
-                if let Some(ac_vis) = accent_band.ok().and_then(|r| vis.intersection(r)) {
-                    let mut ac_ctx = draw.context.clone();
-                    ac_ctx.clip = ac_vis;
-                    let _ = ac_ctx.fill_rounded_box_radii(
-                        sel_ext, tab_radii, crate::surface::RgbaPixel::TRANSPARENT, accent_s, accent_col,
+        let hover = self.inner.pointer.get().prelight;
+        let rtl = self.header_rtl(&snap);
+        // Paint from the back of the strip toward the front, then the active tab.
+        let tabs = geom.tabs.iter().enumerate();
+        for (i, sel) in tabs.clone().rev().filter(|(_, t)| !t.selected).chain(tabs.filter(|(_, t)| t.selected)) {
+            let slot = tab::overlap(sel.slot, pos, rtl, i + 1 == geom.tabs.len())?;
+            let face = if sel.selected { extend_inner_edge(slot, pos, 1) } else { slot };
+            if vis.intersection(face).is_none() { continue; }
+            tab::paint(&draw.context, slot, pos, rtl, css_tab_radius(sel.id), sel.selected,
+                hover == Some(sel.id), page_bg, tab_bc)?;
+            if sel.selected && focus {
+                let fx0 = (sel.label.x() - 3).max(sel.slot.x() + 2);
+                let fy0 = (sel.label.y() - 2).max(sel.slot.y() + 3);
+                let fx1 = (sel.label.right() + 3).min(sel.slot.right() - 2);
+                let fy1 = (sel.label.bottom() + 2).min(sel.slot.bottom() - 2);
+                if fx1 > fx0 && fy1 > fy0
+                    && let Ok(fr) = PixelRect::new(fx0, fy0, (fx1 - fx0) as u32, (fy1 - fy0) as u32)
+                {
+                    let fr_r = if corners_on { 3.0 } else { 0.0 };
+                    let _ = draw.context.fill_rounded_box_radii(
+                        fr, [fr_r; 4], crate::surface::RgbaPixel::TRANSPARENT,
+                        s, theme.palette.borders.focus_ring.0,
                     ).map_err(debug_rejected)?;
-                }
-                if focus {
-                    let fx0 = (sel.label.x() - 3).max(sel.slot.x() + 2);
-                    let fy0 = (sel.label.y() - 2).max(sel.slot.y() + 3);
-                    let fx1 = (sel.label.right() + 3).min(sel.slot.right() - 2);
-                    let fy1 = (sel.label.bottom() + 2).min(sel.slot.bottom() - 2);
-                    if fx1 > fx0 && fy1 > fy0
-                        && let Ok(fr) = PixelRect::new(fx0, fy0, (fx1 - fx0) as u32, (fy1 - fy0) as u32)
-                    {
-                        let fr_r = if corners_on { 3.0 } else { 0.0 };
-                        let _ = draw.context.fill_rounded_box_radii(
-                            fr, [fr_r; 4], crate::surface::RgbaPixel::TRANSPARENT,
-                            s, theme.palette.borders.focus_ring.0,
-                        ).map_err(debug_rejected)?;
-                    }
                 }
             }
         }
 
-        // 3. Inactive tabs (recessed 3 px on the outer edge, sharing 1 px dividers, with 3 px
-        // rounded outer corners where an inactive tab joins the selected tab along the page edge).
-        let (inact_top, inact_mid, inact_bot) = if dark {
-            (
-                crate::surface::RgbaPixel::new(0x34, 0x3C, 0x52, 255),
-                crate::surface::RgbaPixel::new(0x2B, 0x32, 0x46, 255),
-                crate::surface::RgbaPixel::new(0x23, 0x29, 0x3B, 255),
-            )
-        } else {
-            (
-                crate::surface::RgbaPixel::new(0xEF, 0xF2, 0xF7, 255),
-                crate::surface::RgbaPixel::new(0xE6, 0xEA, 0xF1, 255),
-                crate::surface::RgbaPixel::new(0xDA, 0xE0, 0xEA, 255),
-            )
-        };
         let hover_tint = theme.resolved_accent.soft_hover.0;
-        let ptr_prelight = self.inner.pointer.get().prelight;
-        let corner_patch = (tab_r.ceil() as u32).saturating_add(1);
-
-        for t in geom.tabs.iter().filter(|t| !t.selected) {
-            let mut rect = extend_inner_edge(recess_outer_edge(t.slot, pos, NOTEBOOK_INACTIVE_TAB_RECESS_PX), pos, 1);
-            let touches_sel_before = selected_tab.is_some_and(|sel| match pos {
-                NotebookTabPosition::Top | NotebookTabPosition::Bottom => sel.slot.right() == t.slot.x(),
-                NotebookTabPosition::Left | NotebookTabPosition::Right => sel.slot.bottom() == t.slot.y(),
-            });
-            let touches_sel_after = selected_tab.is_some_and(|sel| match pos {
-                NotebookTabPosition::Top | NotebookTabPosition::Bottom => t.slot.right() == sel.slot.x(),
-                NotebookTabPosition::Left | NotebookTabPosition::Right => t.slot.bottom() == sel.slot.y(),
-            });
-            let touches_prev = geom.tabs.iter().any(|o| match pos {
-                NotebookTabPosition::Top | NotebookTabPosition::Bottom => o.slot.right() == t.slot.x(),
-                NotebookTabPosition::Left | NotebookTabPosition::Right => o.slot.bottom() == t.slot.y(),
-            });
-            if touches_prev {
-                rect = match pos {
-                    NotebookTabPosition::Top | NotebookTabPosition::Bottom => {
-                        PixelRect::new(rect.x() - 1, rect.y(), rect.width() + 1, rect.height()).unwrap_or(rect)
-                    }
-                    NotebookTabPosition::Left | NotebookTabPosition::Right => {
-                        PixelRect::new(rect.x(), rect.y() - 1, rect.width(), rect.height() + 1).unwrap_or(rect)
-                    }
-                };
-            }
-            if touches_sel_after {
-                rect = match pos {
-                    NotebookTabPosition::Top | NotebookTabPosition::Bottom => {
-                        PixelRect::new(rect.x(), rect.y(), rect.width() + 1, rect.height()).unwrap_or(rect)
-                    }
-                    NotebookTabPosition::Left | NotebookTabPosition::Right => {
-                        PixelRect::new(rect.x(), rect.y(), rect.width(), rect.height() + 1).unwrap_or(rect)
-                    }
-                };
-            }
-            let Some(tab_vis) = vis.intersection(rect) else { continue; };
-            let mut radii = tab_radii;
-            if corners_on {
-                if touches_sel_before {
-                    match pos {
-                        NotebookTabPosition::Top => radii[3] = tab_r,
-                        NotebookTabPosition::Bottom => radii[0] = tab_r,
-                        NotebookTabPosition::Left => radii[1] = tab_r,
-                        NotebookTabPosition::Right => radii[0] = tab_r,
-                    }
-                    let patch = match pos {
-                        NotebookTabPosition::Top => PixelRect::new(rect.x(), rect.bottom() - i64::from(corner_patch), corner_patch, corner_patch),
-                        NotebookTabPosition::Bottom => PixelRect::new(rect.x(), rect.y(), corner_patch, corner_patch),
-                        NotebookTabPosition::Left => PixelRect::new(rect.right() - i64::from(corner_patch), rect.y(), corner_patch, corner_patch),
-                        NotebookTabPosition::Right => PixelRect::new(rect.x(), rect.y(), corner_patch, corner_patch),
-                    };
-                    if let Ok(pr) = patch {
-                        let _ = draw.context.fill_rounded_box_radii(pr, [0.0; 4], page_bg, 0.0, crate::surface::RgbaPixel::TRANSPARENT).map_err(debug_rejected)?;
-                    }
-                }
-                if touches_sel_after {
-                    match pos {
-                        NotebookTabPosition::Top => radii[2] = tab_r,
-                        NotebookTabPosition::Bottom => radii[1] = tab_r,
-                        NotebookTabPosition::Left => radii[2] = tab_r,
-                        NotebookTabPosition::Right => radii[3] = tab_r,
-                    }
-                    let patch = match pos {
-                        NotebookTabPosition::Top => PixelRect::new(rect.right() - i64::from(corner_patch), rect.bottom() - i64::from(corner_patch), corner_patch, corner_patch),
-                        NotebookTabPosition::Bottom => PixelRect::new(rect.right() - i64::from(corner_patch), rect.y(), corner_patch, corner_patch),
-                        NotebookTabPosition::Left => PixelRect::new(rect.right() - i64::from(corner_patch), rect.bottom() - i64::from(corner_patch), corner_patch, corner_patch),
-                        NotebookTabPosition::Right => PixelRect::new(rect.x(), rect.bottom() - i64::from(corner_patch), corner_patch, corner_patch),
-                    };
-                    if let Ok(pr) = patch {
-                        let _ = draw.context.fill_rounded_box_radii(pr, [0.0; 4], page_bg, 0.0, crate::surface::RgbaPixel::TRANSPARENT).map_err(debug_rejected)?;
-                    }
-                }
-            }
-            let hovered = ptr_prelight == Some(t.id);
-            let (top, mid, bot) = if hovered {
-                (
-                    crate::frame::blend_rgba(inact_top, hover_tint, 0.45),
-                    crate::frame::blend_rgba(inact_mid, hover_tint, 0.45),
-                    crate::frame::blend_rgba(inact_bot, hover_tint, 0.35),
-                )
-            } else {
-                (inact_top, inact_mid, inact_bot)
-            };
-            let mut tab_ctx = draw.context.clone();
-            tab_ctx.clip = tab_vis;
-            if gradients_on {
-                let _ = tab_ctx.fill_rounded_vertical_gradient(
-                    rect, radii, top, mid, bot, rect.y() as f64, rect.bottom() as f64, 0.5,
-                ).map_err(debug_rejected)?;
-                if tab_bw > 0.0 {
-                    let _ = tab_ctx.fill_rounded_box_radii(
-                        rect, radii, crate::surface::RgbaPixel::TRANSPARENT, tab_bw, tab_bc,
-                    ).map_err(debug_rejected)?;
-                }
-            } else {
-                let _ = tab_ctx.fill_rounded_box_radii(
-                    rect, radii, mid, tab_bw, tab_bc,
-                ).map_err(debug_rejected)?;
-            }
-        }
-
-        // 4. Scroll arrows when tabs overflow (pure GPU hover box + cached shared chevron texture).
+        // Scroll arrows when tabs overflow (pure GPU hover box + cached shared chevron texture).
         if !geom.scroll_arrows.is_empty() {
             let ptr = self.inner.pointer.get();
-            let rtl = self.header_rtl(&snap);
             let active_col = theme.palette.text.primary.0;
             let disabled_col = theme.palette.text.disabled.0;
             for a in &geom.scroll_arrows {
@@ -1900,7 +1804,7 @@ fn configure_tab_labels(obj: &OwnedWidget) {
 fn invalidate_tab_resize(obj: &OwnedWidget) {
     let w = obj.widget_state();
     if !w.is_destroyed() {
-        let _ = w.queue_resize();
+        w.invalidate_local_measurement();
     }
     if let Ok(children) = obj.all_children() {
         for child in children {
@@ -2078,7 +1982,7 @@ impl WidgetClass for NotebookWidgetClass {
     fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode {
         let Some(o) = self.owner() else { return WidgetRequestMode::ConstantSize; };
         let (mut hfw, mut wfh) = (0, 0);
-        for b in o.snapshot().bodies().filter(|b| b.visible) {
+        for b in o.snapshot().bodies().filter(|b| b.visible && b.child_visible) {
             match b.widget.request_mode() { Ok(WidgetRequestMode::HeightForWidth) => hfw += 1, Ok(WidgetRequestMode::WidthForHeight) => wfh += 1, _ => {} }
         }
         if hfw == 0 && wfh == 0 { WidgetRequestMode::ConstantSize } else if wfh > hfw { WidgetRequestMode::WidthForHeight } else { WidgetRequestMode::HeightForWidth }
@@ -2099,6 +2003,13 @@ impl WidgetClass for NotebookWidgetClass {
     fn state_flags_changed(&self, change: &crate::widget::WidgetStateFlagsChange) {
         if let Some(o) = self.owner() { if !change.widget.is_sensitive() { o.stop_scrolling(); } o.sync_nodes(); }
     }
+    fn queue_focus_draw(&self, _: &WidgetState) -> Result<(), WidgetError> {
+        if let Some(o) = self.owner() && let Some(g) = o.inner.geometry.borrow().as_ref()
+            && let Some(t) = g.tabs.iter().find(|t| t.selected) {
+            o.queue_part(g, t.slot);
+        }
+        Ok(())
+    }
     fn grab_notify(&self, _: &WidgetState, was_shadowed: bool) {
         if let Some(o) = self.owner().filter(|_| !was_shadowed) { o.retain(o.stop_reorder()); o.stop_scrolling(); }
     }
@@ -2115,35 +2026,5 @@ impl WidgetClass for NotebookWidgetClass {
 }
 
 #[cfg(test)]
-mod theme_tests {
-    use super::*;
-    use crate::gdk_desktop::{GdkDisplay, GdkScreen};
-    use crate::style_context::StyleEnvironment;
-    use crate::widget::Label;
-
-    #[test]
-    fn tab_gadgets_follow_the_screen_and_the_selected_page() {
-        let book = Notebook::new();
-        let page = |name: &str| {
-            let content = Label::new(name);
-            content.widget().show().unwrap();
-            book.append_page(&OwnedWidget::new(content), &OwnedWidget::new(Label::new(name))).unwrap()
-        };
-        let first = page("one");
-        let second = page("two");
-        let display = GdkDisplay::new(":99").unwrap();
-        let screen = GdkScreen::new(&display, 0, ":99.0").unwrap();
-        let environment = StyleEnvironment::new();
-        book.widget().get_style_context().unwrap().set_screen(Some(&screen), Some(&environment));
-        book.gadget_boxes().unwrap();
-        let style = |id| book.inner.nodes.pages.borrow().get(&id).unwrap().capture().unwrap().computed();
-        let active = style(first);
-        let inactive = style(second);
-        assert!(inactive.background.to_pixel().red < active.background.to_pixel().red);
-        assert!(!inactive.border_radii.is_right_angled());
-        assert_ne!(inactive.border_radii.top_left, inactive.border_radii.bottom_left);
-        book.set_current_page(1).unwrap();
-        assert_eq!(style(second).background, active.background);
-        assert_eq!(style(first).background, inactive.background);
-    }
-}
+#[path = "../drawing_tests/unit/notebook_theme.rs"]
+mod theme_tests;

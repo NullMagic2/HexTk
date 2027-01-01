@@ -85,7 +85,7 @@ impl Separator {
         if self.orientation() == orientation { return Ok(()); }
         self.inner.orientation.set(orientation);
         self.orientation_style()?;
-        self.widget().queue_resize()?;
+        self.widget().queue_resize_and_draw()?;
         self.widget().notify_property("orientation");
         Ok(())
     }
@@ -185,9 +185,8 @@ impl WidgetClass for SeparatorWidgetClass {
         w.set_clip(alloc)
     }
     fn draw(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
-        if let Some(sep) = self.separator() {
-            if let Err(err) = sep.draw_styled(&draw.context) { sep.inner.class_error.replace(Some(err)); }
-        }
+        if let Some(sep) = self.separator()
+            && let Err(err) = sep.draw_styled(&draw.context) { sep.inner.class_error.replace(Some(err)); }
         Ok(false)
     }
 }

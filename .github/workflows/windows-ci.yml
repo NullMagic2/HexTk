@@ -30,6 +30,12 @@ jobs:
           cargo test --lib
           cargo test --test render_thread --test regression_fixes --test windows_parity
 
+      - name: Check incremental drawing and idle behavior
+        run: >-
+          cargo test --locked --features render-diagnostics
+          --test widget_damage --test cell_view --test frame_damage --test covered_backgrounds
+          --test file_preview --test parallel_layout -- --test-threads=1
+
       - name: Cross-check Windows target (lib + tests + examples, -D warnings)
         run: cargo check --lib --tests --examples --target x86_64-pc-windows-gnu
 
@@ -46,7 +52,6 @@ jobs:
           name: hextk-windows-sdk-gnu
           path: |
             target/windows-sdk/hextk-windows-sdk-*.zip
-            target/windows-sdk/hextk-windows-sdk-*.sha256
             target/windows-sdk/smoke.exe
 
   windows-native-verify:

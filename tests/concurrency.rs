@@ -1,18 +1,15 @@
 //! Module: hex_toolkit.tests.concurrency
 //! Purpose: Verify MT01 persistent worker pools, ThreadContext cancellation, and macro grammar.
 //! Created: 2026-12-25
-//! Architecture: Exercises src/concurrency.rs, MainContext UI continuations, and pooled CPU rendering.
+//! Architecture: Exercises src/concurrency.rs, MainContext UI continuations.
 
-use hex_toolkit::color::{ProfiledColor, RgbProfile};
 use hex_toolkit::concurrency::{
     TaskError, TaskScope, ThreadPriority, cpu_pool_workers, io, parallel_map, submit_cpu, thread,
     work,
 };
 use hex_toolkit::context::MainContext;
-use hex_toolkit::geometry::{PixelDimensions, PixelRect};
 use hex_toolkit::handle::RcHandle;
 use hex_toolkit::prelude::*;
-use hex_toolkit::renderer::{FillMode, RenderFill, RenderSettings, Renderer};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -382,28 +379,4 @@ fn specialized_pools_separate_cpu_file_io_and_network_lanes() {
     let trace = &results.values()[0];
     assert!(trace.starts_with("hex-net-"), "got {trace}");
     assert!(trace.contains("->hex-cpu-"), "got {trace}");
-}
-
-#[test]
-fn pooled_cpu_renderer_executes_multi_strip_frame() {
-    let renderer = Renderer::new();
-    let dims = PixelDimensions::new(640, 480).expect("dims");
-    let fill = RenderFill {
-        rectangle: PixelRect::new(20, 20, 300, 200).expect("rect"),
-        color: ProfiledColor::new([0.2, 0.6, 0.9], 1.0, RgbProfile::Srgb).expect("fill color"),
-        mode: FillMode::SourceOver,
-    };
-    let frame = renderer
-        .render(
-            dims,
-            ProfiledColor::new([0.05, 0.05, 0.08], 1.0, RgbProfile::Srgb).expect("bg color"),
-            &[fill],
-            RenderSettings {
-                profile: RgbProfile::Srgb,
-                ..RenderSettings::default()
-            },
-        )
-        .expect("render");
-    assert_eq!(frame.surface.dimensions(), dims);
-    assert!(frame.report.workers >= 1);
 }

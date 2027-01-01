@@ -1,7 +1,7 @@
 //! Module: hex_toolkit.icon_theme
 //! Purpose: Resolve owned icon themes and load immutable raster assets.
 //! Architecture: IconTheme owns XDG search paths, resource paths, and current theme name.
-//! Themes load lazily into ordered directory tables (current, Adwaita, gnome, hicolor with
+//! Themes load lazily into ordered directory tables (custom or Classic, Adwaita, gnome, hicolor with
 //! inherits, then unthemed icons) and rescan after five seconds when directory times change.
 //! IconInfo freezes a match and loads PNG/JPEG/GIF/XPM/SVG, scaling and recoloring symbolic icons.
 
@@ -366,6 +366,9 @@ struct UnthemedIcon {
 }
 
 struct LoadedThemes {
+    classic_dark: Option<bool>,
+    // Reusing decoded cell icons avoids reopening a file to paint a selection.
+    named: RefCell<Vec<(ImageIconRequest, Arc<ImagePixels>)>>,
     themes: Vec<LoadedTheme>,
     unthemed: BTreeMap<String, UnthemedIcon>,
     watched: Vec<(PathBuf, Option<SystemTime>)>,
@@ -487,8 +490,11 @@ impl IconTheme {
     }
 
     fn themes(&self) -> Rc<LoadedThemes> {
-        let current = self.0.state.borrow().loaded.clone();
-        if let Some(loaded) = &current {
+        let state = self.0.state.borrow();
+        let classic_dark = state.current_theme.is_none().then(crate::theme::classic_dark);
+        let current = state.loaded.clone();
+        drop(state);
+        if let Some(loaded) = &current && loaded.classic_dark == classic_dark {
             if loaded.last_stat.get().elapsed() <= RESCAN_INTERVAL {
                 return loaded.clone();
             }
@@ -497,7 +503,7 @@ impl IconTheme {
                 return loaded.clone();
             }
         }
-        let loaded = Rc::new(load_themes(&self.0.state.borrow()));
+        let loaded = Rc::new(load_themes(&self.0.state.borrow(), classic_dark));
         self.0.state.borrow_mut().loaded = Some(loaded.clone());
         if current.is_some() && !self.0.emitting.replace(true) {
             let revision = {
@@ -794,14 +800,21 @@ impl IconTheme {
     }
 }
 
-fn load_themes(state: &ThemeState) -> LoadedThemes {
+fn load_themes(state: &ThemeState, classic_dark: Option<bool>) -> LoadedThemes {
     let mut loaded = LoadedThemes {
+        classic_dark,
+        named: RefCell::default(),
         themes: Vec::new(),
         unthemed: BTreeMap::new(),
         watched: Vec::new(),
         last_stat: Cell::new(Instant::now()),
     };
-    let roots = [state.current_theme.as_deref(), Some(DEFAULT_THEME)]
+    let roots = [
+        state.current_theme.as_deref(),
+        (classic_dark == Some(true)).then_some("Yaru-dark"),
+        classic_dark.map(|_| crate::settings::DEFAULT_ICON_THEME_NAME),
+        Some(DEFAULT_THEME),
+    ]
         .into_iter()
         .flatten()
         .chain([GNOME_THEME, FALLBACK_THEME]);
@@ -1037,7 +1050,22 @@ impl ImageIconProvider for IconTheme {
     }
 
     fn load(&self, request: &ImageIconRequest) -> Result<Option<Arc<ImagePixels>>, ImageError> {
-        self.load_request(request, DEFAULT_ICON_SCALE, request.force_size)
+        if !matches!(request.icon, ImageIcon::Name(_)) || request.width.max(request.height) > 192 {
+            return self.load_request(request, DEFAULT_ICON_SCALE, request.force_size);
+        }
+        // The cache belongs to this directory snapshot. A theme change or
+        // directory rescan retires it together with the lookup tables.
+        let loaded = self.themes();
+        if let Some((_, icon)) = loaded.named.borrow().iter().find(|(key, _)| key == request) {
+            return Ok(Some(icon.clone()));
+        }
+        let icon = self.load_request(request, DEFAULT_ICON_SCALE, request.force_size)?;
+        if let Some(pixels) = &icon && pixels.dimensions().width().max(pixels.dimensions().height()) <= 192 {
+            let mut cache = loaded.named.borrow_mut();
+            if cache.len() == 32 { cache.remove(0); }
+            cache.push((request.clone(), pixels.clone()));
+        }
+        Ok(icon)
     }
 }
 

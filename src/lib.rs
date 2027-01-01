@@ -67,7 +67,7 @@ pub use window::{OffscreenDamage, OffscreenWindow, WindowNativePopup};
 pub use frame_pacing::GdkFrameClock;
 
 pub use accelerator::{accelerator_get_label, bindings_activate, bindings_activate_event};
-pub use dialog::{MessageButtons, MessageDialog, MessageType};
+pub use dialog::{DialogButtonAlignment, DialogIcon, MessageButtons, MessageDialog, MessageType};
 pub use gdk_desktop::{GdkCursorThemeSearch, GdkCursorThemeSource};
 pub use gdk_window::{GdkWindow, GdkWindowDisplay, GdkWindowError, GdkWindowParent};
 
@@ -174,7 +174,7 @@ pub use gesture::{
 
 pub use alignment::{Alignment, AlignmentValue};
 pub use file_chooser::{
-    FileChooser, FileChooserButton, FileChooserConfirmation, FileChooserDialog, FileChooserWidget,
+    FileChooser, FileChooserConfirmation, FileChooserDialog, FileChooserViewMode, FileChooserWidget,
 };
 
 pub use window_group::{WindowEnvironment, WindowGroup, WindowNativeServices, list_toplevels};
@@ -564,7 +564,7 @@ pub use x11_worker::{X11Operation, X11OperationResult, X11Worker};
 // Continuous notified transport shares the existing explicit native PCM worker.
 pub use text_layout::{ItemizedTextLine, ItemizedTextLineOptions, TextEllipsizeMode};
 
-pub use accelerator::{AcceleratorLabel, AcceleratorMap};
+pub use accelerator::{AcceleratorLabel, AcceleratorLabelStyle, AcceleratorMap, ShortcutLabel};
 pub use adjustment::AdjustmentProperty;
 pub use box_layout::Orientable;
 pub use container::{Container, ContainerClass, ContainerEvent, ContainerResizeMode, WeakContainer};
@@ -617,7 +617,7 @@ pub use widget::WidgetDirectionDefaults;
 
 pub(crate) mod gdk_keymap;
 pub mod icon_theme;
-pub(crate) mod places_sidebar;
+pub mod places_sidebar;
 
 
 pub mod settings;
@@ -687,7 +687,10 @@ pub use gesture::GestureSignalKind;
 pub use gdk_cairo::{GdkRasterContent, GdkRasterContext, GdkRasterSurface};
 
 
-pub use gdk_program::GdkProgram;
+pub use gdk_program::{GdkBackendKind as DisplayBackend, GdkProgram, is_hexface, session_backend};
+
+/// Version of the linked HexTk crate. The GTK compatibility version is separate.
+pub const HEXTK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use cell_renderer::CellRendererClassType;
 
@@ -752,21 +755,25 @@ pub use revealer::{
 };
 
 pub mod about_dialog;
+pub use about_dialog::{AboutDialog, AboutDialogStyle, AboutLicense};
 
 pub(crate) mod action_bar;
 pub use action_bar::ActionBar;
 
-pub(crate) mod app_chooser;
+pub mod app_chooser;
 pub use app_chooser::{AppChooser, AppChooserButton, AppChooserDialog, AppChooserWidget};
 
 pub(crate) mod assistant;
-pub use assistant::{Assistant, AssistantAction, AssistantEvent, AssistantOptions};
+pub use assistant::{
+    Assistant, AssistantAction, AssistantEvent, AssistantEventKind, AssistantLayout, AssistantOptions,
+    AssistantPageId, AssistantPageNotification, AssistantPageProperty, AssistantPageType, AssistantSidebarStyle,
+};
 
 pub mod calendar;
-pub use calendar::{Calendar, CalendarDate, CalendarEvent, CalendarNavigation};
+pub use calendar::{Calendar, CalendarChange, CalendarDate, CalendarEntry, CalendarEvent, CalendarGrid, CalendarNavigation};
 
 pub(crate) mod color_chooser;
-pub use color_chooser::{ColorButton, ColorChooser};
+pub use color_chooser::{ColorButton, ColorButtonVariant, ColorChooser, ColorEditor, ColorFan, ColorPalette, ColorSwatch, PlusPosition, SwatchShape};
 pub use color_chooser::ColorChooserDialog;
 
 pub mod drawing_area;
@@ -785,7 +792,7 @@ pub(crate) mod gl_area;
 
 pub mod header_bar;
 pub use header_bar::{
-    HeaderBar, HeaderBarChildId, HeaderBarDecorationContext, HeaderBarExpand, HeaderBarPack,
+    HeaderBar, HeaderBarChildId, HeaderBarDecorationContext, HeaderBarExpand, HeaderBarPack, HeaderBarVariant,
     WeakHeaderBar,
 };
 
@@ -956,4 +963,4 @@ pub use lock_button::{
     PermissionBackend, PermissionFuture, PermissionState,
 };
 pub use invisible::Invisible;
-pub use places_sidebar::PlacesSidebar;
+pub use places_sidebar::{Place, PlaceKind, PlaceLocation, PlacesAction, PlacesBoolean, PlacesCatalog, PlacesOpenFlags, PlacesSidebar};

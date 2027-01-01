@@ -4,7 +4,9 @@ use crate::box_layout::BoxOrientation;
 use crate::desktop_bus::{BusValue, DesktopBusConnection};
 use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::signal::{HandlerId, Signal};
-use crate::widget::{Button, WidgetError, WidgetState};
+use crate::widget::{Button, ButtonRelief, Label, WidgetError, WidgetState, WidgetStateFlags};
+use crate::image::{ButtonSymbol, Image, ImageIconProvider};
+use crate::text_layout::TextEllipsizeMode;
 use crate::widget_box::WidgetBox;
 use crate::widget_object::{OwnedWidget, WidgetObject};
 use std::cell::RefCell;
@@ -73,11 +75,13 @@ pub struct Place {
     pub kind: PlaceKind,
     pub icon_name: Option<String>,
     pub volume: Option<DesktopVolume>,
+    /// Used space for a mounted device, if known.
+    pub used_percent: Option<u8>,
 }
 
 impl Place {
-    fn entry(title: impl Into<String>, location: Option<PlaceLocation>, kind: PlaceKind, icon: impl Into<String>) -> Self {
-        Self { title: title.into(), location, kind, icon_name: Some(icon.into()), volume: None }
+    pub fn entry(title: impl Into<String>, location: Option<PlaceLocation>, kind: PlaceKind, icon: impl Into<String>) -> Self {
+        Self { title: title.into(), location, kind, icon_name: Some(icon.into()), volume: None, used_percent: None }
     }
 }
 
@@ -88,8 +92,8 @@ pub struct PlacesCatalog { pub places: Vec<Place> }
 pub struct PlacesOpenFlags(u8);
 impl PlacesOpenFlags {
     pub const NORMAL: Self = Self(1);
-    pub(crate) const NEW_TAB: Self = Self(2);
-    pub(crate) const NEW_WINDOW: Self = Self(4);
+    pub const NEW_TAB: Self = Self(2);
+    pub const NEW_WINDOW: Self = Self(4);
     pub(crate) const ALL_BITS: u8 = Self::NORMAL.0 | Self::NEW_TAB.0 | Self::NEW_WINDOW.0;
 
     pub fn from_bits(bits: u8) -> Result<Self, ToolkitError> {
@@ -222,23 +226,26 @@ impl WidgetObject for PlacesSidebar {
 impl PlacesSidebar {
     pub(crate) fn icons(&self) -> Rc<crate::icon_theme::IconTheme> { self.0.icons.clone() }
 
+    /// Populate the sidebar from the user's directories, bookmarks and devices.
+    pub fn from_desktop() -> Result<Self, ToolkitError> { Self::new(DesktopPlaces::discover().catalog()) }
+
     pub fn new(catalog: PlacesCatalog) -> Result<Self, ToolkitError> {
         use crate::scrolled_window::{ScrolledWindow, ScrolledWindowPolicies, ScrolledWindowPolicy};
         validate_catalog(&catalog)?;
         let root = WidgetBox::new(BoxOrientation::Vertical, 0);
         let scroller = ScrolledWindow::new().map_err(hierarchy_err)?;
         scroller.set_policies(ScrolledWindowPolicies { horizontal: ScrolledWindowPolicy::Never, vertical: ScrolledWindowPolicy::Automatic }).map_err(hierarchy_err)?;
+        scroller.widget().get_style_context()?.add_class("places")?;
+        scroller.set_overlay_scrolling(false)?;
         scroller.set_propagate_natural_width(true).map_err(hierarchy_err)?;
         scroller.set_min_content_height(180);
         scroller.widget().set_visible(true)?;
         root.pack_start(OwnedWidget::new(scroller.clone()), true, true, 0)?;
-        let icons = crate::icon_theme::IconTheme::new();
-        icons.set_custom_theme(Some("Yaru")).map_err(|_| err(ErrorKind::InvalidText, "places: invalid text"))?;
         let sidebar = Self(Rc::new(PlacesInner {
-            icons: Rc::new(icons), root, scroller,
+            icons: Rc::default(), root, scroller,
             state: RefCell::new(PlacesState {
                 catalog, shortcuts: Vec::new(), location: None, flags: PlacesOpenFlags::NORMAL,
-                booleans: [false, false, false, true, false, false, true, false, true],
+                booleans: [false, false, false, true, false, true, true, false, true],
                 drop_targets: None, new_bookmark_pending: false,
             }),
             rows: RefCell::new(Vec::new()), notifications: Signal::new(), actions: Signal::new(),
@@ -269,6 +276,7 @@ impl PlacesSidebar {
     pub fn set_catalog(&self, catalog: PlacesCatalog) -> Result<(), ToolkitError> {
         validate_catalog(&catalog)?;
         self.live()?;
+        if self.0.state.borrow().catalog == catalog { return Ok(()); }
         self.0.state.borrow_mut().catalog = catalog;
         self.refresh()
     }
@@ -292,8 +300,20 @@ impl PlacesSidebar {
 
     pub fn set_location(&self, location: Option<&PlaceLocation>) -> Result<(), ToolkitError> {
         self.live()?;
+        if self.0.state.borrow().location.as_ref() == location { return Ok(()); }
         self.0.state.borrow_mut().location = location.cloned();
-        self.refresh()?;
+        let mut changed = Vec::new();
+        for row in self.0.rows.borrow_mut().iter_mut() {
+            let selected = location.is_some() && row.place.location.as_ref() == location;
+            if row.selected != selected {
+                row.selected = selected;
+                changed.push((row.button.widget().clone(), selected));
+            }
+        }
+        for (w, selected) in changed {
+            if selected { w.set_state_flags(WidgetStateFlags::SELECTED, false)?; }
+            else { w.unset_state_flags(WidgetStateFlags::SELECTED)?; }
+        }
         self.notify(PlacesPropertyValue::Location(self.get_location()));
         Ok(())
     }
@@ -373,6 +393,9 @@ impl PlacesSidebar {
             }
             _ => PlacesAction::OpenLocation { location: row.place.location.ok_or_else(unknown)?, flags },
         };
+        if let PlacesAction::OpenLocation { location, flags: PlacesOpenFlags::NORMAL } = &action {
+            self.set_location(Some(location))?;
+        }
         self.0.actions.emit(&action);
         Ok(())
     }
@@ -421,6 +444,78 @@ impl PlacesSidebar {
             || self.0.drag_drop.disconnect(id) || self.0.mount.disconnect(id) || self.0.unmount.disconnect(id)
     }
 
+    fn icon(&self, name: &str, size: i32) -> Result<Image, ToolkitError> {
+        let provider: Rc<dyn ImageIconProvider> = if name.starts_with("places-") { Rc::new(ButtonSymbol) } else { self.icons() };
+        let img = Image::new_from_icon_name(Some(name), crate::icon_set::IconSize::BUTTON, provider).map_err(hierarchy_err)?;
+        img.set_pixel_size(size).map_err(hierarchy_err)?;
+        img.widget().show()?;
+        Ok(img)
+    }
+
+    fn place_button(&self, place: &Place) -> Result<Button, ToolkitError> {
+        use PlaceKind::*;
+        let quick = section(place.kind) == 0;
+        let button = Button::new(place.title.clone());
+        button.widget().set_name(Some("placeRow"))?;
+        button.set_relief(ButtonRelief::None)?;
+        button.widget().set_size_request(-1, if quick { 34 } else { 40 });
+        if quick { button.widget().get_style_context()?.add_class("quick")?; }
+
+        let icon_name = match (place.kind, place.icon_name.as_deref()) {
+            (Recent, _) => "places-recent-symbolic",
+            (Home, _) => "places-home-symbolic",
+            (OtherLocations, _) => "places-add-symbolic",
+            (Desktop, Some("user-desktop-symbolic")) => "folder",
+            (_, Some(name)) => name.strip_suffix("-symbolic").filter(|n| self.0.icons.has_icon(n)).unwrap_or(name),
+            _ => "folder",
+        };
+        let img = self.icon(icon_name, if quick { 16 } else { 24 })?;
+        let pinned = matches!(place.kind, Bookmark | Shortcut);
+        if pinned || place.used_percent.is_some() {
+            let content = WidgetBox::new(BoxOrientation::Horizontal, 10);
+            content.widget().set_expand(crate::widget_layout::WidgetLayoutAxis::Horizontal, true)?;
+            content.widget().show()?;
+            content.pack_start(OwnedWidget::new(img), false, true, 0)?;
+            let caption = WidgetBox::new(BoxOrientation::Vertical, 2);
+            caption.widget().show()?;
+            let label = Label::new(&place.title);
+            label.set_ellipsize(TextEllipsizeMode::End)?;
+            label.set_xalign(0.);
+            label.widget().show()?;
+            caption.pack_start(OwnedWidget::new(label), true, true, 0)?;
+            if let Some(used) = place.used_percent {
+                let meter = crate::level_bar::LevelBar::new();
+                meter.widget().get_style_context()?.add_class("compact")?;
+                meter.set_value(f64::from(used.min(100)) / 100.)?;
+                meter.widget().show()?;
+                caption.pack_start(OwnedWidget::new(meter), false, true, 0)?;
+            }
+            content.pack_start(OwnedWidget::new(caption), true, true, 0)?;
+            if pinned { content.pack_start(OwnedWidget::new(self.icon("places-pin-symbolic", 16)?), false, true, 0)?; }
+            button.set_child(Some(&OwnedWidget::new(content)))?;
+        } else {
+            if !quick { button.set_xalign(0.); }
+            button.set_image_spacing(if quick { 5 } else { 10 });
+            button.set_image(Some(&img))?;
+            button.set_always_show_image(true)?;
+            if let Some(label) = button.caption_label() { label.set_ellipsize(TextEllipsizeMode::End)?; }
+        }
+        button.widget().show()?;
+        Ok(button)
+    }
+
+    fn connect_row_action(&self, trigger: &Button, row: &Button, action: fn(&Self, usize) -> Result<(), ToolkitError>) -> Result<(), ToolkitError> {
+        let weak = Rc::downgrade(&self.0);
+        let source = row.widget().downgrade();
+        trigger.connect_clicked(move |_| {
+            let (Some(inner), Some(source)) = (weak.upgrade(), source.upgrade()) else { return; };
+            let sb = PlacesSidebar(inner);
+            let index = sb.0.rows.borrow().iter().position(|r| r.button.widget().shares_state_with(&source));
+            if let Some(i) = index && let Err(e) = action(&sb, i) { sb.0.error.replace(Some(e)); }
+        })?;
+        Ok(())
+    }
+
     fn refresh(&self) -> Result<(), ToolkitError> {
         let (places, selected) = {
             let s = self.0.state.borrow();
@@ -430,53 +525,61 @@ impl PlacesSidebar {
             if s.drop_targets.is_some() && s.new_bookmark_pending {
                 places.push(Place::entry("New bookmark", None, PlaceKind::NewBookmark, "bookmark-new-symbolic"));
             }
-            places.sort_by_key(|p| p.kind);
+            places.sort_by_key(|p| (section(p.kind), p.kind));
             (places, s.location.clone())
         };
         self.0.state.borrow_mut().new_bookmark_pending = false;
         let body = WidgetBox::new(BoxOrientation::Vertical, 2);
         body.widget().show()?;
-        let (mut rows, mut devices) = (Vec::new(), false);
+        body.widget().set_margin_start(7);
+        body.widget().set_margin_end(7);
+        body.widget().set_margin_top(8);
+        body.widget().set_margin_bottom(8);
+        let mut rows = Vec::new();
+        let quick = WidgetBox::new(BoxOrientation::Horizontal, 3);
+        let mut previous = None;
         for place in places {
-            let first_device = !devices && matches!(place.kind, PlaceKind::Volume | PlaceKind::Root);
-            devices |= first_device;
-            if first_device && !rows.is_empty() {
+            let group = section(place.kind);
+            if previous.is_some_and(|last| last != group) {
                 let div = crate::separator::Separator::new(BoxOrientation::Horizontal);
                 div.widget().set_name(Some("fileRule"))?;
                 div.widget().show()?;
-                body.pack_start(OwnedWidget::new(div), false, true, 4)?;
+                body.pack_start(OwnedWidget::new(div), false, true, 6)?;
             }
-            if rows.is_empty() || first_device {
-                let title = crate::widget::Label::new(if devices { "Devices" } else { "Places" });
-                title.widget().set_name(Some("placesHeading"))?;
-                title.set_xalign(0.);
-                title.widget().show()?;
-                body.pack_start(OwnedWidget::new(title), false, true, 6)?;
-            }
-            let button = Button::new(place.title.clone());
-            button.widget().set_name(Some("placeRow"))?;
-            button.set_image_spacing(10);
-            button.set_xalign(0.);
-            if let Some(icon_name) = &place.icon_name {
-                let icon = icon_name.strip_suffix("-symbolic").filter(|n| self.0.icons.has_icon(n)).unwrap_or(icon_name);
-                let img = crate::image::Image::new_from_icon_name(Some(icon), crate::icon_set::IconSize::BUTTON, self.icons())
-                    .map_err(|_| err(ErrorKind::InvalidText, "places: invalid text"))?;
-                button.set_image(Some(&img))?;
-                button.set_always_show_image(true)?;
-            }
-            button.widget().show()?;
+            let button = self.place_button(&place)?;
             let is_sel = place.location.is_some() && place.location == selected;
             if is_sel { button.widget().set_state_flags(crate::widget::WidgetStateFlags::SELECTED, false)?; }
-            let (w, src) = (Rc::downgrade(&self.0), button.widget().downgrade());
-            button.connect_clicked(move |_| {
-                let (Some(i), Some(src)) = (w.upgrade(), src.upgrade()) else { return; };
-                let sb = PlacesSidebar(i);
-                let idx = sb.0.rows.borrow().iter().position(|r| r.button.widget().shares_state_with(&src));
-                if let Some(idx) = idx {
-                    if let Err(e) = sb.activate(idx, PlacesOpenFlags::NORMAL) { sb.0.error.replace(Some(e)); }
+            self.connect_row_action(&button, &button, |sb, i| sb.activate(i, PlacesOpenFlags::NORMAL))?;
+            if group == 0 {
+                if previous.is_none() {
+                    quick.widget().show()?;
+                    body.pack_start(OwnedWidget::new(quick.clone()), false, true, 0)?;
+                } else {
+                    let rule = crate::separator::Separator::new(BoxOrientation::Vertical);
+                    rule.widget().set_margin_top(7);
+                    rule.widget().set_margin_bottom(7);
+                    rule.widget().show()?;
+                    quick.pack_start(OwnedWidget::new(rule), false, true, 0)?;
                 }
-            })?;
-            body.pack_start(OwnedWidget::new(button.clone()), false, true, 0)?;
+                quick.pack_start(OwnedWidget::new(button.clone()), true, true, 0)?;
+            } else if place.kind == PlaceKind::Volume && place.location.is_some() {
+                let device = WidgetBox::new(BoxOrientation::Horizontal, 2);
+                device.widget().show()?;
+                device.pack_start(OwnedWidget::new(button.clone()), true, true, 0)?;
+                let eject = Button::new("");
+                eject.widget().set_name(Some("placeEject"))?;
+                eject.set_relief(ButtonRelief::None)?;
+                eject.set_image(Some(&self.icon("places-eject-symbolic", 16)?))?;
+                eject.set_always_show_image(true)?;
+                eject.widget().set_tooltip_text(Some("Eject"))?;
+                eject.widget().show()?;
+                self.connect_row_action(&eject, &button, Self::eject)?;
+                device.pack_start(OwnedWidget::new(eject), false, true, 0)?;
+                body.pack_start(OwnedWidget::new(device), false, true, 0)?;
+            } else {
+                body.pack_start(OwnedWidget::new(button.clone()), false, true, 0)?;
+            }
+            previous = Some(group);
             rows.push(PlaceRow { selected: is_sel, place, button });
         }
         self.0.scroller.set_child(Some(OwnedWidget::new(body))).map_err(hierarchy_err)?;
@@ -517,6 +620,15 @@ impl PlacesSidebar {
 
     pub fn connect_drag_action_ask(&self, after: bool, cb: impl Fn(&PlacesDragAsk) -> i32 + 'static) -> HandlerId { self.0.drag_ask.connect(after, cb) }
     pub fn connect_drag_perform_drop(&self, after: bool, cb: impl Fn(&PlacesDragDrop) + 'static) -> HandlerId { self.0.drag_drop.connect(after, cb) }
+}
+
+fn section(kind: PlaceKind) -> u8 {
+    match kind {
+        PlaceKind::Recent | PlaceKind::Home => 0,
+        PlaceKind::Volume | PlaceKind::Root => 2,
+        PlaceKind::OtherLocations | PlaceKind::ConnectToServer => 3,
+        _ => 1,
+    }
 }
 
 fn validate_catalog(catalog: &PlacesCatalog) -> Result<(), ToolkitError> {
@@ -577,7 +689,7 @@ impl UserDirectory {
 pub struct DesktopBookmark { pub location: PlaceLocation, pub label: Option<String> }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DesktopMount { pub name: String, pub path: PathBuf, pub icon_name: &'static str }
+pub struct DesktopMount { pub name: String, pub path: PathBuf, pub icon_name: &'static str, pub used_percent: Option<u8> }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DesktopVolumeMount { Fstab(PathBuf), UDisks2(String) }
@@ -692,13 +804,18 @@ impl DesktopPlaces {
                 .unwrap_or_else(|| display_basename(path));
             push(title, path, PlaceKind::UserDirectory, kind.icon_name());
         }
-        for m in &self.mounts { push(m.name.clone(), &m.path, PlaceKind::Volume, m.icon_name); }
-        let mounts = self.mounts.iter().filter(|m| path_location(&m.path).is_some()).count();
         if let Ok(trash) = PlaceLocation::from_uri(TRASH_URI) {
-            places.insert(places.len() - mounts, Place::entry("Trash", Some(trash), PlaceKind::Trash, "user-trash-symbolic"));
+            places.push(Place::entry("Trash", Some(trash), PlaceKind::Trash, "user-trash-symbolic"));
+        }
+        for m in &self.mounts {
+            if let Some(loc) = path_location(&m.path) {
+                let mut place = Place::entry(m.name.clone(), Some(loc), PlaceKind::Volume, m.icon_name);
+                place.used_percent = m.used_percent;
+                places.push(place);
+            }
         }
         for v in &self.volumes {
-            places.push(Place { title: v.name.clone(), location: None, kind: PlaceKind::Volume, icon_name: Some(v.icon_name.clone()), volume: Some(v.clone()) });
+            places.push(Place { title: v.name.clone(), location: None, kind: PlaceKind::Volume, icon_name: Some(v.icon_name.clone()), volume: Some(v.clone()), used_percent: None });
         }
         if let Some(root) = path_location(Path::new("/")) {
             places.push(Place::entry("Computer", Some(root), PlaceKind::Root, HARDDISK_ICON));
@@ -829,9 +946,20 @@ fn user_mounts(table: &str, home: Option<&Path>) -> Vec<DesktopMount> {
         };
         if !shown || mounts.iter().any(|m| m.path == path) { continue; }
         let name = guess_mount_name(&path);
-        mounts.push(DesktopMount { icon_name: guess_mount_icon(fs, &name), name, path });
+        let used_percent = if dev.starts_with("/dev/") { disk_usage(&path) } else { None };
+        mounts.push(DesktopMount { used_percent, icon_name: guess_mount_icon(fs, &name), name, path });
     }
     mounts
+}
+
+// Query local devices once during discovery, never during layout or painting.
+fn disk_usage(path: &Path) -> Option<u8> {
+    let out = std::process::Command::new("/usr/bin/stat").args(["-f", "--format=%b %f", "--"]).arg(path).output().ok()?;
+    if !out.status.success() { return None; }
+    let mut fields = std::str::from_utf8(&out.stdout).ok()?.split_whitespace();
+    let total = fields.next()?.parse::<u64>().ok()?;
+    let free = fields.next()?.parse::<u64>().ok()?;
+    (total > 0).then(|| (100. * total.saturating_sub(free) as f64 / total as f64).round() as u8)
 }
 
 fn guess_mount_icon(fs: &str, name: &str) -> &'static str {

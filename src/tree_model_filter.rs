@@ -488,9 +488,8 @@ impl<T: 'static> TreeModelFilter<T> {
         if !self.is_built(lv) || !self.in_target(row) { return Ok(()); }
         let top = lv == root;
         if !emitted && (top || self.level_refs(lv) > 0) { self.emit_row(row, inserted); }
-        if let Some(p) = lv.filter(|_| !top) {
-            if self.row_refs(self.inner.source.parent(p)?, p) > 0 && self.visible_count(lv)? == 1 { self.emit_row(p, toggled); }
-        }
+        if let Some(p) = lv.filter(|_| !top)
+            && self.row_refs(self.inner.source.parent(p)?, p) > 0 && self.visible_count(lv)? == 1 { self.emit_row(p, toggled); }
         if !emitted && self.inner.source.child_count(Some(row))? > 0 { self.update_children(row, lv)?; }
         Ok(())
     }
@@ -507,9 +506,8 @@ impl<T: 'static> TreeModelFilter<T> {
         let parent = lv.filter(|r| Some(*r) != self.inner.virtual_root);
         let emit_toggled = parent.is_some_and(|p| self.is_visible_row(p)) && self.visible_count(lv)? == 0;
         if let Some(path) = path { self.emit(TreeRowSignal::RowDeleted { path }); }
-        if let Some(p) = parent.filter(|_| emit_toggled) {
-            if self.row_refs(self.inner.source.parent(p)?, p) > 0 { self.emit_row(p, toggled); }
-        }
+        if let Some(p) = parent.filter(|_| emit_toggled)
+            && self.row_refs(self.inner.source.parent(p)?, p) > 0 { self.emit_row(p, toggled); }
         Ok(())
     }
 

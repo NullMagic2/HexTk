@@ -86,7 +86,7 @@ pub struct HeaderBarBodySnapshot {
     handler: Option<HandlerId>,
 }
 impl HeaderBarBodySnapshot {
-    fn visible(&self) -> bool { self.widget.is_visible() && !self.widget.is_destroyed() }
+    fn visible(&self) -> bool { self.widget.is_visible() && self.widget.is_child_visible() && !self.widget.is_destroyed() }
 }
 
 #[derive(Clone)]
@@ -99,6 +99,16 @@ pub struct HeaderBarBuiltinTitle {
     labels: [Label; 4],
 }
 
+/// Presentation of application actions. Window controls follow the decoration layout.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HeaderBarVariant {
+    /// Show the actions supplied through pack_start and pack_end.
+    #[default]
+    FlatActions,
+    /// Keep only the title and window controls, retaining actions for later use.
+    TitleOnly,
+}
+
 #[derive(Clone)]
 pub struct HeaderBarSnapshot {
     pub children: Vec<HeaderBarChildSnapshot>,
@@ -107,6 +117,7 @@ pub struct HeaderBarSnapshot {
     pub title: Option<Arc<str>>,
     pub subtitle: Option<Arc<str>>,
     pub has_subtitle: bool,
+    pub variant: HeaderBarVariant,
     pub spacing: u32,
     pub show_close_button: bool,
     pub decoration_layout: Option<Arc<str>>,
@@ -126,7 +137,7 @@ impl HeaderBarSnapshot {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HeaderBarChangeKind {
     Added(HeaderBarChildId), Removed(HeaderBarChildId), Packing(HeaderBarChildId),
-    CustomTitle, Title, Subtitle, HasSubtitle, Spacing, ShowCloseButton,
+    CustomTitle, Title, Subtitle, HasSubtitle, Variant, Spacing, ShowCloseButton,
     DecorationLayout, DecorationLayoutSet, Direction, Destroyed,
 }
 
@@ -151,12 +162,11 @@ crate::define_property_enum! {
         CustomTitle => "custom-title", DecorationLayout => "decoration-layout",
         DecorationLayoutSet => "decoration-layout-set", HasSubtitle => "has-subtitle",
         ShowCloseButton => "show-close-button", Spacing => "spacing",
-        Title => "title", Subtitle => "subtitle",
+        Title => "title", Subtitle => "subtitle", Variant => "variant",
     }
 }
 
 struct HeaderBarControl { item: HeaderBarDecorationItem, widget: OwnedWidget }
-struct HeaderBarTitleBox { pack: HeaderBarPack, body: WidgetBox, separator: crate::separator::Separator }
 
 #[derive(Clone)]
 enum HeaderBarIconSource { Missing, Name(Arc<str>), Pixels(Vec<Arc<ImagePixels>>) }
@@ -189,7 +199,7 @@ pub struct Inner {
     next_child: Cell<u64>,
     changed: Signal<HeaderBarChange>,
     controls: RefCell<Vec<HeaderBarControl>>,
-    title_boxes: RefCell<Vec<HeaderBarTitleBox>>,
+    title_boxes: RefCell<Vec<WidgetBox>>,
     control_source: RefCell<Option<(Vec<HeaderBarDecorationItem>, HeaderBarIconSource)>>,
     translations: RefCell<crate::localization::TranslationContext>,
     window_hook: RefCell<Option<HeaderBarWindowHook>>,
@@ -249,7 +259,7 @@ impl HeaderBar {
                 widget: WidgetState::with_builtin_class(class.clone(), "GtkHeaderBar", "headerbar"),
                 state: RefCell::new(HeaderBarSnapshot {
                     children: Vec::new(), custom_title: None, builtin_title: None,
-                    title: None, subtitle: None, has_subtitle: true,
+                    title: None, subtitle: None, has_subtitle: false, variant: HeaderBarVariant::default(),
                     spacing: DEFAULT_HEADER_BAR_SPACING, show_close_button: false,
                     decoration_layout: None, decoration_layout_set: false,
                     direction: WidgetLayoutDirection::LeftToRight,
@@ -316,11 +326,8 @@ impl HeaderBar {
         widget.claim_container_parent(self.inner.owner, &self.widget())?;
         let weak = self.downgrade();
         let handler = match widget.connect_changed(move |c| {
-            let Some(bar) = weak.upgrade() else { return };
-            match c {
-                WidgetChange::Destroyed => { let _ = bar.remove_body(id); }
-                WidgetChange::Visible(_) => bar.update_separator_visibility(),
-                _ => {}
+            if let WidgetChange::Destroyed = c && let Some(bar) = weak.upgrade() {
+                let _ = bar.remove_body(id);
             }
         }) {
             Ok(h) => h,
@@ -359,10 +366,12 @@ impl HeaderBar {
         let (body, tr) = self.admit(object)?;
         let (id, widget) = (body.id, body.widget.clone());
         self.inner.state.borrow_mut().children.push(HeaderBarChildSnapshot { body, pack });
+        if self.variant() == HeaderBarVariant::TitleOnly && !self.internal_control(&widget) {
+            widget.set_child_visible(false)?;
+        }
         let published = self.publish_parent(tr);
         self.publish(HeaderBarChangeKind::Added(id), &[], true);
         published?;
-        self.update_separator_visibility();
         if self.side_index(id).is_ok() {
             widget.child_notify("position")?;
             if self.side_index(id).is_ok() { widget.child_notify("pack-type")?; }
@@ -405,6 +414,8 @@ impl HeaderBar {
 
     fn set_text(&self, text: Option<&str>, subtitle: bool) -> Result<(), ToolkitError> {
         self.live()?;
+        let current = if subtitle { self.subtitle() } else { self.title() };
+        if current.as_deref() == text { return Ok(()); }
         let text = text.map(Arc::from);
         let (kind, prop) = if subtitle {
             self.inner.state.borrow_mut().subtitle = text;
@@ -413,14 +424,32 @@ impl HeaderBar {
             self.inner.state.borrow_mut().title = text;
             (HeaderBarChangeKind::Title, HeaderBarProperty::Title)
         };
-        let builtin = self.sync_builtin()?;
-        self.publish(kind, &[prop], builtin);
+        let affects_layout = (!subtitle || self.variant() == HeaderBarVariant::FlatActions) && self.sync_builtin()?;
+        self.publish(kind, &[prop], affects_layout);
         Ok(())
     }
 
     fn sync_builtin(&self) -> Result<bool, ToolkitError> {
         let s = self.inner.state.borrow().clone();
         match &s.builtin_title { Some(b) => sync_builtin(b, &s).map(|()| true), None => Ok(false) }
+    }
+
+    pub fn variant(&self) -> HeaderBarVariant { self.inner.state.borrow().variant }
+
+    /// Switch presentation without changing app visibility, pack order or signal connections.
+    pub fn set_variant(&self, variant: HeaderBarVariant) -> Result<(), ToolkitError> {
+        self.live()?;
+        if self.variant() == variant { return Ok(()); }
+        self.inner.state.borrow_mut().variant = variant;
+        let actions: Vec<_> = self.inner.state.borrow().children.iter()
+            .filter(|c| !self.internal_control(&c.body.widget))
+            .map(|c| c.body.widget.clone()).collect();
+        for action in actions {
+            action.set_child_visible(variant == HeaderBarVariant::FlatActions)?;
+        }
+        self.sync_builtin()?;
+        self.publish(HeaderBarChangeKind::Variant, &[HeaderBarProperty::Variant], true);
+        Ok(())
     }
 
     pub fn set_has_subtitle(&self, has_subtitle: bool) -> Result<(), ToolkitError> {
@@ -509,7 +538,6 @@ impl HeaderBar {
         let unp = self.unparent_body(&body);
         let props: &[HeaderBarProperty] = if custom { &[HeaderBarProperty::CustomTitle] } else { &[] };
         self.publish(HeaderBarChangeKind::Removed(id), props, true);
-        self.update_separator_visibility();
         unp?;
         Ok(body.object)
     }
@@ -547,7 +575,7 @@ impl HeaderBar {
     }
 
     fn internal_control(&self, w: &WidgetState) -> bool {
-        self.inner.title_boxes.borrow().iter().any(|s| s.body.widget().shares_state_with(w))
+        self.inner.title_boxes.borrow().iter().any(|s| s.widget().shares_state_with(w))
     }
 
     pub fn window_controls(&self) -> Vec<(HeaderBarDecorationItem, Button)> {
@@ -558,14 +586,6 @@ impl HeaderBar {
     pub fn set_translation_context(&self, translations: &crate::localization::TranslationContext) {
         self.inner.translations.replace(translations.clone());
         self.inner.control_source.replace(None);
-    }
-
-    fn update_separator_visibility(&self) {
-        let vis = |pack| self.inner.state.borrow().children.iter().any(|c| {
-            c.pack == pack && !self.internal_control(&c.body.widget) && c.body.widget.is_visible()
-        });
-        let sides: Vec<_> = self.inner.title_boxes.borrow().iter().map(|s| (s.pack, s.separator.widget())).collect();
-        for (pack, sep) in sides { let _ = sep.set_visible(vis(pack)); }
     }
 
     pub fn update_window_buttons(&self) -> Result<(), ToolkitError> {
@@ -638,7 +658,7 @@ impl HeaderBar {
         let source = (items.clone(), icon_src.clone());
         let current = self.inner.control_source.borrow().as_ref() == Some(&source)
             && self.inner.title_boxes.borrow().iter().all(|s| {
-                let w = s.body.widget();
+                let w = s.widget();
                 !w.is_destroyed() && self.inner.state.borrow().children.iter().any(|c| c.body.widget.shares_state_with(&w))
             });
         if current { return Ok(()); }
@@ -661,9 +681,6 @@ impl HeaderBar {
                 let _ = body.set_direction(WidgetLayoutDirection::LeftToRight);
             }
             add_style_class(&body.widget(), if group == 0 { "left" } else { "right" })?;
-            let sep = crate::separator::Separator::new(BoxOrientation::Vertical);
-            sep.widget().set_no_show_all(true)?;
-            add_style_class(&sep.widget(), TITLE_BUTTON_CLASS)?;
             let mut count = 0;
             for item in side_items {
                 let Some(w) = self.title_control(item, window.as_ref(), &icon_src, menu.as_ref())? else { continue };
@@ -672,18 +689,11 @@ impl HeaderBar {
                 count += 1;
             }
             if count == 0 { body.widget().destroy(); continue; }
-            let sep_obj = OwnedWidget::new(sep.clone());
-            if pack == HeaderBarPack::Start { body.pack_end(sep_obj, false, false, 0)?; }
-            else {
-                body.pack_start(sep_obj, false, false, 0)?;
-                if let Some(first) = body.snapshot().children.last().map(|c| c.id) { body.reorder_child(first, 0)?; }
-            }
             body.widget().set_visible(true)?;
-            self.inner.title_boxes.borrow_mut().push(HeaderBarTitleBox { pack, body: body.clone(), separator: sep });
+            self.inner.title_boxes.borrow_mut().push(body.clone());
             let id = self.pack(&OwnedWidget::new(body), pack)?;
             self.reorder_child(id, 0)?;
         }
-        self.update_separator_visibility();
         Ok(())
     }
 
@@ -695,7 +705,7 @@ impl HeaderBar {
         self.inner.controls.borrow_mut().clear();
         let title_boxes = std::mem::take(&mut *self.inner.title_boxes.borrow_mut());
         for side in title_boxes.into_iter().rev() {
-            let w = side.body.widget();
+            let w = side.widget();
             let id = self.inner.state.borrow().children.iter().find(|c| c.body.widget.shares_state_with(&w)).map(|c| c.body.id);
             if let Some(id) = id { self.remove(id)?; }
             w.destroy();
@@ -818,9 +828,14 @@ impl HeaderBar {
                     _ => &center.object,
                 };
                 acc(widget_request(obj, axis, None)?);
-                if for_size.is_none() { vis += 1; }
+                vis += 1;
             }
-            if axis == WidgetLayoutAxis::Horizontal { let sp = vis * i64::from(s.spacing); min += sp; nat += sp; }
+            if axis == WidgetLayoutAxis::Horizontal {
+                let edges = if vis > 0 { 2 * i64::from(crate::window_chrome::CLASSIC_BUTTON_TRAILING_INSET_PX) } else { 0 };
+                let gaps = (vis - 1).max(0) * i64::from(s.spacing) + edges;
+                min += gaps;
+                nat += gaps;
+            }
             Ok(WidgetAxisSize { minimum: narrow(min)?, natural: narrow(nat)? })
         })();
         res.unwrap_or(WidgetAxisSize { minimum: 0, natural: 0 })
@@ -837,10 +852,14 @@ impl HeaderBar {
         )?;
         check_bounds(bounds)?;
         let visible: Vec<_> = s.children.iter().filter(|c| c.body.visible()).collect();
-        let is_default_deco = self
-            .widget()
-            .get_style_context()
-            .is_ok_and(|st| st.has_class("default-decoration"));
+        let style = self.widget().get_style_context()?;
+        let is_default_deco = style.has_class("default-decoration");
+        if is_default_deco {
+            let compact = bounds.width() <= crate::window_chrome::CLASSIC_COMPACT_BREAKPOINT_PX;
+            if compact != style.has_class("compact") {
+                if compact { style.add_class("compact")?; } else { style.remove_class("compact"); }
+            }
+        }
         let pure_default_deco = is_default_deco
             && s.custom_title.is_none()
             && visible.len() <= 1
@@ -874,14 +893,6 @@ impl HeaderBar {
                 maximized,
                 fullscreen,
             );
-            if let Ok(st) = self.widget().get_style_context() {
-                let has_compact = st.has_class("compact");
-                if layout.compact && !has_compact {
-                    let _ = st.add_class("compact");
-                } else if !layout.compact && has_compact {
-                    st.remove_class("compact");
-                }
-            }
             if let Some(b) = &s.builtin_title {
                 let target_xalign = if layout.title_centered { 0.5 } else { 0.0 };
                 b.labels[0].set_xalign(target_xalign);
@@ -916,7 +927,10 @@ impl HeaderBar {
             }
             return Ok(());
         }
-        let expand_map: Vec<_> = s.bodies()
+        if let Some(b) = &s.builtin_title {
+            for label in &b.labels[..2] { label.set_xalign(0.5); }
+        }
+        let expand_map: Vec<_> = s.bodies().filter(|b| b.visible())
             .map(|b| Ok((b.id, b.widget.compute_expand(WidgetLayoutAxis::Horizontal).map_err(provider_error)?)))
             .collect::<Result<_, ToolkitError>>()?;
         let expands = |id| expand_map.iter().find(|(k, _)| *k == id).is_some_and(|(_, v)| *v);
@@ -930,7 +944,8 @@ impl HeaderBar {
             Some(c) => i64::from(widget_request(&c.object, WidgetLayoutAxis::Horizontal, Some(bounds.height()))?.natural()),
             None => 0,
         };
-        let (spacing, width) = (i64::from(s.spacing), i64::from(bounds.width()));
+        let inset = i64::from(crate::window_chrome::CLASSIC_BUTTON_TRAILING_INSET_PX.min(bounds.width() / 2));
+        let (spacing, width) = (i64::from(s.spacing), i64::from(bounds.width()) - 2 * inset);
         let mut extra = width - visible.len() as i64 * spacing - title_nat;
         for sz in &sizes { extra -= i64::from(sz.minimum()); }
         let mut remaining = i64::from(distribute_natural_allocation(u32::try_from(extra.max(0)).map_err(overflow_err)?, &mut sizes)?);
@@ -950,10 +965,15 @@ impl HeaderBar {
         }
         let rtl = s.direction == WidgetLayoutDirection::RightToLeft;
         let place = |body: &HeaderBarBodySnapshot, x: i64, w: i64| -> Result<(), ToolkitError> {
-            let r = place_rect(bounds, rtl, x, w)?;
+            let r = place_rect(bounds, rtl, x + inset, w)?;
+            let height = if is_default_deco && self.internal_control(&body.widget) {
+                crate::window_chrome::CLASSIC_BUTTON_DIAMETER_PX.min(r.height())
+            } else if body.widget.style_class().get_css_name() == "button" {
+                widget_request(&body.object, WidgetLayoutAxis::Vertical, None)?.natural().min(r.height())
+            } else { r.height() };
             body.widget.size_allocate(GdkRectangle {
-                x: narrow(r.x())?, y: narrow(r.y())?,
-                width: i32::try_from(r.width()).map_err(overflow_err)?, height: i32::try_from(r.height()).map_err(overflow_err)?,
+                x: narrow(r.x())?, y: narrow(r.y() + i64::from((r.height() - height) / 2))?,
+                width: narrow(i64::from(r.width()))?, height: narrow(i64::from(height))?,
             }).map_err(provider_error)
         };
         let mut pos = [0i64, width];
@@ -985,14 +1005,15 @@ impl HeaderBar {
 }
 
 fn sync_builtin(bundle: &HeaderBarBuiltinTitle, s: &HeaderBarSnapshot) -> Result<(), ToolkitError> {
-    let has_text = s.subtitle.as_deref().is_some_and(|t| !t.is_empty());
+    let allow_subtitle = s.variant == HeaderBarVariant::FlatActions;
+    let has_text = allow_subtitle && s.subtitle.as_deref().is_some_and(|t| !t.is_empty());
     let [title, subtitle, sizing_title, sizing_subtitle] = &bundle.labels;
     title.set_text(s.title.as_deref().unwrap_or(""))?;
     subtitle.set_text(s.subtitle.as_deref().unwrap_or(""))?;
     subtitle.widget().set_visible(has_text)?;
     title.widget().set_visible(true)?;
     sizing_title.widget().set_visible(true)?;
-    sizing_subtitle.widget().set_visible(s.has_subtitle || has_text)?;
+    sizing_subtitle.widget().set_visible(allow_subtitle && (s.has_subtitle || has_text))?;
     Ok(())
 }
 

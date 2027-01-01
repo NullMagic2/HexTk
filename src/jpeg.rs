@@ -436,9 +436,8 @@ impl<'a> Decoder<'a> {
             _ if self.jfif => ColorSpace::YCbCr,
             _ => match self.adobe {
                 Some(0) => ColorSpace::Rgb,
-                Some(_) => ColorSpace::YCbCr,
                 None if frame.comps.iter().map(|c| c.id).eq(*b"RGB") => ColorSpace::Rgb,
-                None => ColorSpace::YCbCr,
+                _ => ColorSpace::YCbCr,
             },
         };
         let mut pixels = Vec::with_capacity(frame.w * frame.h);

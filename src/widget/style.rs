@@ -1111,18 +1111,18 @@ impl Drop for WidgetStyleCreation<'_> {
     fn drop(&mut self) { self.0.set(false); }
 }
 
-pub(super) struct WidgetFrameStyleScope(Vec<WidgetState>);
-impl WidgetFrameStyleScope {
-    pub(super) fn enter(widgets: &[WidgetState]) -> Self {
+pub(super) struct WidgetFrameStyleScope<'a>(&'a [WidgetState]);
+impl<'a> WidgetFrameStyleScope<'a> {
+    pub(super) fn enter(widgets: &'a [WidgetState]) -> Self {
         for w in widgets {
             w.inner.styling.frame_validation_depth.set(w.inner.styling.frame_validation_depth.get() + 1);
         }
-        Self(widgets.to_vec())
+        Self(widgets)
     }
 }
-impl Drop for WidgetFrameStyleScope {
+impl Drop for WidgetFrameStyleScope<'_> {
     fn drop(&mut self) {
-        for w in &self.0 {
+        for w in self.0 {
             w.inner.styling.frame_validation_depth.set(w.inner.styling.frame_validation_depth.get() - 1);
         }
     }
@@ -1420,7 +1420,9 @@ impl WidgetState {
     }
 
     fn is_style_anchored(&self) -> Result<bool, ToolkitError> {
-        Ok(self.is_toplevel() || self.containing_window()?.is_some())
+        // An offscreen tree with a frame clock validates style before layout too.
+        // Leave eager resize to detached widgets with no validation phase.
+        Ok(self.is_toplevel() || self.containing_window()?.is_some() || self.frame_owner()?.is_some())
     }
 
     pub(super) fn validate_style_update(&self, expected: Option<OwnerId>) -> Result<bool, ToolkitError> {
@@ -1470,12 +1472,16 @@ impl WidgetState {
             css: capture.validation_snapshot()?,
             font,
         }));
-        if deliver && (changed || self.inner.styling.deferred_delivery.get()) {
-            self.inner.styling.deferred_delivery.set(false);
-            self.style_updated(effects.filter(|_| changed))?;
-        } else if changed {
+        // Synchronous validation already applies the change. Only the signal
+        // needs to wait for the frame, not another round of layout and paint.
+        if changed {
             self.apply_style_effects(effects)?;
             self.inner.class.style_updated(self);
+        }
+        if deliver && (changed || self.inner.styling.deferred_delivery.get()) {
+            self.inner.styling.deferred_delivery.set(false);
+            self.inner.styling.changed.emit(self);
+        } else if changed {
             self.inner.styling.deferred_delivery.set(true);
             if self.inner.styling.pending_update.get().is_none() {
                 self.inner.styling.pending_update.set(Some(OwnerId::new()));
@@ -1483,13 +1489,6 @@ impl WidgetState {
             }
         }
         Ok(changed)
-    }
-
-    pub(super) fn style_updated(&self, effects: Option<CssStyleChange>) -> Result<(), ToolkitError> {
-        self.apply_style_effects(effects)?;
-        self.inner.class.style_updated(self);
-        self.inner.styling.changed.emit(self);
-        Ok(())
     }
 
     fn apply_style_effects(&self, effects: Option<CssStyleChange>) -> Result<(), ToolkitError> {
@@ -1501,12 +1500,14 @@ impl WidgetState {
             })?;
         }
         if self.is_style_anchored()? {
-            match effects {
-                None => self.queue_resize()?,
-                Some(c) if c.size || (has_text && c.text) => self.queue_resize()?,
-                Some(c) if c.clip => self.queue_allocate()?,
-                Some(c) if c.redraw => self.queue_draw()?,
-                Some(_) => {}
+            // A style update can affect both layout and pixels at the same size.
+            if effects.is_none_or(|c| c.size || (has_text && c.text)) {
+                self.queue_resize()?;
+            } else if effects.is_some_and(|c| c.clip) {
+                self.queue_allocate()?;
+            }
+            if effects.map_or_else(|| self.get_realized(), |c| c.redraw || c.font || (has_text && c.text)) {
+                self.queue_draw()?;
             }
         }
         Ok(())

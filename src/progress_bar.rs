@@ -280,9 +280,8 @@ impl ProgressBar {
         // can change the widget's size request.
         if leaving || (self.show_text() && self.text().is_none()) {
             let _ = self.widget().queue_resize();
-        } else {
-            let _ = self.widget().queue_draw();
         }
+        let _ = self.widget().queue_draw();
         self.notify(ProgressBarProperty::Fraction);
     }
 
@@ -299,7 +298,7 @@ impl ProgressBar {
             return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "progress bar: embedded nul"));
         }
         self.inner.state.borrow_mut().text = text.map(str::to_owned);
-        self.widget().queue_resize()?;
+        if self.show_text() { self.widget().queue_resize_and_draw()?; }
         self.notify(ProgressBarProperty::Text);
         Ok(())
     }
@@ -312,7 +311,7 @@ impl ProgressBar {
             self.new_text_style().map_err(|e| { self.inner.class_error.replace(Some(stage_err("text style", e))); }).ok()
         } else { None };
         drop(self.inner.text_style.replace(style));
-        self.widget().queue_resize()?;
+        self.widget().queue_resize_and_draw()?;
         self.notify(ProgressBarProperty::ShowText);
         Ok(())
     }
@@ -339,7 +338,8 @@ impl ProgressBar {
             let prev = st.signature.replace(sig.clone());
             sig.is_none() || prev != sig
         };
-        let _ = if resize { self.widget().queue_resize() } else { self.widget().queue_draw() };
+        if resize { let _ = self.widget().queue_resize(); }
+        let _ = self.widget().queue_draw();
     }
 
     pub fn set_ellipsize(&self, e: ProgressBarEllipsize) -> Result<(), ToolkitError> {
@@ -347,7 +347,7 @@ impl ProgressBar {
         if self.ellipsize() == e { return Ok(()); }
         self.inner.state.borrow_mut().ellipsize = e;
         self.notify(ProgressBarProperty::Ellipsize);
-        self.widget().queue_resize()
+        self.widget().queue_resize_and_draw()
     }
 
     pub fn set_orientation(&self, o: BoxOrientation) -> Result<(), ToolkitError> {
@@ -360,7 +360,7 @@ impl ProgressBar {
             self.inner.class_error.replace(Some(stage_err("orientation class", e)));
             return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Unavailable, "widget: hierarchy unavailable"));
         }
-        self.widget().queue_resize()?;
+        self.widget().queue_resize_and_draw()?;
         self.notify(ProgressBarProperty::Orientation);
         Ok(())
     }
@@ -369,7 +369,7 @@ impl ProgressBar {
         self.widget().ensure_live()?;
         if self.inverted() == v { return Ok(()); }
         self.inner.state.borrow_mut().inverted = v;
-        self.widget().queue_resize()?;
+        self.widget().queue_draw()?;
         self.notify(ProgressBarProperty::Inverted);
         Ok(())
     }
@@ -393,7 +393,7 @@ impl ProgressBar {
                 direction: if inv { ProgressBarActivityDirection::Backward } else { ProgressBarActivityDirection::Forward },
                 previous_pulse_ns: 0, latest_pulse_ns: 0, last_frame_ns: None, iteration: 0.0, last_iteration: 0.0,
             });
-            self.widget().queue_resize()?;
+            self.widget().queue_resize_and_draw()?;
         }
         let mut st = self.inner.state.borrow_mut();
         let Some(a) = st.activity.as_mut() else { return Ok(()); };

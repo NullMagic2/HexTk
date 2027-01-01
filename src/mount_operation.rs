@@ -290,9 +290,8 @@ impl MountOperation {
         });
         let w2 = self.downgrade();
         dialog.window().widget().connect_changed(move |c| {
-            if matches!(c, WidgetChange::Destroyed) {
-                if let Some(o) = w2.upgrade() { o.retain_error(o.complete(token, None, false)); }
-            }
+            if matches!(c, WidgetChange::Destroyed)
+                && let Some(o) = w2.upgrade() { o.retain_error(o.complete(token, None, false)); }
         }).map_err(service)?;
         self.0.active.replace(Some(prompt.clone()));
         let mut future = MountRequestFuture { owner: self.clone(), prompt, response, finished: false };
@@ -353,9 +352,8 @@ impl MountOperation {
         for entry in fields.entries() {
             let (weak, f) = (self.downgrade(), fields.clone());
             entry.editable().connect_text_changed(move |_| {
-                if let Some(o) = weak.upgrade() {
-                    if o.current_prompt(token).is_some() { o.retain_error(o.synchronize_password(&f)); }
-                }
+                if let Some(o) = weak.upgrade()
+                    && o.current_prompt(token).is_some() { o.retain_error(o.synchronize_password(&f)); }
             });
         }
         for (btn, other) in [
@@ -402,9 +400,8 @@ impl MountOperation {
             let btn = Button::new("End process");
             let (weak, p) = (self.downgrade(), proc.clone());
             btn.connect_clicked(move |_| {
-                if let Some(o) = weak.upgrade() {
-                    if o.current_prompt(token).is_some() { o.0.terminate.emit(&p); }
-                }
+                if let Some(o) = weak.upgrade()
+                    && o.current_prompt(token).is_some() { o.0.terminate.emit(&p); }
             }).map_err(service)?;
             pack(&body, OwnedWidget::new(Label::new(proc.name.clone())))?;
             pack(&body, OwnedWidget::new(btn))?;

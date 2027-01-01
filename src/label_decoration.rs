@@ -76,17 +76,23 @@ impl LabelRole {
 /// Independent horizontal alignment convenience enum mapping onto Label's fractional xalign.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum LabelAlignment {
+    /// Follows the reading direction.
     Start,
     Center,
+    /// Opposite the start of the reading direction.
     End,
+    /// Physical left edge, including in right-to-left layouts.
+    Left,
+    /// Physical right edge, including in right-to-left layouts.
+    Right,
 }
 
 impl LabelAlignment {
     pub const fn to_xalign(self) -> f32 {
         match self {
-            Self::Start => 0.0,
+            Self::Start | Self::Left => 0.0,
             Self::Center => 0.5,
-            Self::End => 1.0,
+            Self::End | Self::Right => 1.0,
         }
     }
 
@@ -1206,8 +1212,9 @@ fn emit_frame(
 }
 
 /// Reusable SectionHeading widget backed directly by HexTk's Label.
-/// Defaults to start-aligned heading text with a single trailing rule (mirrored in RTL),
-/// AccessibleRole::HEADING semantics, and transparent background.
+/// Starts with a trailing rule. The default decoration fills the available space
+/// beside the title, so centering it produces two rules and right alignment
+/// leaves one on the left. Explicit decoration placements stay independent.
 #[derive(Clone)]
 pub struct SectionHeading {
     label: Label,
@@ -1224,7 +1231,7 @@ impl SectionHeading {
         let label = Label::new(text);
         label.set_role(LabelRole::SectionHeading);
         label.set_xalign(LabelAlignment::Start.to_xalign());
-        label.set_decoration(LabelDecoration::Trailing);
+        label.set_decoration(LabelDecoration::BothSides);
         label.set_rule_style(LabelRuleStyle::Single);
         Self { label }
     }

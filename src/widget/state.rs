@@ -445,6 +445,10 @@ impl WidgetState {
     }
 
     pub(super) fn propagate_state_flags(&self, set: u32, unset: u32) -> Result<(), WidgetError> {
+        // Hover, focus and selection belong to this widget alone.
+        if (set | unset) & WIDGET_PROPAGATED_STATE_MASK == 0 {
+            return self.propagate_state(&[WidgetSubtreeNode { widget: self.clone(), parent: None }], set, unset);
+        }
         let nodes = self.subtree()?;
         self.propagate_state(&nodes, set, unset)
     }

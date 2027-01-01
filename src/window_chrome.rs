@@ -1034,8 +1034,6 @@ pub fn paint_window_chrome_background(
     let ry = f64::from(rect.y);
     let rw = f64::from(rect.width);
     let rh = f64::from(rect.height);
-    let path = rounded_rect_path(rx, ry, rw, rh, radii)?;
-    let clip = Some(VectorClipRect::new(rx, ry, rx + rw, ry + rh)?);
     let cx = rx + rw * 0.5;
     let cy = ry + rh * 0.5;
     let rad = f64::from(style.surface_angle_deg).to_radians();
@@ -1047,6 +1045,14 @@ pub fn paint_window_chrome_background(
     let end = PathPoint::new(cx + dx * half_len, cy + dy * half_len)
         .map_err(|_| ToolkitError::new(ErrorDomain::Render, ErrorKind::InvalidArgument, "chrome gradient end"))?;
     let mid_stop = f64::from(style.surface_mid_stop).clamp(0.01, 0.99);
+    if ctx.fill_rounded_gradient(
+        bounds, radii, [style.surface_top, style.surface_mid, style.surface_bottom],
+        [start.x(), start.y()], [end.x(), end.y()], mid_stop,
+    )? {
+        return Ok(());
+    }
+    let path = rounded_rect_path(rx, ry, rw, rh, radii)?;
+    let clip = Some(VectorClipRect::new(rx, ry, rx + rw, ry + rh)?);
     let stops = vec![
         VectorGradientStop {
             offset: 0.0,

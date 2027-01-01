@@ -1,6 +1,9 @@
 //! Module: hex_toolkit::calendar
 //! Purpose: Gregorian calendar widget with GTK layout, painting, input, DnD, and arrow windows.
 
+mod editor;
+pub use editor::{Calendar, CalendarEntry, CalendarChange, WeakCalendar};
+use std::collections::{BTreeMap, BTreeSet};
 use crate::cell_renderer::CellRenderContext;
 use crate::context::{RuntimeTimer, WeakRuntimeTimingService, DEFAULT_IDLE_PRIORITY};
 use crate::css_paint::{StylePrimitive, StyleRenderRequest};
@@ -80,7 +83,7 @@ impl Default for CalendarDisplayOptions {
     fn default() -> Self { Self(Self::SHOW_HEADING.0 | Self::SHOW_DAY_NAMES.0 | Self::SHOW_DETAILS.0) }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct CalendarDate { pub year: u32, pub month: u32, pub day: u32 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,7 +117,7 @@ pub enum CalendarNavigation { PreviousMonth, NextMonth, PreviousYear, NextYear }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CalendarKeyAction { Left, Right, Up, Down, Space }
 
-pub(crate) type CalendarDetailFunc = dyn Fn(&Calendar, CalendarDate) -> Option<String>;
+pub(crate) type CalendarDetailFunc = dyn Fn(&CalendarGrid, CalendarDate) -> Option<String>;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PropVal { Num(i32), Bool(bool) }
@@ -127,6 +130,8 @@ fn worker_err(e: impl fmt::Debug) -> ToolkitError { ToolkitError::message(ErrorD
 
 #[doc(hidden)]
 pub struct Inner {
+    holidays: RefCell<BTreeSet<CalendarDate>>,
+    entries: RefCell<BTreeMap<CalendarDate, CalendarEntry>>,
     widget: WidgetState, state: RefCell<CalendarSnapshot>, events: Signal<CalendarEvent>,
     destroy_handler: Cell<Option<HandlerId>>, detail: RefCell<Option<Rc<CalendarDetailFunc>>>,
     layout: Cell<Option<CalLayout>>, main_window: RefCell<Option<GdkWindow>>,
@@ -142,10 +147,10 @@ impl Drop for Inner {
 }
 
 #[derive(Clone)]
-pub struct Calendar { inner: Rc<Inner> }
-crate::impl_rc_handle!(Calendar => Inner, inner);
-pub type WeakCalendar = crate::handle::WeakHandle<Calendar>;
-impl WidgetObject for Calendar { fn widget_state(&self) -> WidgetState { self.widget() } }
+pub struct CalendarGrid { inner: Rc<Inner> }
+crate::impl_rc_handle!(CalendarGrid => Inner, inner);
+pub type WeakCalendarGrid = crate::handle::WeakHandle<CalendarGrid>;
+impl WidgetObject for CalendarGrid { fn widget_state(&self) -> WidgetState { self.widget() } }
 
 fn state_prop(s: &CalendarSnapshot, name: &str) -> Option<PropVal> {
     Some(match name {
@@ -161,7 +166,7 @@ fn state_prop(s: &CalendarSnapshot, name: &str) -> Option<PropVal> {
     })
 }
 
-impl Calendar {
+impl CalendarGrid {
     pub fn new() -> Result<Self, ToolkitError> {
         let locale = LocaleTime::from_environment();
         let today = local_date_now();
@@ -188,6 +193,7 @@ impl Calendar {
         let today = local_date_now();
         let this = Self {
             inner: Rc::new_cyclic(|weak| Inner {
+                holidays: RefCell::default(), entries: RefCell::default(),
                 widget: WidgetState::with_builtin_class(Rc::new(CalClass(weak.clone())), "GtkCalendar", "calendar"),
                 state: RefCell::new(state), events: Signal::new(), destroy_handler: Cell::new(None),
                 detail: RefCell::new(None), layout: Cell::new(None), main_window: RefCell::new(None),
@@ -219,7 +225,7 @@ impl Calendar {
 
     pub fn disconnect_property_notify(&self, id: HandlerId) -> bool { self.widget().disconnect_notify(id) }
     pub fn widget(&self) -> WidgetState { self.inner.widget.clone() }
-    pub fn downgrade(&self) -> WeakCalendar { crate::handle::RcHandle::downgrade(self) }
+    pub fn downgrade(&self) -> WeakCalendarGrid { crate::handle::RcHandle::downgrade(self) }
     pub fn snapshot(&self) -> CalendarSnapshot { self.inner.state.borrow().clone() }
     pub fn date(&self) -> CalendarDate { self.inner.state.borrow().date }
     pub fn focus_cell(&self) -> Option<usize> { self.inner.state.borrow().focus_cell }
@@ -246,7 +252,7 @@ impl Calendar {
         let has = func.is_some();
         *self.inner.detail.borrow_mut() = func.map(Rc::from);
         self.widget().set_has_tooltip(has)?;
-        self.widget().queue_resize()?;
+        self.widget().queue_resize_and_draw()?;
         Ok(())
     }
 
@@ -282,7 +288,13 @@ impl Calendar {
     pub fn select_day(&self, day: u32) -> Result<(), ToolkitError> {
         self.widget().ensure_live()?;
         if day > 31 { return Err(ToolkitError::message(ErrorDomain::Widget, ErrorKind::InvalidArgument, format!("calendar day out of range: {day}"))); }
-        let mut next = self.snapshot(); next.date.day = day;
+        self.select_date(day, self.focus_cell())
+    }
+
+    fn select_date(&self, day: u32, focus_cell: Option<usize>) -> Result<(), ToolkitError> {
+        let mut next = self.snapshot();
+        next.date.day = day;
+        next.focus_cell = focus_cell;
         self.commit_ex(next, ChangeKind::Day, true)?;
         self.emit(CalendarEventKind::DaySelected);
         Ok(())
@@ -297,6 +309,37 @@ impl Calendar {
     pub fn set_detail_height_rows(&self, rows: i32) -> Result<(), ToolkitError> {
         let mut next = self.snapshot(); next.detail_height_rows = rows; self.commit_ex(next, ChangeKind::DetailHeight, true)
     }
+    /// Mark a full date, independent of the displayed month or event selection.
+    /// Months are zero-based, as in select_month.
+    pub fn set_holiday(&self, date: CalendarDate, holiday: bool) -> Result<(), ToolkitError> {
+        self.widget().ensure_live()?;
+        validate_day(date)?;
+        let changed = if holiday { self.inner.holidays.borrow_mut().insert(date) }
+                      else { self.inner.holidays.borrow_mut().remove(&date) };
+        if changed { self.redraw_date(date)?; }
+        Ok(())
+    }
+
+    fn redraw_date(&self, date: CalendarDate) -> Result<(), ToolkitError> {
+        let snap = self.snapshot();
+        self.redraw_cells(snap.cells.iter().position(|&cell| detail_date(snap.date, cell).ok() == Some(date)))
+    }
+
+    fn redraw_cells(&self, indices: impl IntoIterator<Item = usize>) -> Result<(), ToolkitError> {
+        let Some(layout) = self.inner.layout.get() else { return Ok(()); };
+        let w = self.widget();
+        let rtl = w.direction() == WidgetLayoutDirection::RightToLeft;
+        for i in indices {
+            let r = layout.day_rect(rtl, i);
+            w.queue_draw_area(r.x as i32, r.y as i32, r.w as i32, r.h as i32)?;
+        }
+        Ok(())
+    }
+
+    pub fn is_holiday(&self, date: CalendarDate) -> bool {
+        self.inner.holidays.borrow().contains(&date)
+    }
+
     pub fn mark_day(&self, day: u32) -> Result<(), ToolkitError> { self.set_mark(day, true) }
     pub fn unmark_day(&self, day: u32) -> Result<(), ToolkitError> { self.set_mark(day, false) }
     pub fn clear_marks(&self) -> Result<(), ToolkitError> {
@@ -318,9 +361,11 @@ impl Calendar {
 
     fn commit_ex(&self, mut next: CalendarSnapshot, kind: ChangeKind, notify: bool) -> Result<(), ToolkitError> {
         self.widget().ensure_live()?;
-        next.cells = compute_cells(next.date, next.week_start, next.marks);
         let before = self.snapshot();
         if before == next { return Ok(()); }
+        if matches!(kind, ChangeKind::Month | ChangeKind::Day | ChangeKind::Marks) {
+            next.cells = compute_cells(next.date, next.week_start, next.marks);
+        }
         let w = self.widget();
         let freeze = matches!(kind, ChangeKind::Month | ChangeKind::Display).then(|| w.freeze_notify());
         *self.inner.state.borrow_mut() = next.clone();
@@ -337,10 +382,16 @@ impl Calendar {
             _ if detail_sz => {}
             ChangeKind::Display => if w.get_realized() {
                 self.sync_arrow_windows()?;
-                if ((before.display.bits() ^ next.display.bits()) & CalendarDisplayOptions::KNOWN_BITS) != 0 { w.queue_resize()?; }
+                if ((before.display.bits() ^ next.display.bits()) & CalendarDisplayOptions::KNOWN_BITS) != 0 { w.queue_resize_and_draw()?; }
             }
-            ChangeKind::Day | ChangeKind::Marks | ChangeKind::FocusCell => w.queue_draw()?,
-            _ => { w.queue_resize()?; w.queue_draw()?; }
+            ChangeKind::Day | ChangeKind::Marks | ChangeKind::FocusCell => {
+                let moved = before.focus_cell != next.focus_cell && w.has_visible_focus()?;
+                self.redraw_cells((0..CALENDAR_CELLS).filter(|&i| {
+                    before.cells[i] != next.cells[i]
+                        || moved && (before.focus_cell == Some(i) || next.focus_cell == Some(i))
+                }))?;
+            }
+            _ => w.queue_resize_and_draw()?,
         }
         if notify {
             for &name in props { if state_prop(&before, name) != state_prop(&next, name) { w.notify_property(name); } }
@@ -425,12 +476,9 @@ impl Calendar {
             CalendarMonthRelation::Next => self.navigate_month(CalendarNavigation::NextMonth, false)?,
             CalendarMonthRelation::Current => {}
         }
-        let mut next = self.snapshot();
-        if let Some(i) = next.cells.iter().position(|c| c.relation == CalendarMonthRelation::Current && c.day == cell.day) {
-            next.focus_cell = Some(i);
-        }
-        self.commit_ex(next, ChangeKind::FocusCell, true)?;
-        self.select_day(cell.day)
+        let focus = self.inner.state.borrow().cells.iter()
+            .position(|c| c.relation == CalendarMonthRelation::Current && c.day == cell.day);
+        self.select_date(cell.day, focus)
     }
 
     fn year_left(&self, rtl: bool) -> bool { self.inner.formats.year_before != rtl }
@@ -479,7 +527,7 @@ impl Calendar {
         let header_w = max_month_w + max_year_w + arrow_w * 4 + 10;
         let (mut min_day_w, mut day_h, mut day_desc) = (0, 0, 0);
         for s in 0..9 {
-            let (_, e) = text.shaped(&format_number(&self.inner.formats.day_digits, s * 11), text.size, None)?;
+            let (_, e) = text.shaped_bold(&format_number(&self.inner.formats.day_digits, s * 11), text.size, None)?;
             min_day_w = min_day_w.max(e.width);
             day_h = day_h.max(e.height);
             day_desc = day_desc.max(e.ink_bottom);
@@ -487,7 +535,7 @@ impl Calendar {
         let (mut lbl_h, mut max_lbl_w) = (0, 0);
         if disp.contains(CalendarDisplayOptions::SHOW_DAY_NAMES) {
             for name in &self.inner.locale.abbreviated_days {
-                let (_, e) = text.shaped(name, text.size, None)?;
+                let (_, e) = text.shaped_bold(name, text.size, None)?;
                 max_lbl_w = max_lbl_w.max(e.width);
                 lbl_h = lbl_h.max(e.height);
             }
@@ -770,13 +818,20 @@ impl Calendar {
     fn set_arrow_prelight(&self, a: usize, on: bool) {
         let cur = self.inner.arrow_prelight.get();
         let next = if on { cur | (1 << a) } else { cur & !(1 << a) };
-        if next != cur { self.inner.arrow_prelight.set(next); self.retain(self.widget().queue_draw().map_err(Into::into)); }
+        if next != cur {
+            self.inner.arrow_prelight.set(next);
+            if let Some(lay) = self.inner.layout.get() {
+                let rtl = self.widget().direction() == WidgetLayoutDirection::RightToLeft;
+                let r = lay.arrow_rect(self.year_left(rtl), a);
+                self.retain(self.widget().queue_draw_area(r.x as i32, r.y as i32, r.w as i32, r.h as i32).map_err(Into::into));
+            }
+        }
     }
 
     fn set_hover_cell(&self, next: Option<usize>) {
-        if self.inner.hover_cell.get() != next {
-            self.inner.hover_cell.set(next);
-            self.retain(self.widget().queue_draw().map_err(Into::into));
+        let prev = self.inner.hover_cell.replace(next);
+        if prev != next {
+            self.retain(self.redraw_cells([prev, next].into_iter().flatten()));
         }
     }
 
@@ -903,7 +958,13 @@ impl Calendar {
         if alloc.width <= 0 || alloc.height <= 0 { return Ok(()); }
         let style = w.get_style_context().map_err(render_err)?;
         let base = path_state(&w);
-        let text = CalText::resolve(&w, &style, base)?;
+        let mut text = CalText::resolve(&w, &style, base)?;
+        // Scale the numerals into spare cell space without inflating minimum requests.
+        if self.inner.detail.borrow().is_none() {
+            let cell = lay.day_rect(false, 0);
+            let limit = (cell.w as f64 * 0.50).min(cell.h as f64 * 0.50);
+            text.size = (text.size * 1.24).min(limit).max(text.size).round();
+        }
         let bounds = PixelRect::new(alloc.x.into(), alloc.y.into(), alloc.width as u32, alloc.height as u32)?;
         let comp = style.computed_for_state(base).map_err(render_err)?;
         let effects = crate::effects::current_effect_settings();
@@ -922,7 +983,7 @@ impl Calendar {
             flatten: text.services.flatten, indicator: Default::default(),
         };
         let clip = VectorClipRect::from_rect(bounds).map_err(render_err)?;
-        let mut p = CalPaint { style: style.clone(), host, clip, origin: alloc, text: &text, fills: Vec::new() };
+        let mut p = CalPaint { style, host, clip, damage: draw.context.clip, origin: alloc, text: &text, fills: Vec::new() };
 
         // 1. Paint outer card via native HexTk rounded CSS box (GPU SDF RoundedBox / CPU analytical),
         //    flushing vector fallback immediately so the card is strictly behind grid cells & text.
@@ -973,17 +1034,20 @@ impl Calendar {
 
         // 3. Paint day cell backgrounds, hover tints, selection pills, today outlines, focus rings,
         //    and queue day digits.
-        self.paint_main(draw, &mut p, &lay, base, rtl, &comp, &theme, corners_on, hover_on)?;
+        // Only shape text and build vectors for the damaged part of the grid.
+        if p.intersects(lay.grid_rect) {
+            self.paint_main(draw, &mut p, &lay, base, rtl, &comp, &theme, corners_on, hover_on)?;
+        }
 
         // 4. Paint header (month + year + navigation arrows), weekday names, and optional week numbers.
-        if disp.contains(CalendarDisplayOptions::SHOW_HEADING) {
+        if disp.contains(CalendarDisplayOptions::SHOW_HEADING) && p.intersects(lay.header_rect) {
             self.paint_header(&mut p, &lay, base, rtl)?;
             if self.arrows_active() {
                 for a in 0..4 { self.paint_arrow(draw, &mut p, &lay, base, rtl, a, &theme, corners_on, hover_on)?; }
             }
         }
-        if disp.contains(CalendarDisplayOptions::SHOW_DAY_NAMES) { self.paint_day_names(&mut p, &lay, base, rtl)?; }
-        if disp.contains(CalendarDisplayOptions::SHOW_WEEK_NUMBERS) { self.paint_week_numbers(&mut p, &lay, base, rtl, &theme)?; }
+        if disp.contains(CalendarDisplayOptions::SHOW_DAY_NAMES) && p.intersects(lay.day_names_rect) { self.paint_day_names(&mut p, &lay, base, rtl)?; }
+        if disp.contains(CalendarDisplayOptions::SHOW_WEEK_NUMBERS) { self.paint_week_numbers(&mut p, &lay, base, &theme)?; }
 
         // 5. Flush all shaped text glyphs & chevron vectors on top (GPU GlyphQuad / CPU raster).
         draw.context.paint_vector_paints(&p.fills).map_err(render_err)
@@ -995,17 +1059,17 @@ impl Calendar {
         styled(&style, &["header"], || {
             let date = self.date();
             let yl = self.year_left(rtl);
-            let yt = self.inner.locale.format_date(&self.inner.formats.year_format, CivilDate { year: date.year.into(), month: 1, day: 1 });
-            let (year, ye) = p.text.shaped_bold(&yt, p.text.header_size, None)?;
             let yslot = lay.year_label_rect(yl);
-            if yslot.w > 0 {
+            if p.intersects(yslot) {
+                let yt = self.inner.locale.format_date(&self.inner.formats.year_format, CivilDate { year: date.year.into(), month: 1, day: 1 });
+                let (year, ye) = p.text.shaped_bold(&yt, p.text.header_size, None)?;
                 let yx = ye.center_x(yslot);
                 let yy = yslot.y as f64 + (yslot.h as f64 - ye.height_f) * 0.5;
                 p.place_f64(year, yx, yy, base, None)?;
             }
-            let (month, me) = p.text.shaped_bold(&self.inner.locale.standalone_months[date.month as usize], p.text.header_size, None)?;
             let mslot = lay.month_label_rect(yl);
-            if mslot.w > 0 {
+            if p.intersects(mslot) {
+                let (month, me) = p.text.shaped_bold(&self.inner.locale.standalone_months[date.month as usize], p.text.header_size, None)?;
                 let mx = me.center_x(mslot);
                 let my = mslot.y as f64 + (mslot.h as f64 - me.height_f) * 0.5;
                 p.place_f64(month, mx, my, base, None)?;
@@ -1028,7 +1092,7 @@ impl Calendar {
         hover_on: bool,
     ) -> Result<(), ToolkitError> {
         let rect = lay.arrow_rect(self.year_left(rtl), a);
-        if rect.w <= 0 || rect.h <= 0 { return Ok(()); }
+        if !p.intersects(rect) { return Ok(()); }
         let sensitive = !base.contains(WidgetPathState::INSENSITIVE);
         let prelight = sensitive && hover_on && (self.inner.arrow_prelight.get() & (1 << a) != 0);
         let st = with_state(base, WidgetPathState::PRELIGHT, prelight);
@@ -1059,8 +1123,8 @@ impl Calendar {
         styled(&style, &["highlight"], || {
             for col in 0..CALENDAR_COLUMNS {
                 let slot = lay.weekday_rect(rtl, col);
-                if slot.w <= 0 || slot.h <= 0 { continue; }
-                let (txt, e) = p.text.shaped(&self.inner.locale.abbreviated_days[(col + ws) % CALENDAR_COLUMNS], p.text.size, None)?;
+                if !p.intersects(slot) { continue; }
+                let (txt, e) = p.text.shaped_bold(&self.inner.locale.abbreviated_days[(col + ws) % CALENDAR_COLUMNS], p.text.header_size, None)?;
                 p.place_f64(txt, e.center_x(slot), slot.y as f64 + (slot.h as f64 - e.height_f) * 0.5, base, None)?;
             }
             Ok(())
@@ -1072,24 +1136,22 @@ impl Calendar {
         p: &mut CalPaint<'_>,
         lay: &CalLayout,
         base: WidgetPathState,
-        rtl: bool,
         theme: &crate::theme::Theme,
     ) -> Result<(), ToolkitError> {
-        let _ = rtl;
-        if lay.week_w <= 0 || lay.grid_rect.h <= 0 { return Ok(()); }
+        if !p.intersects(CalRect { x: lay.week_x, w: lay.week_w, ..lay.grid_rect }) { return Ok(()); }
         let (style, snap) = (p.style.clone(), self.snapshot());
         let muted_st = with_state(base, WidgetPathState::INCONSISTENT, true);
         let fallback_muted = theme.palette.text.muted.profiled();
         styled(&style, &["highlight"], || {
+            let mut color = style.computed_for_state(muted_st).map_err(render_err)?.color;
+            if color == style.computed_for_state(base).map_err(render_err)?.color && !base.contains(WidgetPathState::INSENSITIVE) {
+                color = fallback_muted;
+            }
             for row in 0..CALENDAR_ROWS {
                 let slot = lay.week_rect(row);
-                if slot.w <= 0 || slot.h <= 0 { continue; }
+                if !p.intersects(slot) { continue; }
                 let Ok(date) = detail_date(snap.date, snap.cells[row * CALENDAR_COLUMNS + CALENDAR_COLUMNS - 1]) else { continue; };
                 let (txt, e) = p.text.shaped(&format_number(&self.inner.formats.week_digits, i64::from(calendar_week_number(date))), p.text.size, None)?;
-                let mut color = style.computed_for_state(muted_st).map_err(render_err)?.color;
-                if color == style.computed_for_state(base).map_err(render_err)?.color && !base.contains(WidgetPathState::INSENSITIVE) {
-                    color = fallback_muted;
-                }
                 p.place_colored_f64(txt, e.center_x(slot), slot.y as f64 + (slot.h as f64 - e.height_f) * 0.5, color, None)?;
             }
             Ok(())
@@ -1176,18 +1238,23 @@ impl Calendar {
             0.0
         };
 
-        let mut overflow = 0u64;
+        let mut overflow = self.inner.detail_overflow.get();
         for (idx, &cell) in snap.cells.iter().enumerate() {
             let rect = lay.day_rect(rtl, idx);
-            if rect.w <= 0 || rect.h <= 0 { continue; }
+            if !p.intersects(rect) { continue; }
+            overflow &= !(1 << idx);
             let mut st = base;
             for f in [WidgetPathState::INCONSISTENT, WidgetPathState::ACTIVE, WidgetPathState::SELECTED, WidgetPathState::PRELIGHT, WidgetPathState::DROP_ACTIVE] {
                 st = with_state(st, f, false);
             }
             let cur = cell.relation == CalendarMonthRelation::Current;
             let selected = cur && cell.selected;
+            let date = detail_date(snap.date, cell).ok();
+            let holiday = date.is_some_and(|d| self.is_holiday(d));
+            let event_color = date.and_then(|d| self.inner.entries.borrow().get(&d).map(|entry| entry.color));
+            let show_dot = cell.marked && event_color.is_none();
             let hovered = hover_cell == Some(idx) && !selected;
-            let is_today = cell_is_today(snap.date, cell, today);
+            let is_today = date.is_some_and(|d| i64::from(d.year) == today.year && d.month + 1 == today.month && d.day == today.day);
             let focused_here = focus && snap.focus_cell == Some(idx);
 
             if !cur {
@@ -1198,10 +1265,24 @@ impl Calendar {
             }
             if hovered { st = with_state(st, WidgetPathState::PRELIGHT, true); }
 
-            let badge = cell_badge_rect(rect, has_det && show_det);
+            let mut badge = cell_badge_rect(rect, has_det && show_det);
+            if event_color.is_some() && !(has_det && show_det) {
+                // Center a short rectangle in the date cell without changing its hit area.
+                let inset = (badge.h - (badge.w * 3 / 4).max(24)).max(0) / 2;
+                badge.y += inset;
+                badge.h -= 2 * inset;
+            }
             if let Ok(badge_px) = p.prect(badge) {
-                if selected {
-                    let _ = draw.context.fill_rounded_box(badge_px, cell_radius, sel_bg, 0, crate::surface::RgbaPixel::TRANSPARENT);
+                if let Some(color) = event_color {
+                    let mut tint = color.to_profiled(crate::color::RgbProfile::Srgb).map_err(render_err)?.to_pixel();
+                    tint.alpha = if !sensitive { 28 } else if selected || hovered { 82 } else { 55 };
+                    draw.context.fill_rounded_box(badge_px, cell_radius, tint, if selected { 2 } else { 0 }, today_ring)?;
+                } else if selected {
+                    if holiday && sensitive {
+                        draw.context.fill_rounded_box(badge_px, cell_radius, theme.palette.status.destructive_bg.pixel(), 1, today_ring)?;
+                    } else {
+                        draw.context.fill_rounded_box(badge_px, cell_radius, sel_bg, 0, crate::surface::RgbaPixel::TRANSPARENT)?;
+                    }
                 } else if hovered {
                     let _ = draw.context.fill_rounded_box(badge_px, cell_radius, hover_bg, 0, crate::surface::RgbaPixel::TRANSPARENT);
                 }
@@ -1224,15 +1305,16 @@ impl Calendar {
                 }
             }
 
-            let detail = self.query_detail(idx).ok().flatten();
             let digits = format_number(&self.inner.formats.day_digits, cell.day.into());
-            let bold_day = cur && (cell.marked || (detail.is_some() && !show_det));
+            let bold_day = holiday || cell.marked || event_color.is_some();
             let (num, ne) = if bold_day {
                 p.text.shaped_bold(&digits, p.text.size, None)?
             } else {
                 p.text.shaped(&digits, p.text.size, None)?
             };
-            let text_color = if selected {
+            let text_color = if holiday && sensitive {
+                theme.palette.status.destructive.mix(crate::theme::ThemeColor::BLACK, 0.12).profiled()
+            } else if selected && event_color.is_none() {
                 sel_fg
             } else if !cur {
                 muted_fg
@@ -1249,20 +1331,20 @@ impl Calendar {
                     p.rule(CalRect { x: rect.x + 3, y, w: (rect.w - 6).max(1), h: 1 }, st)?;
                     y += 2;
                 }
-                if let Some(det) = detail {
+                if let Some(det) = self.query_detail(idx).ok().flatten() {
                     let (txt, te) = p.text.shaped(&detail_text(&det), p.text.size / 1.2, (snap.detail_width_chars > 0).then_some(lay.req.min_day_w))?;
                     let rows = usize::try_from(snap.detail_height_rows).ok().filter(|&r| r > 0);
                     if rows.is_some_and(|r| txt.lines().len() > r) || te.width > rect.w { overflow |= 1 << idx; }
                     p.place_colored_f64(txt, te.center_x(rect), y as f64, text_color, rows)?;
                 }
             } else {
-                let mark_shift = if cur && cell.marked && badge.h >= 24 { 2.0 } else { 0.0 };
+                let mark_shift = if show_dot && badge.h >= 24 { 2.0 } else { 0.0 };
                 let x = ne.center_x(badge);
                 let y = badge.y as f64 + (badge.h as f64 - ne.height_f) * 0.5 - mark_shift;
                 p.place_colored_f64(num, x, y, text_color, None)?;
-                // Crisp marker dot for marked days (clearly distinguishable on both unselected & selected cells).
-                if cur && cell.marked && badge.h >= 20 && badge.w >= 14 {
-                    let dot_sz = 3i64;
+                // Plain mark_day markers are independent of calendar entries.
+                if show_dot && badge.h >= 20 && badge.w >= 14 {
+                    let dot_sz = 3;
                     let dot_x = badge.x + (badge.w - dot_sz) / 2;
                     let dot_y = (badge.y + badge.h - dot_sz - 3).max(badge.y + 1);
                     let dot_color = if selected {
@@ -1271,7 +1353,7 @@ impl Calendar {
                         today_ring
                     };
                     if let Ok(dr) = p.prect(CalRect { x: dot_x, y: dot_y, w: dot_sz, h: dot_sz }) {
-                        let _ = draw.context.fill_rounded_box(dr, 1.5, dot_color, 0, crate::surface::RgbaPixel::TRANSPARENT);
+                        let _ = draw.context.fill_rounded_box(dr, dot_sz as f64 / 2.0, dot_color, 0, crate::surface::RgbaPixel::TRANSPARENT);
                     }
                 }
             }
@@ -1360,6 +1442,14 @@ impl Calendar {
         }
         self.select_day(date.day)
     }
+}
+
+fn validate_day(date: CalendarDate) -> Result<(), ToolkitError> {
+    validate_date(date)?;
+    if date.day == 0 || date.day > days_in_month(date.year, date.month) {
+        return Err(cal_err(ErrorKind::InvalidArgument, "calendar: invalid day for month"));
+    }
+    Ok(())
 }
 
 fn validate_date(d: CalendarDate) -> Result<(), ToolkitError> {
@@ -1520,12 +1610,6 @@ fn clamp_insets_pair(a: i64, b: i64, span: i64) -> (i64, i64) {
     }
 }
 
-fn cell_is_today(view_date: CalendarDate, cell: CalendarDayCell, today: CivilDate) -> bool {
-    detail_date(view_date, cell).is_ok_and(|d| {
-        i64::from(d.year) == today.year && d.month + 1 == today.month && d.day == today.day
-    })
-}
-
 fn cell_badge_rect(rect: CalRect, with_details: bool) -> CalRect {
     if with_details {
         return CalRect {
@@ -1548,6 +1632,11 @@ fn cell_badge_rect(rect: CalRect, with_details: bool) -> CalRect {
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 struct CalRect { x: i64, y: i64, w: i64, h: i64 }
 impl CalRect {
+    fn intersects(self, origin: GdkRectangle, clip: PixelRect) -> bool {
+        let x = self.x + i64::from(origin.x);
+        let y = self.y + i64::from(origin.y);
+        self.w > 0 && self.h > 0 && x < clip.right() && y < clip.bottom() && x + self.w > clip.x() && y + self.h > clip.y()
+    }
     fn contains(self, x: i64, y: i64) -> bool { self.w > 0 && self.h > 0 && x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h }
     fn gdk(self, o: GdkRectangle) -> GdkRectangle {
         let cl = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
@@ -1693,9 +1782,10 @@ impl CalText {
         let miss = |k: &str| ToolkitError::message(ErrorDomain::Render, ErrorKind::Render, format!("missing {k}"));
         let services = w.effective_label_render_services()?.ok_or_else(|| miss("label render services"))?;
         let map = w.effective_font_map()?.ok_or_else(|| miss("font map"))?;
-        let desc = s.get_font_for_render(st).map_err(render_err)?.ok_or_else(|| miss("font description"))?;
+        let mut desc = s.get_font_for_render(st).map_err(render_err)?.ok_or_else(|| miss("font description"))?;
         let size = f64::from(desc.size) / f64::from(crate::text_attributes::TEXT_FONT_SCALE);
         if !desc.absolute_size || !size.is_finite() || size <= 0.0 { return Err(miss("absolute font size")); }
+        desc.weight = 400;
         let font = map.resolve(&desc).map_err(render_err)?.font();
         let mut bold_desc = desc;
         bold_desc.weight = 700;
@@ -1739,10 +1829,11 @@ impl CalText {
 }
 
 struct CalPaint<'a> {
-    style: StyleContext, host: CellRenderContext, clip: VectorClipRect,
+    style: StyleContext, host: CellRenderContext, clip: VectorClipRect, damage: PixelRect,
     origin: GdkRectangle, text: &'a CalText, fills: Vec<VectorClippedPaintFill>,
 }
 impl CalPaint<'_> {
+    fn intersects(&self, r: CalRect) -> bool { r.intersects(self.origin, self.damage) }
     fn prect(&self, r: CalRect) -> Result<PixelRect, ToolkitError> {
         let u = |v: i64| u32::try_from(v).map_err(|_| cal_err(ErrorKind::InvalidGeometry, "invalid calendar geometry"));
         Ok(PixelRect::new(i64::from(self.origin.x) + r.x, i64::from(self.origin.y) + r.y, u(r.w)?, u(r.h)?)?)
@@ -1788,7 +1879,7 @@ fn bubble(ev: &WidgetEvent) -> bool { ev.widget.dispatch_event_controllers(&ev.e
 
 struct CalClass(Weak<Inner>);
 impl CalClass {
-    fn cal(&self) -> Option<Calendar> { self.0.upgrade().map(|inner| Calendar { inner }) }
+    fn cal(&self) -> Option<CalendarGrid> { self.0.upgrade().map(|inner| CalendarGrid { inner }) }
     fn measure(&self, horiz: bool) -> WidgetAxisSize {
         let Some(c) = self.cal() else { return WidgetAxisSize { minimum: 0, natural: 0 }; };
         match c.measure_request() {
@@ -1881,7 +1972,13 @@ impl WidgetClass for CalClass {
             _ => !ev.widget.is_destroyed() && ev.widget.key_event_default(ev),
         }
     }
-    fn focus_out_event(&self, ev: &WidgetEvent) -> bool { if let Some(c) = self.cal() { c.stop_spinning(); } let _ = ev.widget.queue_draw(); false }
+    fn queue_focus_draw(&self, _: &WidgetState) -> Result<(), ToolkitError> {
+        self.cal().map_or(Ok(()), |c| c.redraw_cells(c.focus_cell()))
+    }
+    fn focus_out_event(&self, _: &WidgetEvent) -> bool {
+        if let Some(c) = self.cal() { c.stop_spinning(); }
+        false
+    }
     fn grab_notify(&self, _: &WidgetState, was_shadowed: bool) { if !was_shadowed { if let Some(c) = self.cal() { c.stop_spinning(); } } }
     fn state_flags_changed(&self, ch: &WidgetStateFlagsChange) {
         if !ch.widget.is_sensitive()
@@ -1898,303 +1995,5 @@ impl WidgetClass for CalClass {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::css::CssProvider;
-    use crate::gdk_desktop::{GdkDisplay, GdkScreen};
-    use crate::gdk_event::{GdkEvent, GdkEventPayload, GdkEventPoint, GdkEventType, GdkPointerEvent};
-    use crate::geometry::PixelDimensions;
-    use crate::scaling::ScaleFactor;
-    use crate::style_context::StyleEnvironment;
-    use crate::theme::{StyleEngine, Theme};
-    use crate::window::OffscreenWindow;
-    use crate::window_group::WindowEnvironment;
-
-    fn render_calendar(
-        cal: &Calendar,
-        dims: Option<PixelDimensions>,
-        scale: ScaleFactor,
-        dark: bool,
-    ) -> (OffscreenWindow, Arc<crate::image::ImagePixels>) {
-        let env = WindowEnvironment::new();
-        let display = GdkDisplay::new(":99").unwrap();
-        let screen = GdkScreen::new(&display, 0, ":99.0").unwrap();
-        let style_env = StyleEnvironment::new();
-        let provider = CssProvider::new();
-        let css = if dark {
-            "calendar { background-color: #242830; color: #eceff4; border: 1px solid #454b56; border-radius: 10px; padding: 8px; }
-             calendar.header { background-color: transparent; border: 0; color: #eceff4; font-weight: bold; }
-             calendar.button { background-color: transparent; border: 0; border-radius: 6px; color: #eceff4; }
-             calendar.button:hover { background-color: #343d4d; }
-             calendar:selected { background-color: #3574e2; color: #ffffff; border-radius: 6px; }
-             calendar:hover { background-color: #323b4a; color: #eceff4; border-radius: 6px; }
-             calendar:indeterminate { color: #7c8494; }
-             calendar:focus { outline-color: #73baff; outline-style: solid; outline-width: 2px; }
-             calendar:disabled { background-color: #2a2e36; border-color: #3a404a; color: #6a7180; }"
-        } else {
-            "calendar { background-color: #f4f6f9; color: #1b1e25; border: 1px solid #b5bcc7; border-radius: 10px; padding: 8px; }
-             calendar.header { background-color: transparent; border: 0; color: #1b1e25; font-weight: bold; }
-             calendar.button { background-color: transparent; border: 0; border-radius: 6px; color: #1b1e25; }
-             calendar.button:hover { background-color: #e4ebf5; }
-             calendar:selected { background-color: #2b67d1; color: #ffffff; border-radius: 6px; }
-             calendar:hover { background-color: #e4ebf5; color: #1b1e25; border-radius: 6px; }
-             calendar:indeterminate { color: #6e7582; }
-             calendar:focus { outline-color: #2b67d1; outline-style: solid; outline-width: 2px; }
-             calendar:disabled { background-color: #f3f4f6; border-color: #d0d5dd; color: #9aa1ad; }"
-        };
-        provider.load_from_data(css, 400).unwrap();
-        style_env.add_css_provider_for_screen(&screen, &provider, 400);
-        cal.widget().get_style_context().unwrap().set_screen(Some(&screen), Some(&style_env));
-
-        let offscreen = OffscreenWindow::with_environment(&env).unwrap();
-        cal.widget().show_all().unwrap();
-        offscreen.add_child(&OwnedWidget::new(cal.clone())).unwrap();
-        offscreen.widget().show_all().unwrap();
-        if let Some(d) = dims {
-            offscreen.render_at_scale(scale).unwrap();
-            offscreen.render_at_size(d).unwrap();
-        } else {
-            offscreen.render_at_scale(scale).unwrap();
-        }
-        let pixbuf = offscreen.get_pixbuf().unwrap().unwrap();
-        (offscreen, pixbuf)
-    }
-
-    fn maybe_dump_png(name: &str, img: &crate::image::ImagePixels) {
-        if let Ok(dir) = std::env::var("HEXTK_CALENDAR_DUMP_DIR") {
-            let _ = std::fs::create_dir_all(&dir);
-            let surf = img.surface();
-            if let Ok(encoded) = crate::png::encode_png_rgba(
-                surf.dimensions(),
-                surf.pixels(),
-                crate::color::RgbProfile::Srgb,
-                crate::png::PngEncodeOptions::default(),
-            ) {
-                let _ = std::fs::write(std::path::Path::new(&dir).join(name), encoded.bytes());
-            }
-        }
-    }
-
-    #[test]
-    fn calendar_grid_allocation_centers_all_42_cells_and_never_hits_header() {
-        for (w, h) in [(300, 300), (317, 283), (401, 359), (24, 24)] {
-            let cal = Calendar::with_date(CalendarDate { year: 2026, month: 11, day: 23 }, 0).unwrap();
-            let (_win, _img) = render_calendar(
-                &cal,
-                Some(PixelDimensions::new(w, h).unwrap()),
-                ScaleFactor::new(1, 1).unwrap(),
-                false,
-            );
-            let lay = cal.inner.layout.get().expect("layout populated");
-            if w >= 200 && h >= 200 {
-                // Header & weekday names sit above the divider; 6 rows fill the remaining grid evenly with no giant gap.
-                let div_y = lay.divider_y.expect("divider present");
-                assert!(div_y >= lay.day_names_rect.y + lay.day_names_rect.h);
-                assert!(lay.grid_rect.y - div_y <= 8, "no dead gap between divider and row 0");
-                assert_eq!(lay.row_y(0), lay.grid_rect.y);
-                assert_eq!(lay.row_y(6), lay.grid_rect.y + lay.grid_rect.h);
-
-                // Header, weekday row, and divider never hit a date cell.
-                assert_eq!(lay.cell_at(false, lay.header_rect.x + 10, lay.header_rect.y + 5), None);
-                assert_eq!(lay.cell_at(false, lay.day_names_rect.x + 10, lay.day_names_rect.y + 5), None);
-                assert_eq!(lay.cell_at(false, lay.grid_rect.x + 10, div_y), None);
-
-                // Every single one of the 42 cell centers maps back to its exact index (LTR & RTL).
-                for rtl in [false, true] {
-                    for idx in 0..CALENDAR_CELLS {
-                        let r = lay.day_rect(rtl, idx);
-                        assert!(r.w > 0 && r.h > 0);
-                        let cx = r.x + r.w / 2;
-                        let cy = r.y + r.h / 2;
-                        assert_eq!(lay.cell_at(rtl, cx, cy), Some(idx));
-                        // Weekday center matches date column center exactly.
-                        let wd = lay.weekday_rect(rtl, idx % CALENDAR_COLUMNS);
-                        assert_eq!(wd.x + wd.w / 2, cx);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn calendar_dec_2026_selection_mark_today_hover_focus_and_clicks_render_visibly() {
-        let cal = Calendar::with_date(CalendarDate { year: 2026, month: 11, day: 23 }, 0).unwrap();
-        // Set actual local today to Dec 10, 2026 (independent of selecting day 23).
-        cal.inner.today.set(CivilDate { year: 2026, month: 12, day: 10 });
-        cal.mark_day(8).unwrap();
-
-        let (win, img) = render_calendar(
-            &cal,
-            Some(PixelDimensions::new(300, 300).unwrap()),
-            ScaleFactor::new(1, 1).unwrap(),
-            false,
-        );
-        let lay = cal.inner.layout.get().unwrap();
-        let snap = cal.snapshot();
-        let idx_23 = snap.cells.iter().position(|c| c.relation == CalendarMonthRelation::Current && c.day == 23).unwrap();
-        let idx_8 = snap.cells.iter().position(|c| c.relation == CalendarMonthRelation::Current && c.day == 8).unwrap();
-        let idx_10 = snap.cells.iter().position(|c| c.relation == CalendarMonthRelation::Current && c.day == 10).unwrap();
-
-        let blue_count = |rect: CalRect| -> usize {
-            let mut n = 0;
-            for y in rect.y.max(0)..(rect.y + rect.h).min(300) {
-                for x in rect.x.max(0)..(rect.x + rect.w).min(300) {
-                    if let Some(px) = img.surface().pixel(x as u32, y as u32)
-                        && px.blue > 170 && px.red < 90
-                    {
-                        n += 1;
-                    }
-                }
-            }
-            n
-        };
-        let r23 = lay.day_rect(false, idx_23);
-        let r8 = lay.day_rect(false, idx_8);
-        let r10 = lay.day_rect(false, idx_10);
-        // Day 23 has a solid blue selection badge (hundreds of blue pixels).
-        assert!(blue_count(r23) > 250, "selected day 23 must show solid blue pill");
-        // Day 8 (marked, unselected) has an accent dot below the bold numeral.
-        assert!(blue_count(r8) >= 4, "marked day 8 must show accent indicator dot");
-        // Day 10 (today, unselected) has a fine blue outline ring.
-        assert!(blue_count(r10) >= 30, "today (day 10) must show fine outline ring independent of selection");
-
-        // Clicking on day 15 selects day 15 without changing today (day 10).
-        maybe_dump_png("after-states.png", &img);
-        let idx_15 = snap.cells.iter().position(|c| c.relation == CalendarMonthRelation::Current && c.day == 15).unwrap();
-        let r15 = lay.day_rect(false, idx_15);
-        let mut press = GdkEvent::new(GdkEventType::ButtonPress);
-        press.set_payload(GdkEventPayload::Button {
-            pointer: GdkPointerEvent {
-                time: 1,
-                position: GdkEventPoint { x: (r15.x + r15.w / 2) as f64, y: (r15.y + r15.h / 2) as f64 },
-                ..Default::default()
-            },
-            button: 1,
-        }).unwrap();
-        assert!(!cal.button_press(&press));
-        cal.inner.drag_start.set(None);
-        cal.stop_spinning();
-        assert_eq!(cal.date().day, 15);
-        assert_eq!(cal.inner.today.get(), CivilDate { year: 2026, month: 12, day: 10 });
-
-        // Hover sets hover_cell on day 16 and clears cleanly on leave.
-        let idx_16 = snap.cells.iter().position(|c| c.relation == CalendarMonthRelation::Current && c.day == 16).unwrap();
-        let r16 = lay.day_rect(false, idx_16);
-        let mut mv = GdkEvent::new(GdkEventType::MotionNotify);
-        mv.set_payload(GdkEventPayload::Motion {
-            pointer: GdkPointerEvent {
-                time: 2,
-                position: GdkEventPoint { x: (r16.x + r16.w / 2) as f64, y: (r16.y + r16.h / 2) as f64 },
-                ..Default::default()
-            },
-            is_hint: false,
-        }).unwrap();
-        cal.motion(&mv);
-        assert_eq!(cal.hover_cell(), Some(idx_16));
-
-        let leave = GdkEvent::new(GdkEventType::LeaveNotify);
-        cal.crossing(&leave, false);
-        assert_eq!(cal.hover_cell(), None);
-
-        // Dump clean default 300x300 (Dec 2026, day 23 selected, no marks, today outside Dec 2026) & compact & dark & weeks!
-        let make_ref = || {
-            let c = Calendar::with_date(CalendarDate { year: 2026, month: 11, day: 23 }, 0).unwrap();
-            c.inner.today.set(CivilDate { year: 2026, month: 1, day: 1 });
-            c
-        };
-        let (_rw1, rimg_def) = render_calendar(&make_ref(), Some(PixelDimensions::new(300, 300).unwrap()), ScaleFactor::new(2, 1).unwrap(), false);
-        maybe_dump_png("after-default-2x.png", &rimg_def);
-        let (_rw2, rimg_cmp) = render_calendar(&make_ref(), None, ScaleFactor::new(2, 1).unwrap(), false);
-        maybe_dump_png("after-compact-2x.png", &rimg_cmp);
-        let (_rw3, rimg_dark) = render_calendar(&make_ref(), Some(PixelDimensions::new(300, 300).unwrap()), ScaleFactor::new(2, 1).unwrap(), true);
-        maybe_dump_png("after-dark-2x.png", &rimg_dark);
-
-        // 2x HiDPI + Theme integration + WEEKS selected-and-marked + Feb 2024 leap year + year boundaries.
-        let _engine = StyleEngine::new(Theme::dark());
-        let wcal = Calendar::with_date(CalendarDate { year: 2026, month: 11, day: 23 }, 0).unwrap();
-        wcal.inner.today.set(CivilDate { year: 2026, month: 1, day: 1 });
-        wcal.set_display_options(CalendarDisplayOptions::from_bits(
-            CalendarDisplayOptions::default().bits() | CalendarDisplayOptions::SHOW_WEEK_NUMBERS.bits(),
-        ).unwrap()).unwrap();
-        wcal.mark_day(8).unwrap();
-        wcal.mark_day(23).unwrap();
-        let (_w2, img2) = render_calendar(
-            &wcal,
-            Some(PixelDimensions::new(300, 300).unwrap()),
-            ScaleFactor::new(2, 1).unwrap(),
-            false,
-        );
-        maybe_dump_png("after-weeks-2x.png", &img2);
-        assert_eq!((img2.surface().dimensions().width(), img2.surface().dimensions().height()), (600, 600));
-        // Week-number column never hits a date cell.
-        let lay_wk = wcal.inner.layout.get().unwrap();
-        assert!(lay_wk.week_w > 0);
-        assert_eq!(lay_wk.cell_at(false, lay_wk.week_x + lay_wk.week_w / 2, lay_wk.row_y(2) + 5), None);
-
-        // Leap year Feb 2024 & Dec->Jan year boundary navigation.
-        wcal.select_month(1, 2024).unwrap();
-        assert_eq!(days_in_month(2024, 1), 29);
-        wcal.select_month(11, 2026).unwrap();
-        wcal.navigate(CalendarNavigation::NextMonth).unwrap();
-        assert_eq!((wcal.date().year, wcal.date().month), (2027, 0));
-        wcal.navigate(CalendarNavigation::PreviousMonth).unwrap();
-        assert_eq!((wcal.date().year, wcal.date().month), (2026, 11));
-        drop(win);
-    }
-
-    #[test]
-    fn calendar_rtl_hidden_sections_disabled_focus_and_theme_css() {
-        // 1. RTL with week numbers: week column is on the right and date columns mirror cleanly.
-        let rtl_cal = Calendar::with_date(CalendarDate { year: 2026, month: 11, day: 23 }, 0).unwrap();
-        rtl_cal.widget().set_direction(Some(WidgetLayoutDirection::RightToLeft)).unwrap();
-        rtl_cal.set_display_options(CalendarDisplayOptions::from_bits(
-            CalendarDisplayOptions::default().bits() | CalendarDisplayOptions::SHOW_WEEK_NUMBERS.bits(),
-        ).unwrap()).unwrap();
-        let (_w_rtl, _img_rtl) = render_calendar(
-            &rtl_cal,
-            Some(PixelDimensions::new(300, 300).unwrap()),
-            ScaleFactor::new(1, 1).unwrap(),
-            false,
-        );
-        let lay_rtl = rtl_cal.inner.layout.get().unwrap();
-        assert!(lay_rtl.week_x > lay_rtl.grid_rect.x, "RTL puts week numbers on the right");
-        assert!(lay_rtl.day_rect(true, 0).x > lay_rtl.day_rect(true, 6).x, "RTL mirrors columns");
-
-        // 2. Hidden heading & hidden day names: no divider, grid fills the inner card height.
-        let bare = Calendar::with_date(CalendarDate { year: 2026, month: 11, day: 23 }, 0).unwrap();
-        bare.set_display_options(CalendarDisplayOptions::from_bits(0).unwrap()).unwrap();
-        let (_w_bare, _img_bare) = render_calendar(
-            &bare,
-            Some(PixelDimensions::new(260, 220).unwrap()),
-            ScaleFactor::new(1, 1).unwrap(),
-            false,
-        );
-        let lay_bare = bare.inner.layout.get().unwrap();
-        assert_eq!(lay_bare.header_rect.h, 0);
-        assert_eq!(lay_bare.day_names_rect.h, 0);
-        assert_eq!(lay_bare.divider_y, None);
-        assert!(lay_bare.grid_rect.h >= 190);
-
-        // 3. Disabled state renders cleanly and suppresses hover.
-        let dis = Calendar::with_date(CalendarDate { year: 2026, month: 11, day: 23 }, 0).unwrap();
-        dis.widget().set_sensitive(false).unwrap();
-        let (_w_dis, _img_dis) = render_calendar(
-            &dis,
-            Some(PixelDimensions::new(300, 300).unwrap()),
-            ScaleFactor::new(1, 1).unwrap(),
-            false,
-        );
-        assert_eq!(dis.hover_cell(), None);
-
-        // 4. Native HexTk Theme CSS provides full calendar semantic rules for both light and dark themes.
-        for theme in [Theme::light(), Theme::dark()] {
-            let css = theme.to_css();
-            assert!(css.contains("calendar, .calendar {"), "theme CSS defines calendar card");
-            assert!(css.contains("calendar:selected,"), "theme CSS defines selected badge");
-            assert!(css.contains("calendar:hover {"), "theme CSS defines hover tint");
-            assert!(css.contains("calendar:indeterminate {"), "theme CSS defines adjacent-month muted color");
-            assert!(css.contains("calendar:focus {"), "theme CSS defines focus ring");
-            assert!(css.contains("calendar:disabled {"), "theme CSS defines disabled state");
-        }
-    }
-}
+#[path = "../drawing_tests/unit/calendar.rs"]
+mod tests;

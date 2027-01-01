@@ -367,7 +367,8 @@ impl Scale {
             if let Some(s) = weak.upgrade() {
                 s.inner.changed.emit(&ScaleChangeKind::ValueChanged);
                 s.inner.value_changed.emit(&r.adjustment.value);
-                let _ = s.widget().queue_allocate();
+                // Drawing records the new thumb and label positions inside the existing allocation.
+                let _ = s.widget().queue_draw();
             }
         });
         Ok(scale)
@@ -422,7 +423,7 @@ impl Scale {
     }
 
     fn refresh(&self, resize: bool) {
-        let _ = if resize { self.widget().queue_resize() } else { self.widget().queue_draw() };
+        let _ = if resize { self.widget().queue_resize_and_draw() } else { self.widget().queue_draw() };
     }
 
     fn synchronize_orientation_style(&self) -> Result<(), ToolkitError> {
@@ -710,7 +711,6 @@ impl crate::widget::WidgetClass for ScaleWidgetClass {
     }
 }
 
-type NodePath<'a> = (&'a str, &'a [&'a str]);
 
 fn render_failure(stage: &'static str, error: impl std::fmt::Debug) -> ToolkitError {
     ToolkitError::message(ErrorDomain::Widget, ErrorKind::Render, format!("scale: render (stage={stage:?}, detail={:?})", format!("{error:?}")))
@@ -765,7 +765,6 @@ impl ScaleGadget {
     }
 }
 
-#[derive(Clone)]
 struct ScaleMarkStyles { marks: ScaleGadget, mark: ScaleGadget, indicator: ScaleGadget, label: ScaleGadget }
 struct ScaleMarkText { layout: ItemizedTextLayout, colors: Vec<Option<crate::color::ProfiledColor>> }
 impl ScaleMarkText {
@@ -886,7 +885,8 @@ struct ScaleRenderer {
     highlight: Option<ScaleGadget>,
     fill: Option<ScaleGadget>,
     value: Option<ScaleGadget>,
-    sides: [Option<ScaleMarkStyles>; 2],
+    // Avoid reserving eight computed styles on the stack for an unmarked scale.
+    sides: [Option<Box<ScaleMarkStyles>>; 2],
     contents_request: ScaleSize,
     metrics: ScaleLayoutMetrics,
 }
@@ -898,10 +898,9 @@ impl ScaleRenderer {
         let flags = WidgetPathState::from_bits(widget.get_state_flags().bits()).map_err(|e| render_failure("state flags", e))?;
         let text = ScaleText::resolve(&widget, &ctx, flags)?;
         let snapshot = scale.snapshot();
-        let gadget = |path: &[NodePath<'_>]| -> Result<ScaleGadget, ToolkitError> {
-            let mut cap = ctx.capture().map_err(|e| render_failure("style capture", e))?;
-            for (name, classes) in path { cap = cap.child(name, classes, flags).map_err(|e| render_failure("gadget style", e))?; }
-            ScaleGadget::new(cap.computed())
+        let style = ctx.capture().map_err(|e| render_failure("style capture", e))?;
+        let child = |parent: &crate::style_context::StyleCapture, name: &str, classes: &[&str], state| {
+            parent.clone().child(name, classes, state).map_err(|e| render_failure("gadget style", e))
         };
         let origin_class = if snapshot.range.effective_inverted { BOTTOM_CLASS } else { TOP_CLASS };
         let input = scale.input();
@@ -912,30 +911,30 @@ impl ScaleRenderer {
         let contents_flags = node_flags(crate::range_input::RangeLocation::None)?;
         let trough_flags = node_flags(crate::range_input::RangeLocation::Trough)?;
         let slider_flags = node_flags(crate::range_input::RangeLocation::Slider)?;
-        let range_gadget = |child: Option<(NodePath<'_>, WidgetPathState)>, trough: bool| -> Result<ScaleGadget, ToolkitError> {
-            let fail = |e| render_failure("gadget style", e);
-            let mut cap = ctx.capture().map_err(|e| render_failure("style capture", e))?.child(CONTENTS_NODE, &[], contents_flags).map_err(fail)?;
-            if trough { cap = cap.child(TROUGH_NODE, &[], trough_flags).map_err(fail)?; }
-            if let Some(((n, c), f)) = child { cap = cap.child(n, c, f).map_err(fail)?; }
-            ScaleGadget::new(cap.computed())
+        // Resolve each ancestor once. Slider, highlight and fill share the trough.
+        let root = ScaleGadget::new(style.computed())?;
+        let contents_style = child(&style, CONTENTS_NODE, &[], contents_flags)?;
+        let contents = ScaleGadget::new(contents_style.computed())?;
+        let trough_style = child(&contents_style, TROUGH_NODE, &[], trough_flags)?;
+        let trough = ScaleGadget::new(trough_style.computed())?;
+        let trough_child = |name: &str, classes: &[&str], state| {
+            ScaleGadget::new(child(&trough_style, name, classes, state)?.computed())
         };
-        let trough_child = |n: &str, c: &[&str], f| range_gadget(Some(((n, c), f)), true);
-        let root = gadget(&[])?;
-        let contents = range_gadget(None, false)?;
-        let trough = range_gadget(None, true)?;
         let slider = trough_child(SLIDER_NODE, &[], slider_flags)?;
         let highlight = snapshot.has_origin.then(|| trough_child(HIGHLIGHT_NODE, &[origin_class], trough_flags)).transpose()?;
         let fill = snapshot.range.show_fill_level.then(|| trough_child(FILL_NODE, &[origin_class], trough_flags)).transpose()?;
-        let value = snapshot.draw_value.then(|| gadget(&[(VALUE_NODE, &[])])).transpose()?;
+        let value = snapshot.draw_value.then(|| ScaleGadget::new(child(&style, VALUE_NODE, &[], flags)?.computed())).transpose()?;
         let mut sides = [None, None];
         for (i, (side, cls)) in [(ScaleMarkSide::Before, TOP_CLASS), (ScaleMarkSide::After, BOTTOM_CLASS)].into_iter().enumerate() {
             if !snapshot.marks.iter().any(|m| m.side == side) { continue; }
-            let (ms, mk): (NodePath<'_>, NodePath<'_>) = ((MARKS_NODE, &[cls]), (MARK_NODE, &[]));
-            sides[i] = Some(ScaleMarkStyles {
-                marks: gadget(&[ms])?, mark: gadget(&[ms, mk])?,
-                indicator: gadget(&[ms, mk, (INDICATOR_NODE, &[])])?,
-                label: gadget(&[ms, mk, (LABEL_NODE, &[])])?,
-            });
+            let marks = child(&style, MARKS_NODE, &[cls], flags)?;
+            let mark = child(&marks, MARK_NODE, &[], flags)?;
+            sides[i] = Some(Box::new(ScaleMarkStyles {
+                marks: ScaleGadget::new(marks.computed())?,
+                mark: ScaleGadget::new(mark.computed())?,
+                indicator: ScaleGadget::new(child(&mark, INDICATOR_NODE, &[], flags)?.computed())?,
+                label: ScaleGadget::new(child(&mark, LABEL_NODE, &[], flags)?.computed())?,
+            }));
         }
         let mut r = Self {
             scale: scale.clone(), widget, snapshot, text, root, contents, trough, slider, highlight, fill, value, sides,
@@ -977,7 +976,7 @@ impl ScaleRenderer {
         let origin = PathPoint::new(0.0, 0.0).map_err(|e| render_failure("origin", e))?;
         let mut marks = Vec::with_capacity(self.snapshot.marks.len());
         for m in &self.snapshot.marks {
-            let styles = self.sides[usize::from(m.side == ScaleMarkSide::After)].clone().ok_or(scale_err(ErrorKind::InvalidArgument, "scale: invalid metrics"))?;
+            let styles = self.sides[usize::from(m.side == ScaleMarkSide::After)].as_deref().ok_or(scale_err(ErrorKind::InvalidArgument, "scale: invalid metrics"))?;
             let ind = styles.indicator.preferred(empty)?;
             let content = match &m.label {
                 Some(markup) => stack_mark(orient, ind, styles.label.preferred(self.text.mark_text(markup, origin)?.size()?)?)?,

@@ -33,6 +33,7 @@ impl GdkFramePhases {
     pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
     pub const fn bits(self) -> u8 { self.0 }
     pub const fn contains(self, phase: GdkFramePhase) -> bool { self.0 & (1 << phase as u8) != 0 }
+    pub fn remove(&mut self, phase: GdkFramePhase) { self.0 &= !Self::phase(phase).0; }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -73,6 +74,8 @@ pub(crate) struct GdkRefreshInfo {
 pub struct GdkFrameClockInner {
     output_interval_us: Cell<i64>,
     counter: Cell<i64>,
+    #[cfg(feature = "render-diagnostics")]
+    schedules: Cell<u64>,
     history: RefCell<VecDeque<GdkFrameTimings>>,
     requested: Cell<GdkFramePhases>,
     updating: Cell<u32>,
@@ -109,6 +112,8 @@ impl GdkFrameClock {
         Self(Rc::new(GdkFrameClockInner {
             output_interval_us: Cell::new(GDK_DEFAULT_REFRESH_INTERVAL_US),
             counter: Cell::new(-1),
+            #[cfg(feature = "render-diagnostics")]
+            schedules: Cell::new(0),
             history: RefCell::new(VecDeque::new()),
             requested: Cell::new(GdkFramePhases::NONE),
             updating: Cell::new(0),
@@ -216,7 +221,12 @@ impl GdkFrameClock {
         if self.0.deadline.replace(deadline) != deadline { self.emit_schedule(deadline); }
     }
 
+    #[cfg(feature = "render-diagnostics")]
+    pub(crate) fn schedule_count(&self) -> u64 { self.0.schedules.get() }
+
     fn emit_schedule(&self, deadline: Option<i64>) {
+        #[cfg(feature = "render-diagnostics")]
+        if deadline.is_some() { self.0.schedules.set(self.0.schedules.get() + 1); }
         let ids = self.0.scheduling.snapshot_ids();
         self.0.scheduling.emit_in(&deadline, &ids, |_, ()| false, || self.0.deadline.get() != deadline);
     }
@@ -456,3 +466,7 @@ impl Drop for FrameClockIdleInner {
         self.cancel_scheduled(ctx.as_ref());
     }
 }
+
+#[cfg(test)]
+#[path = "../drawing_tests/unit/frame_pacing.rs"]
+mod tests;

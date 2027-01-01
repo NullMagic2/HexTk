@@ -465,19 +465,31 @@ impl Entry {
 }
 
 impl Entry {
-    pub fn new(text: &str) -> Result<Self, ToolkitError> { Self::with_model_class(EditableModel::new(text)?, |c| c) }
-    pub fn new_lazy() -> Result<Self, ToolkitError> { Self::with_model_class(EditableModel::new_without_buffer(), |c| c) }
-    pub fn new_with_buffer(buffer: &EditableBuffer) -> Result<Self, ToolkitError> {
-        Self::with_model_class(EditableModel::new_with_buffer(buffer)?, |c| c)
+    pub fn new(text: &str) -> Result<Self, ToolkitError> { Self::with_model_class(EditableModel::new(text)?, |c| c, false) }
+
+    /// Numeric readouts reserve their full width and use one line of fixed font metrics.
+    pub(crate) fn numeric_readout(width: i32) -> Result<Self, ToolkitError> {
+        let entry = Self::with_model_class(EditableModel::new("")?, |c| c, true)?;
+        entry.set_width_chars(width);
+        entry.set_alignment(0.5);
+        entry.set_has_frame(false);
+        entry.widget().get_style_context()?.add_class("numeric-readout").map_err(|_| err(ErrorKind::Style, "entry: readout style"))?;
+        Ok(entry)
     }
-    pub(crate) fn with_class_wrapper(
+    pub fn new_lazy() -> Result<Self, ToolkitError> { Self::with_model_class(EditableModel::new_without_buffer(), |c| c, false) }
+    pub fn new_with_buffer(buffer: &EditableBuffer) -> Result<Self, ToolkitError> {
+        Self::with_model_class(EditableModel::new_with_buffer(buffer)?, |c| c, false)
+    }
+    // For numeric controls that already reserve the width of their entire range.
+    pub(crate) fn with_fixed_metrics(
         text: &str,
         wrap: impl FnOnce(Rc<dyn crate::widget::WidgetClass>) -> Rc<dyn crate::widget::WidgetClass>,
-    ) -> Result<Self, ToolkitError> { Self::with_model_class(EditableModel::new(text)?, wrap) }
+    ) -> Result<Self, ToolkitError> { Self::with_model_class(EditableModel::new(text)?, wrap, true) }
 
     fn with_model_class(
         editable: EditableModel,
         wrap: impl FnOnce(Rc<dyn crate::widget::WidgetClass>) -> Rc<dyn crate::widget::WidgetClass>,
+        fixed_metrics: bool,
     ) -> Result<Self, ToolkitError> {
         let entry = Self {
             inner: Rc::new_cyclic(|weak| Inner {
@@ -511,7 +523,7 @@ impl Entry {
         entry.widget().connect_changed(move |c| {
             if let (WidgetChange::Destroyed, Some(e)) = (c, weak.upgrade()) { e.destroyed(); }
         })?;
-        entry.attach_editable_forwarders();
+        entry.attach_editable_forwarders(fixed_metrics);
         entry.set_input_method(&ImMulticontext::default().context())?;
         let weak = entry.downgrade();
         entry.widget().connect_property_notify(move |ev| {
@@ -580,14 +592,14 @@ impl Entry {
         self.inner.search_owner.borrow().clone().and_then(|o| o.upgrade())
     }
 
-    fn attach_editable_forwarders(&self) {
+    fn attach_editable_forwarders(&self, fixed_metrics: bool) {
         let weak = self.downgrade();
         self.editable().connect_change(move |ev| {
             let Some(e) = weak.upgrade() else { return };
             let editable_prop = e.editable().editable_property_delivery() && ev.kind == EditableChangeKind::EditableChanged;
             let (before, after) = (&ev.before, &ev.after);
             if !editable_prop {
-                let _ = if before.text != after.text { e.widget().queue_resize() } else { e.widget().queue_draw() };
+                let _ = if !fixed_metrics && before.text != after.text { e.widget().queue_resize_and_draw() } else { e.widget().queue_draw() };
             }
             let canon = e.editable().canonical_buffer_delivery();
             for (changed, prop) in [
@@ -695,7 +707,11 @@ impl Entry {
         edit(&mut cur);
         if prev == cur { return; }
         self.inner.display.replace(cur);
-        let _ = self.widget().queue_resize();
+        let _ = match prop {
+            EntryProperty::Xalign => self.widget().queue_draw(),
+            EntryProperty::WidthChars | EntryProperty::MaxWidthChars => self.widget().queue_resize(),
+            _ => self.widget().queue_resize_and_draw(),
+        };
         if matches!(prop, EntryProperty::Xalign | EntryProperty::PlaceholderText) { self.recompute(); }
         self.notify_property(prop);
     }
@@ -720,7 +736,7 @@ impl Entry {
         self.advance_presentation_epoch();
         if previous.text_visible != current.text_visible { self.notify_property(EntryProperty::Visibility); }
         if previous.mask_character != current.mask_character { self.notify_property(EntryProperty::InvisibleChar); }
-        let _ = self.widget().queue_resize();
+        let _ = self.widget().queue_resize_and_draw();
         self.request_recompute();
         self.inner.presentation_changed.emit(&PropertyChange { previous, current });
     }
@@ -810,7 +826,7 @@ impl Entry {
     fn text_style_changed(&self, prop: EntryProperty) -> Result<(), ToolkitError> {
         self.notify_property(prop);
         self.recompute();
-        self.widget().queue_resize()
+        self.widget().queue_resize_and_draw()
     }
 }
 
@@ -1298,7 +1314,7 @@ impl Entry {
     }
 
     fn publish_cursor_phase(&self, visible: bool) {
-        if self.inner.blink.hidden.replace(!visible) == !visible { return; }
+        if self.inner.blink.hidden.replace(!visible) != visible { return; }
         let img = self.editable().snapshot();
         if self.widget().has_focus() && img.cursor == img.selection_anchor { let _ = self.widget().queue_draw(); }
     }
@@ -1429,7 +1445,7 @@ impl Entry {
         if *self.inner.preedit.borrow() == preedit { return Ok(()); }
         let text = preedit.text.clone();
         self.inner.preedit.replace(preedit);
-        self.widget().queue_resize()?;
+        self.widget().queue_resize_and_draw()?;
         self.recompute();
         self.inner.preedit_changed.emit(&text);
         Ok(())
@@ -2513,6 +2529,10 @@ impl crate::widget::WidgetClass for EntryWidgetClass {
         if ev.widget.is_destroyed() { return false; }
         self.entry().and_then(|e| e.search_owner()).is_some_and(|s| s.dispatch_binding_event(&ev.event))
     }
+    fn popup_menu(&self, _: &WidgetState) -> Result<bool, WidgetError> {
+        let Some(e) = self.entry() else { return Ok(false); };
+        Ok(e.request_popup(EntryPopupKind::ContextMenu).is_ok())
+    }
 }
 
 #[derive(Default)]
@@ -2522,12 +2542,16 @@ struct EntryPopupState {
     after: Signal<EntryPopupRequest>,
     triggers: RefCell<Vec<GdkEvent>>,
     current: RefCell<Option<Popover>>,
+    current_menu: RefCell<Option<crate::menu::Menu>>,
 }
 
 impl Drop for EntryPopupState {
     fn drop(&mut self) {
         if let Some(p) = self.current.get_mut().take() {
             if !p.widget().is_destroyed() && p.widget().is_visible() { let _ = p.popdown(); }
+        }
+        if let Some(m) = self.current_menu.get_mut().take() {
+            if !m.widget().is_destroyed() && m.widget().is_visible() { let _ = m.popdown(); }
         }
     }
 }
@@ -2560,8 +2584,57 @@ impl Entry {
         Ok(())
     }
 
-    pub fn request_popup(&self, _: EntryPopupKind) -> Result<(), ToolkitError> {
-        Err(err(ErrorKind::NotFound, "entry popup: missing provider"))
+    pub fn request_popup(&self, kind: EntryPopupKind) -> Result<(), ToolkitError> {
+        self.ensure_live()?;
+        if kind == EntryPopupKind::Touch {
+            return self.show_selection_bubble();
+        }
+        let editable = self.editable().get_editable();
+        let visible_text = self.get_visibility();
+        let sel = self.editable().selection_bounds();
+        let has_sel = sel.start != sel.end;
+        let has_text = !self.editable().text().is_empty();
+        let env = crate::menu::MenuEnvironment::for_widget(&self.widget());
+        let menu = crate::menu::Menu::new(&env)?;
+        let items: [(&str, bool, fn(&Entry)); 5] = [
+            ("Cu_t", editable && has_sel && visible_text, |e| { let _ = e.cut_clipboard(); }),
+            ("_Copy", has_sel && visible_text, |e| { let _ = e.copy_clipboard(); }),
+            ("_Paste", editable, |e| { let _ = e.paste_clipboard(); }),
+            ("_Delete", editable && has_sel, |e| { let _ = e.editable().delete_selection(); }),
+            ("Select _All", has_text, |e| { let _ = e.select_all(); }),
+        ];
+        for (idx, (label, sensitive, action)) in items.into_iter().enumerate() {
+            if idx == 4 {
+                let sep = crate::menu::MenuItem::new()?;
+                sep.widget().show()?;
+                menu.shell().append(&sep)?;
+            }
+            let item = crate::menu::MenuItem::new_with_mnemonic(label)?;
+            item.widget().set_sensitive(sensitive)?;
+            let weak = self.downgrade();
+            item.connect_activate(move |_| {
+                if let Some(e) = weak.upgrade() { action(&e); }
+            });
+            item.widget().show()?;
+            menu.shell().append(&item)?;
+        }
+        menu.attach_to_widget(&self.widget(), None)?;
+        if let Some(old) = self.inner.popup.current.take()
+            && !old.widget().is_destroyed() && old.widget().is_visible()
+        {
+            let _ = old.popdown();
+        }
+        if let Some(old) = self.inner.popup.current_menu.replace(Some(menu.clone()))
+            && !old.widget().is_destroyed() && old.widget().is_visible()
+        {
+            let _ = old.popdown();
+        }
+        self.emit_popup_population(&OwnedWidget::new(menu.clone()), Some(kind))?;
+        if self.widget().is_destroyed() || menu.widget().is_destroyed() {
+            return Ok(());
+        }
+        let trigger = self.inner.popup.triggers.borrow().last().cloned();
+        crate::menu::present_context_menu(&menu, &self.widget(), trigger.as_ref())
     }
 
     pub fn show_popup(&self, popup: &Popover, kind: EntryPopupKind) -> Result<(), ToolkitError> {
@@ -2572,6 +2645,11 @@ impl Entry {
         if popup.widget().is_destroyed() || popup.widget().is_visible() || child.widget_state().is_destroyed()
             || (kind == EntryPopupKind::ContextMenu && child.downcast_ref::<crate::menu::Menu>().is_none()) || !anchored(popup)
         { return Err(invalid()); }
+        if let Some(old) = self.inner.popup.current_menu.take()
+            && !old.widget().is_destroyed() && old.widget().is_visible()
+        {
+            let _ = old.popdown();
+        }
         if let Some(old) = self.inner.popup.current.replace(Some(popup.clone())) {
             if !old.widget().shares_state_with(&popup.widget()) && !old.widget().is_destroyed() && old.widget().is_visible() {
                 old.popdown()?;
@@ -2876,7 +2954,7 @@ impl Entry {
         drop(prev);
         for p in [removed, added].into_iter().flatten() { self.emit_icon_change(pos, p); self.emit_icon_change(pos, "storage-type"); }
         let _ = self.sync_icon_window(pos);
-        if self.widget().is_visible() { let _ = self.widget().queue_resize(); }
+        if self.widget().is_visible() { let _ = self.widget().queue_resize_and_draw(); }
     }
 
     fn replace_icon_with(&self, pos: EntryIconPosition, provider: Option<Rc<dyn ImageIconProvider>>, cfg: impl FnOnce(&Image) -> Result<(), ImageError>) -> Result<(), ToolkitError> {

@@ -241,6 +241,7 @@ pub struct LabelSnapshot {
     pub mnemonic: Option<char>,
     pub mnemonic_keyval: u32,
     pub xalign: f32,
+    pub physical_xalign: bool,
     pub yalign: f32,
     pub wrap: bool,
     pub wrap_mode: LabelWrapMode,
@@ -259,6 +260,11 @@ pub struct LabelSnapshot {
 }
 
 impl LabelSnapshot {
+    pub(crate) fn horizontal_fraction(&self, direction: WidgetLayoutDirection) -> f64 {
+        let x = f64::from(self.xalign);
+        if !self.physical_xalign && direction == WidgetLayoutDirection::RightToLeft { 1.0 - x } else { x }
+    }
+
     fn link_at(&self, byte: usize) -> Option<usize> {
         self.links.iter().position(|l| l.bytes.start <= byte && byte <= l.bytes.end)
     }
@@ -415,7 +421,7 @@ impl std::fmt::Debug for LabelMnemonicTarget {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum LabelCommit { Value, Source, Attributes, Justification }
+enum LabelCommit { Value, Source, Attributes, Justification, HorizontalAlignment }
 
 const LABEL_CANONICAL_NOTIFY_DETAILS: &[&str] = &[
     "label", "use-markup", "use-underline", "mnemonic-keyval", "mnemonic-widget",
@@ -440,7 +446,7 @@ fn snapshot_prop_changed(a: &LabelSnapshot, b: &LabelSnapshot, name: &str) -> bo
         "angle" => a.angle != b.angle,
         "pattern" => a.pattern != b.pattern,
         "attributes" => a.attributes != b.attributes,
-        "xalign" => a.xalign != b.xalign,
+        "xalign" => a.xalign != b.xalign || a.physical_xalign != b.physical_xalign,
         "yalign" => a.yalign != b.yalign,
         "wrap" => a.wrap != b.wrap,
         "wrap-mode" => a.wrap_mode != b.wrap_mode,
@@ -840,9 +846,9 @@ impl LabelRender {
         if for_size < -1 { return Err(unsupported_policy("negative constraint")); }
         if let Some(rich) = &self.rich { return self.rich_measure(rich, axis, for_size); }
         let [left, top, right, bottom] = self.insets()?;
-        let horizontal = self.horizontal()?;
         let css = self.style.computed();
         if self.source.effective_angle() != 0.0 {
+            let horizontal = self.horizontal()?;
             let height = self.measured_layout(None)?.height();
             let extents = |w: u32| self.source.rotated_extents(f64::from(w), height).map_err(stage("rotated extents"));
             let (min_e, nat_e) = (extents(horizontal.minimum())?, extents(horizontal.natural())?);
@@ -855,15 +861,24 @@ impl LabelRender {
             return Ok((WidgetAxisSize { minimum: sz(min_v)?, natural: sz(nat_v)? }, NO_WIDGET_BASELINE));
         }
         let (minimum, natural, css_min, along, baseline) = match axis {
-            WidgetLayoutAxis::Horizontal => (horizontal.minimum(), horizontal.natural(), css.minimum_width, left.checked_add(right), -1),
+            WidgetLayoutAxis::Horizontal => {
+                let horizontal = self.horizontal()?;
+                (horizontal.minimum(), horizontal.natural(), css.minimum_width, left.checked_add(right), -1)
+            }
             WidgetLayoutAxis::Vertical => {
+                // A height request doesn't need another minimum-width layout.
+                // Only wrap or ellipsize if the natural lines don't fit.
+                let natural = self.measured_layout(None)?;
                 let flexible = self.source.wrap || self.source.ellipsize != TextEllipsizeMode::None;
                 let width = if flexible && for_size >= 0 {
-                    f64::from(for_size.saturating_sub(left).saturating_sub(right).max(0))
-                } else {
-                    f64::from(horizontal.natural())
+                    Some(f64::from(for_size.saturating_sub(left).saturating_sub(right).max(0)))
+                } else if flexible && self.source.max_width_chars >= 0 {
+                    Some(f64::from(self.horizontal()?.natural()))
+                } else { None };
+                let layout = match width {
+                    Some(w) if w < Self::layout_width(&natural) => self.measured_layout(Some(w))?,
+                    _ => natural,
                 };
-                let layout = self.measured_layout(Some(width))?;
                 let height = label_render_pixels(layout.height())?;
                 let baseline = label_render_pixels(layout.line_metrics().ascent.floor())?
                     .checked_add(top as u32)
@@ -951,10 +966,7 @@ impl LabelRender {
 
     fn fallback_text_rect(&self, bounds: PixelRect) -> Result<[f64; 4], ToolkitError> {
         let content = crate::widget_paint::inset(bounds, self.padding()?).map_err(stage("layout content"))?;
-        let xalign = match self.label.widget().direction() {
-            WidgetLayoutDirection::LeftToRight => f64::from(self.source.xalign),
-            WidgetLayoutDirection::RightToLeft => 1.0 - f64::from(self.source.xalign),
-        };
+        let xalign = self.source.horizontal_fraction(self.label.widget().direction());
         let x = content.x() as f64 + f64::from(content.width()) * xalign;
         let y = content.y() as f64 + f64::from(content.height()) * f64::from(self.source.yalign);
         Ok([x, y, 0.0, 0.0])
@@ -1401,10 +1413,7 @@ impl LabelRender {
         let width = if angle == 0.0 { Some(f64::from(content.width())) } else { self.rotated_wrap_width(rich, content)? };
         let layout = self.rich_layout(rich, width)?;
         let [lx, lw, lh] = Self::rich_extents(&layout);
-        let xalign = match self.label.widget().direction() {
-            WidgetLayoutDirection::LeftToRight => f64::from(self.source.xalign),
-            WidgetLayoutDirection::RightToLeft => 1.0 - f64::from(self.source.xalign),
-        };
+        let xalign = self.source.horizontal_fraction(self.label.widget().direction());
         let yalign = f64::from(self.source.yalign);
         let (transform, low) = if angle == 0.0 {
             (VectorTransform::translation(0.0, 0.0).map_err(stage("label transform"))?, [lx, 0.0])
@@ -1990,7 +1999,7 @@ impl Label {
             links: Rc::from([]), markup_attributes: None, markup_attribute_origin: LabelMarkupAttributeOrigin::Parsed,
             angle: 0.0, pattern: None, attributes: None, underline_positions: Rc::from([]),
             mnemonic: None, mnemonic_keyval: KEYVAL_VOID_SYMBOL,
-            xalign: LABEL_CENTER_ALIGNMENT, yalign: LABEL_CENTER_ALIGNMENT,
+            xalign: LABEL_CENTER_ALIGNMENT, physical_xalign: false, yalign: LABEL_CENTER_ALIGNMENT,
             wrap: false, wrap_mode: LabelWrapMode::Word, single_line_mode: false,
             selectable: false, selection: LabelSelection::default(), ellipsize: TextEllipsizeMode::None,
             lines: LABEL_DEFAULT_LINES, width_chars: LABEL_DEFAULT_WIDTH_CHARS,
@@ -2071,7 +2080,11 @@ impl Label {
     pub fn decoration(&self) -> LabelDecoration { self.snapshot().decoration }
     pub fn rule_style(&self) -> LabelRuleStyle { self.snapshot().rule_style }
     pub fn decoration_style(&self) -> LabelDecorationStyle { self.snapshot().decoration_style }
-    pub fn alignment(&self) -> LabelAlignment { LabelAlignment::from_xalign(self.snapshot().xalign) }
+    pub fn alignment(&self) -> LabelAlignment {
+        let s = self.snapshot();
+        if !s.physical_xalign { return LabelAlignment::from_xalign(s.xalign); }
+        if s.xalign == 0.0 { LabelAlignment::Left } else { LabelAlignment::Right }
+    }
 
     pub fn decoration_layout(&self) -> Result<Option<LabelDecorationLayout>, ToolkitError> {
         self.render_with(LabelRender::decoration_layout)
@@ -2110,7 +2123,7 @@ impl Label {
     }
 
     pub fn set_alignment(&self, alignment: LabelAlignment) {
-        self.set_xalign(alignment.to_xalign());
+        self.set_horizontal_alignment(alignment.to_xalign(), matches!(alignment, LabelAlignment::Left | LabelAlignment::Right));
     }
 
     pub fn set_attributes(&self, attributes: Option<&LabelAttributes>) -> Result<(), WidgetError> {
@@ -2156,7 +2169,7 @@ impl Label {
         }
         if *before == next {
             if policy == LabelCommit::Source { self.notify("label"); }
-            if policy == LabelCommit::Attributes { self.notify("attributes"); self.widget().queue_resize()?; }
+            if policy == LabelCommit::Attributes { self.notify("attributes"); }
             return Ok(());
         }
         let display = (before.text != next.text).then(|| PropertyChange { previous: before.text.to_string(), current: next.text.to_string() });
@@ -2170,7 +2183,7 @@ impl Label {
                     LabelDecorationInsets::for_decoration(before.decoration, before.rule_style, &prev_res)
                         != LabelDecorationInsets::for_decoration(next.decoration, next.rule_style, &next_res)
                 });
-        let resize = before.label != next.label || before.use_underline != next.use_underline
+        let resize = before.label != next.label || before.text != next.text || before.use_underline != next.use_underline
             || before.use_markup != next.use_markup || before.markup_attributes != next.markup_attributes
             || before.links != next.links || before.angle != next.angle
             || before.pattern != next.pattern || before.attributes != next.attributes
@@ -2200,7 +2213,12 @@ impl Label {
             self.synchronize_selection_input(interactive);
         }
         if resize { self.widget().queue_resize()?; }
-        self.widget().queue_draw()?;
+        // A logical and physical alignment can resolve to the same pixels.
+        if policy != LabelCommit::HorizontalAlignment
+            || before.horizontal_fraction(self.widget().direction()) != after.horizontal_fraction(self.widget().direction())
+        {
+            self.widget().queue_draw()?;
+        }
         if (before.selection != after.selection || before.text != after.text || before.selectable != after.selectable)
             && (before.selectable || after.selectable)
         {
@@ -2268,13 +2286,21 @@ impl Label {
             self.widget().set_has_tooltip(next.links.iter().any(|l| l.title.is_some()))?;
         }
         self.commit_policy(next, if raw_notify { LabelCommit::Source } else { LabelCommit::Value })?;
-        self.widget().queue_resize()?;
         if invalid { Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidText, "widget: invalid markup")) } else { Ok(()) }
     }
 
     fn set_source(&self, text: String, use_underline: bool, use_markup: bool) -> Result<(), WidgetError> {
-        let mut next = (*self.snapshot()).clone();
-        next.label = Rc::from(text.split('\0').next().unwrap_or_default());
+        let before = self.snapshot();
+        let text = text.split('\0').next().unwrap_or_default();
+        if before.label.as_ref() == text && before.use_underline == use_underline
+            && before.use_markup == use_markup && self.inner.last_markup_error.borrow().is_none()
+        {
+            self.widget().ensure_live()?;
+            self.notify("label");
+            return Ok(());
+        }
+        let mut next = (*before).clone();
+        next.label = Rc::from(text);
         next.use_underline = use_underline;
         next.use_markup = use_markup;
         self.recalculate(next, true)
@@ -2304,7 +2330,15 @@ impl Label {
         self.commit(next)
     }
 
-    pub fn set_xalign(&self, v: f32) { let v = clamp_unit_f32(v); let _ = self.update(|n| n.xalign = v); }
+    pub fn set_xalign(&self, v: f32) {
+        self.set_horizontal_alignment(clamp_unit_f32(v), false);
+    }
+    fn set_horizontal_alignment(&self, x: f32, physical: bool) {
+        let mut next = (*self.snapshot()).clone();
+        next.xalign = x;
+        next.physical_xalign = physical;
+        let _ = self.commit_policy(next, LabelCommit::HorizontalAlignment);
+    }
     pub fn set_yalign(&self, v: f32) { let v = clamp_unit_f32(v); let _ = self.update(|n| n.yalign = v); }
     pub fn set_line_wrap(&self, enabled: bool) -> Result<(), WidgetError> { self.update(|n| n.wrap = enabled) }
     pub fn set_line_wrap_mode(&self, mode: LabelWrapMode) -> Result<(), WidgetError> { self.update(|n| n.wrap_mode = mode) }

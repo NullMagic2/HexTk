@@ -1,14 +1,14 @@
 //! Module: hex_toolkit.level_bar
-//! Purpose: Own finite source-derived levels/offsets and actual block geometry.
+//! Purpose: Native continuous and discrete level meters with threshold styling.
 
-use crate::box_layout::{BoxMeasurement, BoxOrientation};
+use crate::box_layout::BoxOrientation;
 use crate::container::{CssBoxExtents, draw_css_style_box};
 use crate::css::{CssComputedStyle, CssNode, CssSiblingPosition};
 use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::geometry::{GdkRectangle, PixelRect};
-use crate::layout::RequestedSize;
+use crate::theme::{AccentColor, ThemeColor};
 use crate::signal::{HandlerId, Signal};
-use crate::widget::{WidgetChange, WidgetClass, WidgetDraw, WidgetState};
+use crate::widget::{WidgetChange, WidgetClass, WidgetDraw, WidgetDrawContext, WidgetState};
 use crate::widget_layout::{WidgetAxisSize, WidgetLayoutAxis, WidgetLayoutDirection};
 use crate::widget_object::{OwnedWidget, WidgetObject};
 use std::cell::{Cell, RefCell};
@@ -27,22 +27,15 @@ fn level_err(kind: ErrorKind, detail: &'static str) -> ToolkitError { ToolkitErr
 fn finite(v: f64) -> Result<(), ToolkitError> { if v.is_finite() { Ok(()) } else { Err(level_err(ErrorKind::InvalidArgument, "non-finite level bar value")) } }
 fn bound(v: f64) -> Result<(), ToolkitError> { finite(v)?; if v < 0.0 { Err(level_err(ErrorKind::InvalidArgument, "negative level bar bound")) } else { Ok(()) } }
 fn rounded(v: f64) -> i64 { i64::from(v.round() as i32) }
-fn pixels(v: u64) -> Result<u32, ToolkitError> { u32::try_from(v).map_err(|_| level_err(ErrorKind::Overflow, "level bar arithmetic overflow")) }
+
+const THICKNESS: i32 = 15;
+const GAP: i32 = 3;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum LevelBarMode { #[default] Continuous, Discrete }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LevelBarOffset { pub name: Option<Arc<str>>, pub value: f64 }
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct LevelBarInsets { pub left: u32, pub right: u32, pub top: u32, pub bottom: u32 }
-impl LevelBarInsets { fn sums(self) -> (u64, u64) { (u64::from(self.left) + u64::from(self.right), u64::from(self.top) + u64::from(self.bottom)) } }
-
-#[derive(Clone, Copy)]
-struct BlockMetrics { min_w: u32, min_h: u32 }
-struct LayoutMetrics { blocks: Vec<BlockMetrics>, insets: LevelBarInsets, min_w: u32, min_h: u32 }
-struct BlockAlloc { node_index: usize, bounds: PixelRect }
 
 fn ensure_offset(offsets: &mut Vec<LevelBarOffset>, name: Option<Arc<str>>, value: f64) {
     if let Some(i) = offsets.iter().position(|o| o.name.as_deref() == name.as_deref()) { offsets.remove(i); }
@@ -62,28 +55,32 @@ impl State {
         self.inverted ^ (self.orientation == BoxOrientation::Horizontal && self.direction == WidgetLayoutDirection::RightToLeft)
     }
     fn value_class(&self) -> Option<Arc<str>> {
-        self.offsets.iter().enumerate().find_map(|(i, o)| {
-            (self.value <= o.value && (i == 0 || self.offsets[i - 1].value < self.value)).then(|| o.name.clone()).flatten()
-        })
+        self.offsets.iter().find(|o| self.value <= o.value)?.name.clone()
     }
     fn num_blocks(&self) -> usize {
         match self.mode { LevelBarMode::Continuous => 1, LevelBarMode::Discrete => (rounded(self.maximum) - rounded(self.minimum)).max(1) as usize }
     }
     fn num_nodes(&self) -> usize { match self.mode { LevelBarMode::Continuous => 2, LevelBarMode::Discrete => self.num_blocks() } }
-    fn num_filled(&self) -> usize {
+    fn filled(&self, length: i32) -> i32 {
+        let value = self.value;
         match self.mode {
-            LevelBarMode::Continuous => 1,
-            LevelBarMode::Discrete => ((rounded(self.value) - rounded(self.minimum)).max(0) as usize).min(self.num_blocks()),
+            LevelBarMode::Continuous if self.maximum > self.minimum => {
+                let fraction = ((value - self.minimum) / (self.maximum - self.minimum)).clamp(0.0, 1.0);
+                (fraction * f64::from(length)).round() as i32
+            }
+            LevelBarMode::Continuous => 0,
+            LevelBarMode::Discrete => {
+                let count = self.num_blocks() as i64;
+                let filled = (rounded(value) - rounded(self.minimum)).clamp(0, count);
+                // At most one visible segment per logical pixel.
+                (filled * count.min(i64::from(length)) / count) as i32
+            }
         }
-    }
-    fn node_filled(&self, i: usize) -> bool {
-        let (c, f) = (self.num_nodes(), self.num_filled());
-        if self.effective_inverted() { i >= c - f } else { i < f }
     }
 }
 
 #[derive(Clone, Copy)]
-enum Invalidate { Draw, Allocate, Resize }
+enum Invalidate { Draw, Resize }
 
 #[doc(hidden)]
 pub struct Inner {
@@ -92,6 +89,9 @@ pub struct Inner {
     offset_changed: Signal<(Option<Arc<str>>, Option<f64>, f64)>,
     class_error: RefCell<Option<ToolkitError>>,
     revision: Cell<u64>,
+    palette: Cell<Option<(ThemeColor, ThemeColor, ThemeColor)>>,
+    accent: Cell<Option<AccentColor>>,
+    colors: RefCell<Vec<(String, AccentColor)>>,
 }
 
 #[derive(Clone)]
@@ -119,6 +119,7 @@ impl LevelBar {
                         offsets: vec![off(LEVEL_BAR_OFFSET_LOW, LEVEL_BAR_DEFAULT_LOW), off(LEVEL_BAR_OFFSET_HIGH, LEVEL_BAR_DEFAULT_HIGH), off(LEVEL_BAR_OFFSET_FULL, LEVEL_BAR_DEFAULT_FULL)],
                     }),
                     offset_changed: Signal::new(), class_error: RefCell::new(None), revision: Cell::new(0),
+                    palette: Cell::default(), accent: Cell::default(), colors: RefCell::default(),
                 }
             }),
         };
@@ -175,18 +176,76 @@ impl LevelBar {
     fn update(&self, inv: Invalidate, props: &[&'static str], apply: impl FnOnce(&mut State)) -> Result<(), ToolkitError> {
         let w = self.widget();
         w.ensure_live()?;
-        match inv { Invalidate::Resize => w.queue_resize()?, Invalidate::Allocate => w.queue_allocate()?, Invalidate::Draw => {} }
-        w.queue_draw()?;
         apply(&mut self.inner.state.borrow_mut());
-        self.inner.revision.set(self.inner.revision.get().wrapping_add(1));
-        for p in props { w.notify_property(p); }
+        if matches!(inv, Invalidate::Resize) { w.queue_resize()?; }
+        w.queue_draw()?;
+        self.changed(props);
         Ok(())
+    }
+
+    fn changed(&self, props: &[&'static str]) {
+        self.inner.revision.set(self.inner.revision.get().wrapping_add(1));
+        for p in props { self.inner.widget.notify_property(p); }
+    }
+
+    /// Override the theme accent. Pass None to follow the theme again.
+    pub fn set_accent(&self, accent: Option<AccentColor>) -> Result<(), ToolkitError> {
+        if self.inner.accent.replace(accent) != accent { self.inner.widget.queue_draw()?; }
+        Ok(())
+    }
+
+    /// Color the filled portion when the named offset is active.
+    pub fn set_offset_color(&self, name: &str, color: Option<AccentColor>) -> Result<(), ToolkitError> {
+        let mut colors = self.inner.colors.borrow_mut();
+        let pos = colors.iter().position(|(n, _)| n == name);
+        match (pos, color) {
+            (Some(i), Some(c)) if colors[i].1 != c => colors[i].1 = c,
+            (Some(i), None) => { colors.swap_remove(i); }
+            (None, Some(c)) => colors.push((name.to_owned(), c)),
+            _ => return Ok(()),
+        }
+        drop(colors);
+        if self.value_class().as_deref() == Some(name) { self.inner.widget.queue_draw()?; }
+        Ok(())
+    }
+
+    fn accent(&self, st: &State) -> Option<AccentColor> {
+        let colors = self.inner.colors.borrow();
+        if !colors.is_empty() && let Some(name) = st.value_class()
+            && let Some((_, color)) = colors.iter().find(|(n, _)| n == name.as_ref()) {
+            return Some(*color);
+        }
+        self.inner.accent.get()
     }
 
     pub fn set_value(&self, v: f64) -> Result<(), ToolkitError> {
         finite(v)?;
-        if self.value() == v { return Ok(()); }
-        self.update(Invalidate::Allocate, &["value"], |s| s.value = v)
+        let w = &self.inner.widget;
+        let mut st = self.inner.state.borrow_mut();
+        if st.value == v { return Ok(()); }
+        w.ensure_live()?;
+        let a = w.allocation();
+        let meter = Meter::new(&st, a);
+        let old = st.filled(meter.length);
+        let color = self.accent(&st);
+        let old_class = st.value_class();
+        st.value = v;
+        let new = st.filled(meter.length);
+        let start = if color != self.accent(&st) { 0 } else { old.min(new) };
+        let end = old.max(new);
+        let class_changed = old_class != st.value_class();
+        drop(st);
+        if w.is_drawable() && (start < end || class_changed) {
+            if self.custom_css()? {
+                // Custom sibling selectors can also restyle adjacent blocks.
+                w.queue_draw()?;
+            } else if start < end {
+                let r = meter.damage(start, end);
+                w.queue_draw_area(r.x - a.x, r.y - a.y, r.width, r.height)?;
+            }
+        }
+        self.changed(&["value"]);
+        Ok(())
     }
 
     pub fn set_min_value(&self, v: f64) -> Result<(), ToolkitError> {
@@ -224,11 +283,11 @@ impl LevelBar {
     }
     pub fn set_inverted(&self, v: bool) -> Result<(), ToolkitError> {
         if self.inverted() == v { return Ok(()); }
-        self.update(Invalidate::Resize, &["inverted"], |s| s.inverted = v)
+        self.update(Invalidate::Draw, &["inverted"], |s| s.inverted = v)
     }
     pub fn set_direction(&self, d: WidgetLayoutDirection) -> Result<(), ToolkitError> {
         if self.direction() == d { return Ok(()); }
-        self.update(Invalidate::Allocate, &[], |s| s.direction = d)
+        self.update(Invalidate::Draw, &[], |s| s.direction = d)
     }
 
     pub fn add_offset_value(&self, name: Option<&str>, v: f64) -> Result<(), ToolkitError> {
@@ -249,163 +308,161 @@ impl LevelBar {
         self.update(Invalidate::Draw, &[], |s| { s.offsets.remove(i); })
     }
 
-    fn measure_internal(&self, m: &LayoutMetrics) -> Result<BoxMeasurement, ToolkitError> {
-        let st = self.inner.state.borrow();
-        let max_b = largest_block(m, &st)?;
-        let count = st.num_blocks() as u64;
-        let (w, h) = (u64::from(max_b.min_w), u64::from(max_b.min_h));
-        let (hx, vx) = match st.orientation { BoxOrientation::Horizontal => (w * count, h), BoxOrientation::Vertical => (w, h * count) };
-        let (hi, vi) = m.insets.sums();
-        let (hw, vh) = (pixels(hx.max(u64::from(m.min_w)) + hi)?, pixels(vx.max(u64::from(m.min_h)) + vi)?);
-        Ok(BoxMeasurement { horizontal: RequestedSize::new(hw, hw)?, vertical: RequestedSize::new(vh, vh)? })
+    fn custom_css(&self) -> Result<bool, ToolkitError> {
+        Ok(self.inner.widget.get_style_context()?.may_style_level_bar())
     }
 
-    fn allocate_internal(&self, bounds: PixelRect, m: &LayoutMetrics) -> Result<Vec<BlockAlloc>, ToolkitError> {
-        self.measure_internal(m)?;
-        let st = self.inner.state.borrow().clone();
-        let max_b = largest_block(m, &st)?;
-        let (hi, vi) = m.insets.sums();
-        let (w, h) = (u64::from(bounds.width()).saturating_sub(hi) as u32, u64::from(bounds.height()).saturating_sub(vi) as u32);
-        let off = |o: i64, d: i64| o.checked_add(d).ok_or_else(|| level_err(ErrorKind::Overflow, "level bar arithmetic overflow"));
-        let (x, y) = (off(bounds.x(), i64::from(m.insets.left))?, off(bounds.y(), i64::from(m.insets.top))?);
-        let trough = PixelRect::new(x, y, w, h)?;
-        let horiz = st.orientation == BoxOrientation::Horizontal;
-        let inv = st.effective_inverted();
-        let mut blocks = Vec::with_capacity(st.num_nodes());
-        match st.mode {
-            LevelBarMode::Continuous => {
-                blocks.push(BlockAlloc { node_index: if inv { 0 } else { 1 }, bounds: trough });
-                if st.value != 0.0 {
-                    let frac = (st.value - st.minimum) / (st.maximum - st.minimum);
-                    if !frac.is_finite() { return Err(level_err(ErrorKind::InvalidGeometry, "undefined level bar fill")); }
-                    let fi = if inv { 1 } else { 0 };
-                    let (full, min) = if horiz { (w, m.blocks[fi].min_w) } else { (h, m.blocks[fi].min_h) };
-                    let scaled = (f64::from(full) * frac).floor();
-                    if scaled < f64::from(i32::MIN) || scaled > f64::from(i32::MAX) {
-                        return Err(level_err(ErrorKind::InvalidArgument, "level bar numeric domain"));
-                    }
-                    let main = (scaled as i32).max(min as i32) as u32;
-                    let shift = if inv { i64::from(full) - i64::from(main) } else { 0 };
-                    let r = if horiz { PixelRect::new(off(x, shift)?, y, main, h)? } else { PixelRect::new(x, off(y, shift)?, w, main)? };
-                    blocks.push(BlockAlloc { node_index: fi, bounds: r });
-                }
-            }
-            LevelBarMode::Discrete => {
-                let count = st.num_blocks();
-                let (bw, bh) = if horiz { (max_b.min_w.max(w / count as u32), h) } else { (w, max_b.min_h.max(h / count as u32)) };
-                for i in 0..count {
-                    let r = if horiz { PixelRect::new(off(x, i64::from(bw) * i as i64)?, y, bw, bh)? }
-                            else { PixelRect::new(x, off(y, i64::from(bh) * i as i64)?, bw, bh)? };
-                    blocks.push(BlockAlloc { node_index: i, bounds: r });
-                }
-            }
-        }
-        Ok(blocks)
-    }
-
-    fn node_styles(&self) -> Result<(CssComputedStyle, Vec<CssComputedStyle>), ToolkitError> {
-        let se = || level_err(ErrorKind::Style, "level bar style error");
-        let w = self.widget();
-        w.ensure_computed_style().map_err(|_| se())?;
-        let ctx = w.get_style_context().map_err(|_| se())?;
-        let flags = ctx.get_state();
-        let trough = ctx.capture().and_then(|c| c.child("trough", &[], flags)).map_err(|_| se())?.computed();
-        let st = self.inner.state.borrow().clone();
+    // Preserve positional and sibling selectors for custom stylesheets. Classic
+    // needs no CSS node tree or per-block style resolution.
+    fn node_styles(&self, st: &State, ctx: &WidgetDrawContext, a: &mut GdkRectangle) -> Result<Vec<CssComputedStyle>, ToolkitError> {
+        let style = self.inner.widget.get_style_context()?;
+        let flags = style.get_state();
+        let trough = style.capture()?.child("trough", &[], flags)?;
+        let t = trough.computed();
+        let content = CssBoxExtents::of_style(&t)?.content_box(*a);
+        draw_css_style_box(t, ctx, *a)?;
+        *a = content;
+        let m = Meter::new(st, content);
+        let (count, filled) = if m.discrete { (m.count, st.filled(m.length)) } else { (2, 1) };
         let vc = st.value_class();
-        let classes: Vec<Vec<&str>> = (0..st.num_nodes()).map(|i| {
-            if st.node_filled(i) { let mut c = vec!["filled"]; c.extend(vc.as_deref()); c } else { vec!["empty"] }
-        }).collect();
-        let nodes = classes.iter().map(|c| CssNode::new("block", None, c, flags.css_state())).collect::<Result<Vec<_>, _>>().map_err(|_| se())?;
-        let count = u32::try_from(nodes.len()).map_err(|_| se())?;
-        let mut blocks = Vec::with_capacity(nodes.len());
-        for (i, cls) in classes.iter().enumerate() {
-            let pos = CssSiblingPosition::new(i as u32, count).map_err(|_| se())?;
-            let b = ctx.capture().and_then(|c| c.child("trough", &[], flags))
-                .and_then(|c| c.child("block", cls, flags))
-                .and_then(|c| c.with_siblings(&nodes, pos, flags)).map_err(|_| se())?;
-            blocks.push(b.computed());
+        let mut active = vec!["filled"];
+        active.extend(vc.as_deref());
+        let classes = |i| -> &[&str] {
+            let logical = if st.effective_inverted() { count - 1 - i } else { i };
+            if logical < filled { &active } else { &["empty"] }
+        };
+        let nodes = (0..count).map(|i| CssNode::new("block", None, classes(i), flags.css_state())).collect::<Result<Vec<_>, _>>()?;
+        let mut styles = Vec::with_capacity(nodes.len());
+        for i in 0..count {
+            let pos = CssSiblingPosition::new(i as u32, count as u32)?;
+            let b = trough.clone().child("block", classes(i), flags)?.with_siblings(&nodes, pos, flags)?;
+            styles.push(b.computed());
         }
-        Ok((trough, blocks))
+        if st.effective_inverted() { styles.reverse(); }
+        Ok(styles)
     }
 
-    fn css_metrics(&self, trough_s: &CssComputedStyle, blocks_s: &[CssComputedStyle]) -> Result<LayoutMetrics, ToolkitError> {
-        let se = || level_err(ErrorKind::Style, "level bar style error");
-        let oe = || level_err(ErrorKind::Overflow, "level bar arithmetic overflow");
-        let u = |v: i32| u32::try_from(v).map_err(|_| se());
-        let zero = WidgetAxisSize { minimum: 0, natural: 0 };
-        let mut blocks = Vec::with_capacity(blocks_s.len());
-        for s in blocks_s {
-            let b = CssBoxExtents::of_style(s).map_err(|_| se())?;
-            let w = b.request(WidgetLayoutAxis::Horizontal, zero).map_err(|_| oe())?;
-            let h = b.request(WidgetLayoutAxis::Vertical, zero).map_err(|_| oe())?;
-            blocks.push(BlockMetrics { min_w: u(w.minimum)?, min_h: u(h.minimum)? });
+    fn paint(&self, ctx: &WidgetDrawContext) -> Result<(), ToolkitError> {
+        let w = &self.inner.widget;
+        let st = self.inner.state.borrow();
+        let mut a = w.allocation();
+        if w.get_style_context()?.has_class("compact") && st.orientation == BoxOrientation::Horizontal {
+            a.y += (a.height - 7).max(0) / 2;
+            a.height = a.height.min(7);
         }
-        let t = CssBoxExtents::of_style(trough_s).map_err(|_| se())?;
-        Ok(LayoutMetrics {
-            blocks,
-            insets: LevelBarInsets { left: u(t.left)?, right: u(t.right)?, top: u(t.top)?, bottom: u(t.bottom)? },
-            min_w: u(t.min_width)?, min_h: u(t.min_height)?,
-        })
-    }
-
-    fn class_geometry(&self, a: GdkRectangle) -> Result<(CssComputedStyle, Vec<CssComputedStyle>, Vec<BlockAlloc>), ToolkitError> {
-        let (ts, bs) = self.node_styles()?;
-        let m = self.css_metrics(&ts, &bs)?;
-        let bounds = PixelRect::new(i64::from(a.x), i64::from(a.y), a.width.max(0) as u32, a.height.max(0) as u32)?;
-        let blocks = self.allocate_internal(bounds, &m)?;
-        Ok((ts, bs, blocks))
+        let blocks = if self.custom_css()? { self.node_styles(&st,ctx,&mut a)? } else { Vec::new() };
+        let m = Meter::new(&st, a);
+        if m.length == 0 { return Ok(()); }
+        let filled = st.filled(m.length);
+        let (fill, track, rim) = if let Some(colors) = self.inner.palette.get() {
+            colors
+        } else {
+            let css = w.get_style_context()?.capture()?.computed();
+            if css.background.alpha() > 0.0 {
+                let colors = (ThemeColor(css.color.to_pixel()), ThemeColor(css.background.to_pixel()), ThemeColor(css.border.to_pixel()));
+                self.inner.palette.set(Some(colors));
+                colors
+            } else {
+                crate::theme::current_theme().level_bar_colors()
+            }
+        };
+        let color = self.accent(&st).map_or(fill, AccentColor::base);
+        let fx = crate::effects::current_effect_settings();
+        let bevel = fx.effective_gradients().needs_gradient_pass() && w.is_sensitive();
+        let color = if w.is_sensitive() { color } else { color.mix(track, 0.60) };
+        let radius = if !fx.effective_rounded_corners() { 0.0 } else if m.discrete { 3.0 } else { 7.0 };
+        let paint = |r: GdkRectangle, i: i32, lit: bool| -> Result<(), ToolkitError> {
+            if r.width <= 0 || r.height <= 0 { return Ok(()); }
+            let bounds = PixelRect::new(r.x.into(), r.y.into(), r.width as u32, r.height as u32)?;
+            if bounds.intersection(ctx.clip).is_none() { return Ok(()); }
+            if let Some(style) = blocks.get(i as usize)
+                && (style.background.alpha() > 0.0 || style.background_image.is_some() || style.border_width > 0) {
+                return draw_css_style_box(style.clone(),ctx,r);
+            }
+            // Anchor the gradient to the track so vertical changes do not
+            // alter colors in the undamaged part of the fill.
+            let (y, h) = if m.discrete { (r.y, r.height) } else { (m.rect.y, m.rect.height) };
+            if lit && bevel && ctx.fill_rounded_vertical_gradient(bounds, [radius;4],
+                color.mix(ThemeColor::WHITE,0.85).pixel(), color.pixel(), color.mix(ThemeColor::BLACK,0.10).pixel(),
+                f64::from(y), f64::from(y) + f64::from(h), 0.28)? {
+                ctx.fill_rounded_box(bounds, radius, crate::surface::RgbaPixel::TRANSPARENT, 1, color.mix(ThemeColor::BLACK,0.12).pixel())?;
+                return Ok(());
+            }
+            let fill = if lit { color } else { track }.pixel();
+            if !ctx.fill_rounded_box(bounds, radius, fill, u32::from(!lit), rim.pixel())? { ctx.fill(bounds,fill)?; }
+            Ok(())
+        };
+        if m.discrete {
+            for i in 0..m.count { paint(m.slice(i,i+1),i,i<filled)?; }
+        } else {
+            paint(m.rect,1,false)?;
+            if filled > 0 { paint(m.slice(0,filled),0,true)?; }
+        }
+        Ok(())
     }
 }
 
-fn largest_block(m: &LayoutMetrics, st: &State) -> Result<BlockMetrics, ToolkitError> {
-    if m.blocks.len() != st.num_nodes() { return Err(level_err(ErrorKind::InvalidGeometry, "invalid level bar metrics")); }
-    Ok(m.blocks.iter().fold(BlockMetrics { min_w: 0, min_h: 0 }, |acc, b| BlockMetrics { min_w: acc.min_w.max(b.min_w), min_h: acc.min_h.max(b.min_h) }))
+// All coordinates are logical. A unit is a pixel in continuous mode and
+// one tile in discrete mode. Drawing and damage share the same boundaries.
+struct Meter {
+    rect: GdkRectangle,
+    horizontal: bool,
+    inverted: bool,
+    discrete: bool,
+    length: i32,
+    count: i32,
+    gap: i32,
+}
+impl Meter {
+    fn new(st: &State, mut rect: GdkRectangle) -> Self {
+        let horizontal = st.orientation == BoxOrientation::Horizontal;
+        let (length, origin, cross) = if horizontal { (rect.width, &mut rect.y, &mut rect.height) }
+            else { (rect.height, &mut rect.x, &mut rect.width) };
+        *origin += (*cross - THICKNESS).max(0) / 2;
+        *cross = (*cross).min(THICKNESS);
+        let length = length.max(0);
+        let discrete = st.mode == LevelBarMode::Discrete;
+        let count = if discrete { (st.num_blocks() as i32).min(length) } else { length };
+        let gap = if count > 0 { (length / count - 1).min(GAP) } else { 0 };
+        Self { rect, horizontal, inverted:st.effective_inverted(), discrete, length, count, gap }
+    }
+    fn slice(&self, start:i32, end:i32) -> GdkRectangle {
+        let edge = |i| i64::from(i) * (i64::from(self.length) + i64::from(self.gap)) / i64::from(self.count);
+        let (a, b) = (edge(start) as i32, (edge(end) - i64::from(self.gap)) as i32);
+        let pos = if self.inverted { self.length-b } else { a };
+        let mut r = self.rect;
+        if self.horizontal { r.x+=pos; r.width=b-a; } else { r.y+=pos; r.height=b-a; }
+        r
+    }
+    fn damage(&self, start:i32, end:i32) -> GdkRectangle {
+        // Both ends change curvature until the fill reaches its diameter.
+        let from = if self.discrete { start } else if start < THICKNESS { 0 } else { start - (THICKNESS + 1) / 2 };
+        self.slice(from, end)
+    }
 }
 
 struct LevelBarWidgetClass(Weak<Inner>);
 impl LevelBarWidgetClass {
     fn owner(&self) -> Option<LevelBar> { self.0.upgrade().map(|inner| LevelBar { inner }) }
-    fn measure(&self, axis: WidgetLayoutAxis) -> WidgetAxisSize {
-        let zero = WidgetAxisSize { minimum: 0, natural: 0 };
-        let Some(bar) = self.owner() else { return zero; };
-        let res = bar.node_styles().and_then(|(t, b)| bar.css_metrics(&t, &b)).and_then(|m| bar.measure_internal(&m));
-        match res {
-            Ok(m) => {
-                let s = match axis { WidgetLayoutAxis::Horizontal => m.horizontal, WidgetLayoutAxis::Vertical => m.vertical };
-                WidgetAxisSize { minimum: i32::try_from(s.minimum()).unwrap_or(i32::MAX), natural: i32::try_from(s.natural()).unwrap_or(i32::MAX) }
-            }
-            Err(e) => { bar.inner.class_error.replace(Some(e)); zero }
-        }
-    }
 }
 
 impl WidgetClass for LevelBarWidgetClass {
-    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, _: i32) -> WidgetAxisSize { self.measure(axis) }
-    fn size_allocate(&self, w: &WidgetState, a: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
-        let bar = self.owner().ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget class: stale operation"))?;
-        w.set_allocation(a)?;
-        if let Err(e) = bar.class_geometry(a) {
-            bar.inner.class_error.replace(Some(e));
-            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget class: invalid request"));
-        }
-        Ok(())
+    fn preferred_size(&self, _: &WidgetState, axis: WidgetLayoutAxis, _: i32) -> WidgetAxisSize {
+        let Some(bar) = self.owner() else { return WidgetAxisSize { minimum: 0, natural: 0 }; };
+        let st = bar.inner.state.borrow();
+        if (axis == WidgetLayoutAxis::Horizontal) == (st.orientation == BoxOrientation::Horizontal) {
+            WidgetAxisSize { minimum: (st.num_blocks() as i32).clamp(THICKNESS,120), natural: 160 }
+        } else { WidgetAxisSize { minimum: THICKNESS, natural: THICKNESS } }
+    }
+    fn style_updated(&self, _: &WidgetState) {
+        if let Some(inner) = self.0.upgrade() { inner.palette.set(None); }
     }
     fn direction_changed(&self, w: &WidgetState, _: WidgetLayoutDirection) {
-        if let Some(b) = self.owner() { if let Err(e) = b.set_direction(w.direction()) { b.inner.class_error.replace(Some(e)); } }
-        let _ = w.queue_resize();
+        if let Some(b) = self.owner() && let Err(e) = b.set_direction(w.direction()) { b.inner.class_error.replace(Some(e)); }
     }
     fn draw(&self, draw: &WidgetDraw) -> Result<bool, ToolkitError> {
-        let bar = self.owner().ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget class: stale operation"))?;
-        let alloc = draw.widget.allocation();
-        let de = |e: ToolkitError| ToolkitError::message(ErrorDomain::Widget, ErrorKind::Render, format!("widget class: drawing: {:?}", Box::new(e)));
-        let (ts, bs, blocks) = bar.class_geometry(alloc).map_err(de)?;
-        draw_css_style_box(ts, &draw.context, alloc)?;
-        let n = |v: i64| i32::try_from(v).map_err(|_| level_err(ErrorKind::Overflow, "level bar arithmetic overflow"));
-        for blk in &blocks {
-            let st = bs.get(blk.node_index).ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "widget class: invalid request"))?;
-            let r = GdkRectangle { x: n(blk.bounds.x()).map_err(de)?, y: n(blk.bounds.y()).map_err(de)?, width: n(i64::from(blk.bounds.width())).map_err(de)?, height: n(i64::from(blk.bounds.height())).map_err(de)? };
-            draw_css_style_box(st.clone(), &draw.context, r)?;
-        }
+        let bar = self.owner().ok_or_else(|| level_err(ErrorKind::Stale, "level bar destroyed"))?;
+        bar.paint(&draw.context)?;
         Ok(false)
     }
 }

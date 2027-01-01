@@ -1,4 +1,12 @@
-//! Multi-step wizard dialog owning pages, sidebar titles, flow callbacks, and action controls.
+//! Multi-step dialog with a shared navigation footer.
+//!
+//! The default horizontal layout fades the landscape into the page. Use
+//! `set_sidebar_style(AssistantSidebarStyle::Divider)` for a hard edge or
+//! `set_layout(AssistantLayout::Banner)` for a panoramic step header.
+//! Set the task title on the window. Each page can have a short step title,
+//! a longer heading, and its own side and header images.
+
+mod appearance;
 
 use crate::box_layout::BoxOrientation;
 use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
@@ -8,7 +16,7 @@ use crate::image::ImagePixels;
 use crate::notebook::{Notebook, NotebookPageId, NotebookTabLabel};
 use crate::signal::{HandlerId, Signal};
 use crate::size_group::{SizeGroup, SizeGroupMode, SizeGroupRegistry, SizeGroupWidgetId};
-use crate::widget::{Button, Label, WidgetChange, WidgetError, WidgetState};
+use crate::widget::{Button, Label, WidgetChange, WidgetError, WidgetEventKind, WidgetState};
 use crate::widget_box::{WidgetBox, WidgetBoxChangeKind, WidgetBoxChildId};
 use crate::widget_layout::{WidgetAlignment, WidgetLayoutAxis, WidgetMargins};
 use crate::widget_object::{OwnedWidget, WidgetObject};
@@ -17,10 +25,15 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-pub(crate) const DEFAULT_ASSISTANT_PAGE_PADDING: u32 = 12;
+pub(crate) const DEFAULT_ASSISTANT_PAGE_PADDING: u32 = 17;
 pub(crate) const MAX_ASSISTANT_PAGE_PADDING: u32 = i16::MAX as u32;
-const ACTION_SPACING: i32 = 6;
-const BASE_ACTIONS: i32 = 2;
+/// Horizontal places the step list beside the page. Banner stacks the artwork above it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AssistantLayout { #[default] Horizontal, Banner }
+
+/// Treatment of the boundary between the step list and the page.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AssistantSidebarStyle { #[default] Fade, Divider }
 
 fn err(kind: ErrorKind, msg: &'static str) -> ToolkitError {
     ToolkitError::new(ErrorDomain::Dialog, kind, msg)
@@ -45,7 +58,7 @@ pub enum AssistantEventKind { Apply, Cancel, Close, Prepare }
 pub struct AssistantEvent { pub kind: AssistantEventKind, pub page: Option<OwnedWidget>, pub id: Option<AssistantPageId> }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AssistantPageProperty { Type, Title, Complete, HasPadding, HeaderImage, SideImage }
+pub enum AssistantPageProperty { Type, Title, Heading, Complete, HasPadding, HeaderImage, SideImage }
 
 #[derive(Clone)]
 pub struct AssistantPageNotification { pub page: OwnedWidget, pub id: AssistantPageId, pub property: AssistantPageProperty }
@@ -61,7 +74,7 @@ struct Page {
     id: AssistantPageId,
     page: OwnedWidget,
     page_type: AssistantPageType,
-    title: Option<String>,
+    title: Option<Rc<str>>,
     complete: bool,
     complete_set: bool,
     has_padding: bool,
@@ -72,10 +85,9 @@ struct Page {
     wrapper_handler: HandlerId,
     source_handler: HandlerId,
     notebook_id: Option<NotebookPageId>,
-    title_label: Label,
-    current_title_label: Label,
-    title_members: [SizeGroupWidgetId; 2],
-    sidebar_ids: [WidgetBoxChildId; 2],
+    heading: Option<String>,
+    step: appearance::Step,
+    sidebar_id: WidgetBoxChildId,
 }
 
 impl Page {
@@ -117,20 +129,24 @@ pub struct AssistantInner {
     window: Window,
     content: Notebook,
     sidebar: WidgetBox,
-    title_group: SizeGroup,
+    middle: WidgetBox,
+    heading_box: WidgetBox,
+    heading: Label,
+    counter: Label,
+    layout: Cell<AssistantLayout>,
+    sidebar_style: Cell<AssistantSidebarStyle>,
+    artwork: appearance::Artwork,
     button_group: SizeGroup,
     action_area: WidgetBox,
     header: Option<HeaderBar>,
     buttons: Vec<(AssistantAction, Button)>,
     options: AssistantOptions,
-    use_header_bar: bool,
     state: RefCell<AssistantState>,
     forward: RefCell<Option<AssistantForwardFunction>>,
     event: Signal<AssistantEvent>,
     page_notify: Signal<AssistantPageNotification>,
     buttons_busy: Cell<bool>,
     titles_busy: Cell<bool>,
-    actions_busy: Cell<bool>,
     source_error: RefCell<Option<ToolkitError>>,
     base_handler: Cell<Option<HandlerId>>,
 }
@@ -156,7 +172,7 @@ impl WidgetObject for Assistant {
 
 struct BusyGuard<'a>(&'a Cell<bool>);
 impl<'a> BusyGuard<'a> {
-    fn enter(flag: &'a Cell<bool>) -> Option<Self> { (!flag.replace(true)).then_some(Self(flag)) }
+    fn enter(flag: &'a Cell<bool>) -> Option<Self> { (!flag.replace(true)).then(|| Self(flag)) }
 }
 impl Drop for BusyGuard<'_> { fn drop(&mut self) { self.0.set(false); } }
 
@@ -183,32 +199,57 @@ impl Assistant {
             (None, None) => false,
         };
         window.widget().set_constructed_type("GtkAssistant", "assistant");
+        window.request_initial_hints(Some(crate::gdk_window::GdkWindowTypeHint::Dialog), Some(true));
+        window.set_default_size(610, 400);
         let (root, middle) = (WidgetBox::new(BoxOrientation::Vertical, 0), WidgetBox::new(BoxOrientation::Horizontal, 0));
         let content = Notebook::new();
         content.set_show_tabs(false)?;
         content.set_show_border(false)?;
+        // A tabless Notebook supplies page management. Leave the continuous window
+        // surface visible under the page, including the fading edge of the artwork.
+        content.widget().connect_draw(|e| {
+            crate::container::draw_container_children(e).is_ok()
+        })?;
         let sidebar = WidgetBox::new(BoxOrientation::Vertical, 0);
-        sidebar.widget().get_style_context().map_err(chrome)?.add_class("sidebar").map_err(chrome)?;
-        let groups = SizeGroupRegistry::new();
-        let title_group = groups.create_group(SizeGroupMode::Horizontal).map_err(chrome)?;
-        let button_group = groups.create_group(SizeGroupMode::Horizontal).map_err(chrome)?;
-        let action_area = WidgetBox::new(BoxOrientation::Horizontal, ACTION_SPACING as i16);
-        Self::set_box_margin(&action_area, ACTION_SPACING as u32)?;
-        action_area.widget().set_alignment(WidgetLayoutAxis::Horizontal, WidgetAlignment::End);
+        sidebar.widget().set_no_show_all(true)?;
+        sidebar.widget().set_size_request(184, -1);
+        let column = WidgetBox::new(BoxOrientation::Vertical, 0);
+        let heading_box = WidgetBox::new(BoxOrientation::Vertical, 2);
+        let counter = Label::new("");
+        let heading = Label::new("");
+        for label in [&counter, &heading] {
+            label.set_xalign(0.);
+            label.widget().set_alignment(WidgetLayoutAxis::Horizontal, WidgetAlignment::Start);
+            label.widget().set_no_show_all(true)?;
+            label.widget().set_margin_start(18);
+            label.widget().set_margin_end(18);
+            heading_box.pack_start(OwnedWidget::new(label.clone()), false, true, 0)?;
+        }
+        heading.set_line_wrap(true)?;
+        heading.widget().set_margin_top(18);
+        counter.widget().set_margin_top(14);
+        column.pack_start(OwnedWidget::new(heading_box.clone()), false, true, 0)?;
+        column.pack_start(OwnedWidget::new(content.clone()), false, true, 0)?;
         middle.pack_start(OwnedWidget::new(sidebar.clone()), false, true, 0)?;
-        middle.pack_start(OwnedWidget::new(content.clone()), true, true, 0)?;
+        middle.pack_start(OwnedWidget::new(column.clone()), true, true, 0)?;
         root.pack_start(OwnedWidget::new(middle.clone()), true, true, 0)?;
+        let rule = crate::separator::Separator::new(BoxOrientation::Horizontal);
+        rule.widget().get_style_context()?.add_class("assistant-footer")?;
+        root.pack_start(OwnedWidget::new(rule.clone()), false, true, 0)?;
+        let button_group = SizeGroupRegistry::new().create_group(SizeGroupMode::Horizontal).map_err(chrome)?;
+        let action_area = WidgetBox::new(BoxOrientation::Horizontal, 8);
+        action_area.widget().set_margins(WidgetMargins { left: 16, right: 16, top: 12, bottom: 12 });
+        action_area.widget().set_alignment(WidgetLayoutAxis::Horizontal, WidgetAlignment::End);
         root.pack_end(OwnedWidget::new(action_area.clone()), false, true, 0)?;
         window.set_child(Some(&OwnedWidget::new(root.clone())))?;
-        let header = if use_header_bar {
-            let h = window.install_base_header_bar(None, false).map_err(chrome)?;
-            Some(h)
-        } else { None };
+        // Explicit header actions are for application-provided widgets only.
+        let header = window.install_base_header_bar(None, true)?;
+        let header = use_header_bar.then_some(header);
         let translations = crate::localization::TranslationContext::new();
         let mut buttons = Vec::new();
         for (action, text) in [
             (AssistantAction::Cancel, "_Cancel"), (AssistantAction::Close, "_Close"),
-            (AssistantAction::Apply, "_Apply"), (AssistantAction::Last, "_Finish"),
+            (AssistantAction::Apply, "_Finish"), (AssistantAction::Last, "_Finish"),
             (AssistantAction::Forward, "_Next"), (AssistantAction::Back, "_Back"),
         ] {
             let label = translations.translate(Some(crate::localization::GTK_COMPAT_TRANSLATION_DOMAIN), text)
@@ -217,24 +258,35 @@ impl Assistant {
             btn.widget().set_can_default(true)?;
             btn.widget().set_no_show_all(true)?;
             btn.widget().set_visible(matches!(action, AssistantAction::Back | AssistantAction::Forward | AssistantAction::Cancel))?;
-            button_group.add_widget(&btn.widget()).map_err(chrome)?;
-            let obj = OwnedWidget::new(btn.clone());
-            match &header {
-                Some(h) => { h.pack_end(&obj).map_err(chrome)?; }
-                None => { action_area.pack_end(obj, false, true, 0)?; }
+            btn.widget().set_size_request(90, 34);
+            if action == AssistantAction::Cancel {
+                btn.widget().set_margin_start(12);
+            } else {
+                button_group.add_widget(btn.widget()).map_err(chrome)?;
             }
+            if matches!(action, AssistantAction::Forward | AssistantAction::Apply) {
+                btn.widget().get_style_context()?.add_class("assistant-next")?;
+            }
+            action_area.pack_end(OwnedWidget::new(btn.clone()), false, true, 0)?;
             buttons.push((action, btn));
         }
-        for w in [root.widget(), middle.widget(), content.widget(), sidebar.widget(), action_area.widget()] {
+        for w in [root.widget(), middle.widget(), column.widget(), heading_box.widget(), content.widget(), rule.widget(), action_area.widget()] {
             w.set_visible(true)?;
         }
         let assistant = Self(Rc::new(AssistantInner {
-            owner: OwnerId::new(), window, content, sidebar, title_group, button_group, action_area,
-            header, buttons, options, use_header_bar, state: RefCell::default(),
+            owner: OwnerId::new(), window, content, sidebar, middle, heading_box, heading, counter,
+            layout: Cell::default(), sidebar_style: Cell::default(), artwork: Default::default(), button_group, action_area,
+            header, buttons, options, state: RefCell::default(),
             forward: RefCell::new(None), event: Signal::new(), page_notify: Signal::new(),
-            buttons_busy: Cell::new(false), titles_busy: Cell::new(false), actions_busy: Cell::new(false),
+            buttons_busy: Cell::new(false), titles_busy: Cell::new(false),
             source_error: RefCell::new(None), base_handler: Cell::new(None),
         }));
+        appearance::install(&assistant)?;
+        let weak = assistant.downgrade();
+        assistant.widget().connect_specific_event(WidgetEventKind::KeyPress, move |e| {
+            e.event.get_keyval() == Some(crate::keysym::keyval_from_name("Escape"))
+                && weak.upgrade().is_some_and(|a| a.escape().unwrap_or(false))
+        })?;
         for &(action, ref btn) in &assistant.0.buttons {
             let w = assistant.downgrade();
             btn.connect_clicked(move |_| { if let Some(a) = w.upgrade() { a.retain(a.activate_action(action)); } })?;
@@ -242,8 +294,11 @@ impl Assistant {
         let w = assistant.downgrade();
         let h = assistant.widget().connect_changed(move |c| {
             let Some(a) = w.upgrade() else { return; };
-            if matches!(c, WidgetChange::Destroyed) { a.retire_pages(); a.0.event.disconnect_all(); }
-            else { a.retain(a.update_buttons_state()); }
+            match c {
+                WidgetChange::Destroyed => { a.retire_pages(); a.0.event.disconnect_all(); }
+                WidgetChange::Visible(_) if a.widget().is_visible() => a.retain(a.mapping_changed(true)),
+                _ => {}
+            }
         })?;
         assistant.0.base_handler.set(Some(h));
         let w = assistant.downgrade();
@@ -253,17 +308,46 @@ impl Assistant {
         Ok(assistant)
     }
 
-    fn set_box_margin(wrapper: &WidgetBox, padding: u32) -> Result<(), ToolkitError> {
-        let p = i16::try_from(padding).map_err(|_| err(ErrorKind::Overflow, "assistant: capacity"))?;
-        wrapper.widget().set_margins(WidgetMargins { left: p, right: p, top: p, bottom: p });
+    // Only the active page can claim spare vertical space. Keep the stack
+    // outside its padding and let short pages end at their natural height.
+    fn update_page_layout(&self) -> Result<(), ToolkitError> {
+        let (padding, page) = {
+            let s = self.0.state.borrow();
+            let Some(p) = s.current_page() else { return Ok(()); };
+            (p.has_padding, p.page.widget_state())
+        };
+        let p = if padding { self.0.options.page_padding as i16 } else { 0 };
+        let content = self.0.content.widget();
+        content.set_margins(WidgetMargins { left: p, right: p, top: p, bottom: p });
+        let expand = page.compute_expand(WidgetLayoutAxis::Vertical)?;
+        content.set_expand(WidgetLayoutAxis::Vertical, expand)?;
         Ok(())
     }
 
     pub fn window(&self) -> Window { self.0.window.clone() }
     pub fn widget(&self) -> WidgetState { self.0.window.widget() }
     pub fn downgrade(&self) -> WeakAssistant { crate::handle::RcHandle::downgrade(self) }
-    pub fn use_header_bar(&self) -> bool { self.0.use_header_bar }
+    pub fn use_header_bar(&self) -> bool { self.0.header.is_some() }
     pub fn content(&self) -> Notebook { self.0.content.clone() }
+    pub fn layout(&self) -> AssistantLayout { self.0.layout.get() }
+    pub fn set_layout(&self, layout: AssistantLayout) -> Result<(), ToolkitError> {
+        if self.0.layout.replace(layout) == layout { return Ok(()); }
+        let banner = layout == AssistantLayout::Banner;
+        self.0.heading_box.widget().set_size_request(-1, if banner { 132 } else { -1 });
+        self.0.heading.widget().set_margin_top(if banner { 0 } else { 18 });
+        self.0.heading.widget().set_margin_bottom(if banner { 18 } else { 0 });
+        self.update_title_state()?;
+        self.0.middle.widget().queue_draw()
+    }
+
+    pub fn sidebar_style(&self) -> AssistantSidebarStyle { self.0.sidebar_style.get() }
+    pub fn set_sidebar_style(&self, style: AssistantSidebarStyle) -> Result<(), ToolkitError> {
+        if self.0.sidebar_style.replace(style) != style && self.layout() == AssistantLayout::Horizontal {
+            self.invalidate_sidebar(true)?;
+        }
+        Ok(())
+    }
+
     pub fn n_pages(&self) -> usize { self.0.state.borrow().pages.len() }
 
     pub fn current_page(&self) -> i32 {
@@ -280,48 +364,26 @@ impl Assistant {
     pub fn append_page(&self, page: &OwnedWidget) -> Result<AssistantPageId, ToolkitError> { self.insert_page(page, -1) }
     pub fn prepend_page(&self, page: &OwnedWidget) -> Result<AssistantPageId, ToolkitError> { self.insert_page(page, 0) }
 
+    /// Take the last error from a draw or event callback.
+    pub fn take_error(&self) -> Option<ToolkitError> { self.0.source_error.take() }
+
     fn retain(&self, res: Result<(), ToolkitError>) {
-        if let Err(e) = res { drop(self.0.source_error.replace(Some(e))); }
+        if let Err(e) = res { self.0.source_error.replace(Some(e)); }
     }
 
     fn mapping_changed(&self, mapped: bool) -> Result<(), ToolkitError> {
-        if !mapped {
-            let mut s = self.0.state.borrow_mut();
-            s.current = None;
-            s.visited.clear();
-            return Ok(());
-        }
         let first = {
             let s = self.0.state.borrow();
-            (s.current.is_none()).then(|| s.pages.iter().find(|p| p.page.widget_state().is_visible()).map(|p| p.id)).flatten()
+            if !mapped || s.current.is_some() { return Ok(()); }
+            s.pages.iter().find(|p| p.page.widget_state().is_visible()).map(|p| p.id)
         };
         if let Some(id) = first { self.select(id, false)?; }
-        self.update_buttons_state()?;
-        self.update_actions_size()?;
-        self.update_title_state()
+        Ok(())
     }
 
     fn update_title_state(&self) -> Result<(), ToolkitError> {
         let Some(_g) = BusyGuard::enter(&self.0.titles_busy) else { return Ok(()); };
-        let (pages, current) = { let s = self.0.state.borrow(); (s.pages.clone(), s.current) };
-        let mut any = false;
-        for (i, p) in pages.iter().enumerate() {
-            let title = p.title.as_deref().unwrap_or("");
-            let sel = Some(p.id) == current;
-            let mut vis = !title.is_empty() && p.page.widget_state().is_visible();
-            if !sel && !title.is_empty() {
-                if (i > 0 && pages[i - 1].title.as_deref() == Some(title))
-                    || pages[i + 1..].iter().take_while(|n| n.title.as_deref() == Some(title)).any(|n| Some(n.id) == current)
-                { vis = false; }
-            }
-            any |= vis;
-            for (lbl, show) in [(&p.title_label, vis && !sel), (&p.current_title_label, vis && sel)] {
-                if lbl.label() != title { lbl.set_text(title)?; }
-                lbl.widget().set_visible(show)?;
-            }
-        }
-        self.0.sidebar.widget().set_visible(any)?;
-        Ok(())
+        appearance::sync(self)
     }
 
     fn retire_pages(&self) {
@@ -350,34 +412,22 @@ impl Assistant {
             let idx = usize::try_from(position).ok().filter(|i| *i <= s.pages.len()).unwrap_or(s.pages.len());
             (AssistantPageId { owner: self.0.owner, sequence: s.sequence }, idx)
         };
-        let (title_label, current_title_label) = (Label::new(""), Label::new(""));
-        for l in [&title_label, &current_title_label] { l.widget().set_no_show_all(true)?; l.set_xalign(0.0); }
-        title_label.widget().set_visible(true)?;
-        current_title_label.widget().get_style_context().map_err(chrome)?.add_class("highlight").map_err(chrome)?;
-        let title_members = [
-            self.0.title_group.add_widget(&title_label.widget()).map_err(chrome)?,
-            self.0.title_group.add_widget(&current_title_label.widget()).map_err(chrome)?,
-        ];
-        let mut sids_vec = Vec::with_capacity(2);
-        for (off, l) in [&title_label, &current_title_label].into_iter().enumerate() {
-            let c = self.0.sidebar.pack_start(OwnedWidget::new(l.clone()), false, false, 0)?;
-            self.0.sidebar.reorder_child(c, (index * 2 + off) as i32)?;
-            sids_vec.push(c);
-        }
-        let sids = [sids_vec[0], sids_vec[1]];
+        let step = appearance::Step::new()?;
+        let sidebar_id = self.0.sidebar.pack_start(OwnedWidget::new(step.row.clone()), false, true, 0)?;
+        self.0.sidebar.reorder_child(sidebar_id, index as i32)?;
         let wrapper = WidgetBox::new(BoxOrientation::Horizontal, 0);
         wrapper.widget().set_visible(true)?;
         let page_slot = wrapper.pack_start(page.clone(), true, true, 0)?;
-        Self::set_box_margin(&wrapper, self.0.options.page_padding)?;
         let w = self.downgrade();
         let source_handler = widget.connect_changed(move |c| {
-            let Some(a) = w.upgrade().filter(|a| a.page_is_observed(id)) else { return; };
-            let r = match c {
-                WidgetChange::Destroyed => a.remove_page(id).map(drop),
-                WidgetChange::Visible(_) => a.observe_page(id),
-                _ => Ok(()),
-            };
-            a.retain(r);
+            let Some(a) = w.upgrade() else { return; };
+            match c {
+                WidgetChange::Layout(change) if change.previous.vertical_expansion != change.current.vertical_expansion
+                    && a.is_current(id) => a.retain(a.update_page_layout()),
+                WidgetChange::Destroyed if a.page_is_observed(id) => a.retain(a.remove_page(id).map(drop)),
+                WidgetChange::Visible(_) if a.page_is_observed(id) => a.retain(a.observe_page()),
+                _ => {}
+            }
         })?;
         let w = self.downgrade();
         let wrapper_handler = wrapper.connect_changed(move |c| {
@@ -389,12 +439,12 @@ impl Assistant {
             id, page: page.clone(), page_type: AssistantPageType::Content, title: None,
             complete: false, complete_set: false, has_padding: true, header_image: None,
             side_image: None, wrapper: wrapper.clone(), page_slot, wrapper_handler, source_handler,
-            notebook_id: None, title_label, current_title_label, title_members, sidebar_ids: sids,
+            notebook_id: None, heading: None, step, sidebar_id,
         };
         self.0.state.borrow_mut().pages.insert(index, record);
         let nid = self.0.content.insert_page(&OwnedWidget::new(wrapper), NotebookTabLabel::Automatic, index as i32)?;
         if let Some(p) = self.0.state.borrow_mut().pages.iter_mut().find(|p| p.id == id) { p.notebook_id = Some(nid); }
-        if self.widget().get_mapped() { self.update_buttons_state()?; self.update_actions_size()?; }
+        self.observe_page()?;
         Ok(id)
     }
 
@@ -421,13 +471,7 @@ impl Assistant {
                 s.current = idx.and_then(|i| s.pages.get(i + usize::from(s.pages[i].id == id)).map(|p| p.id));
             }
         }
-        let members = self.0.title_group.members().map_err(chrome)?;
-        for m in page.title_members.into_iter().filter(|m| members.contains(m)) {
-            self.0.title_group.remove_widget(m).map_err(chrome)?;
-        }
-        for t in page.sidebar_ids {
-            if self.0.sidebar.snapshot().children.iter().any(|c| c.id == t) { self.0.sidebar.remove(t)?; }
-        }
+        self.0.sidebar.remove(page.sidebar_id)?;
         {
             let mut s = self.0.state.borrow_mut();
             let idx = s.index(id)?;
@@ -438,18 +482,19 @@ impl Assistant {
         if let Some(nid) = page.notebook_id {
             if self.0.content.snapshot().pages.iter().any(|p| p.id == nid) { self.0.content.remove_page(nid)?; }
         }
-        if self.widget().get_mapped() { self.update_buttons_state()?; self.update_actions_size()?; }
+        self.update_buttons_state()?;
+        self.update_title_state()?;
         if self_loop { Err(err(ErrorKind::InvalidArgument, "assistant: flow broken")) } else { Ok(page.page) }
     }
 
-    fn observe_page(&self, id: AssistantPageId) -> Result<(), ToolkitError> {
-        self.0.state.borrow().index(id)?;
-        if self.widget().get_mapped() { self.update_buttons_state()?; self.update_title_state()?; }
-        Ok(())
+    fn observe_page(&self) -> Result<(), ToolkitError> {
+        if self.0.state.borrow().current.is_none() { return Ok(()); }
+        self.update_buttons_state()?;
+        self.update_title_state()
     }
 
-    fn emit(&self, kind: AssistantEventKind, page: Option<&Page>) {
-        self.0.event.emit(&AssistantEvent { kind, page: page.map(|p| p.page.clone()), id: page.map(|p| p.id) });
+    fn emit(&self, kind: AssistantEventKind) {
+        self.0.event.emit(&AssistantEvent { kind, page: None, id: None });
     }
 
     fn is_current(&self, id: AssistantPageId) -> bool { self.0.state.borrow().current == Some(id) }
@@ -457,24 +502,25 @@ impl Assistant {
     fn select(&self, id: AssistantPageId, remember: bool) -> Result<(), ToolkitError> {
         let page = {
             let mut s = self.0.state.borrow_mut();
-            let p = s.page(id)?.clone();
-            if remember { if let Some(old) = s.current { s.visited.push(old); } }
+            let p = s.page(id)?.page.clone();
+            if remember && let Some(old) = s.current { s.visited.push(old); }
             s.current = Some(id);
             p
         };
-        self.emit(AssistantEventKind::Prepare, Some(&page));
+        self.0.event.emit(&AssistantEvent { kind: AssistantEventKind::Prepare, page: Some(page.clone()), id: Some(id) });
         if !self.is_current(id) { return Ok(()); }
-        let (title, nid, idx) = {
+        let (nid, idx) = {
             let s = self.0.state.borrow();
             let i = s.index(id)?;
-            (s.pages[i].title.clone(), s.pages[i].notebook_id, i)
+            (s.pages[i].notebook_id, i)
         };
         self.update_title_state()?;
-        self.window().set_title(title.as_deref())?;
         match nid { Some(n) => self.0.content.set_current(n)?, None => self.0.content.set_current_page(idx as i32)? };
+        // The parent column needs the new natural height, even when both pages are compact.
+        self.0.content.widget().queue_resize_no_redraw()?;
         if !self.is_current(id) { return Ok(()); }
-        if self.widget().get_mapped() { self.update_buttons_state()?; }
-        if page.page.widget_state().child_focus(crate::widget::WidgetFocusDirection::TabForward)? || !self.is_current(id) {
+        self.update_buttons_state()?;
+        if page.widget_state().child_focus(crate::widget::WidgetFocusDirection::TabForward)? || !self.is_current(id) {
             return Ok(());
         }
         for action in [AssistantAction::Apply, AssistantAction::Close, AssistantAction::Forward, AssistantAction::Back, AssistantAction::Cancel, AssistantAction::Last] {
@@ -491,7 +537,7 @@ impl Assistant {
             i.and_then(|i| s.pages.get(i)).map(|p| p.id).ok_or_else(|| err(ErrorKind::InvalidArgument, "assistant: invalid page"))?
         };
         if self.is_current(id) { return Ok(()); }
-        self.select(id, self.widget().get_mapped())
+        self.select(id, true)
     }
 
     fn next_index(&self, current: i32) -> i32 {
@@ -536,7 +582,7 @@ impl Assistant {
 
     pub fn page_complete(&self, id: AssistantPageId) -> Result<bool, ToolkitError> { self.page_field(id, |p| p.complete) }
     pub fn page_type(&self, id: AssistantPageId) -> Result<AssistantPageType, ToolkitError> { self.page_field(id, |p| p.page_type) }
-    pub fn page_title(&self, id: AssistantPageId) -> Result<Option<String>, ToolkitError> { self.page_field(id, |p| p.title.clone()) }
+    pub fn page_title(&self, id: AssistantPageId) -> Result<Option<String>, ToolkitError> { self.page_field(id, |p| p.title.as_deref().map(str::to_owned)) }
     pub fn page_has_padding(&self, id: AssistantPageId) -> Result<bool, ToolkitError> { self.page_field(id, |p| p.has_padding) }
     pub fn page_header_image(&self, id: AssistantPageId) -> Result<Option<Arc<ImagePixels>>, ToolkitError> { self.page_field(id, |p| p.header_image.clone()) }
     pub fn page_side_image(&self, id: AssistantPageId) -> Result<Option<Arc<ImagePixels>>, ToolkitError> { self.page_field(id, |p| p.side_image.clone()) }
@@ -552,8 +598,13 @@ impl Assistant {
             if !change(&mut s.pages[idx]) { return Ok(()); }
             s.pages[idx].page.clone()
         };
-        self.update_buttons_state()?;
-        self.update_title_state()?;
+        match prop {
+            AssistantPageProperty::Title if self.0.state.borrow().current.is_some() => self.update_title_state()?,
+            AssistantPageProperty::Heading if self.is_current(id) => self.update_title_state()?,
+            AssistantPageProperty::Complete | AssistantPageProperty::Type
+                if self.is_current(id) || self.0.forward.borrow().is_some() => self.update_buttons_state()?,
+            _ => {}
+        }
         self.notify_page(id, page, prop);
         Ok(())
     }
@@ -580,19 +631,36 @@ impl Assistant {
 
     pub fn set_page_title(&self, id: AssistantPageId, title: Option<&str>) -> Result<(), ToolkitError> {
         if title.is_some_and(|t| t.contains('\0')) { return Err(err(ErrorKind::InvalidText, "assistant: invalid text")); }
-        let title = title.map(str::to_owned);
-        self.change_page(id, AssistantPageProperty::Title, |p| p.title != title && { p.title = title; true })
+        self.change_page(id, AssistantPageProperty::Title, |p| {
+            if p.title.as_deref() == title { return false; }
+            p.title = title.map(Rc::from);
+            true
+        })
+    }
+
+    /// A longer heading for the page or banner. The short title stays in the step list.
+    pub fn set_page_heading(&self, id: AssistantPageId, heading: Option<&str>) -> Result<(), ToolkitError> {
+        if heading.is_some_and(|t| t.contains('\0')) { return Err(err(ErrorKind::InvalidText, "assistant: invalid text")); }
+        self.change_page(id, AssistantPageProperty::Heading, |p| {
+            if p.heading.as_deref() == heading { return false; }
+            p.heading = heading.map(str::to_owned);
+            true
+        })
+    }
+
+    pub fn page_heading(&self, id: AssistantPageId) -> Result<Option<String>, ToolkitError> {
+        self.page_field(id, |p| p.heading.clone())
     }
 
     pub fn set_page_has_padding(&self, id: AssistantPageId, has_padding: bool) -> Result<(), ToolkitError> {
-        let (wrapper, page) = {
+        let page = {
             let mut s = self.0.state.borrow_mut();
             let idx = s.index(id)?;
             let p = &mut s.pages[idx];
             if std::mem::replace(&mut p.has_padding, has_padding) == has_padding { return Ok(()); }
-            (p.wrapper.clone(), p.page.clone())
+            p.page.clone()
         };
-        Self::set_box_margin(&wrapper, if has_padding { self.0.options.page_padding } else { 0 })?;
+        if self.is_current(id) { self.update_page_layout()?; }
         self.notify_page(id, page, AssistantPageProperty::HasPadding);
         Ok(())
     }
@@ -605,16 +673,18 @@ impl Assistant {
     }
 
     fn set_page_image(&self, id: AssistantPageId, img: Option<Arc<ImagePixels>>, header: bool) -> Result<(), ToolkitError> {
-        let (old, page) = {
+        let page = {
             let mut s = self.0.state.borrow_mut();
             let idx = s.index(id)?;
             let p = &mut s.pages[idx];
             let slot = if header { &mut p.header_image } else { &mut p.side_image };
-            let same = match (&*slot, &img) { (None, None) => true, (Some(a), Some(b)) => Arc::ptr_eq(a, b), _ => false };
-            if same { return Ok(()); }
-            (std::mem::replace(slot, img), p.page.clone())
+            if slot.as_ref().map(Arc::as_ptr) == img.as_ref().map(Arc::as_ptr) { return Ok(()); }
+            *slot = img.clone();
+            p.page.clone()
         };
-        drop(old);
+        if self.is_current(id) && header == (self.layout() == AssistantLayout::Banner) {
+            self.set_artwork(img)?;
+        }
         self.notify_page(id, page, if header { AssistantPageProperty::HeaderImage } else { AssistantPageProperty::SideImage });
         Ok(())
     }
@@ -635,7 +705,6 @@ impl Assistant {
         };
         let button_member = self.is_button_object(obj).then(|| self.0.button_group.add_widget(&w).map_err(chrome)).transpose()?;
         self.0.state.borrow_mut().actions.push(ActionWidget { object: obj.clone(), admission, button_member });
-        if self.widget().get_mapped() { self.update_actions_size()?; }
         Ok(())
     }
 
@@ -652,7 +721,6 @@ impl Assistant {
             (ActionAdmission::Header(id), Some(h)) => { h.remove(*id).map_err(chrome)?; }
             _ => {}
         }
-        if self.widget().get_mapped() { self.update_actions_size()?; }
         Ok(action.object)
     }
 
@@ -660,108 +728,53 @@ impl Assistant {
         self.0.buttons.iter().find(|(a, _)| *a == action).expect("all assistant actions are constructed").1.clone()
     }
 
-    fn last_target_from(&self, mut index: i32) -> Option<AssistantPageId> {
-        let page_at = |i: i32| {
-            let s = self.0.state.borrow();
-            usize::try_from(i).ok().and_then(|i| s.pages.get(i)).map(|p| (p.id, p.page_type, p.complete))
-        };
-        for step in 0..self.n_pages() {
-            let (_, pt, complete) = page_at(index)?;
-            if pt != AssistantPageType::Content || (step > 0 && !complete) { return None; }
-            index = self.next_index(index);
-            match page_at(index) {
-                Some((id, AssistantPageType::Confirm | AssistantPageType::Summary, _)) => return (step > 0).then_some(id),
-                None => return None,
-                Some(_) => {}
-            }
-        }
-        None
-    }
-
-    fn update_actions_size(&self) -> Result<(), ToolkitError> {
-        let Some(_g) = BusyGuard::enter(&self.0.actions_busy) else { return Ok(()); };
-        let (pages, actions) = {
-            let s = self.0.state.borrow();
-            if s.current.is_none() { return Ok(()); }
-            (s.pages.iter().map(|p| p.page.widget_state()).collect::<Vec<_>>(), s.actions.clone())
-        };
-        let mut count = 0;
-        for (i, p) in pages.iter().enumerate() {
-            if !p.is_visible() { continue; }
-            let n = BASE_ACTIONS + i32::from(i > 0) + i32::from(self.last_target_from(i as i32).is_some());
-            count = count.max(n);
-        }
-        count += actions.iter().filter(|a| self.is_button_object(&a.object)).count() as i32;
-        let bw = self.button(AssistantAction::Cancel).widget().allocation().width;
-        self.0.action_area.widget().set_size_request(count * bw + (count - 1) * ACTION_SPACING, -1);
-        Ok(())
-    }
-
-    fn apply_button_policy(&self, page: &Page, committed: bool, has_history: bool) -> Result<(), ToolkitError> {
+    fn apply_button_policy(&self, kind: AssistantPageType, complete: bool, committed: bool, has_history: bool) -> Result<(), ToolkitError> {
         use AssistantAction as A;
         use AssistantPageType as P;
-        let sensitive: &[A] = match page.page_type {
-            P::Intro => &[A::Cancel, A::Forward],
-            P::Content | P::Progress => &[A::Cancel, A::Back, A::Forward],
-            P::Confirm => &[A::Cancel, A::Back, A::Apply],
-            P::Summary => &[A::Close],
-            P::Custom => &[],
-        };
-        for &a in sensitive {
-            let always = matches!(a, A::Cancel | A::Back) && page.page_type != P::Progress;
-            self.button(a).widget().set_sensitive(always || page.complete)?;
-        }
-        let default = match page.page_type {
-            P::Confirm => Some(A::Apply), P::Summary => Some(A::Close), P::Custom => None, _ => Some(A::Forward),
-        };
-        if let Some(d) = default { self.window().set_default_button(Some(&self.button(d)))?; }
-        let (back, fwd, apply, close, last) = match page.page_type {
-            P::Intro => (false, true, false, false, None),
-            P::Content => (true, true, false, false, None),
-            P::Confirm => (true, false, true, false, Some(false)),
-            P::Summary => (false, false, false, true, Some(false)),
-            P::Progress => {
-                let n = self.next_index(self.current_page());
-                (true, n >= 0 && (n as usize) < self.n_pages(), false, false, Some(false))
-            }
-            P::Custom => (false, false, false, false, Some(false)),
-        };
-        let last_vis = match last {
-            Some(v) => v,
-            None => {
-                self.button(A::Last).widget().set_sensitive(page.complete)?;
-                self.last_target_from(self.current_page()).is_some()
+        let primary = match kind {
+            P::Custom => None,
+            P::Summary => Some(A::Close),
+            P::Confirm => Some(A::Apply),
+            _ => {
+                let next = self.next_index(self.current_page());
+                if (0..self.n_pages() as i32).contains(&next) { Some(A::Forward) }
+                else if kind == P::Progress { None }
+                else { Some(A::Apply) }
             }
         };
-        let cancel = !committed && !matches!(page.page_type, P::Summary | P::Custom);
-        for (a, vis) in [
-            (A::Back, back && has_history), (A::Forward, fwd), (A::Apply, apply),
-            (A::Close, close), (A::Last, last_vis), (A::Cancel, cancel),
-        ] {
-            self.button(a).widget().set_visible(vis)?;
+        let navigation = !matches!(kind, P::Summary | P::Custom);
+        let unlocked = kind != P::Progress || complete;
+        for (action, button) in &self.0.buttons {
+            let (visible, sensitive) = match action {
+                A::Back => (navigation, has_history && unlocked),
+                A::Cancel => (navigation && !committed, unlocked),
+                _ => (Some(*action) == primary, complete),
+            };
+            button.widget().set_sensitive(sensitive)?;
+            button.widget().set_visible(visible)?;
         }
-        Ok(())
+        self.window().set_default_button(primary.map(|a| self.button(a)).as_ref())
     }
 
     pub fn update_buttons_state(&self) -> Result<(), ToolkitError> {
         let Some(_g) = BusyGuard::enter(&self.0.buttons_busy) else { return Ok(()); };
         let (page, committed, history) = {
             let s = self.0.state.borrow();
-            (s.current_page().cloned(), s.committed, !s.visited.is_empty())
+            (s.current_page().map(|p| (p.page_type,p.complete)), s.committed, !s.visited.is_empty())
         };
-        match page { Some(p) => self.apply_button_policy(&p, committed, history), None => Ok(()) }
+        match page { Some((kind, complete)) => self.apply_button_policy(kind, complete, committed, history), None => Ok(()) }
     }
 
     pub fn activate_action(&self, action: AssistantAction) -> Result<(), ToolkitError> {
         match action {
             AssistantAction::Back => self.previous_page(),
             AssistantAction::Forward => self.next_page(),
-            AssistantAction::Cancel => { self.emit(AssistantEventKind::Cancel, None); Ok(()) }
-            AssistantAction::Close => { self.emit(AssistantEventKind::Close, None); Ok(()) }
+            AssistantAction::Cancel => { self.emit(AssistantEventKind::Cancel); Ok(()) }
+            AssistantAction::Close => { self.emit(AssistantEventKind::Close); Ok(()) }
             AssistantAction::Apply => {
-                self.emit(AssistantEventKind::Apply, None);
+                self.emit(AssistantEventKind::Apply);
                 match self.next_page() {
-                    Err(ref e) if e.has_tag("assistant: flow broken") => { self.emit(AssistantEventKind::Close, None); Ok(()) }
+                    Err(ref e) if e.has_tag("assistant: flow broken") => { self.emit(AssistantEventKind::Close); Ok(()) }
                     r => r,
                 }
             }
@@ -774,9 +787,14 @@ impl Assistant {
     }
 
     pub fn escape(&self) -> Result<bool, ToolkitError> {
-        let cancel = self.0.state.borrow().current_page().is_some_and(|p| p.page_type != AssistantPageType::Progress || p.complete);
-        if cancel { self.emit(AssistantEventKind::Cancel, None); }
-        Ok(true)
+        for action in [AssistantAction::Cancel, AssistantAction::Close] {
+            let button = self.button(action);
+            if button.widget().is_visible() && button.widget().is_sensitive() {
+                self.activate_action(action)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     crate::signal_methods! {

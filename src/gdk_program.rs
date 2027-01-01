@@ -13,14 +13,54 @@ const ALL_BACKENDS: &str = "*";
 fn err_invalid_text() -> ToolkitError { ToolkitError::new(ErrorDomain::Native, ErrorKind::InvalidText, "gdk program: invalid text") }
 fn err_no_backend() -> ToolkitError { ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk program: no allowed backend") }
 
+/// Display protocol used by a session or a particular native display.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
-pub(crate) enum GdkBackendKind { Wayland, X11, Win32 }
+pub enum GdkBackendKind { Wayland, X11, Win32 }
 
 impl GdkBackendKind {
     pub const fn as_str(self) -> &'static str {
         match self { Self::Wayland => WAYLAND_BACKEND, Self::X11 => X11_BACKEND, Self::Win32 => WIN32_BACKEND }
     }
+
+    pub(crate) fn for_worker(worker: &crate::x11_worker::X11Worker) -> Self {
+        if worker.is_wayland() { Self::Wayland }
+        else if worker.is_win32() { Self::Win32 }
+        else { Self::X11 }
+    }
+}
+
+/// Whether the current desktop identifies itself as Hexface, including mixed
+/// desktop lists such as `Hexface:XFCE`. The login session is a fallback.
+pub fn is_hexface() -> bool {
+    for key in ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"] {
+        let Ok(value) = std::env::var(key) else { continue; };
+        if value.trim().is_empty() { continue; }
+        return value.split(':').any(|name| {
+            let name = name.trim();
+            name.eq_ignore_ascii_case("Hexface") || name.eq_ignore_ascii_case("hextk-xfce")
+        });
+    }
+    false
+}
+
+/// Desktop session type, or `None` for headless or unrecognized sessions.
+/// This reads the environment without connecting to a display. In particular,
+/// XWayland clients can have a Wayland session and an X11 display. Use
+/// [`GdkNativeDisplay::backend`](crate::gdk_desktop::GdkNativeDisplay::backend)
+/// for the actual connection, including any backend override or fallback.
+pub fn session_backend() -> Option<GdkBackendKind> {
+    use GdkBackendKind::{Wayland, Win32, X11};
+    if cfg!(windows) { return Some(Win32); }
+    if let Ok(session) = std::env::var("XDG_SESSION_TYPE") {
+        let session = session.trim();
+        if !session.is_empty() {
+            return [Wayland, X11].into_iter().find(|kind| session.eq_ignore_ascii_case(kind.as_str()));
+        }
+    }
+    let has = |key| std::env::var_os(key).is_some_and(|value| !value.is_empty());
+    if has("WAYLAND_DISPLAY") || has("WAYLAND_SOCKET") { Some(Wayland) }
+    else if has("DISPLAY") { Some(X11) }
+    else { None }
 }
 
 pub(crate) fn resolve_allowed_backends(allowed: &str, env_value: Option<&str>) -> Result<Vec<GdkBackendKind>, ToolkitError> {
@@ -451,37 +491,5 @@ fn default_class(name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{ErrorDomain, ErrorKind, GdkBackendKind, ToolkitError, resolve_allowed_backends};
-
-    #[test]
-    fn backend_resolution_respects_order_and_intersection() {
-        #[cfg(target_os = "linux")]
-        {
-            assert_eq!(resolve_allowed_backends("*", None).unwrap(), vec![GdkBackendKind::Wayland, GdkBackendKind::X11]);
-            assert_eq!(resolve_allowed_backends("*", Some("x11")).unwrap(), vec![GdkBackendKind::X11]);
-            assert_eq!(resolve_allowed_backends("*", Some("wayland")).unwrap(), vec![GdkBackendKind::Wayland]);
-            assert_eq!(resolve_allowed_backends("*", Some("x11,wayland")).unwrap(), vec![GdkBackendKind::X11, GdkBackendKind::Wayland]);
-            assert_eq!(resolve_allowed_backends("x11", Some("wayland,x11")).unwrap(), vec![GdkBackendKind::X11]);
-            assert_eq!(
-                resolve_allowed_backends("wayland", Some("x11")),
-                Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk program: no allowed backend"))
-            );
-            assert_eq!(
-                resolve_allowed_backends("*", Some("win32")),
-                Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk program: no allowed backend"))
-            );
-        }
-        #[cfg(target_os = "windows")]
-        {
-            assert_eq!(resolve_allowed_backends("*", None).unwrap(), vec![GdkBackendKind::Win32]);
-            assert_eq!(resolve_allowed_backends("*", Some("win32")).unwrap(), vec![GdkBackendKind::Win32]);
-            assert_eq!(resolve_allowed_backends("win32", Some("wayland,win32")).unwrap(), vec![GdkBackendKind::Win32]);
-        }
-        assert_eq!(GdkBackendKind::Win32.as_str(), "win32");
-        assert_eq!(
-            resolve_allowed_backends("*", Some("unknown")),
-            Err(ToolkitError::new(ErrorDomain::Native, ErrorKind::Unavailable, "gdk program: no allowed backend"))
-        );
-    }
-}
+#[path = "../tests/unit/gdk_program.rs"]
+mod tests;

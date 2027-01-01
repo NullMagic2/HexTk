@@ -53,6 +53,12 @@ hex-toolkit/
                            AT-SPI accessibility, app lifecycle, settings, and frame clock
 ```
 
+## Incremental rendering
+
+The [rendering roadmap](roadmaps/incremental_rendering.md) tracks RD01–RD08, the work to
+make local updates the default across HexTk. It defines separate checks for layout work,
+repaint regions, draw callbacks and native window presentations.
+
 ## Multithreading Architecture
 
 HexTk provides a pure-Rust, `#![deny(unsafe_code)]` concurrency architecture (documented in detail in [roadmaps/multithreading.md](roadmaps/multithreading.md)):

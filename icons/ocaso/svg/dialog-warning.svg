@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <title>Warning</title>
+  <defs>
+    <linearGradient id="face" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#f8d16c"/>
+      <stop offset="1" stop-color="#edb642"/>
+    </linearGradient>
+    <linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="0" y1="5" x2="0" y2="18">
+      <stop stop-color="#fff" stop-opacity=".57"/>
+      <stop offset=".45" stop-color="#fff" stop-opacity=".21"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <circle cx="24" cy="24" r="20" fill="url(#face)" stroke="#bc882b" stroke-width=".7"/>
+  <circle cx="24" cy="24" r="19" fill="none" stroke="url(#rim)" stroke-width="1.1"/>
+  <path d="M21.83 14.9C21.73 11.93 26.27 11.93 26.17 14.9L25.62 26.05C25.51 28.22 22.49 28.22 22.38 26.05Z" fill="#3b3022"/>
+  <circle cx="24" cy="33.1" r="2.25" fill="#3b3022"/>
+</svg>

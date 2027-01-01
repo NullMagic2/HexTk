@@ -747,10 +747,8 @@ impl WidgetState {
                 p.horizontal_expansion = WidgetExpansion { requested: *v, explicitly_set: true };
                 p.vertical_expansion = p.horizontal_expansion;
             })?,
-            ("has-focus" | "is-focus", V::Bool(v)) if *v => { self.grab_focus()?; }
-            ("has-focus" | "is-focus", V::Bool(_)) => {}
-            ("has-default", V::Bool(v)) if *v => { self.grab_default()?; }
-            ("has-default", V::Bool(_)) => {}
+            ("has-focus" | "is-focus", V::Bool(v)) => if *v { self.grab_focus()?; }
+            ("has-default", V::Bool(v)) => if *v { self.grab_default()?; }
             ("parent", V::Widget(Some(parent))) => {
                 let child = self.capture_owning_body()?;
                 let container = parent.capture_container_body()?.ok_or_else(unavail_err)?;

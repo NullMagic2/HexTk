@@ -1379,12 +1379,12 @@ impl CssComputedStyle {
                 || self.border_image != b.border_image || self.border_image_source != b.border_image_source
                 || self.outline != b.outline || self.icon_effect != b.icon_effect
                 || self.icon_transform != b.icon_transform || self.icon_source != b.icon_source
-                || self.icon_shadows != b.icon_shadows || self.text_shadows != b.text_shadows,
+                || self.icon_shadows != b.icon_shadows || self.text_shadows != b.text_shadows
+                || self.caret_color != b.caret_color || self.secondary_caret_color != b.secondary_caret_color
+                || self.text_decoration != b.text_decoration,
             alpha: self.opacity != b.opacity,
             font,
-            text: font || self.text_decoration != b.text_decoration || self.letter_spacing != b.letter_spacing
-                || self.font_features != b.font_features || self.color != b.color
-                || self.caret_color != b.caret_color || self.secondary_caret_color != b.secondary_caret_color,
+            text: font || self.letter_spacing != b.letter_spacing || self.font_features != b.font_features,
         }
     }
 
@@ -1506,6 +1506,7 @@ pub struct CssStylesheet {
     uses_sibling_nodes: bool,
     uses_sibling_position: bool,
     uses_opacity: bool,
+    pub(crate) styles_meter_children: bool,
 }
 
 impl Filter {
@@ -1610,7 +1611,11 @@ impl CssStylesheet {
         let uses_sibling_position = doc.rules.iter().any(|r| r.selectors.iter().any(Selector::uses_sibling_position));
         let uses_opacity = doc.rules.iter().any(|r| r.declarations.iter().any(|d| matches!(d, Declaration::Opacity(_))))
             || tables.keyframes.iter().any(|kf| kf.frames.iter().any(|(_, ds)| ds.iter().any(|d| matches!(d, Declaration::Opacity(_)))));
+        let styles_meter_children = doc.rules.iter().flat_map(|r| &r.selectors)
+            .any(|s| s.parts.iter().any(|p| p.name.as_deref() == Some("block"))
+                || s.parts.iter().rev().skip(1).any(|p| p.name.as_deref() == Some("levelbar")));
         let sheet = Self {
+            styles_meter_children,
             image_owner: owner,
             image_urls: Arc::from(tables.image_urls),
             images: Arc::from(tables.images),
@@ -2055,11 +2060,10 @@ fn resolve_css_cascade(
                     match decl {
                         Declaration::KeyBindings(_) | Declaration::Font(_) => {}
                         Declaration::Extra(id) => {
-                            if let Some(CssExtraValue { name: CssExtraName::Known(i), value }) = provider.extras.get(id.0) {
-                                if extra_winners[*i].is_none_or(|(old, _)| rank >= old) {
+                            if let Some(CssExtraValue { name: CssExtraName::Known(i), value }) = provider.extras.get(id.0)
+                                && extra_winners[*i].is_none_or(|(old, _)| rank >= old) {
                                     extra_winners[*i] = Some((rank, value));
                                 }
-                            }
                         }
                         Declaration::BoxShadow(v) => set(BOX_SHADOW, Value::BoxShadow(v)),
                         Declaration::IconShadow(v) => set(ICON_SHADOW, Value::IconShadow(v)),
@@ -2143,11 +2147,10 @@ fn resolve_css_cascade(
             _ => inherited_size,
         };
         let modifier_size = overrides.and_then(|o| o.get(depth - 1)).and_then(Option::as_ref).and_then(|o| o.font_size);
-        if modifier_size.is_none() {
-            if let Some(legacy) = cur_input.and_then(|i| i.font.legacy_size) {
+        if modifier_size.is_none()
+            && let Some(legacy) = cur_input.and_then(|i| i.font.legacy_size) {
                 font_size = legacy.pixels(dpi)?;
             }
-        }
         let lengths = CssLengthContext { font_size, default_size: default_font_size, dpi };
         let mut border_styles = [CssBorderStyle::None; BOX_SIDES];
         let mut border_widths = [0.0; BOX_SIDES];
@@ -2312,11 +2315,10 @@ fn resolve_css_cascade(
             Some(Winner { rank, value: Value::IconSource(id) }) => {
                 let sheet = providers[rank.provider];
                 match &sheet.icon_sources[id.0] {
-                    CssIconSourceValue::Builtin => builtin_icon,
                     CssIconSourceValue::None => None,
                     CssIconSourceValue::Image(_) => Some(CssIconSource::Image(CssIconImageReference { owner: sheet.image_owner, index: id.0, color })),
                     CssIconSourceValue::Inherit if depth > 1 => result.icon_source,
-                    CssIconSourceValue::Inherit => builtin_icon,
+                    CssIconSourceValue::Builtin | CssIconSourceValue::Inherit => builtin_icon,
                 }
             }
             _ => builtin_icon,
@@ -3912,9 +3914,8 @@ fn css_font_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, quoted:
         scalar = scalar * 16 + d;
         chars.next();
     }
-    if chars.peek().is_some_and(|c| css_font_space(*c)) {
-        if chars.next() == Some('\r') && chars.peek() == Some(&'\n') { chars.next(); }
-    }
+    if chars.peek().is_some_and(|c| css_font_space(*c))
+        && chars.next() == Some('\r') && chars.peek() == Some(&'\n') { chars.next(); }
     Ok(Some(char::from_u32(scalar).filter(|c| *c != '\0').unwrap_or('\u{fffd}')))
 }
 

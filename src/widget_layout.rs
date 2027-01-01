@@ -162,11 +162,10 @@ impl WidgetLayoutProperties {
             align = match align { WidgetAlignment::Start => WidgetAlignment::End, WidgetAlignment::End => WidgetAlignment::Start, o => o };
         }
         match align {
-            WidgetAlignment::Fill | WidgetAlignment::Baseline => {}
             WidgetAlignment::Start => size = size.min(natural),
             WidgetAlignment::End if size > natural => { position += size - natural; size = natural; }
             WidgetAlignment::Center if size > natural => { position += (size - natural) / 2; size = natural; }
-            WidgetAlignment::End | WidgetAlignment::Center => {}
+            _ => {}
         }
         let n = |v: i64| i32::try_from(v).map_err(|_| overflow());
         Ok(WidgetAxisAllocation {

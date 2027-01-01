@@ -237,6 +237,10 @@ impl VectorImagePaint {
     pub const fn crop(&self) -> PixelRect { self.crop }
     pub const fn extend(&self) -> VectorImageExtend { self.extend }
     pub const fn filter(&self) -> VectorImageFilter { self.filter }
+    pub(crate) fn is_pixel_copy_at(&self, x: f64, y: f64) -> bool {
+        self.filter == VectorImageFilter::Nearest && self.crop == self.pixels.dimensions().bounds()
+            && self.inverse.coefficients() == [1., 0., 0., 1., -x, -y]
+    }
     pub const fn interpolation(&self) -> VectorImageInterpolation { self.interpolation }
     pub fn transformed(&self, tf: VectorTransform) -> Result<Self, ToolkitError> { Ok(Self { inverse: tf.inverse()?.then(self.inverse)?, ..self.clone() }) }
 }

@@ -257,6 +257,7 @@ pub struct Inner {
     focus_history: RefCell<BTreeMap<StackChildId, WeakWidgetState>>,
     outgoing_raster: RefCell<Option<PageRaster>>,
     frozen_children: RefCell<Vec<(StackChildId, Vec<StackChildPropertyNotification>)>>,
+    embedded: bool,
     native: RefCell<Option<StackNativeWindows>>,
 }
 
@@ -327,11 +328,11 @@ fn finish_transition(s: &mut StackSnapshot) {
 fn switch_page(s: &mut StackSnapshot, req: Option<StackChildId>, tr: StackTransitionType, owner_vis: bool) -> Intents {
     let next = req.or_else(|| s.children.iter().find(|c| c.public_visible).map(|c| c.id));
     if next == s.visible_child { return Intents::default(); }
-    let out = s.outgoing_child.take();
-    set_flag(s, out, false);
-    s.outgoing_size = None;
+    finish_transition(s);
     let prev = s.selected().map(|c| (c.id, c.allocated_size));
-    if owner_vis {
+    let animate = owner_vis && prev.is_some() && s.mapped && s.animations_enabled
+        && tr != StackTransitionType::None && s.duration_ms != 0;
+    if animate {
         s.outgoing_child = prev.map(|(id, _)| id);
         s.outgoing_size = prev.map(|(_, sz)| sz);
     } else {
@@ -342,7 +343,7 @@ fn switch_page(s: &mut StackSnapshot, req: Option<StackChildId>, tr: StackTransi
     let pos = |id: Option<StackChildId>| id.and_then(|id| s.children.iter().position(|c| c.id == id));
     let earlier = pos(next).zip(pos(s.outgoing_child)).map(|(n, o)| n < o);
     let h = s.horizontal_homogeneous && s.vertical_homogeneous;
-    Intents { resize: !h, allocate: h, draw: true, transition: Some((tr.resolve(earlier, s.direction), s.duration_ms)), ..Intents::default() }
+    Intents { resize: !h, allocate: h, draw: true, transition: animate.then(|| (tr.resolve(earlier, s.direction), s.duration_ms)), ..Intents::default() }
 }
 
 fn start_transition(s: &mut StackSnapshot, tr: StackTransitionType, dur_ms: u32, anim: bool) -> Intents {
@@ -385,10 +386,16 @@ fn collect_notifications(before: &StackSnapshot, after: &StackSnapshot, kind: St
 }
 
 impl Stack {
-    pub fn new() -> Self {
+    pub fn new() -> Self { Self::build(false) }
+
+    // Fixed, instant page switches can share the parent surface. No view or
+    // moving bin window is needed, and page coordinates stay parent-relative.
+    pub(crate) fn embedded() -> Self { Self::build(true) }
+
+    fn build(embedded: bool) -> Self {
         let stack = Self {
             inner: Rc::new_cyclic(|weak| Inner {
-                tick: Cell::new(None),
+                embedded, tick: Cell::new(None),
                 widget: WidgetState::with_class(Rc::new(StackWidgetClass(weak.clone()))),
                 state: RefCell::new(State {
                     owner: OwnerId::new(), next_child: 0, last_observed_ns: None, handlers: BTreeMap::new(),
@@ -435,7 +442,8 @@ impl Stack {
     pub fn transition_duration(&self) -> u32 { self.read(|s| s.duration_ms) }
     fn transition_running(&self) -> bool { self.read(|s| s.animation.is_some()) }
     pub fn visible_child(&self) -> Option<StackChildSnapshot> { self.snapshot().selected().cloned() }
-    pub fn visible_child_name(&self) -> Option<String> { self.visible_child().and_then(|c| c.name) }
+    pub(crate) fn visible_child_id(&self) -> Option<StackChildId> { self.inner.state.borrow().snapshot.visible_child }
+    pub fn visible_child_name(&self) -> Option<String> { self.inner.state.borrow().snapshot.selected()?.name.clone() }
     pub fn child_by_name(&self, name: &str) -> Option<StackChildSnapshot> { self.snapshot().child_by_name(name).cloned() }
 
     pub fn child_property(&self, id: StackChildId, property: StackChildProperty) -> Result<StackChildPropertyValue, ToolkitError> {
@@ -511,9 +519,10 @@ impl Stack {
         for (w, ch) in in_f { w.emit_child_visible_change(ch); }
         if let Some((id, page)) = focus_page { self.restore_focus(id, &page); }
         if !self.widget().is_destroyed() {
-            if d.intents.resize { let _ = self.widget().queue_resize(); }
-            else if d.intents.allocate { let _ = self.widget().queue_allocate(); }
-            if d.intents.draw { let _ = self.widget().queue_draw(); }
+            let w = self.widget();
+            let layout = d.intents.resize || d.intents.allocate;
+            if layout { let _ = w.queue_layout_request(d.intents.resize); }
+            if d.intents.draw || (layout && w.get_realized()) { let _ = w.queue_draw(); }
             let _ = self.synchronize_frame_tick();
             if d.kind == StackChangeKind::Progress { let _ = self.move_native_bin(); }
         }
@@ -910,7 +919,7 @@ impl Stack {
         let mut sizes = Vec::new();
         for p in &g.pages {
             let c = snap.child(p.child).ok_or_else(missing_child)?;
-            let b = p.dispatch;
+            let b = if self.inner.embedded { p.parent_bounds } else { p.dispatch };
             c.widget.size_allocate(GdkRectangle { x: narrow(b.x())?, y: narrow(b.y())?, width: b.width() as i32, height: b.height() as i32 })?;
             let a = c.widget.allocation();
             sizes.push((c.id, StackChildSize { width: (a.width.max(0) as u32).min(MAX_PIXEL_COUNT), height: (a.height.max(0) as u32).min(MAX_PIXEL_COUNT) }));
@@ -1197,6 +1206,14 @@ impl StackWidgetClass {
 }
 
 impl WidgetClass for StackWidgetClass {
+    // The bin places pages in content-local coordinates. Use the same origin
+    // for child damage and input translation as for offscreen drawing.
+    fn raster_child_window_origin(&self, w: &WidgetState, _: &WidgetState) -> Option<crate::widget::WidgetWindowOrigin> {
+        if self.0.upgrade()?.embedded { return Some(Default::default()); }
+        let content = CssBoxExtents::of(w).ok()?.content_box(w.allocation());
+        Some(crate::widget::WidgetWindowOrigin { x: content.x, y: content.y })
+    }
+
     fn get_request_mode(&self, _: &WidgetState) -> WidgetRequestMode {
         let Ok(owner) = self.owner() else { return WidgetRequestMode::ConstantSize };
         let (mut hfw, mut wfh) = (0usize, 0usize);
@@ -1216,7 +1233,10 @@ impl WidgetClass for StackWidgetClass {
     fn size_allocate(&self, w: &WidgetState, rect: GdkRectangle, _: i32) -> Result<(), ToolkitError> {
         let o = self.owner()?; w.set_allocation(rect)?; o.allocate_widgets(rect)
     }
-    fn realize(&self, _: &WidgetState) -> Result<(), ToolkitError> { self.owner()?.realize_native() }
+    fn realize(&self, w: &WidgetState) -> Result<(), ToolkitError> {
+        let stack = self.owner()?;
+        if stack.inner.embedded { w.realize_default() } else { stack.realize_native() }
+    }
     fn map<'a>(&'a self, w: &'a WidgetState) -> WidgetNativeClassFuture<'a> {
         Box::pin(async move {
             let req = w.map_container_default().await?;
@@ -1224,7 +1244,6 @@ impl WidgetClass for StackWidgetClass {
             if let Some((view, _)) = o.native_windows() { view.show().await?; }
             o.set_mapped(true)?;
             w.queue_allocate()?;
-            w.queue_draw()?;
             Ok(req)
         })
     }
@@ -1256,7 +1275,7 @@ impl WidgetClass for StackWidgetClass {
         clipped.context.clip = clip;
         // Page allocations are relative to the bin. Native propagation includes
         // its offset, while an offscreen surface has no bin window.
-        if o.native_windows().is_none() {
+        if !o.inner.embedded && o.native_windows().is_none() {
             clipped.context = clipped.context.translated(content.x(), content.y())?;
         }
         draw_container_children(&clipped)

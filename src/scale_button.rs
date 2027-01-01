@@ -7,26 +7,27 @@ use crate::box_layout::BoxOrientation;
 use crate::context::{RuntimeTimer, WeakRuntimeTimingService};
 use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::event_controller::{ControllerError, EventController, EventControllerClass};
-use crate::gdk_event::{GdkEvent, GdkScrollDirection};
+use crate::gdk_event::{GDK_BUTTON_MIDDLE, GdkEvent, GdkEventMask, GdkScrollDirection};
 use crate::icon_set::{IconSize, IconSizes};
-use crate::image::Image;
-use crate::popover::Popover;
+use crate::image::{ButtonSymbol, Image};
+use crate::popover::{Popover, PopoverPosition};
 use crate::scale::{Scale, ScaleChangeKind};
 use crate::signal::{HandlerId, Signal};
-use crate::widget::{Button, ButtonRelief, WidgetChange, WidgetError, WidgetEventKind, WidgetState};
-use crate::widget_box::{WidgetBox, WidgetBoxChildId, WidgetBoxPack, WidgetBoxPacking};
+use crate::widget::{Button, Label, WidgetChange, WidgetError, WidgetEventKind, WidgetState, WidgetStateFlags};
+use crate::widget_layout::{WidgetAlignment, WidgetLayoutAxis};
+use crate::widget_box::{WidgetBox, WidgetBoxChildId};
 use crate::widget_object::{OwnedWidget, WidgetActivationConnection, WidgetActivationObserver, WidgetObject};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::{Rc, Weak};
 
 const PAGE_STEP_MULTIPLIER: f64 = 10.0;
 const CLICK_TIMEOUT_MS: u64 = 250;
-const SCALE_SIZE: i32 = 100;
+const SCALE_SIZE: i32 = 148;
+const DEFAULT_ICON: &str = "scale-symbolic";
 const POPUP_KEYS: [u32; 5] = [0x20, 0xff80, 0xff0d, 0xfe34, 0xff8d];
 const POPDOWN_KEY: u32 = 0xff1b;
-const SCALE_BUTTON_PROPERTIES: [&str; 5] = ["adjustment", "value", "icons", "size", "use-symbolic"];
-const BOX_SPACING: i16 = 4;
-const VOLUME_EPSILON: f64 = 1e-10;
+const SCALE_BUTTON_PROPERTIES: [&str; 6] = ["adjustment", "value", "icons", "size", "orientation", "use-symbolic"];
+const BOX_SPACING: i16 = 8;
 const VOLUME_ICONS: [&str; 4] = ["audio-volume-muted", "audio-volume-high", "audio-volume-low", "audio-volume-medium"];
 const VOLUME_SYMBOLIC_ICONS: [&str; 4] = ["audio-volume-muted-symbolic", "audio-volume-high-symbolic", "audio-volume-low-symbolic", "audio-volume-medium-symbolic"];
 
@@ -45,7 +46,7 @@ pub trait ScaleButtonIcons {
     }
 }
 
-struct State { icons: Vec<String>, size: IconSize, orientation: BoxOrientation, selected_icon: Option<String> }
+struct State { icons: Vec<String>, size: IconSize, selected_icon: Option<String> }
 
 struct Inner {
     button: Button, scale: Scale, plus: Button, minus: Button, popup: Popover, image: Image,
@@ -77,6 +78,8 @@ impl Drop for Inner {
     }
 }
 
+/// A compact button that opens a native scale with decrease and increase buttons.
+/// The wheel changes the value by one step. The end buttons use the page increment.
 #[derive(Clone)]
 pub struct ScaleButton(Rc<Inner>);
 
@@ -104,45 +107,58 @@ fn with_button(weak: &Weak<Inner>, f: impl FnOnce(&ScaleButton) -> Result<(), To
 }
 
 impl ScaleButton {
-    pub fn new(size: i32, min: f64, max: f64, step: f64, icons: &[String], provider: Option<Rc<dyn ScaleButtonIcons>>) -> Result<Self, ToolkitError> {
-        let adj = Adjustment::new(min, min, max, step, step * PAGE_STEP_MULTIPLIER, 0.0).map_err(source)?;
-        Self::with_class(size, adj, icons, provider)
+    /// Create a vertical scale button with a theme-colored sliders icon.
+    pub fn with_range(min: f64, max: f64, step: f64) -> Result<Self, ToolkitError> {
+        Self::new(IconSize::BUTTON.0, min, max, step, &[], None)
     }
 
-    fn with_class(size: i32, adj: Adjustment, icons: &[String], provider: Option<Rc<dyn ScaleButtonIcons>>) -> Result<Self, ToolkitError> {
+    pub fn new(size: i32, min: f64, max: f64, step: f64, icons: &[String], provider: Option<Rc<dyn ScaleButtonIcons>>) -> Result<Self, ToolkitError> {
+        if min >= max || step <= 0. {
+            return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::InvalidArgument, "scale button: invalid range or step"));
+        }
+        let adj = Adjustment::new(min, min, max, step, step * PAGE_STEP_MULTIPLIER, 0.0).map_err(source)?;
         let size = scale_button_icon_size(size)?;
-        let button = Button::new("");
+        let button = Button::new_empty();
         button.widget().set_constructed_type("GtkScaleButton", "button");
         let scale = Scale::new(BoxOrientation::Vertical, Some(adj)).map_err(source)?;
         scale.set_draw_value(false).map_err(source)?;
         scale.set_inverted(true);
+        scale.widget().get_style_context()?.add_class("popup-scale")?;
         scale.widget().set_size_request(-1, SCALE_SIZE);
-        button.set_relief(ButtonRelief::None)?;
         button.set_focus_on_click(false)?;
-        button.widget().get_style_context().map_err(source)?.add_class("scale").map_err(source)?;
-        let step_btn = |icon: &str| -> Result<Button, ToolkitError> {
-            let b = Button::new("");
-            let img = Image::new();
-            img.set_from_icon_name(Some(icon), IconSize::BUTTON).map_err(source)?;
-            img.widget().set_visible(true)?;
+        button.set_always_show_image(true)?;
+        let trigger = button.widget();
+        trigger.set_events(trigger.get_events().union(GdkEventMask::SCROLL).union(GdkEventMask::SMOOTH_SCROLL))?;
+        trigger.get_style_context()?.add_class("scale")?;
+        trigger.get_accessible().map_err(source)?.set_name(Some("Adjust value"));
+        let step_btn = |icon: &str, name: &str| -> Result<Button, ToolkitError> {
+            let b = Button::new_empty();
+            let img = Image::new_from_icon_name(Some(icon), IconSize::MENU, Rc::new(ButtonSymbol))?;
+            img.widget().show()?;
             b.set_image(Some(&img))?;
-            b.set_relief(ButtonRelief::None)?;
+            b.widget().get_style_context()?.add_class("scale-step")?;
+            b.widget().set_alignment(WidgetLayoutAxis::Horizontal, WidgetAlignment::Center);
+            b.widget().set_alignment(WidgetLayoutAxis::Vertical, WidgetAlignment::Center);
+            b.widget().get_accessible().map_err(source)?.set_name(Some(name));
             Ok(b)
         };
-        let (plus, minus) = (step_btn("list-add-symbolic")?, step_btn("list-remove-symbolic")?);
+        let plus = step_btn("list-add-symbolic", "Increase")?;
+        let minus = step_btn("list-remove-symbolic", "Decrease")?;
         let body = WidgetBox::new(BoxOrientation::Vertical, BOX_SPACING);
         for c in [&plus.widget(), &scale.widget(), &minus.widget()] { c.set_visible(true)?; }
         let plus_child = body.pack_start(OwnedWidget::new(plus.clone()), false, true, 0).map_err(source)?;
         body.pack_start(OwnedWidget::new(scale.clone()), true, true, 0).map_err(source)?;
-        let minus_child = body.pack_end(OwnedWidget::new(minus.clone()), false, true, 0).map_err(source)?;
+        let minus_child = body.pack_start(OwnedWidget::new(minus.clone()), false, true, 0).map_err(source)?;
+        body.set_border_width(3);
         body.widget().set_visible(true)?;
-        let popup = Popover::new(Some(&button.widget())).map_err(source)?;
+        let popup = Popover::new(Some(&button.widget()))?;
+        popup.widget().get_style_context()?.add_class("scale-popup")?;
         popup.set_child(Some(&OwnedWidget::new(body.clone()))).map_err(source)?;
         let res = Self(Rc::new(Inner {
             button, scale, plus, minus, popup, image: Image::new(), body, plus_child, minus_child,
             events: RefCell::new(Vec::new()), timing: RefCell::new(None), timing_controller: RefCell::new(None),
             repeat: RefCell::new(None), direction: Cell::new(0.0),
-            state: RefCell::new(State { icons: icons.to_vec(), size, orientation: BoxOrientation::Vertical, selected_icon: None }),
+            state: RefCell::new(State { icons: icons.to_vec(), size, selected_icon: None }),
             handlers: RefCell::new(Vec::new()), icons: provider, icon_sizes: IconSizes::new(),
             changed: Signal::new(), popup_signal: Signal::new(), popup_after: Signal::new(),
             popdown_signal: Signal::new(), popdown_after: Signal::new(), error: RefCell::new(None),
@@ -170,9 +186,19 @@ impl ScaleButton {
             }))?;
             res.0.handlers.borrow_mut().push((child, h));
         }
-        res.install_step_repeat()?;
+        res.install_input()?;
         let w = Rc::downgrade(&res.0);
-        let h = res.0.button.connect_clicked(move |_| with_button(&w, ScaleButton::popup_default))?;
+        res.0.popup.connect_closed(move |_| {
+            with_button(&w, |b| {
+                drop(b.0.repeat.take());
+                b.widget().unset_state_flags(WidgetStateFlags::CHECKED)?;
+                Ok(())
+            });
+        });
+        let w = Rc::downgrade(&res.0);
+        let h = res.0.button.connect_clicked(move |_| with_button(&w, |b| {
+            if b.0.popup.widget().is_visible() { b.popdown() } else { b.popup() }
+        }))?;
         res.0.handlers.borrow_mut().push((res.0.button.clone(), h));
         res.refresh_icon()?;
         res.sync_sensitivity()?;
@@ -185,17 +211,25 @@ impl ScaleButton {
     pub fn get_value(&self) -> f64 { self.get_adjustment().get_value() }
     pub fn get_minus_button(&self) -> Button { self.0.minus.clone() }
     pub fn get_plus_button(&self) -> Button { self.0.plus.clone() }
+    pub fn get_scale(&self) -> Scale { self.0.scale.clone() }
+    pub fn take_error(&self) -> Option<ToolkitError> { self.0.error.take().or_else(|| self.0.popup.take_error()) }
     pub fn get_popup(&self) -> Popover { self.0.popup.clone() }
-    pub fn get_orientation(&self) -> BoxOrientation { self.0.state.borrow().orientation }
+    pub fn get_popup_position(&self) -> PopoverPosition { self.0.popup.get_position() }
+
+    /// Set the preferred side of the button, independently of the scale axis.
+    /// The popover may flip to stay within the window.
+    pub fn set_popup_position(&self, side: PopoverPosition) -> Result<(), ToolkitError> {
+        self.0.popup.set_position(side)
+    }
+
+    pub fn get_orientation(&self) -> BoxOrientation { self.0.body.orientation() }
     pub fn selected_icon(&self) -> Option<String> { self.0.state.borrow().selected_icon.clone() }
     pub fn get_icon_size(&self) -> IconSize { self.0.state.borrow().size }
     fn notify(&self, prop: &'static str) { self.widget().notify_property(prop); }
 
     pub fn set_value(&self, v: f64) -> Result<(), ToolkitError> {
         self.widget().ensure_live()?;
-        self.0.scale.set_value(v).map_err(source)?;
-        self.notify("value");
-        Ok(())
+        self.0.scale.set_value(v).map_err(source)
     }
     pub fn set_adjustment(&self, adj: Option<Adjustment>) -> Result<(), ToolkitError> {
         let adj = match adj { Some(a) => a, None => Adjustment::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0).map_err(source)? };
@@ -207,6 +241,7 @@ impl ScaleButton {
     }
     pub fn set_icons(&self, icons: &[String]) -> Result<(), ToolkitError> {
         self.widget().ensure_live()?;
+        if self.0.state.borrow().icons == icons { return Ok(()); }
         self.0.state.borrow_mut().icons = icons.to_vec();
         self.refresh_icon()?;
         self.notify("icons");
@@ -216,7 +251,11 @@ impl ScaleButton {
         let size = scale_button_icon_size(size)?;
         self.widget().ensure_live()?;
         if self.0.state.borrow().size == size { return Ok(()); }
-        self.0.state.borrow_mut().size = size;
+        {
+            let mut state = self.0.state.borrow_mut();
+            state.size = size;
+            state.selected_icon = None;
+        }
         self.refresh_icon()?;
         self.notify("size");
         Ok(())
@@ -224,13 +263,10 @@ impl ScaleButton {
     pub fn set_orientation(&self, o: BoxOrientation) -> Result<(), ToolkitError> {
         self.widget().ensure_live()?;
         if self.get_orientation() == o { return Ok(()); }
-        self.0.state.borrow_mut().orientation = o;
         self.0.body.set_orientation(o).map_err(source)?;
         let vert = o == BoxOrientation::Vertical;
-        let (p, m) = if vert { (WidgetBoxPack::Start, WidgetBoxPack::End) } else { (WidgetBoxPack::End, WidgetBoxPack::Start) };
-        for (c, pack) in [(self.0.plus_child, p), (self.0.minus_child, m)] {
-            self.0.body.set_child_packing(c, WidgetBoxPacking { expand: false, fill: true, padding: 0, pack }).map_err(source)?;
-        }
+        self.0.body.reorder_child(self.0.plus_child, if vert { 0 } else { 2 })?;
+        self.0.body.reorder_child(self.0.minus_child, if vert { 2 } else { 0 })?;
         self.0.scale.set_orientation(o);
         let (w, h) = if vert { (-1, SCALE_SIZE) } else { (SCALE_SIZE, -1) };
         self.0.scale.widget().set_size_request(w, h);
@@ -241,30 +277,45 @@ impl ScaleButton {
 
     fn refresh_icon(&self) -> Result<(), ToolkitError> {
         self.widget().ensure_live()?;
-        let (icons, size) = { let s = self.0.state.borrow(); (s.icons.clone(), s.size) };
         let n = self.get_adjustment().snapshot();
-        let name = select_icon(&icons, n.lower, n.upper, n.value).to_owned();
-        let (w, h) = if size == IconSize::INVALID { (0, 0) } else { self.0.icon_sizes.lookup(size).ok_or_else(invalid_size)? };
-        let req = ScaleButtonIconRequest { name: &name, size, width: w, height: h };
-        let img = match &self.0.icons {
-            Some(p) => p.resolve_request(&req)?,
-            None => { self.0.image.set_from_icon_name(Some(&name), size).map_err(source)?; Some(self.0.image.clone()) }
+        let (name, size) = {
+            let state = self.0.state.borrow();
+            let icon = select_icon(&state.icons, n.lower, n.clamped_value(n.upper), n.value);
+            if state.selected_icon.as_deref() == Some(icon) { return Ok(()); }
+            (icon.to_owned(), state.size)
         };
-        if let Some(i) = &img { i.widget().set_visible(true)?; }
-        let installed = match (self.0.button.image(), &img) {
-            (Some(c), Some(i)) => c.widget().shares_state_with(&i.widget()),
-            (None, None) => true,
-            _ => false,
+        let supplied = if let Some(provider) = &self.0.icons {
+            let (width, height) = if size == IconSize::INVALID { (0, 0) } else { self.0.icon_sizes.lookup(size).ok_or_else(invalid_size)? };
+            provider.resolve_request(&ScaleButtonIconRequest { name: &name, size, width, height })?
+        } else { None };
+        let image = if let Some(image) = supplied {
+            image
+        } else {
+            let icon = match name.as_str() {
+                n if VOLUME_SYMBOLIC_ICONS.contains(&n) => n,
+                "" | "image-missing" => DEFAULT_ICON,
+                n if self.0.icons.is_none() => n,
+                n => VOLUME_ICONS.iter().position(|v| *v == n).map_or(DEFAULT_ICON, |i| VOLUME_SYMBOLIC_ICONS[i]),
+            };
+            let builtin = icon == DEFAULT_ICON || VOLUME_SYMBOLIC_ICONS.contains(&icon);
+            let image = &self.0.image;
+            if builtin != image.icon_provider().is_some() {
+                image.set_icon_provider(builtin.then(|| Rc::new(ButtonSymbol) as Rc<dyn crate::image::ImageIconProvider>))?;
+            }
+            image.set_from_icon_name(Some(icon), if size == IconSize::INVALID { IconSize::BUTTON } else { size })?;
+            image.clone()
         };
-        if !installed { self.0.button.set_image(img.as_ref())?; }
-        self.0.button.set_always_show_image(true)?;
+        image.widget().show()?;
+        if !self.0.button.image().is_some_and(|i| i.widget().shares_state_with(&image.widget())) {
+            self.0.button.set_image(Some(&image))?;
+        }
         self.0.state.borrow_mut().selected_icon = Some(name);
         Ok(())
     }
 
     fn sync_sensitivity(&self) -> Result<(), ToolkitError> {
         let n = self.get_adjustment().snapshot();
-        self.0.plus.widget().set_sensitive(n.value < n.upper)?;
+        self.0.plus.widget().set_sensitive(n.value < n.clamped_value(n.upper))?;
         self.0.minus.widget().set_sensitive(n.lower < n.value)?;
         Ok(())
     }
@@ -286,7 +337,10 @@ impl ScaleButton {
     }
     pub(crate) fn popup_default(&self) -> Result<(), ToolkitError> {
         self.widget().ensure_interactive()?;
-        self.0.popup.popup().map_err(source)
+        self.0.popup.popup()?;
+        self.widget().set_state_flags(WidgetStateFlags::CHECKED, false)?;
+        self.0.scale.widget().grab_focus()?;
+        Ok(())
     }
     pub fn popdown(&self) -> Result<(), ToolkitError> {
         self.widget().ensure_live()?;
@@ -297,15 +351,18 @@ impl ScaleButton {
     }
     pub(crate) fn popdown_default(&self) -> Result<(), ToolkitError> {
         self.widget().ensure_live()?;
-        drop(self.0.repeat.take());
-        self.0.popup.popdown().map_err(source)
+        self.0.popup.popdown()
     }
 
-    fn install_step_repeat(&self) -> Result<(), ToolkitError> {
+    fn install_input(&self) -> Result<(), ToolkitError> {
         let mut events = Vec::new();
         for (c, dir) in [(self.0.plus.widget().clone(), 1.0), (self.0.minus.widget().clone(), -1.0)] {
             let w1 = Rc::downgrade(&self.0);
-            let p = c.connect_specific_event(WidgetEventKind::ButtonPress, move |_| { with_button(&w1, |b| b.start_repeat(dir)); true })?;
+            let p = c.connect_specific_event(WidgetEventKind::ButtonPress, move |ev| {
+                if ev.event.get_button() != Some(1) { return false; }
+                with_button(&w1, |b| b.start_repeat(dir));
+                true
+            })?;
             let w2 = Rc::downgrade(&self.0);
             let r = c.connect_specific_event(WidgetEventKind::ButtonRelease, move |_| { if let Some(i) = w2.upgrade() { drop(i.repeat.take()); } true })?;
             events.push((c.clone(), p)); events.push((c, r));
@@ -315,11 +372,16 @@ impl ScaleButton {
         let scroll = widget.connect_specific_event(WidgetEventKind::Scroll, move |ev| {
             let mut ok = false; with_button(&w, |b| { ok = b.scroll(&ev.event)?; Ok(()) }); ok
         })?;
-        let w = Rc::downgrade(&self.0);
-        let keys = widget.connect_specific_event(WidgetEventKind::KeyPress, move |ev| {
-            let mut ok = false; with_button(&w, |b| { ok = b.key_binding(&ev.event)?; Ok(()) }); ok
-        })?;
-        events.push((widget.clone(), scroll)); events.push((widget.clone(), keys));
+        events.push((widget.clone(), scroll));
+        for target in [&widget, &self.0.scale.widget(), &self.0.popup.widget()] {
+            let w = Rc::downgrade(&self.0);
+            let keys = target.connect_specific_event(WidgetEventKind::KeyPress, move |ev| {
+                let mut handled = false;
+                with_button(&w, |b| { handled = b.key_binding(&ev.event)?; Ok(()) });
+                handled
+            })?;
+            events.push((target.clone(), keys));
+        }
         self.0.events.borrow_mut().extend(events);
         let ctrl = EventController::with_class(&widget, Rc::new(ScaleButtonTiming(Rc::downgrade(&self.0)))).map_err(source)?;
         self.0.timing_controller.replace(Some(ctrl));
@@ -341,29 +403,46 @@ impl ScaleButton {
     }
     fn repeat_step(&self) -> Result<bool, ToolkitError> {
         let n = self.get_adjustment().snapshot();
-        let v = self.get_value() + self.0.direction.get();
-        let (v, more) = if v <= n.lower { (n.lower, false) } else if v > n.upper { (n.upper, false) } else { (v, true) };
+        let v = n.clamped_value(n.value + self.0.direction.get());
         self.set_value(v)?;
-        Ok(more)
+        Ok(v != n.value && v > n.lower && v < n.clamped_value(n.upper))
     }
 
     fn key_binding(&self, ev: &GdkEvent) -> Result<bool, ToolkitError> {
         let mods = ACCEL_SHIFT | ACCEL_CONTROL | ACCEL_ALT | ACCEL_MOD4 | ACCEL_SUPER | ACCEL_HYPER | ACCEL_META;
-        let (Some(key), 0) = (ev.get_keyval(), ev.get_state().unwrap_or(0) & mods) else { return Ok(false); };
-        if POPUP_KEYS.contains(&key) { self.popup()?; return Ok(true); }
-        if key == POPDOWN_KEY { self.popdown()?; return Ok(true); }
-        Ok(false)
+        let Some(key) = ev.get_keyval() else { return Ok(false); };
+        let state = ev.get_state().unwrap_or(0) & mods;
+        if state != 0 && !(key == 0x2b && state == ACCEL_SHIFT) { return Ok(false); }
+        let open = self.0.popup.widget().is_visible();
+        if POPUP_KEYS.contains(&key) {
+            if open { self.popdown()?; } else { self.popup()?; }
+        } else if key == POPDOWN_KEY && open {
+            self.popdown()?;
+        } else {
+            let n = self.get_adjustment().snapshot();
+            let value = match key {
+                0xff52 | 0xff53 | 0xffab | 0x2b => n.value + n.step_increment,
+                0xff51 | 0xff54 | 0xffad | 0x2d => n.value - n.step_increment,
+                0xff55 => n.value + n.page_increment,
+                0xff56 => n.value - n.page_increment,
+                0xff50 => n.lower,
+                0xff57 => n.upper,
+                _ => return Ok(false),
+            };
+            self.set_value(value)?;
+        }
+        Ok(true)
     }
 
     fn scroll(&self, ev: &GdkEvent) -> Result<bool, ToolkitError> {
         let n = self.get_adjustment().snapshot();
-        let step = self.get_adjustment().get_step_increment();
-        let v = self.get_value();
+        let step = n.step_increment;
+        let v = n.value;
         let next = match (ev.get_scroll_direction(), ev.get_scroll_deltas()) {
-            (Some(GdkScrollDirection::Up), _) => (v + step).min(n.upper),
-            (Some(GdkScrollDirection::Down), _) => (v - step).max(n.lower),
+            (Some(GdkScrollDirection::Up | GdkScrollDirection::Right), _) => v + step,
+            (Some(GdkScrollDirection::Down | GdkScrollDirection::Left), _) => v - step,
             (Some(_), _) => v,
-            (None, Some(d)) => (v - d.y * step).clamp(n.lower, n.upper),
+            (None, Some(d)) => v + if d.y == 0. { d.x } else { -d.y } * step,
             (None, None) => return Ok(false),
         };
         self.set_value(next)?;
@@ -394,7 +473,7 @@ fn scale_button_icon_size(v: i32) -> Result<IconSize, ToolkitError> {
 }
 
 fn select_icon(icons: &[String], lo: f64, hi: f64, v: f64) -> &str {
-    if icons.first().is_none_or(String::is_empty) { return "image-missing"; }
+    if icons.first().is_none_or(String::is_empty) { return DEFAULT_ICON; }
     match icons.len() {
         1 => &icons[0],
         2 => if v < lo + (hi - lo) / 2.0 { &icons[0] } else { &icons[1] },
@@ -407,30 +486,101 @@ fn select_icon(icons: &[String], lo: f64, hi: f64, v: f64) -> &str {
     }
 }
 
+/// A ScaleButton for an application volume in the range 0.0 to 1.0.
+/// Vertical by default. Use `set_orientation` to switch to a horizontal slider.
+/// Middle-click mutes or restores the previous level. The initial restore level is 50%.
 #[derive(Clone)]
-pub struct VolumeButton { button: ScaleButton }
+pub struct VolumeButton {
+    button: ScaleButton,
+    state: Rc<VolumeState>,
+}
+
+struct VolumeState {
+    restore: Cell<f64>,
+    percent: Cell<u8>,
+    label: OnceCell<Label>,
+}
+
+impl VolumeState {
+    fn toggle(&self, button: &ScaleButton) -> Result<(), ToolkitError> {
+        let n = button.get_adjustment().snapshot();
+        let span = n.clamped_value(n.upper) - n.lower;
+        button.set_value(if n.value > n.lower { n.lower } else { n.lower + self.restore.get() * span })
+    }
+}
+
+impl std::ops::Deref for VolumeButton {
+    type Target = ScaleButton;
+    fn deref(&self) -> &ScaleButton { &self.button }
+}
 
 impl VolumeButton {
     pub fn new(provider: Option<Rc<dyn ScaleButtonIcons>>) -> Result<Self, ToolkitError> {
-        let adj = Adjustment::new(0.0, 0.0, 1.0, 0.02, 0.2, 0.0).map_err(source)?;
-        let button = ScaleButton::with_class(IconSize::SMALL_TOOLBAR.0, adj, &volume_icons(true), provider)?;
-        button.widget().set_constructed_type("GtkVolumeButton", "button");
+        let button = ScaleButton::new(IconSize::LARGE_TOOLBAR.0, 0., 1., 0.02, &volume_icons(true), provider)?;
         let w = button.widget();
+        w.set_constructed_type("GtkVolumeButton", "button");
+        w.get_style_context()?.add_class("volume")?;
+        w.get_accessible().map_err(source)?.set_name(Some("Volume"));
         w.set_has_tooltip(true)?;
-        let wk = Rc::downgrade(&button.0);
-        w.connect_query_tooltip(move |q| {
-            let Some(i) = wk.upgrade() else { return false; };
-            q.tooltip.set_text(Some(&volume_tooltip(&ScaleButton(i).get_adjustment()))).is_ok()
-        })?;
-        let wk = Rc::downgrade(&button.0);
-        button.connect_value_changed(move |_| {
-            if let Some(i) = wk.upgrade() { let _ = i.button.widget().trigger_tooltip_query(); }
+        let state = Rc::new(VolumeState { restore: Cell::new(0.5), percent: Cell::new(0), label: OnceCell::new() });
+        let weak = Rc::downgrade(&button.0);
+        let info = state.clone();
+        button.0.scale.connect_changed(move |kind| {
+            if !matches!(kind, ScaleChangeKind::ValueChanged | ScaleChangeKind::RangeChanged) { return; }
+            with_button(&weak, |b| {
+                let level = volume_level(b);
+                if level > 0. { info.restore.set(level); }
+                let percent = if level == 0. { 0 } else if level >= 1. { 100 }
+                    else { (level * 100.).round().clamp(1., 99.) as u8 };
+                if info.percent.replace(percent) == percent { return Ok(()); }
+                if let Some(label) = info.label.get() {
+                    label.set_text(format!("{percent}%"))?;
+                }
+                if b.widget().get_state_flags().contains(WidgetStateFlags::PRELIGHT) {
+                    let _ = b.widget().trigger_tooltip_query();
+                }
+                Ok(())
+            });
         });
-        Ok(Self { button })
+        let info = state.clone();
+        w.connect_query_tooltip(move |q| {
+            let text = match info.percent.get() {
+                0 => "Muted".to_owned(),
+                100 => "Full Volume".to_owned(),
+                n => format!("{n}%"),
+            };
+            q.tooltip.set_text(Some(&text)).is_ok()
+        })?;
+        let weak = Rc::downgrade(&button.0);
+        let info = state.clone();
+        let press = w.connect_specific_event(WidgetEventKind::ButtonPress, move |ev| {
+            if ev.event.get_button() != Some(GDK_BUTTON_MIDDLE) { return false; }
+            with_button(&weak, |b| info.toggle(b));
+            true
+        })?;
+        button.0.events.borrow_mut().push((w, press));
+        Ok(Self { button, state })
     }
 
     pub fn widget(&self) -> WidgetState { self.button.widget() }
     pub fn scale_button(&self) -> ScaleButton { self.button.clone() }
+    pub fn is_muted(&self) -> bool { self.state.percent.get() == 0 }
+    pub fn toggle_mute(&self) -> Result<(), ToolkitError> { self.state.toggle(&self.button) }
+    pub fn set_muted(&self, muted: bool) -> Result<(), ToolkitError> {
+        if muted != self.is_muted() { self.toggle_mute()?; }
+        Ok(())
+    }
+
+    /// Optional live readout. Pack it beside the button in the surrounding toolbar.
+    pub fn percentage_label(&self) -> Label {
+        self.state.label.get_or_init(|| {
+            let label = Label::new(format!("{}%", self.state.percent.get()));
+            label.set_width_chars(4);
+            label.set_xalign(1.);
+            label
+        }).clone()
+    }
+
     pub fn use_symbolic(&self) -> bool {
         self.button.0.state.borrow().icons.first().is_some_and(|n| n == VOLUME_SYMBOLIC_ICONS[0])
     }
@@ -451,12 +601,14 @@ impl WidgetObject for VolumeButton {
     fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> { self.button.show_all_children() }
 }
 
-fn volume_tooltip(adj: &Adjustment) -> String {
-    let n = adj.snapshot();
-    if n.value < n.lower + VOLUME_EPSILON { "Muted".to_owned() }
-    else if n.value >= n.upper - VOLUME_EPSILON { "Full Volume".to_owned() }
-    else { format!("{} %", (100.0 * n.value / (n.upper - n.lower) + 0.5) as i32) }
+fn volume_level(button: &ScaleButton) -> f64 {
+    let n = button.get_adjustment().snapshot();
+    let span = n.clamped_value(n.upper) - n.lower;
+    if span > 0. { (n.value - n.lower) / span } else { 0. }
 }
+
 fn volume_icons(symbolic: bool) -> Vec<String> {
-    (if symbolic { &VOLUME_SYMBOLIC_ICONS } else { &VOLUME_ICONS }).iter().map(|s| (*s).to_owned()).collect()
+    let [muted, high, low, medium] = if symbolic { VOLUME_SYMBOLIC_ICONS } else { VOLUME_ICONS };
+    // ScaleButton reserves the first two entries for the endpoints.
+    [muted, high, low, medium, high].into_iter().map(str::to_owned).collect()
 }

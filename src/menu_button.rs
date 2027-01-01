@@ -211,10 +211,16 @@ impl MenuButton {
 
     pub fn arrow_image(&self) -> Option<Image> {
         let arrow = self.0.state.borrow().arrow.clone()?;
-        let button = self.0.body.button();
-        let matches = button.image().is_some_and(|img| img.widget().shares_state_with(&arrow.widget()))
-            || button.get_child().is_some_and(|child| child.widget_state().shares_state_with(&arrow.widget()));
-        matches.then_some(arrow)
+        arrow.widget().is_ancestor(&self.widget()).ok()?.then_some(arrow)
+    }
+
+    /// Keep the standard direction indicator on a composite button face.
+    pub(crate) fn set_content_row(&self, row: &crate::widget_box::WidgetBox) -> Result<(), ToolkitError> {
+        let arrow = self.indicator()?;
+        row.pack_end(OwnedWidget::new(arrow.clone()), false, true, 0)?;
+        self.set_child(Some(&OwnedWidget::new(row.clone())))?;
+        self.0.state.borrow_mut().arrow = Some(arrow);
+        Ok(())
     }
 
     pub fn set_child(&self, child: Option<&OwnedWidget>) -> Result<(), ToolkitError> {

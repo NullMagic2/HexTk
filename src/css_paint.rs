@@ -507,13 +507,17 @@ pub(crate) fn border_strip_rects(bounds: PixelRect, border_width: u32) -> Result
     ])
 }
 
+pub(crate) fn css_border_visible(style: &CssComputedStyle) -> bool {
+    style.border_widths.sides().iter().zip(style.border_colors()).any(|(w, c)| *w > 0.0 && c.alpha() > 0.0)
+}
+
 pub(crate) fn paint_css_box(
     style: &CssComputedStyle,
     context: &crate::widget::WidgetDrawContext,
     bounds: PixelRect,
 ) -> Result<(), ToolkitError> {
     let widths = style.border_widths.sides();
-    let border_visible = widths.iter().zip(style.border_colors()).any(|(w, c)| *w > 0.0 && c.alpha() > 0.0);
+    let border_visible = css_border_visible(style);
     if bounds.is_empty()
         || bounds.intersection(context.clip).is_none()
         || (style.background.alpha() <= 0.0 && style.background_image.is_none() && !border_visible)
@@ -521,6 +525,15 @@ pub(crate) fn paint_css_box(
         return Ok(());
     }
     if style.check_uniform_border_paint().as_ref().is_err_and(|e| e.has_tag("css: asymmetric border requires side paint")) {
+        // Interior damage on a flat panel cannot touch its side borders.
+        let [top, right, bottom, left] = widths.map(|w| w.ceil() as i64);
+        if style.border_radii.is_right_angled()
+            && context.clip.x() >= bounds.x() + left && context.clip.right() <= bounds.right() - right
+            && context.clip.y() >= bounds.y() + top && context.clip.bottom() <= bounds.bottom() - bottom
+            && context.paint_opaque_background(bounds, style).map_err(src_err)?
+        {
+            return Ok(());
+        }
         let mut painter = CssBoxPainter::new(context.clip, FlattenOptions::default())?;
         painter.paint_box(style, bounds, widths.map(|w| w.round() as u32))?;
         return painter.finish(context);
@@ -1088,12 +1101,12 @@ impl IconRasterBounds {
     }
 }
 
-fn css_icon_pixel_fill(pixels: Arc<ImagePixels>, x: f64, y: f64, area: LogicalRect, flatten: FlattenOptions) -> Result<VectorPaintFill, ToolkitError> {
+pub(crate) fn css_icon_pixel_fill(pixels: Arc<ImagePixels>, x: f64, y: f64, area: LogicalRect, filter: VectorImageFilter, flatten: FlattenOptions) -> Result<VectorPaintFill, ToolkitError> {
     let dim = pixels.dimensions();
     let image = VectorImagePaint::new(
         pixels, PixelRect::new(0, 0, dim.width(), dim.height())?,
         VectorTransform::translation(x, y).map_err(|e| arg_err("transform", e))?,
-        VectorImageExtend::Transparent, VectorImageFilter::Bilinear, VectorImageInterpolation::EncodedSource,
+        VectorImageExtend::Transparent, filter, VectorImageInterpolation::EncodedSource,
     ).map_err(|e| img_err("image", e))?;
     Ok(VectorPaintFill { path: rectangular_path(area, flatten)?, paint: VectorPaint::Image(image), rule: PathFillRule::NonZero })
 }
@@ -1138,15 +1151,15 @@ fn paint_css_icon_shadows(original: CellPaint, shadows: crate::css::CssIconShado
     let mut result = CellPaint::default();
     for (bounds, sx, sy, kernel, color) in plans {
         let area = LogicalRect { x: 0.0, y: 0.0, width: f64::from(bounds.dimensions.width()), height: f64::from(bounds.dimensions.height()) };
-        let fill = css_icon_pixel_fill(pixels.clone(), sx - bounds.x, sy - bounds.y, area, request.flatten)?;
+        let fill = css_icon_pixel_fill(pixels.clone(), sx - bounds.x, sy - bounds.y, area, VectorImageFilter::Bilinear, request.flatten)?;
         let scene = VectorScene::prepare_paints(bounds.dimensions, RgbaPixel::TRANSPARENT, profile, VectorCoverage::Center, &[fill]).map_err(|e| arg_err("vector", e))?;
         let frame = crate::vector_cpu::render_vector_cpu(&scene).map_err(|e| img_err("render", e))?;
         let surface = AlphaMask::from_surface(&frame).blurred(kernel, AlphaBlurAxes::Both).colored(color.to_pixel()).map_err(|e| arg_err("alpha mask", e))?;
-        let fill = css_icon_pixel_fill(Arc::new(ImagePixels::new(surface, color.profile())), bounds.x, bounds.y, bounds.rectangle(), request.flatten)?
+        let fill = css_icon_pixel_fill(Arc::new(ImagePixels::new(surface, color.profile())), bounds.x, bounds.y, bounds.rectangle(), VectorImageFilter::Bilinear, request.flatten)?
             .transformed(to_logical).map_err(|e| arg_err("transform", e))?;
         result.clipped_fills.push(request.clip_fill(fill));
     }
-    let fill = css_icon_pixel_fill(pixels, group.x, group.y, group_area, request.flatten)?.transformed(to_logical).map_err(|e| arg_err("transform", e))?;
+    let fill = css_icon_pixel_fill(pixels, group.x, group.y, group_area, VectorImageFilter::Bilinear, request.flatten)?.transformed(to_logical).map_err(|e| arg_err("transform", e))?;
     result.clipped_fills.push(request.clip_fill(fill));
     Ok(result)
 }

@@ -64,7 +64,7 @@ impl WidgetClass for AlignmentClass {
         self.run((WidgetAxisSize { minimum: -1, natural: -1 }, NO_BASELINE), |a| a.measure_with_baseline(WidgetLayoutAxis::Vertical, w))
     }
     fn draw(&self, d: &crate::widget::WidgetDraw) -> Result<bool, ToolkitError> {
-        Ok(self.run(false, |a| { if let Some(c) = a.child() { if c.widget_state().is_drawable() { c.widget_state().draw(&d.context)?; } } Ok(false) }))
+        Ok(self.run(false, |a| { if let Some(c) = a.child() && c.widget_state().is_drawable() { c.widget_state().draw(&d.context)?; } Ok(false) }))
     }
     fn size_allocate(&self, w: &WidgetState, r: GdkRectangle, b: i32) -> Result<(), ToolkitError> {
         let a = Alignment(self.0.upgrade().ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Stale, "widget class: stale operation"))?);
@@ -101,9 +101,8 @@ impl Alignment {
         al.widget().set_owned_body_capture(move || body.upgrade().map(|i| OwnedWidget::new(Alignment(i)))).expect("fresh alignment body capture");
         let weak = Rc::downgrade(&al.0);
         let h = al.widget().connect_changed(move |ev| {
-            if let (WidgetChange::Destroyed, Some(inner)) = (ev, weak.upgrade()) {
-                if let Some(c) = inner.state.borrow_mut().child.take() { inner.release(c, true); }
-            }
+            if let (WidgetChange::Destroyed, Some(inner)) = (ev, weak.upgrade())
+                && let Some(c) = inner.state.borrow_mut().child.take() { inner.release(c, true); }
         })?;
         al.0.destroyed.set(Some(h));
         Ok(al)
@@ -118,7 +117,7 @@ impl Alignment {
         let same = match (self.child(), &object) { (None, None) => true, (Some(a), Some(b)) => a.widget_state().shares_state_with(&b.widget_state()), _ => false };
         if same { return Ok(()); }
         let prev = self.child();
-        if let Some(c) = &object { if c.widget_state().has_container_parent() { return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::AlreadyAttached, "widget: already parented")); } }
+        if let Some(c) = &object && c.widget_state().has_container_parent() { return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::AlreadyAttached, "widget: already parented")); }
         let rem_tr = prev.as_ref().map(|c| c.widget_state().prepare_parent_transition(None)).transpose()?;
         let add_tr = object.as_ref().map(|c| c.widget_state().prepare_parent_transition(Some(&self.widget()))).transpose()?;
         let repl = object.as_ref().map(|o| self.adopt(o)).transpose()?;

@@ -298,7 +298,6 @@ fn parse_radial(body: &str, offset: usize, tables: &CssValueTables, repeating: b
     }
     let circle = circle.unwrap_or(sizes.len() == 1);
     let size = match (extent, sizes.as_slice()) {
-        (Some(_), [_, ..]) => return Err(syntax_err()),
         (Some(e), []) => CssRadialSizeSpec::Extent(e),
         (None, []) => CssRadialSizeSpec::Extent(CssRadialExtent::FarthestCorner),
         (None, [r]) if circle && !r.has_percent() => CssRadialSizeSpec::Explicit([*r, *r]),
@@ -537,7 +536,7 @@ impl CssLinearGradient {
     pub fn paint(&self, rect: LogicalRect) -> Result<VectorPaint, ToolkitError> {
         let angle = self.direction.degrees(rect.width, rect.height);
         let (dx, dy) = match angle {
-            a if a == 0.0 => (0.0, -1.0),
+            0.0 => (0.0, -1.0),
             a if a == QUARTER_TURN => (1.0, 0.0),
             a if a == HALF_TURN => (0.0, 1.0),
             a if a == FULL_TURN - QUARTER_TURN => (-1.0, 0.0),
@@ -593,7 +592,7 @@ impl CssRadialGradient {
             }
         };
         let placed = css_place_stops(&self.stops, rx, self.repeating);
-        if placed.start == placed.end || !(rx > 0.0 && ry > 0.0) || !rx.is_finite() || !ry.is_finite() {
+        if placed.start == placed.end || rx <= 0.0 || ry <= 0.0 || !rx.is_finite() || !ry.is_finite() {
             return Ok(VectorPaint::Solid(placed.last));
         }
         let origin = PathPoint::new(0.0, 0.0).map_err(|e| paint_err(ErrorKind::Io, "path", e))?;
