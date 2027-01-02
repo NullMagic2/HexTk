@@ -16,6 +16,7 @@ use crate::adjustment::Adjustment;
 use crate::alignment::Alignment;
 use crate::clipboard::Clipboard;
 use crate::context::{MainContext, TaskId};
+use crate::editable::TextSelection;
 use crate::entry::{EntryDeleteType, EntryInputHints, EntryInputPurpose, EntryMovementStep};
 use crate::error::{ErrorDomain, ErrorKind, ToolkitError};
 use crate::event_controller::EventControllerKey;
@@ -36,6 +37,7 @@ use crate::text_buffer::{
 use crate::text_layout::{
     ShapedTextLayout, ShapedTextLayoutOptions, TEXT_TAB_DEFAULT_SPACES, TextTabStops,
 };
+use crate::text_run::ShapedTextRun;
 use crate::viewport::ViewportScrollPolicy;
 use crate::widget::{WidgetChange, WidgetError, WidgetState};
 use crate::widget_layout::WidgetLayoutAxis;
@@ -3190,6 +3192,9 @@ impl TextViewStyledLayout {
     }
 
     fn ordered_paint_parts<'a>(&'a self, spans: &'a [TextViewLayoutSpan], rows: std::ops::Range<usize>) -> Result<Vec<TextViewPaintContent<'a>>, ToolkitError> {
+        if self.tab_spans.is_empty() && self.embedded.is_empty() && !self.has_rtl_paragraph {
+            return Ok(spans.iter().map(TextViewPaintContent::Glyphs).collect());
+        }
         let mut parts = Vec::new();
         for s in spans { parts.push((self.line_of(s.source)?, s.visual_order, TextViewPaintContent::Glyphs(s))); }
         for s in &self.tab_spans {
@@ -3414,12 +3419,121 @@ struct TextFrameStamp {
     focus: bool, colors: [crate::color::ProfiledColor; 3], font: Option<(TextFontDescription, usize)>,
     services: usize, options: ShapedTextLayoutOptions, raster: crate::text_run::GlyphRasterOptions,
 }
+// Bounds in buffer coordinates. Accumulate before rounding so adjacent glyphs
+// submit a single clip, including italic overhangs and combining marks.
+#[derive(Default)]
+struct TextDamage(Option<[f64; 4]>);
+
+impl TextDamage {
+    fn include(&mut self, [l, t, r, b]: [f64; 4]) {
+        self.0 = Some(match self.0 {
+            Some([x, y, right, bottom]) => [x.min(l), y.min(t), right.max(r), bottom.max(b)],
+            None => [l, t, r, b],
+        });
+    }
+
+    fn glyph(&mut self, run: &ShapedTextRun, index: usize) -> Result<(), ToolkitError> {
+        if let Some([l, t, r, b]) = run.glyph_damage(index)? {
+            // Origins snap by at most half a pixel. Vertical hinting can move edges too.
+            self.include([l - 0.5, t - 1., r + 0.5, b + 1.]);
+        }
+        Ok(())
+    }
+
+    // Selection paints complete clusters, even when an endpoint falls inside
+    // a ligature. Only invalidate clusters whose selected state changes.
+    fn selection(&mut self, clusters: &[TextViewClusterBox], spans: &[TextViewLayoutSpan], old: TextSelection, new: TextSelection) -> Result<(), ToolkitError> {
+        let hits = |s: TextSelection, start, end| !s.is_empty() && s.start < end && s.end > start;
+        for c in clusters {
+            let selected = |s| hits(s, c.source.start, c.source.end);
+            if selected(old) != selected(new) {
+                self.include([c.x.round(), c.y.round(), (c.x + c.width).round(), (c.y + c.height).round()]);
+            }
+        }
+        for span in spans {
+            let overlaps = |s| hits(s, span.source.start, span.source.end);
+            if !overlaps(old) && !overlaps(new) { continue; }
+            if selection_covers(old, span.source) && selection_covers(new, span.source) { continue; }
+            let run = span.layout.lines().first().ok_or_else(invalid)?.run();
+            let byte = |i: usize| {
+                if i <= span.source.start { return 0; }
+                if i >= span.source.end { return run.text().len(); }
+                run.text().char_indices().nth(i - span.source.start).map_or(run.text().len(), |(offset, _)| offset)
+            };
+            let [before, after] = [old, new].map(|s| TextSelection { start: byte(s.start), end: byte(s.end) });
+            for (i, g) in run.glyphs().iter().enumerate() {
+                let selected = |s| hits(s, g.source.byte_cluster, g.byte_end);
+                if selected(before) != selected(after) { self.glyph(run, i)?; }
+            }
+        }
+        Ok(())
+    }
+
+    fn queue(self, view: &TextView) -> Result<(), ToolkitError> {
+        if let Some([l, t, r, b]) = self.0 {
+            let (x, y) = view.scroll_origin();
+            let rect = text_view_integer_rectangle([l - f64::from(x), t - f64::from(y), r - l, b - t])?;
+            view.0.display.queue_draw_region(&[rect])?;
+        }
+        Ok(())
+    }
+}
+
+// A collapsed selection records the visible insertion mark. Other marks use the hash.
 struct TextFrameRow { y: f64, end: f64, rows: Rc<ParagraphRows>, selection: Option<(usize, usize)>, marks: u64 }
 impl TextFrameRow {
     fn same(&self, o: &Self) -> bool {
         self.y.to_bits() == o.y.to_bits() && self.end.to_bits() == o.end.to_bits()
             && Rc::ptr_eq(&self.rows, &o.rows) && self.selection == o.selection && self.marks == o.marks
     }
+    fn glyphs(&self) -> impl DoubleEndedIterator<Item = (&ShapedTextRun, usize)> + '_ {
+        self.rows.spans.iter().flat_map(|span| span.layout.lines()).flat_map(|line| {
+            let run = line.run();
+            (0..run.glyphs().len()).map(move |i| (run, i))
+        })
+    }
+
+    fn plain_paragraph(&self) -> bool {
+        let row = &self.rows;
+        self.marks == 0 && row.tab_spans.is_empty()
+            && row.lines.iter().all(|l| l.background.is_none() && !l.right_to_left)
+            && row.clusters.iter().all(|c| !c.right_to_left)
+            && !selection_needs_boxes(&row.key.values)
+            && row.key.runs.iter().all(|r| r.values == row.key.values && !r.values.invisible)
+    }
+
+    // Compare positioned glyphs, not source bytes. Kerning or ligatures can
+    // change the glyph just before the edit. An unchanged suffix can stay put.
+    fn edit_damage(&self, next: &Self, view: &TextView, layout: &TextViewStyledLayout) -> Result<TextDamage, ToolkitError> {
+        let key = |(run, i): (&ShapedTextRun, usize)| {
+            let g = &run.glyphs()[i];
+            (g.baseline, g.source.glyph, run.options().font_size, run.glyph_font(i).id())
+        };
+        let matching = |(a, b): &(_, _)| key(*a) == key(*b);
+        let prefix = self.glyphs().zip(next.glyphs()).take_while(matching).count();
+        let suffix = self.glyphs().rev().zip(next.glyphs().rev()).take_while(matching).count();
+        let mut damage = TextDamage::default();
+        for row in [self, next] {
+            let mut changed = row.glyphs();
+            if suffix > 0 { changed.nth_back(suffix - 1); }
+            for (run, i) in changed.skip(prefix) { damage.glyph(run, i)?; }
+            if let Some((a, b)) = row.selection {
+                if a == b {
+                    let i = row.rows.lines.partition_point(|l| l.source.start <= a).checked_sub(1).ok_or_else(invalid)?;
+                    let line = &row.rows.lines[i];
+                    let x = row.rows.clusters.iter().find(|c| c.line == i && c.source.end > a)
+                        .map_or(line.x + line.width, |c| scalar_edge(c, a.max(c.source.start), false));
+                    let [l, t, w, h] = layout.mark_rect(view, [x, line.y, 0., line.height], false, true);
+                    damage.include([l, t, l + w, t + h]);
+                } else {
+                    damage.selection(&row.rows.clusters, &row.rows.spans,
+                        TextSelection { start: a, end: b }, TextSelection { start: a, end: a })?;
+                }
+            }
+        }
+        Ok(damage)
+    }
+
     fn band(&self, top: i32, height: u32) -> Option<(u32, u32)> {
         let limit = f64::from(height);
         let first = (self.y - f64::from(top)).floor().clamp(0.0, limit);
@@ -3560,8 +3674,9 @@ impl TextView {
             if insertion && !caret { continue; }
             let p = layout.paragraphs.partition_point(|r| r.start <= mark.offset).checked_sub(1)?;
             let Some(row) = p.checked_sub(first_p).and_then(|i| rows.get_mut(i)) else { continue };
-            let pos = (mark.offset - layout.paragraphs[p].start) as u64;
-            row.marks = (row.marks ^ ((pos << 1) | u64::from(insertion)).wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let pos = mark.offset - layout.paragraphs[p].start;
+            if insertion { row.selection = Some((pos, pos)); }
+            else { row.marks = (row.marks ^ (pos as u64 + 1)).wrapping_mul(0x9E37_79B9_7F4A_7C15); }
         }
         Some(rows)
     }
@@ -3587,7 +3702,7 @@ impl TextView {
         Ok(())
     }
 
-    fn queue_selection_draw(&self, old: crate::editable::TextSelection, new: crate::editable::TextSelection) -> Result<(), ToolkitError> {
+    fn queue_selection_draw(&self, old: TextSelection, new: TextSelection) -> Result<(), ToolkitError> {
         let Ok(layout) = self.layout_snapshot() else {
             if !self.0.viewport_only.get() { self.0.display.queue_resize()?; }
             return self.queue_text_draw();
@@ -3595,9 +3710,9 @@ impl TextView {
         if old != new { self.update_im_cursor_location(&layout)?; }
         let (x, y) = self.scroll_origin();
         let display = &self.0.display;
-        if old.is_empty() && new.is_empty() {
-            if old != new && !self.widget().has_focus() { return Ok(()); }
-            for pos in [old.start, new.start] {
+        // The caret can be far from the selection. Keep its own small clip.
+        if old == new || self.widget().has_focus() {
+            for pos in [old, new].into_iter().filter(|s| s.is_empty()).map(|s| s.start) {
                 let i = layout.display_line_index(pos)?;
                 let line = &layout.lines[i];
                 let (strong, weak) = layout.cursor_x(i, pos);
@@ -3608,24 +3723,32 @@ impl TextView {
                 }
                 if old == new { break; }
             }
-            return Ok(());
         }
-        let (a, b) = if old.start == new.start { (old.end, new.end) }
+        if old == new || (old.is_empty() && new.is_empty()) { return Ok(()); }
+        let (a, b) = if old.is_empty() { (new.start, new.end) }
+        else if new.is_empty() { (old.start, old.end) }
+        else if old.start == new.start { (old.end, new.end) }
         else if old.end == new.end { (old.start, new.start) }
         else { (old.start.min(new.start), old.end.max(new.end)) };
         let (i, j) = (layout.display_line_index(a.min(b))?, layout.display_line_index(a.max(b))?);
-        let (first, last) = (&layout.lines[i], &layout.lines[j]);
-        let top = (first.y - f64::from(y)).floor() as i32;
-        let bottom = (last.y + last.height - f64::from(y)).ceil() as i32;
-        let (mut left, mut right) = (0, display.allocated_width());
-        // A single LTR run needs only the changed clusters plus room for glyph overhang.
-        if i == j && !first.right_to_left && !layout.line_clusters(i).iter().any(|c| c.right_to_left) {
-            let (start, _) = layout.cursor_x(i, a.min(b));
-            let (end, _) = layout.cursor_x(i, a.max(b));
-            left = (start - first.height - f64::from(x)).floor() as i32;
-            right = (end + first.height - f64::from(x)).ceil() as i32;
+        if (self.0.viewport_only.get() && i != j) || self.0.render_services.borrow().is_some() || !self.0.children.borrow().is_empty() {
+            // Multi-line viewport selections fill the right margin. Custom renderers
+            // and embedded children can also paint outside the rounded text boxes.
+            let top = (layout.lines[i].y - f64::from(y)).floor() as i32;
+            let last = &layout.lines[j];
+            let bottom = (last.y + last.height - f64::from(y)).ceil() as i32;
+            display.queue_draw_area(0, top, display.allocated_width(), bottom.saturating_sub(top))?;
+        } else {
+            let top = f64::from(y);
+            let bottom = top + f64::from(display.allocated_height());
+            let first = layout.lines.partition_point(|l| l.y + l.height <= top).saturating_sub(1);
+            let end = layout.lines.partition_point(|l| l.y < bottom);
+            for index in i.max(first)..=j.min(end) {
+                let mut damage = TextDamage::default();
+                damage.selection(layout.line_clusters(index), layout.spans_on(index..index + 1), old, new)?;
+                damage.queue(self)?;
+            }
         }
-        display.queue_draw_area(left, top, right.saturating_sub(left), bottom.saturating_sub(top))?;
         Ok(())
     }
 
@@ -3933,6 +4056,15 @@ impl crate::widget::WidgetClass for TextViewDisplayClass {
             let origin = view.scroll_origin();
             let height = allocation.height.max(0) as u32;
             if let Some(rows) = view.frame_rows(&layout, origin.1, height) {
+                if previous.len() == rows.len() && view.0.render_services.borrow().is_none() && view.0.children.borrow().is_empty() {
+                    let mut changed = previous.iter().zip(&rows).filter(|(a, b)| !a.same(b));
+                    if let Some((a, b)) = changed.next() && changed.next().is_none()
+                        && a.y == b.y && a.end == b.end && a.rows.key.values == b.rows.key.values
+                        && a.plain_paragraph() && b.plain_paragraph()
+                    {
+                        return a.edit_damage(b, &view, &layout)?.queue(&view);
+                    }
+                }
                 for (y, h) in changed_bands(&previous, &rows, origin, origin, height) {
                     widget.queue_draw_area(0, y as i32, allocation.width, h as i32)?;
                 }

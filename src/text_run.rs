@@ -960,6 +960,23 @@ impl ShapedTextRun {
         Ok(Some(index))
     }
 
+    /// Use the font's shaping box for damage without rebuilding glyph outlines.
+    pub(crate) fn glyph_damage(&self, i: usize) -> Result<Option<[f64; 4]>, TextRunError> {
+        let g = &self.glyphs[i];
+        let (font, scale) = self.glyph_scale(i);
+        if self.glyph_is_inert(i) || font.color_glyph(g.source.glyph, self.options.font_size)?.is_some() {
+            return Ok(self.glyph_range_ink_bounds(i..i + 1)?.map(|b| [
+                b.minimum().x(), b.minimum().y(), b.maximum().x(), b.maximum().y(),
+            ]));
+        }
+        let mut work = usize::MAX;
+        Ok(font.glyph_shaping_extents(g.source.glyph, &mut work)?.map(|[x, y, w, h]| {
+            let left = g.baseline.x() + f64::from(x) * scale;
+            let top = g.baseline.y() - f64::from(y) * scale;
+            [left, top, left + f64::from(w) * scale, top - f64::from(h) * scale]
+        }))
+    }
+
     pub(crate) fn ink_bounds(&self) -> Result<Option<PathBounds>, TextRunError> {
         self.glyph_range_ink_bounds(0..self.glyphs.len())
     }

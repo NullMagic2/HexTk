@@ -2471,6 +2471,7 @@ fn text_view_damage() -> Result {
     let mut check = |max_pixels: u64, layout_allowed: bool| -> Result {
         settle()?;
         let counts = widget::RenderCounts::take();
+        assert!(counts.offscreen_paints <= 1, "{counts:?}");
         assert!(counts.damaged_pixels <= max_pixels, "{counts:?}");
         if !layout_allowed { assert_eq!(counts.allocations, 0, "{counts:?}"); }
         compare_full(&root, &pixels, &mut settle)?;
@@ -2484,14 +2485,27 @@ fn text_view_damage() -> Result {
     buffer.place_cursor(buffer.iter_at_line_offset(2, 1))?;
     check(256, false)?;
     buffer.select_range(buffer.iter_at_line_offset(2, 4), buffer.iter_at_line_offset(2, 1))?;
-    check(8_000, false)?;
+    check(700, false)?;
     view.commit_text("test")?;
-    check(640 * 48, true)?;
+    check(2_000, true)?;
+    // An insertion shifts the suffix. Appending leaves the entire prefix untouched.
+    view.commit_text("a")?;
+    check(1_600, true)?;
+    buffer.place_cursor(buffer.snapshot().forward_to_line_end(buffer.iter_at_line(2))?)?;
+    check(256, false)?;
+    view.commit_text("a")?;
+    check(512, true)?;
+    buffer.select_range(buffer.iter_at_line_offset(0, 3), buffer.iter_at_line(0))?;
+    check(850, false)?;
+    buffer.place_cursor(buffer.snapshot().forward_to_line_end(buffer.iter_at_line(2))?)?;
+    check(850, false)?;
     view.set_cursor_visible(false)?;
     check(256, false)?;
     view.set_cursor_visible(true)?;
     view.commit_text(&"words ".repeat(28))?;
     check(640 * 200, true)?;
+    view.commit_text("a")?;
+    check(512, true)?;
     buffer.set_text("**Test** العربي abc\nSecond row\n*Third*")?;
     view.set_markdown(true)?;
     check(640 * 320 * 3, true)?;
