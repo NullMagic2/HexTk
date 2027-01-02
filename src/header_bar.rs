@@ -655,15 +655,35 @@ impl HeaderBar {
                 };
             decoration_items(&s, layout.as_deref(), ctx)
         };
-        let source = (items.clone(), icon_src.clone());
-        let current = self.inner.control_source.borrow().as_ref() == Some(&source)
-            && self.inner.title_boxes.borrow().iter().all(|s| {
-                let w = s.widget();
-                !w.is_destroyed() && self.inner.state.borrow().children.iter().any(|c| c.body.widget.shares_state_with(&w))
-            });
-        if current { return Ok(()); }
+        // Maximizing only changes the glyph and accessible name of one button.
+        let current = self.inner.control_source.borrow().as_ref().is_some_and(|(old, icon)| {
+            *icon == icon_src && old.len() == items.len() && old.iter().zip(&items)
+                .all(|(a, b)| HeaderBarDecorationItem { action: b.action, ..*a } == *b)
+        }) && self.inner.title_boxes.borrow().iter().all(|s| {
+            let w = s.widget();
+            !w.is_destroyed() && self.inner.state.borrow().children.iter().any(|c| c.body.widget.shares_state_with(&w))
+        });
+        if current {
+            if self.inner.control_source.borrow().as_ref().is_some_and(|(old, _)| *old == items) { return Ok(()); }
+            self.inner.control_source.replace(Some((items, icon_src)));
+            let action = if ctx.maximized { WindowControlRequest::Restore } else { WindowControlRequest::Maximize };
+            let kind = crate::window_chrome::WindowControlKind::from_request(action);
+            let buttons: Vec<_> = self.inner.controls.borrow_mut().iter_mut()
+                .filter(|c| c.item.kind == HeaderBarDecorationKind::Maximize)
+                .filter_map(|c| {
+                    c.item.action = Some(action);
+                    c.widget.downcast_ref::<Button>().cloned()
+                }).collect();
+            for btn in buttons {
+                if let Some(image) = btn.image() {
+                    image.set_from_icon_name(Some(kind.icon_name()), crate::icon_set::IconSize::MENU).map_err(provider_error)?;
+                }
+                self.set_accessible_name(&btn.widget(), kind.accessible_name())?;
+            }
+            return Ok(());
+        }
         self.clear_window_controls()?;
-        self.inner.control_source.replace(Some(source));
+        self.inner.control_source.replace(Some((items.clone(), icon_src.clone())));
         let is_default_deco = self
             .widget()
             .get_style_context()
@@ -754,12 +774,8 @@ impl HeaderBar {
             }
             kind => {
                 let action = item.action.ok_or_else(|| hb_err(ErrorKind::Io, "header bar: decoration has no window action"))?;
-                let (cls, icon_name, name) = match action {
-                    WindowControlRequest::Minimize => ("minimize", "window-minimize-symbolic", "Minimize"),
-                    WindowControlRequest::Maximize => ("maximize", "window-maximize-symbolic", "Maximize"),
-                    WindowControlRequest::Restore => ("maximize", "window-restore-symbolic", "Restore"),
-                    WindowControlRequest::Close => ("close", "window-close-symbolic", "Close"),
-                };
+                let control = crate::window_chrome::WindowControlKind::from_request(action);
+                let (cls, icon_name, name) = (control.css_class(), control.icon_name(), control.accessible_name());
                 let is_default_deco = self
                     .widget()
                     .get_style_context()

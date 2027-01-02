@@ -249,6 +249,7 @@ pub enum X11OperationResult {
     WindowControlSent(bool),
     GraphicsContextCreated { context: X11GraphicsContext, request: X11Request },
     GraphicsContextFreed(X11Request),
+    /// The first image request of a completed upload, if any.
     SurfaceUploaded(Option<X11Request>),
 }
 
@@ -629,7 +630,17 @@ fn execute(c: &mut X11Connection, op: X11Operation) -> (Result<X11OperationResul
         O::RequestWindowControl { window, action } => c.request_window_control(window, action).map(R::WindowControlSent),
         O::CreateGraphicsContext(w) => c.create_graphics_context(w).map(|(context, request)| R::GraphicsContextCreated { context, request }),
         O::FreeGraphicsContext(gc) => c.free_graphics_context(gc).map(R::GraphicsContextFreed),
-        O::UploadSurface { window, context, surface, position } => c.upload_surface(window, context, &surface, position).map(R::SurfaceUploaded),
+        O::UploadSurface { window, context, surface, position } => {
+            let upload = c.upload_surface_reported(window, context, &surface, position);
+            match upload.failure {
+                Some(f) => Err(f.error),
+                // Tiles are sent consecutively. An Expose during the upload
+                // may still need repair, so use the first tile as the cutoff.
+                None => Ok(R::SurfaceUploaded(upload.last.map(|last| X11Request {
+                    sequence: last.sequence + 1 - u64::from(upload.completed_requests), ..last
+                }))),
+            }
+        }
     };
     (res.map_err(|e| conn_err(Arc::new(e))), c.is_closed())
 }

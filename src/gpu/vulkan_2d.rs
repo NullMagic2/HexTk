@@ -735,6 +735,13 @@ struct AtlasSlot {
     h: u32,
 }
 
+// Each pass can overwrite the persistent image's corners. The presenting
+// pass may only touch a child widget, so restore each pass's own cutouts.
+fn pass_corner_cuts(bounds: PixelRect, clip: PixelRect, cuts: &[PixelRect]) -> impl Iterator<Item = PixelRect> {
+    bounds.intersection(clip).into_iter()
+        .flat_map(move |area| cuts.iter().filter_map(move |cut| cut.intersection(area)))
+}
+
 /// Places pictures in rows, one pixel apart, and returns the size that holds them.
 /// A picture that does not fit within `limit` gets no place.
 fn pack_images(sizes: &[(u32, u32)], start: (u32, u32), limit: u32) -> (Vec<Option<AtlasSlot>>, (u32, u32)) {
@@ -1700,11 +1707,11 @@ impl Vulkan2dState {
     }
 
     pub(super) fn try_import_dmabuf(win: &mut VulkanWindow, dmabuf: &crate::dmabuf::DmabufFrame) -> Result<(), GpuError> {
+        win.wait_previous_frame()?;
         let mut state = win
             .vk2d
             .take()
             .ok_or_else(|| GpuError("Vulkan 2D renderer unavailable".into()))?;
-        win.wait_previous_frame();
         let res = state.cached_or_import_dmabuf(win, dmabuf, true).map(|_| ()).map_err(GpuError);
         win.vk2d = Some(state);
         res
@@ -1948,7 +1955,7 @@ impl Vulkan2dState {
         let wf = w as f32;
         let hf = h as f32;
 
-        win.ensure_rgba_image(w, h)?;
+        win.prepare_frame_image(w, h)?;
         let mut state = win
             .vk2d
             .take()
@@ -1957,8 +1964,6 @@ impl Vulkan2dState {
             state.frame += 1;
             state.ensure_framebuffer(win.device, win.rgba_image, w, h)?;
 
-            // Wait for any previous frame BEFORE evicting cached DMA-BUFs/images or writing staging!
-            win.wait_previous_frame();
             state.retire_cached_images(win);
 
             // Reset glyph atlas between frames (never mid-frame) if it is nearly full.
@@ -2398,21 +2403,16 @@ impl Vulkan2dState {
                     }
                 }
 
-                if present && !cuts.is_empty() {
+                let rects: Vec<_> = pass_corner_cuts(list_bounds, list.clip, cuts)
+                    .map(|r| VkClearRect { rect: to_scissor(r), base_array_layer: 0, layer_count: 1 })
+                    .collect();
+                if !rects.is_empty() {
                     let clear = VkClearAttachment {
                         aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
                         color_attachment: 0,
                         clear_value: [0.0; 4],
                     };
-                    let clear_bounds = list.clip.intersection(PixelRect::new(0, 0, w, h).unwrap());
-                    let rects: Vec<_> = clear_bounds
-                        .into_iter()
-                        .flat_map(|b| cuts.iter().filter_map(move |r| r.intersection(b)))
-                        .map(|r| VkClearRect { rect: to_scissor(r), base_array_layer: 0, layer_count: 1 })
-                        .collect();
-                    if !rects.is_empty() {
-                        (state.fns.cmd_clear_attachments)(cmd, 1, &clear, rects.len() as u32, rects.as_ptr());
-                    }
+                    (state.fns.cmd_clear_attachments)(cmd, 1, &clear, rects.len() as u32, rects.as_ptr());
                 }
                 (state.fns.cmd_end_render_pass)(cmd);
             }

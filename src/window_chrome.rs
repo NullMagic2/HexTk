@@ -97,6 +97,15 @@ impl WindowControlKind {
         }
     }
 
+    pub(crate) const fn icon_name(self) -> &'static str {
+        match self {
+            Self::Minimize => "window-minimize-symbolic",
+            Self::Maximize => "window-maximize-symbolic",
+            Self::Restore => "window-restore-symbolic",
+            Self::Close => "window-close-symbolic",
+        }
+    }
+
     pub fn from_icon_name(name: &str) -> Option<Self> {
         match name {
             "window-minimize-symbolic" | "window-minimize" => Some(Self::Minimize),

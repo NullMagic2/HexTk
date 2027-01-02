@@ -38,6 +38,7 @@ struct RecordedPass {
     clip: PixelRect,
     present: bool,
     damage: Vec<PixelRect>,
+    cuts: Vec<PixelRect>,
 }
 
 struct MockExecutor {
@@ -103,7 +104,7 @@ impl RenderExecutor for MockExecutor {
         _surface: &mut Self::Surface,
         list: &GpuDrawList,
         present: bool,
-        _cuts: Option<&[PixelRect]>,
+        cuts: Option<&[PixelRect]>,
         damage: &[PixelRect],
     ) -> Result<(), GpuError> {
         if !self.stall.is_zero() {
@@ -114,6 +115,7 @@ impl RenderExecutor for MockExecutor {
             clip: list.clip,
             present,
             damage: damage.to_vec(),
+            cuts: cuts.unwrap_or_default().to_vec(),
         });
         self.rendered_frames.fetch_add(1, Ordering::AcqRel);
         if self.fail_next.swap(false, Ordering::AcqRel) {
@@ -385,15 +387,16 @@ fn multi_rect_upload_pattern_executes_all_earlier_and_final_passes() {
 
     // Mirrors GdkWindow::upload_frame splitting a multi-rect clip into earlier(present=false) + last(present=true).
     let warmup = PixelRect::new(0, 0, 1024, 768).unwrap();
-    let r1 = PixelRect::new(24, 11, 986, 43).unwrap();
-    let r2 = PixelRect::new(831, 15, 99, 35).unwrap();
-    let r3 = PixelRect::new(0, 62, 1024, 706).unwrap();
+    let r1 = PixelRect::new(0, 0, 1024, 54).unwrap();
+    let r2 = PixelRect::new(0, 738, 1024, 30).unwrap();
+    let r3 = PixelRect::new(250, 200, 32, 16).unwrap();
+    let cuts = hex_toolkit::gdk_window::rounded_corner_cuts(1024, 768, [20.; 4]);
 
-    surface.submit_draw_list(GpuDrawList::new(1024, 768, warmup), true, None, vec![warmup]);
+    surface.submit_draw_list(GpuDrawList::new(1024, 768, warmup), true, Some(cuts.clone()), vec![warmup]);
     std::thread::sleep(Duration::from_millis(5));
-    surface.submit_draw_list(GpuDrawList::new(1024, 768, r1), false, None, vec![r1]);
-    surface.submit_draw_list(GpuDrawList::new(1024, 768, r2), false, None, vec![r2]);
-    surface.submit_draw_list(GpuDrawList::new(1024, 768, r3), true, None, vec![r3]);
+    surface.submit_draw_list(GpuDrawList::new(1024, 768, r1), false, Some(cuts.clone()), vec![r1]);
+    surface.submit_draw_list(GpuDrawList::new(1024, 768, r2), false, Some(cuts.clone()), vec![r2]);
+    surface.submit_draw_list(GpuDrawList::new(1024, 768, r3), true, Some(cuts.clone()), vec![r3]);
     worker.flush();
 
     let passes = recorded.lock().unwrap();
@@ -404,6 +407,8 @@ fn multi_rect_upload_pattern_executes_all_earlier_and_final_passes() {
     assert!(!passes[2].present);
     assert_eq!(passes[3].clip, r3);
     assert!(passes[3].present);
+    assert!(passes[1..].iter().all(|pass| pass.cuts == cuts), "offscreen passes must retain the window mask");
+    assert!(!passes[3].damage.contains(&warmup), "the window mask must not expand damage");
     #[cfg(feature = "render-diagnostics")]
     assert_eq!(surface.presentation_count(), 2, "warmup and final pass");
     assert!(

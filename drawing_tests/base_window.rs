@@ -4,6 +4,7 @@
 
 #![deny(unsafe_code)]
 
+use hex_toolkit::RcHandle;
 use hex_toolkit::about_dialog::AboutDialog;
 use hex_toolkit::accelerator::AcceleratorPolicy;
 use hex_toolkit::application::{Application, ApplicationRuntime, ApplicationWindow};
@@ -479,20 +480,17 @@ fn headerbar_controls_keyboard_focus_non_resizable_rtl_and_gpu_draw_list() {
     attach_classic_sheet(&win);
 
     // Resizable window has 3 controls: Minimize, Maximize, Close — never keyboard-focusable!
-    bar.synchronize_window_controls(
-        HeaderBarDecorationContext {
-            is_toplevel: true,
-            sovereign: true,
-            resizable: true,
-            deletable: true,
-            maximized: false,
-            window_icon_available: false,
-            application_menu_available: false,
-            shell_shows_application_menu: false,
-        },
-        None,
-    )
-    .unwrap();
+    let context = HeaderBarDecorationContext {
+        is_toplevel: true,
+        sovereign: true,
+        resizable: true,
+        deletable: true,
+        maximized: false,
+        window_icon_available: false,
+        application_menu_available: false,
+        shell_shows_application_menu: false,
+    };
+    bar.synchronize_window_controls(context, None).unwrap();
     let controls = bar.window_controls();
     assert_eq!(controls.len(), 3);
     for (_, btn) in &controls {
@@ -500,42 +498,26 @@ fn headerbar_controls_keyboard_focus_non_resizable_rtl_and_gpu_draw_list() {
         assert!(!btn.focus_on_click(), "window controls must not steal focus on click");
     }
 
-    // Non-resizable window omits Maximize button (only Minimize and Close).
-    bar.synchronize_window_controls(
-        HeaderBarDecorationContext {
-            is_toplevel: true,
-            sovereign: true,
-            resizable: false,
-            deletable: true,
-            maximized: false,
-            window_icon_available: false,
-            application_menu_available: false,
-            shell_shows_application_menu: false,
-        },
-        None,
-    )
-    .unwrap();
+    // Keep the same controls, including their pointer state, through both transitions.
+    for (maximized, action, icon) in [
+        (true, WindowControlRequest::Restore, "window-restore-symbolic"),
+        (false, WindowControlRequest::Maximize, "window-maximize-symbolic"),
+    ] {
+        bar.synchronize_window_controls(HeaderBarDecorationContext { maximized, ..context }, None).unwrap();
+        let current = bar.window_controls();
+        assert_eq!(current.len(), controls.len());
+        for ((_, before), (_, after)) in controls.iter().zip(&current) {
+            assert!(before.widget().ptr_eq(after.widget()));
+        }
+        let (_, toggle) = current.iter().find(|(item, _)| item.action == Some(action)).unwrap();
+        assert_eq!(toggle.image().unwrap().get_icon_name().0.as_deref(), Some(icon));
+    }
+
+    bar.synchronize_window_controls(HeaderBarDecorationContext { resizable: false, ..context }, None).unwrap();
     let non_res = bar.window_controls();
     assert_eq!(non_res.len(), 2);
     assert!(non_res.iter().all(|(item, _)| item.action != Some(WindowControlRequest::Maximize)));
-
-    // Maximized window swaps Maximize action to Restore.
-    bar.synchronize_window_controls(
-        HeaderBarDecorationContext {
-            is_toplevel: true,
-            sovereign: true,
-            resizable: true,
-            deletable: true,
-            maximized: true,
-            window_icon_available: false,
-            application_menu_available: false,
-            shell_shows_application_menu: false,
-        },
-        None,
-    )
-    .unwrap();
-    let max_ctrls = bar.window_controls();
-    assert!(max_ctrls.iter().any(|(item, _)| item.action == Some(WindowControlRequest::Restore)));
+    bar.synchronize_window_controls(context, None).unwrap();
 
     // Verify GPU draw-list path produces non-empty GPU ops for the base window chrome.
     let dims = PixelDimensions::new(520, 260).unwrap();

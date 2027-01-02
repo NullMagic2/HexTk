@@ -4461,7 +4461,7 @@ impl GdkNativeDisplay {
         let release_repeats = self.release_repeats(&event).await?;
         let window_manager = match event.kind { K::Crossing(_) | K::Focus { .. } => self.window_manager_present(&window).await, _ => true };
         let ctx = crate::gdk_window::GdkNativeTranslation { queues, keymap: self.cached_keymap(), release_repeats, window_manager };
-        let Ok(events) = window.translate_native_event(&event, &ctx).await else { return Ok(true); };
+        let Ok(events) = window.translate_native_event(&event, &ctx, message.event_serial()).await else { return Ok(true); };
         let identity = self.identity();
         for ev in events {
             if let Some(ev) = core_pointer_selection(&window, ev) { drop(queues.push_native(&identity, ev)); }
@@ -4470,7 +4470,7 @@ impl GdkNativeDisplay {
     }
 
     fn admit_motion(&self, queues: &crate::gdk_event::GdkEventQueues, message: &crate::x11::X11ObservedMessage, window: &crate::gdk_window::GdkWindow, event: crate::x11::X11Event) {
-        let Ok(Some(filtered)) = window.filter_native_event(event) else { return; };
+        let Ok(Some(filtered)) = window.filter_native_event(event, message.event_serial()) else { return; };
         if let Ok(Some(motion)) = window.translate_motion_event(&filtered) {
             if self.is_wayland() {
                 if window.get_events().selects_motion(motion.get_state().unwrap_or(0)) {

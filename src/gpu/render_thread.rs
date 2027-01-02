@@ -888,7 +888,6 @@ fn render_thread_loop<E: RenderExecutor>(shared: Arc<WorkerShared<E::Spec>>, mut
                             for (idx, list) in passes.iter().enumerate() {
                                 let is_last = idx == last_idx;
                                 let pass_present = is_last && present;
-                                let pass_cuts = if pass_present { cuts.as_deref() } else { None };
                                 let single = [list.clip];
                                 let pass_damage: &[PixelRect] =
                                     if is_last { &damage } else { &single };
@@ -897,7 +896,8 @@ fn render_thread_loop<E: RenderExecutor>(shared: Arc<WorkerShared<E::Spec>>, mut
                                         &mut entry.surface,
                                         list,
                                         pass_present,
-                                        pass_cuts,
+                                        // All passes update the same shaped backing image.
+                                        cuts.as_deref(),
                                         pass_damage,
                                     )
                                 }))

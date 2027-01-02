@@ -715,6 +715,15 @@ impl WidgetClass for WindowWidgetClass {
         if let Some(o) = self.owner_of(&event.widget) { o.observe_focus_state(false); }
         false
     }
+    fn event(&self, event: &WidgetEvent) -> bool {
+        if let GdkEventPayload::Property { atom: Some(atom), .. } = event.event.payload()
+            && atom.as_str() == "_MOTIF_WM_HINTS"
+            && let Some(adapter) = self.0.upgrade().and_then(|w| w.native_adapter())
+        {
+            adapter.queue_chrome();
+        }
+        false
+    }
     fn window_state_event(&self, event: &WidgetEvent) -> bool {
         if let Some(o) = self.owner_of(&event.widget)
             && let GdkEventPayload::WindowState { changed_mask, new_window_state } = event.event.payload()
@@ -729,8 +738,8 @@ impl WidgetClass for WindowWidgetClass {
                 o.observe_wm_focus_state(*new_window_state & GDK_WINDOW_STATE_FOCUSED != 0);
             }
             if *changed_mask & (GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN) != 0 {
-                o.sync_window_state_classes();
-                let _ = o.update_titlebar();
+                if *changed_mask & GDK_WINDOW_STATE_FULLSCREEN != 0 { o.sync_window_state_classes(); }
+                let _ = o.update_titlebar_visibility();
                 o.sync_window_shape();
             }
         }
@@ -2671,6 +2680,11 @@ impl Window {
                     else { win_err(ErrorKind::NotFound, "window: missing header bar") }
                 })?;
             }
+        }
+        self.update_titlebar_visibility()
+    }
+    fn update_titlebar_visibility(&self) -> Result<(), ToolkitError> {
+        if let Some(tb) = self.snapshot().titlebar.as_ref() {
             let visible = self.titlebar_policy_visible();
             // HeaderBar already requests layout when its controls change.
             if tb.widget.is_child_visible() != visible {
@@ -2841,7 +2855,7 @@ impl Window {
             && !self.inner.flags.offscreen.get() && self.inner.plug_role.borrow().is_none();
         let Some(adapter) = self.native_adapter().filter(|_| applies) else { return Ok(false); };
         match adapter.0.pending_configure.take() {
-            Some(geometry) => adapter.allocate_configured(geometry)?,
+            Some(alloc) => w.size_allocate(alloc).map_err(|e| win_fmt(ErrorKind::InvalidArgument, "window native: layout", e))?,
             None => self.move_resize(&adapter)?,
         }
         Ok(true)
@@ -3014,18 +3028,14 @@ impl Window {
     fn sync_window_shape(&self) {
         if self.inner.flags.offscreen.get() { return; }
         let Some(native) = self.widget().get_window() else { return; };
-        let bounds = self.widget().allocation();
+        let bounds = self.native_adapter().and_then(|a| a.0.pending_configure.get())
+            .unwrap_or_else(|| self.widget().allocation());
         if bounds.width <= 0 || bounds.height <= 0 { return; }
         let (w, h) = (bounds.width as u32, bounds.height as u32);
         let titled = self.snapshot().titlebar.is_some();
         let plain = !self.get_decorated() || self.is_maximized() || self.is_fullscreen();
         native.set_client_shadow(titled && !plain);
         let radii = self.resolved_corner_radii(w, h);
-        let has_radius = radii.iter().any(|&r| r > 0.0);
-        if !has_radius && !titled && !self.inner.flags.rounded_corners.get() && !self.is_dialog_window() {
-            let _ = native.queue_rounded_bounding_shape(w, h, [0.0; 4]);
-            return;
-        }
         let _ = native.queue_rounded_bounding_shape(w, h, radii);
     }
 
@@ -3330,14 +3340,12 @@ impl Drop for WindowChromeHeader {
 
 #[derive(Default)]
 struct WindowNativeState {
-    maximized_ready: Cell<bool>,
-    maximized_pending: Cell<bool>,
     initial_size_applied: Cell<bool>,
     initial_position_applied: Cell<bool>,
     resize_restore: RefCell<Option<X11NormalSizeHints>>,
     forced_size: Cell<bool>,
     physical_bounds: Cell<Option<PixelRect>>,
-    pending_configure: Cell<Option<X11WindowGeometry>>,
+    pending_configure: Cell<Option<GdkRectangle>>,
     event_handler: Cell<Option<HandlerId>>,
     scale_handler: Cell<Option<HandlerId>>,
     widget_handler: Cell<Option<HandlerId>>,
@@ -3495,7 +3503,10 @@ impl WindowNative {
         native.set_inherited_cursor(&cursor).await?;
         adapter.connect_observers()?;
         *owner.inner.native_bridge.borrow_mut() = Rc::downgrade(&adapter.0);
-        adapter.initialize_maximized_observer().await?;
+        // The event translator reads _NET_WM_STATE and emits WindowState.
+        // Only query the initial state when attaching to an existing window.
+        native.merge_event_mask(GdkEventMask::PROPERTY_CHANGE).await?;
+        adapter.observe_maximized().await?;
         adapter.0.native.set_decorated(owner.get_decorated() && owner.snapshot().titlebar.is_none()).await?;
         adapter.current()?;
         adapter.queue_owned_presentation()?;
@@ -3517,11 +3528,6 @@ impl WindowNative {
                 }
                 X11EventKind::Unmap { .. } if !event.synthetic => { let _ = owner.widget().set_mapped(false); a.retire_modal_grab(); }
                 X11EventKind::Map { .. } if !event.synthetic => { if owner.widget().set_mapped(true).is_ok() { let _ = a.synchronize_modal_grab(); } }
-                X11EventKind::PropertyChanged { .. } if !event.synthetic => {
-                    if a.0.maximized_ready.get() { let _ = a.0.native.native_display().worker().wait_native(a.observe_maximized()); }
-                    else { a.0.maximized_pending.set(true); }
-                    a.queue_chrome();
-                }
                 X11EventKind::Configure { geometry, .. } => {
                     owner.record_err(a.schedule_configure(geometry));
                     if owner.get_position_policy() == WindowPosition::CenterAlways {
@@ -3605,18 +3611,6 @@ impl WindowNative {
     }
 
     fn schedule_configure(&self, geometry: X11WindowGeometry) -> Result<(), ToolkitError> {
-        let widget = self.0.owner.widget();
-        if widget.get_mapped() && widget.attached_frame_clock().is_some() {
-            // Normal layout consumes the most recent configure once per frame.
-            self.0.pending_configure.set(Some(geometry));
-            widget.queue_layout_request(false)
-        } else {
-            self.0.pending_configure.take();
-            self.allocate_configured(geometry)
-        }
-    }
-
-    fn allocate_configured(&self, geometry: X11WindowGeometry) -> Result<(), ToolkitError> {
         self.current()?;
         let scale = self.0.native.get_scale_factor();
         let alloc = if self.0.physical_bounds.get().is_some() {
@@ -3626,7 +3620,17 @@ impl WindowNative {
                 .filter(|l| *l > 0).ok_or_else(|| win_err(ErrorKind::Overflow, "window: invalid bounds"));
             GdkRectangle { x: 0, y: 0, width: extent(geometry.width)?, height: extent(geometry.height)? }
         };
-        self.0.owner.widget().size_allocate(alloc).map_err(|e| win_fmt(ErrorKind::InvalidArgument, "window native: layout", e))
+        let widget = self.0.owner.widget();
+        if widget.get_mapped() && widget.attached_frame_clock().is_some() {
+            // Moves and duplicate configure events do not change the layout.
+            let pending = &self.0.pending_configure;
+            if pending.get().unwrap_or_else(|| widget.allocation()) == alloc { return Ok(()); }
+            pending.set(Some(alloc));
+            widget.queue_layout_request(false)
+        } else {
+            self.0.pending_configure.take();
+            widget.size_allocate(alloc).map_err(|e| win_fmt(ErrorKind::InvalidArgument, "window native: layout", e))
+        }
     }
 
     pub fn owner(&self) -> Window { self.0.owner.clone() }
@@ -3760,14 +3764,6 @@ impl WindowNative {
         self.0.owner.observe_maximized(max);
         Ok(max)
     }
-    async fn initialize_maximized_observer(&self) -> Result<(), ToolkitError> {
-        self.0.native.merge_event_mask(GdkEventMask::PROPERTY_CHANGE).await?;
-        self.observe_maximized().await?;
-        self.0.maximized_ready.set(true);
-        if self.0.maximized_pending.replace(false) { self.observe_maximized().await?; }
-        Ok(())
-    }
-
     pub async fn move_window(&self, x: f64, y: f64) -> Result<(), ToolkitError> {
         self.current()?;
         if self.0.owner.get_position_policy() == WindowPosition::CenterAlways { return self.reconcile_placement().await; }

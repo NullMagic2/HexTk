@@ -1648,10 +1648,10 @@ impl VulkanWindow {
         props.max_image_2d
     }
 
-    pub(super) fn wait_previous_frame(&self) {
-        unsafe {
-            let _ = (self.fns.wait_for_fences)(self.device, 1, &self.in_flight, 1, u64::MAX);
-        }
+    pub(super) fn wait_previous_frame(&self) -> Result<(), GpuError> {
+        let res = unsafe { (self.fns.wait_for_fences)(self.device, 1, &self.in_flight, 1, u64::MAX) };
+        if res != VK_SUCCESS { return Err(GpuError(format!("vkWaitForFences failed ({res})"))); }
+        Ok(())
     }
 
     pub(super) fn acquire_swap_image(
@@ -1785,7 +1785,7 @@ impl VulkanWindow {
 
     fn re_present_retained_rgba(&mut self, width: u32, height: u32, alpha: bool) -> Result<(), GpuError> {
         self.recreate_swapchain(width, height, alpha)?;
-        self.wait_previous_frame();
+        self.wait_previous_frame()?;
         let (next_idx, next_img) = self.acquire_swap_image(width, height, alpha)?;
         self.begin_one_time_command();
         self.blit_rgba_and_present_inner(next_img, next_idx, width, height, alpha, false)
@@ -1995,7 +1995,6 @@ impl VulkanWindow {
             return Ok(());
         }
         unsafe {
-            let _ = (self.fns.device_wait_idle)(self.device);
             if !self.staging_ptr.is_null() && self.staging_mem != 0 {
                 (self.fns.unmap_memory)(self.device, self.staging_mem);
                 self.staging_ptr = ptr::null_mut();
@@ -2067,12 +2066,14 @@ impl VulkanWindow {
         Ok(())
     }
 
-    pub(super) fn ensure_rgba_image(&mut self, width: u32, height: u32) -> Result<(), GpuError> {
+    pub(super) fn prepare_frame_image(&mut self, width: u32, height: u32) -> Result<(), GpuError> {
+        // Both paths reuse this window's image and staging buffer. Its fence
+        // covers both, even when a resize requires replacing them.
+        self.wait_previous_frame()?;
         if self.rgba_image != 0 && self.rgba_extent.width == width && self.rgba_extent.height == height {
             return Ok(());
         }
         unsafe {
-            let _ = (self.fns.device_wait_idle)(self.device);
             // Retire attachments before the image. A driver can recycle the
             // same VkImage handle immediately for a different size or allocation.
             if let Some(state) = self.vk2d.as_mut() {
@@ -2279,7 +2280,7 @@ impl VulkanWindow {
         if self.swapchain == 0 || self.extent.width != width || self.extent.height != height {
             self.recreate_swapchain(width, height, alpha)?;
         }
-        self.ensure_rgba_image(width, height)?;
+        self.prepare_frame_image(width, height)?;
 
         // The staging path replaces a swap image independently of the scene passes.
         self.damage.fill(SwapDamage::default());
@@ -2293,11 +2294,6 @@ impl VulkanWindow {
         };
         let upload_pixels = (upload_w as usize) * (upload_h as usize);
         self.ensure_staging((upload_pixels * 4) as VkDeviceSize)?;
-
-        // Wait for previous frame fence.
-        unsafe {
-            let _ = (self.fns.wait_for_fences)(self.device, 1, &self.in_flight, 1, u64::MAX);
-        }
 
         // Copy only the dirty rectangle's rows into persistently mapped staging buffer.
         let dst = unsafe {

@@ -1806,7 +1806,7 @@ impl GdkWindow {
         }
     }
 
-    pub(crate) fn filter_native_event(&self, event: X11Event) -> Result<Option<X11Event>, GdkWindowError> {
+    pub(crate) fn filter_native_event(&self, event: X11Event, serial: Option<crate::x11::X11EventSerial>) -> Result<Option<X11Event>, GdkWindowError> {
         self.live()?;
         if !self.accepts_event(&event) { return Err(wrong_reply()); }
         if let Some(pointer) = self.0.display.0.core_pointer.as_ref() {
@@ -1818,11 +1818,13 @@ impl GdkWindow {
         let mut swallowed = false;
         match &event.kind {
             X11EventKind::Expose { x, y, width, height, .. } => {
+                let sequence = serial.filter(|s| !event.synthetic && s.is_for_window(self.native_window())).map(|s| s.sequence());
+                if self.already_uploaded(sequence) { return Ok(None); }
                 let rect = PixelRect::new(i64::from(*x), i64::from(*y), u32::from(*width), u32::from(*height)).map_err(|_| coord_range())?;
                 let region = GdkWindowRegion::new([rect]);
                 swallowed = self.0.raster.freeze.get() != 0 || self.toplevel_updates_frozen()?;
                 if !swallowed && self.0.raster.active.get().is_some() && self.accepts_invalidation(&region)? {
-                    self.0.raster.exposed.borrow_mut().push(rect);
+                    self.0.raster.exposed.borrow_mut().push((rect, sequence));
                 } else if swallowed {
                     self.render_exposed(&region)?;
                 } else {
@@ -2017,8 +2019,7 @@ impl GdkWindow {
     }
 
     async fn read_native_property(&self, name: &[u8]) -> Result<Option<crate::x11::X11PropertyReply>, GdkWindowError> {
-        let window = self.get_geometry().await?.native.window;
-        self.read_property(Some(window), name).await
+        self.read_property(Some(self.native_window().as_peer()), name).await
     }
 
     async fn property_data(&self, name: &[u8], format: u8, expected_type: Option<u32>) -> Result<Option<Vec<u8>>, GdkWindowError> {
@@ -2661,6 +2662,7 @@ impl GdkWindow {
         let rectangles = rectangles.map(|rects| {
             rects.iter().map(|r| scale.snap_rect(*r).map_err(|_| coord_range())).collect::<Result<Vec<_>, _>>()
         }).transpose()?;
+        if kind == X11ShapeKind::Bounding { self.0.raster.rounded_size.take(); }
         if kind == X11ShapeKind::Bounding && self.0.display.0.worker.is_wayland() {
             self.0.raster.rounded.set([0.0; 4]);
             self.0.raster.corner_cuts.take();
@@ -2685,12 +2687,10 @@ impl GdkWindow {
         let _ = shown;
     }
 
-    pub(crate) fn queue_rounded_bounding_shape(&self, logical_width: u32, logical_height: u32, logical_radii: [f64; 4]) -> Result<crate::x11_worker::X11DetachedOperation, GdkWindowError> {
+    pub(crate) fn queue_rounded_bounding_shape(&self, logical_width: u32, logical_height: u32, logical_radii: [f64; 4]) -> Result<(), GdkWindowError> {
         self.live()?;
         let scale = self.get_scale_factor();
         let factor = f64::from(scale.numerator()) / f64::from(scale.denominator());
-        self.0.raster.bounding.take();
-        self.0.raster.rounded.set(logical_radii);
         let has_radius = logical_radii.iter().any(|r| r.is_finite() && *r * factor > 0.5);
         let (phys_w, phys_h) = if logical_width > 0 && logical_height > 0 {
             (
@@ -2705,6 +2705,11 @@ impl GdkWindow {
         // On an opaque X11 visual only the pixel-centre silhouette is available.
         let alpha = self.0.display.0.worker.is_wayland()
             || self.0.native_visual.get().is_some_and(|v| v.is_rgba_8888());
+        // Style and allocation can report the same shape in a single frame.
+        let size = (phys_w, phys_h, scale, alpha);
+        if self.0.raster.rounded_size.get() == Some(size) && self.0.raster.rounded.get() == logical_radii {
+            return Ok(());
+        }
         let rectangles = if has_radius && phys_w > 0 && phys_h > 0 {
             Some(if alpha {
                 rounded_spans(phys_w, phys_h, phys_radii, true)
@@ -2714,6 +2719,10 @@ impl GdkWindow {
         } else {
             None
         };
+        let op = X11DesktopOperation::Native(X11NativeDesktopOperation::ShapeSet {
+            window: self.native_window(), kind: X11ShapeKind::Bounding, rectangles, x: 0, y: 0,
+        });
+        let _ = self.0.display.0.worker.submit(X11Operation::Desktop(op)).map_err(|e| worker_err(e.error))?.detach();
         if self.0.window_type.get() == GdkNativeWindowType::Toplevel && alpha {
             let cuts = if has_radius && phys_w > 0 && phys_h > 0 {
                 rounded_corner_cuts(phys_w, phys_h, phys_radii)
@@ -2722,10 +2731,10 @@ impl GdkWindow {
             };
             self.0.raster.corner_cuts.replace(Some(cuts));
         }
-        let op = X11DesktopOperation::Native(X11NativeDesktopOperation::ShapeSet {
-            window: self.native_window(), kind: X11ShapeKind::Bounding, rectangles, x: 0, y: 0,
-        });
-        Ok(self.0.display.0.worker.submit(X11Operation::Desktop(op)).map_err(|e| worker_err(e.error))?.detach())
+        self.0.raster.bounding.take();
+        self.0.raster.rounded.set(logical_radii);
+        self.0.raster.rounded_size.set(Some(size));
+        Ok(())
     }
 
     pub async fn input_shape_combine_region(&self, rectangles: Option<&[PixelRect]>, x: f64, y: f64) -> Result<(), GdkWindowError> {
@@ -3241,11 +3250,13 @@ struct GdkWindowRaster {
     counts: Cell<NativeFrameCounts>,
     overlay: Cell<bool>,
     rounded: Cell<[f64; 4]>,
+    rounded_size: Cell<Option<(u32, u32, ScaleFactor, bool)>>,
     corner_cuts: RefCell<Option<Vec<PixelRect>>>,
     bounding: RefCell<Option<GdkWindowInputShape>>,
     backing_epoch: Cell<u64>,
     backing_dimensions: Cell<Option<PixelDimensions>>,
     last_configured: Cell<Option<(X11WindowGeometry, X11Request)>>,
+    full_upload: Cell<Option<u64>>,
     last_map_request: Cell<Option<X11Request>>,
     last_unmap_request: Cell<Option<X11Request>>,
     generation: Cell<u64>,
@@ -3257,7 +3268,7 @@ struct GdkWindowRaster {
     full_damage: Cell<bool>,
     surface: RefCell<Option<Rc<RefCell<CpuSurface>>>>,
     whole: Cell<Option<bool>>,
-    exposed: RefCell<Vec<PixelRect>>,
+    exposed: RefCell<Vec<(PixelRect, Option<u64>)>>,
     graphics: Cell<Option<crate::x11::X11GraphicsContext>>,
     gpu: RefCell<Option<GpuWindowSlot>>,
     gpu_preference: Cell<Option<crate::gpu::GpuPreference>>,
@@ -3338,7 +3349,7 @@ impl GdkFrameUpload {
         let window = &self.context.0.window;
         // Exposes queued while painting are already satisfied by the upcoming
         // upload where it covers them. Keep any that arrive during submission.
-        window.0.raster.exposed.borrow_mut().retain(|rect| {
+        window.0.raster.exposed.borrow_mut().retain(|(rect, _)| {
             !self.context.0.clip.rectangles().iter().any(|clip| clip.intersection(*rect) == Some(*rect))
         });
         let result = window.upload_frame(&self.context, batch).await;
@@ -3350,7 +3361,9 @@ impl GdkFrameUpload {
         let exposed = std::mem::take(&mut *window.0.raster.exposed.borrow_mut());
         if self.complete && !exposed.is_empty() {
             self.context.0.end_frame();
-            window.answer_exposed(&GdkWindowRegion::new(exposed))?;
+            let remaining = GdkWindowRegion::new(exposed.into_iter()
+                .filter_map(|(rect, seq)| (!window.already_uploaded(seq)).then_some(rect)));
+            if !remaining.is_empty() { window.answer_exposed(&remaining)?; }
         }
         result
     }
@@ -3536,6 +3549,7 @@ impl GdkWindow {
         raster.active_clip.borrow_mut().take();
         raster.surface.borrow_mut().take();
         raster.whole.set(None);
+        raster.full_upload.take();
     }
 
     fn observe_raster_size(&self, width: u16, height: u16) {
@@ -4062,8 +4076,11 @@ impl GdkWindow {
         } else { None };
         for clip in context.0.clip.rectangles() {
             let op = self.surface_upload(graphics, &context.0.surface.borrow(), *clip, context.0.alpha)?;
-            if !matches!(self.execute(op).await?, X11OperationResult::SurfaceUploaded(_)) { return Err(wrong_reply()); }
+            let X11OperationResult::SurfaceUploaded(request) = self.execute(op).await? else { return Err(wrong_reply()); };
             self.check_upload_backing(context)?;
+            if *clip == dimensions.bounds() {
+                self.0.raster.full_upload.set(request.map(|r| r.sequence));
+            }
         }
         #[cfg(target_os = "linux")]
         if let Some(guard) = regions { self.finish_wayland_batch(guard).await?; }
@@ -4211,6 +4228,12 @@ impl GdkWindow {
             self.invalidate_local_region(&GdkWindowRegion::new([band]))?;
         }
         Ok(true)
+    }
+
+    // A shape change can expose the entire window. Only skip the repair
+    // if the server generated the event before a completed full upload.
+    fn already_uploaded(&self, sequence: Option<u64>) -> bool {
+        matches!((sequence, self.0.raster.full_upload.get()), (Some(seq), Some(start)) if seq < start)
     }
 
     fn answer_exposed(&self, region: &GdkWindowRegion) -> Result<(), GdkWindowError> {
@@ -5730,7 +5753,7 @@ impl GdkWindow {
         self.logical_parent_window().is_some_and(|p| p.get_events().contains(GdkEventMask::SUBSTRUCTURE))
     }
 
-    pub(crate) async fn translate_native_event(&self, event: &X11Event, context: &GdkNativeTranslation<'_>) -> Result<Vec<crate::gdk_event::GdkEvent>, GdkWindowError> {
+    pub(crate) async fn translate_native_event(&self, event: &X11Event, context: &GdkNativeTranslation<'_>, serial: Option<crate::x11::X11EventSerial>) -> Result<Vec<crate::gdk_event::GdkEvent>, GdkWindowError> {
         use crate::gdk_event::{GdkEvent, GdkEventPayload};
         let destroy = matches!(event.kind, X11EventKind::Destroy { .. });
         let was_destroyed = self.is_destroyed();
@@ -5738,7 +5761,7 @@ impl GdkWindow {
         let event = if was_destroyed {
             event.clone()
         } else {
-            match self.filter_native_event(event.clone())? {
+            match self.filter_native_event(event.clone(), serial)? {
                 Some(ev) => ev,
                 None => return Ok(Vec::new()),
             }

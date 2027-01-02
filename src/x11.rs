@@ -615,6 +615,7 @@ impl X11EventMask {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct X11Window { owner: OwnerId, id: u32 }
 impl X11Window {
+    pub(crate) const fn as_peer(self) -> X11PeerWindow { X11PeerWindow::from_parts(self.owner, self.id) }
     pub(crate) const fn from_parts(owner: OwnerId, id: u32) -> Self { Self { owner, id } }
     pub const fn id(self) -> u32 { self.id }
 }
@@ -1577,7 +1578,7 @@ impl X11Connection {
 
     pub(crate) fn set_window_event_mask(&mut self, window: X11Window, events: X11EventMask) -> Result<X11Request, X11Error> {
         self.check_window(window)?;
-        self.set_peer_event_mask(X11PeerWindow { owner: window.owner, id: window.id }, events)
+        self.set_peer_event_mask(window.as_peer(), events)
     }
 
     pub(crate) fn get_peer_event_mask(&mut self, window: X11PeerWindow) -> Result<X11EventMaskObservation, X11Error> {
@@ -2006,7 +2007,7 @@ impl X11Connection {
         self.queued.push_back(DeferredMessage::Event(DeferredEvent { event, serial }));
     }
 
-    fn input_event_serial(&mut self, low: u16) -> Option<X11EventSerial> {
+    fn expand_event_serial(&mut self, low: u16) -> Option<X11EventSerial> {
         let sequence = self.server_sequence_floor.checked_add(u64::from(low.wrapping_sub(self.server_sequence_floor as u16)))?;
         if sequence > self.sequence || sequence.checked_add(WIRE_SEQUENCE_MODULUS).is_some_and(|n| n <= self.sequence) {
             return None;
@@ -2098,8 +2099,8 @@ impl X11Connection {
                     X11EventKind::Generic(g) => Some(g.extension_opcode()) == input_opcode,
                     _ => false,
                 };
-                if is_input {
-                    self.last_event_serial = event.sequence.and_then(|low| self.input_event_serial(low));
+                if is_input || matches!(event.kind, X11EventKind::Expose { .. }) {
+                    self.last_event_serial = event.sequence.and_then(|low| self.expand_event_serial(low));
                 }
                 self.observe_screen_change(event);
                 self.classify_window_protocol(event)?;
