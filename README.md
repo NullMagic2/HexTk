@@ -7,6 +7,16 @@ audio playback, capture, routing and mixing—with no native GTK dependency and 
 
 ## Highlights in 0.8.5
 
+### Revision 13
+
+- Enable [Markdown in TextView](#markdown-in-textview) with `view.set_markdown(true)?`.
+  Choose which features to render and style them with CSS. Plain text remains the default.
+- TextView repaints smaller regions when typing or selecting text and tracks the
+  pointer relative to the text window.
+- Maximize and restore skip redundant opacity checks and covered backgrounds.
+  Vulkan preserves rounded window corners when an interior widget draws last.
+- Changing the desktop cursor theme no longer triggers a conflicting borrow.
+
 ### Revision 12
 
 - Use `CellView::compact` for a themed icon and label or `CellView::detailed`
@@ -227,14 +237,14 @@ opt-level = 1
 
 ## Ubuntu, Linux Mint and Debian packages
 
-Download the matching amd64 package from the [revision 12 release](https://github.com/NullMagic2/HexTk/releases/tag/v0.8.5-12).
+Download the matching amd64 package from the [revision 13 release](https://github.com/NullMagic2/HexTk/releases/tag/v0.8.5-13).
 All three packages include an offline Rust SDK. The Ubuntu package also
 includes a prebuilt library for the matching system compiler.
 
 For Ubuntu 26.04, run the following in the download directory.
 
 ```sh
-sudo apt install ./libhextk-dev_0.8.5-12.ubuntu1_amd64.deb
+sudo apt install ./libhextk-dev_0.8.5-13.ubuntu1_amd64.deb
 ```
 
 For Linux Mint or Debian, use the file ending in `.mint1_amd64.deb` or
