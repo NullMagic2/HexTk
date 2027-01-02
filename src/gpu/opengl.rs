@@ -2279,14 +2279,15 @@ impl OpenGlWindow {
                 }
                 (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
                 (self.gl.viewport)(0, 0, w as c_int, h as c_int);
-                if !self.fbo_valid {
+                let clear = list.needs_clear(self.fbo_valid);
+                if clear && !self.fbo_valid {
                     (self.gl.disable)(GL_SCISSOR_TEST);
                     (self.gl.clear_color)(0.0, 0.0, 0.0, 0.0);
                     (self.gl.clear)(GL_COLOR_BUFFER_BIT);
                 }
                 (self.gl.enable)(GL_SCISSOR_TEST);
                 set_scissor_top_down(&self.gl, list.clip, h);
-                if list.clear_clip && self.fbo_valid {
+                if clear && self.fbo_valid {
                     (self.gl.clear_color)(0.0, 0.0, 0.0, 0.0);
                     (self.gl.clear)(GL_COLOR_BUFFER_BIT);
                 }

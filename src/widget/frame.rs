@@ -1366,7 +1366,7 @@ impl WidgetDrawContext {
                 let first = (visible.x() - area.x()) as usize;
                 let width = visible.width() as usize;
                 let coverage = &job.mask.coverage[row + first..row + first + width];
-                let Some(pixels) = target.row_mut(visible.x() as u32, y as u32, width) else { continue; };
+                let Some(pixels) = target.blend_row_mut(visible.x() as u32, y as u32, width) else { continue; };
                 for (offset, (dst, &ink)) in pixels.iter_mut().zip(coverage).enumerate() {
                     if ink == 0 { continue; }
                     let mut alpha = u32::from(ink) * u32::from(color.alpha);
@@ -2269,7 +2269,7 @@ impl WidgetState {
                     && let Some(pixels) = Rc::get_mut(&mut target_pixels)
                 {
                     let pixels = pixels.get_mut();
-                    if replace_alpha_group || RgbaPixel::all_opaque(pixels.pixels()) {
+                    if replace_alpha_group || pixels.check_opaque() {
                         std::mem::swap(target, pixels);
                         return Ok(());
                     }
@@ -3159,7 +3159,7 @@ fn rasterize_rounded_gradient_cpu(
         if color.alpha == 0 { return; }
         let (cx0, cx1) = (x0.max(visible.x()), x1.min(visible.right()));
         if cx1 <= cx0 { return; }
-        if let Some(row) = surface.row_mut(cx0 as u32, y as u32, (cx1 - cx0) as usize) {
+        if let Some(row) = surface.blend_row_mut(cx0 as u32, y as u32, (cx1 - cx0) as usize) {
             if dx != 0. {
                 for (i, dst) in row.iter_mut().enumerate() {
                     *dst = sample(cx0 + i as i64, y);

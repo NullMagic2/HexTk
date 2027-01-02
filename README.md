@@ -214,6 +214,17 @@ cargo test --locked
 
 The Cargo package is named `hex-toolkit`; its library crate is imported as `hex_toolkit`.
 
+Use `cargo run --release` in your application to measure window performance.
+For responsive development builds with debug checks enabled, this repository
+optimizes the toolkit at level 1. Cargo reads profiles from the workspace root,
+so applications building HexTk from source can put the same setting in their
+own root `Cargo.toml`.
+
+```toml
+[profile.dev.package.hex-toolkit]
+opt-level = 1
+```
+
 ## Ubuntu, Linux Mint and Debian packages
 
 Download the matching amd64 package from the [revision 12 release](https://github.com/NullMagic2/HexTk/releases/tag/v0.8.5-12).

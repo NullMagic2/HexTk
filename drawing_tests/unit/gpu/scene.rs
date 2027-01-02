@@ -846,3 +846,45 @@ fn button_with_image_and_custom_frame_renders_icon_and_label() {
         "fractional-DPI translated_native context must emit all 3 icon ImageQuads, got {frac_images}"
     );
 }
+
+#[test]
+fn opaque_background_skips_redundant_work_but_preserves_transparency() {
+    let dims = PixelDimensions::new(65, 33).unwrap();
+    let bounds = dims.bounds();
+    let surface = Rc::new(RefCell::new(CpuSurface::deferred(dims, RgbaPixel::TRANSPARENT).unwrap()));
+    let ctx = WidgetDrawContext::new(surface.clone(), bounds);
+    let colors = [RgbaPixel::WHITE, RgbaPixel::new(96, 96, 96, 255), RgbaPixel::BLACK];
+    surface.borrow_mut().fill_rect(bounds, RgbaPixel::WHITE);
+    assert!(ctx.fill_rounded_gradient(bounds, [0.; 4], colors, [0., 0.], [0., 33.], 0.5).unwrap());
+    // Blending a translucent title-bar icon cannot make the window transparent.
+    let icon = CpuSurface::new(PixelDimensions::new(8, 8).unwrap(), RgbaPixel::new(32, 64, 96, 120)).unwrap();
+    let image = crate::image::Image::new_from_pixels(Arc::new(crate::image::ImagePixels::new(icon, crate::color::RgbProfile::Srgb)));
+    ctx.paint_image(&image.snapshot(), PixelRect::new(2, 2, 8, 8).unwrap()).unwrap();
+    let mut pixels = surface.borrow_mut();
+    assert!(pixels.known_opaque());
+    assert!(pixels.pixels().iter().all(|p| p.alpha == 255));
+    *pixels.pixels_mut().last_mut().unwrap() = RgbaPixel::TRANSPARENT;
+    assert!(!pixels.check_opaque());
+    pixels.fill_rect(bounds, RgbaPixel::WHITE);
+    pixels.set_pixel(1, 1, RgbaPixel::TRANSPARENT).unwrap();
+    assert!(!pixels.check_opaque());
+
+    for radius in [0., 8.] {
+        let mut list = GpuDrawList::new(65, 33, bounds);
+        let gradient = GpuDrawOp::RoundedVerticalGradient {
+            rect: bounds, clip: bounds, radii: [radius; 4],
+            top: colors[0], mid: colors[1], bottom: colors[2],
+            y_span: [0., 33.], mid_stop: 0.5,
+        };
+        list.push(gradient.clone());
+        assert_eq!(list.needs_clear(false), radius > 0.);
+        list.ops.clear();
+        list.push(GpuDrawOp::FillRect { rect: bounds, color: RgbaPixel::WHITE });
+        list.push(gradient);
+        assert_eq!(list.ops.len(), if radius == 0. { 1 } else { 2 });
+        assert!(!list.needs_clear(false));
+        list.clip = PixelRect::new(5, 7, 8, 8).unwrap();
+        assert!(list.needs_clear(false));
+        assert!(!list.needs_clear(true));
+    }
+}

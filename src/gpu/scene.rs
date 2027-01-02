@@ -151,6 +151,18 @@ pub(crate) fn add_damage(pending: &mut Vec<PixelRect>, mut clip: PixelRect) {
     pending.push(clip);
 }
 
+impl GpuDrawOp {
+    fn covers_opaquely(&self, area: PixelRect) -> bool {
+        match self {
+            Self::FillRect { rect, color } => color.alpha == 255 && rect.intersection(area) == Some(area),
+            Self::RoundedVerticalGradient { rect, clip, radii, top, mid, bottom, .. } =>
+                *radii == [0.; 4] && top.alpha == 255 && mid.alpha == 255 && bottom.alpha == 255
+                && rect.intersection(area) == Some(area) && clip.intersection(area) == Some(area),
+            _ => false,
+        }
+    }
+}
+
 impl GpuDrawList {
     pub fn new(width: u32, height: u32, clip: PixelRect) -> Self {
         Self {
@@ -212,7 +224,20 @@ impl GpuDrawList {
     }
 
     pub fn push(&mut self, op: GpuDrawOp) {
+        // A maximized window's opaque gradient replaces the initial backdrop.
+        if let [GpuDrawOp::FillRect { rect, .. }] = self.ops.as_slice()
+            && op.covers_opaquely(*rect)
+        {
+            self.ops.pop();
+        }
         self.ops.push(op);
+    }
+
+    pub(super) fn needs_clear(&self, initialized: bool) -> bool {
+        // A fresh image still needs initialization outside a partial first pass.
+        if !initialized && (self.clip.width() != self.width || self.clip.height() != self.height
+            || self.clip.x() != 0 || self.clip.y() != 0) { return true; }
+        (!initialized || self.clear_clip) && !self.ops.first().is_some_and(|op| op.covers_opaquely(self.clip))
     }
 
     pub fn is_empty(&self) -> bool {

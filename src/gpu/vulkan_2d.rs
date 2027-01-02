@@ -2269,7 +2269,7 @@ impl Vulkan2dState {
             let list_bounds = PixelRect::new(0, 0, w, h).unwrap();
             unsafe {
                 (state.fns.cmd_begin_render_pass)(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
-                if list.clear_clip || !win.rgba_image_initialized {
+                if list.needs_clear(win.rgba_image_initialized) {
                     let clear_area = if !win.rgba_image_initialized {
                         Some(list_bounds)
                     } else {

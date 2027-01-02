@@ -27,11 +27,9 @@ impl RgbaPixel {
 
     #[inline]
     pub(crate) fn all_opaque(pixels: &[Self]) -> bool {
-        // Text and icon layers typically start transparent. Keep the vectorized
-        // reduction for long, opaque rows.
-        if pixels.first().is_some_and(|p| p.alpha != u8::MAX) { return false; }
-        let bits = pixels.iter().fold(u32::MAX, |b, p| b & u32::from_ne_bytes([p.red, p.green, p.blue, p.alpha]));
-        bits.to_ne_bytes()[RGBA_CHANNEL_COUNT - 1] == u8::MAX
+        let (groups, rest) = pixels.as_chunks::<4>();
+        groups.iter().all(|[a, b, c, d]| a.alpha & b.alpha & c.alpha & d.alpha == u8::MAX)
+            && rest.iter().all(|p| p.alpha == u8::MAX)
     }
 
     #[inline]
@@ -168,26 +166,32 @@ pub struct CpuSurface {
     dimensions: PixelDimensions,
     pixels: std::sync::OnceLock<Vec<RgbaPixel>>,
     initial: RgbaPixel,
+    known_opaque: bool,
 }
 
 impl CpuSurface {
     pub fn from_pixels(dimensions: PixelDimensions, pixels: Vec<RgbaPixel>) -> Result<Self, SurfaceError> {
+        Self::from_upload(dimensions, pixels, false)
+    }
+
+    /// Only mark uploads opaque when the entire buffer was composited onto an opaque background.
+    pub(crate) fn from_upload(dimensions: PixelDimensions, pixels: Vec<RgbaPixel>, known_opaque: bool) -> Result<Self, SurfaceError> {
         if pixels.len() != surface_pixel_count(dimensions)? {
             return Err(ToolkitError::new(ErrorDomain::Widget, ErrorKind::Render, "surface: invalid pixel count"));
         }
-        Ok(Self { dimensions, pixels: pixels.into(), initial: RgbaPixel::TRANSPARENT })
+        Ok(Self { dimensions, pixels: pixels.into(), initial: RgbaPixel::TRANSPARENT, known_opaque })
     }
 
     pub fn new(dimensions: PixelDimensions, initial: RgbaPixel) -> Result<Self, SurfaceError> {
         let count = surface_pixel_count(dimensions)?;
-        Ok(Self { dimensions, pixels: vec![initial; count].into(), initial })
+        Ok(Self { dimensions, pixels: vec![initial; count].into(), initial, known_opaque: initial.alpha == 255 })
     }
 
     pub const fn dimensions(&self) -> PixelDimensions { self.dimensions }
 
     pub(crate) fn deferred(dimensions: PixelDimensions, initial: RgbaPixel) -> Result<Self, SurfaceError> {
         surface_pixel_count(dimensions)?;
-        Ok(Self { dimensions, initial, pixels: std::sync::OnceLock::new() })
+        Ok(Self { dimensions, initial, known_opaque: initial.alpha == 255, pixels: std::sync::OnceLock::new() })
     }
 
     pub fn pixels(&self) -> &[RgbaPixel] {
@@ -196,7 +200,20 @@ impl CpuSurface {
 
     pub fn into_pixels(self) -> Vec<RgbaPixel> { self.pixels(); self.pixels.into_inner().unwrap() }
 
+    // Carry the full-frame opacity check through the swap to the native uploader.
+    pub(crate) fn check_opaque(&mut self) -> bool {
+        self.known_opaque = self.known_opaque || RgbaPixel::all_opaque(self.pixels());
+        self.known_opaque
+    }
+
+    pub(crate) fn known_opaque(&self) -> bool { self.known_opaque }
+
     pub fn pixels_mut(&mut self) -> &mut [RgbaPixel] {
+        self.known_opaque = false;
+        self.storage_mut()
+    }
+
+    fn storage_mut(&mut self) -> &mut [RgbaPixel] {
         if self.pixels.get_mut().is_none() { self.pixels(); }
         self.pixels.get_mut().unwrap()
     }
@@ -218,26 +235,41 @@ impl CpuSurface {
 
     pub fn set_pixel(&mut self, x: u32, y: u32, pixel: RgbaPixel) -> Result<(), SurfaceError> {
         let i = self.index(x, y).ok_or_else(|| ToolkitError::new(ErrorDomain::Widget, ErrorKind::Overflow, "surface: out of bounds"))?;
-        self.pixels_mut()[i] = pixel;
+        self.known_opaque &= pixel.alpha == 255;
+        self.storage_mut()[i] = pixel;
         Ok(())
     }
 
     pub fn fill_rect(&mut self, rect: PixelRect, pixel: RgbaPixel) -> usize {
         let Some(c) = rect.intersection(self.dimensions.bounds()) else { return 0; };
         let area = c.width() as usize * c.height() as usize;
-        if self.initial == pixel && self.pixels.get().is_none() { return area; }
+        if self.pixels.get().is_none() {
+            if self.initial == pixel { return area; }
+            if c == self.dimensions.bounds() {
+                self.initial = pixel;
+                self.known_opaque = pixel.alpha == 255;
+                return area;
+            }
+        }
+        self.known_opaque = pixel.alpha == 255 && (self.known_opaque || c == self.dimensions.bounds());
         let w = c.width() as usize;
         for row in c.y()..c.bottom() {
             let s = self.row_index(c.x() as u32, row as u32);
-            self.pixels_mut()[s..s + w].fill(pixel);
+            self.storage_mut()[s..s + w].fill(pixel);
         }
         area
     }
 
     pub(crate) fn row_mut(&mut self, x: u32, y: u32, w: usize) -> Option<&mut [RgbaPixel]> {
+        self.known_opaque = false;
+        self.blend_row_mut(x, y, w)
+    }
+
+    /// For source-over blending and opaque fills only. Neither can reduce alpha.
+    pub(crate) fn blend_row_mut(&mut self, x: u32, y: u32, w: usize) -> Option<&mut [RgbaPixel]> {
         if y >= self.dimensions.height() || x as usize + w > self.dimensions.width() as usize { return None; }
         let s = self.row_index(x, y);
-        self.pixels_mut().get_mut(s..s + w)
+        self.storage_mut().get_mut(s..s + w)
     }
 
     pub fn composite_rect(&mut self, rect: PixelRect, source: RgbaPixel) -> usize {
@@ -246,7 +278,7 @@ impl CpuSurface {
         let w = c.width() as usize;
         for row in c.y()..c.bottom() {
             let s = self.row_index(c.x() as u32, row as u32);
-            for p in &mut self.pixels_mut()[s..s + w] { *p = source.source_over(*p); }
+            for p in &mut self.storage_mut()[s..s + w] { *p = source.source_over(*p); }
         }
         w * c.height() as usize
     }
@@ -266,9 +298,9 @@ impl CpuSurface {
         for row in 0..tc.height() {
             let s = &src.pixels()[src.row_index(sx as u32, sy as u32 + row)..][..w];
             let d_idx = self.row_index(tc.x() as u32, tc.y() as u32 + row);
-            let d = &mut self.pixels_mut()[d_idx..][..w];
+            let d = &mut self.storage_mut()[d_idx..][..w];
             if opacity == 1.0 {
-                if RgbaPixel::all_opaque(s) { d.copy_from_slice(s); continue; }
+                if src.known_opaque || RgbaPixel::all_opaque(s) { d.copy_from_slice(s); continue; }
                 for (sb, db) in s.chunks(32).zip(d.chunks_mut(32)) {
                     if RgbaPixel::all_opaque(sb) { db.copy_from_slice(sb); }
                     else if sb.iter().fold(0, |a, p| a | p.alpha) != 0 {

@@ -3999,7 +3999,7 @@ impl GdkWindow {
             for row in 0..ch {
                 let start = (sy0 + row) * src_w + sx0;
                 let slice = &source.pixels()[start..start + cw];
-                if alpha || RgbaPixel::all_opaque(slice) { pixels.extend_from_slice(slice); }
+                if alpha || source.known_opaque() || RgbaPixel::all_opaque(slice) { pixels.extend_from_slice(slice); }
                 else { pixels.extend(slice.iter().map(|p| p.source_over(clear_bg))); }
             }
             if let Ok(dst_rect) = PixelRect::new(i64::from(dx0), i64::from(dy0), cw as u32, ch as u32) {
@@ -4123,21 +4123,27 @@ impl GdkWindow {
         if clip.x() < 0 || clip.y() < 0 || clip.right() > width as i64 || clip.bottom() > i64::from(source.dimensions().height()) {
             return Err(wrong_reply());
         }
-        let clear_bg = self.opaque_clear_pixel();
+        let copy = alpha || source.known_opaque();
         let mut pixels = Vec::with_capacity(dimensions.pixel_count() as usize);
-        for y in clip.y()..clip.bottom() {
-            let start = y as usize * width + clip.x() as usize;
-            let row = &source.pixels()[start..start + clip.width() as usize];
-            if alpha || RgbaPixel::all_opaque(row) { pixels.extend_from_slice(row); }
-            else { pixels.extend(row.iter().map(|p| p.source_over(clear_bg))); }
+        if copy && clip.width() as usize == width {
+            pixels.extend_from_slice(&source.pixels()[clip.y() as usize * width..clip.bottom() as usize * width]);
+        } else {
+            let clear_bg = self.opaque_clear_pixel();
+            for y in clip.y()..clip.bottom() {
+                let start = y as usize * width + clip.x() as usize;
+                let row = &source.pixels()[start..start + clip.width() as usize];
+                if copy || RgbaPixel::all_opaque(row) { pixels.extend_from_slice(row); }
+                else { pixels.extend(row.iter().map(|p| p.source_over(clear_bg))); }
+            }
         }
-        if alpha || self.0.display.0.worker.is_wayland() {
+        let masked = alpha || self.0.display.0.worker.is_wayland();
+        if masked {
             self.clip_wayland_pixels(&mut pixels, clip.x(), clip.y(), clip.width() as usize);
         }
         Ok(X11Operation::UploadSurface {
             window: self.native_window(),
             context,
-            surface: CpuSurface::from_pixels(dimensions, pixels).map_err(surface_err)?,
+            surface: CpuSurface::from_upload(dimensions, pixels, !masked).map_err(surface_err)?,
             position: crate::x11::X11ImagePosition {
                 x: i16::try_from(clip.x()).map_err(|_| coord_range())?,
                 y: i16::try_from(clip.y()).map_err(|_| coord_range())?,

@@ -417,18 +417,14 @@ impl ImageSnapshot {
         let Some(pixels) = self.storage.pixels() else { return Ok(None); };
         let pixels = scale_icon_pixels(pixels.clone(), image.width(), image.height())?;
         let direct = opacity == 1.0 && pixels.profile() == target_profile;
-        if painted == image && direct && RgbaPixel::all_opaque(pixels.surface().pixels()) {
-            target.copy_rect_from(pixels.surface(), (0, 0), painted);
-            return Ok(Some(painted));
-        }
         let surface = pixels.surface();
         let (stride, width) = (surface.dimensions().width() as usize, painted.width() as usize);
         for y in painted.y()..painted.bottom() {
             let first = (y - image.y()) as usize * stride + (painted.x() - image.x()) as usize;
             let row = surface.pixels().get(first..first + width).ok_or_else(bounds_err)?;
-            let out_row = target.row_mut(painted.x() as u32, y as u32, width).ok_or_else(bounds_err)?;
+            let out_row = target.blend_row_mut(painted.x() as u32, y as u32, width).ok_or_else(bounds_err)?;
             // Rounded thumbnails still have fully opaque interior rows.
-            if direct && RgbaPixel::all_opaque(row) {
+            if direct && (surface.known_opaque() || RgbaPixel::all_opaque(row)) {
                 out_row.copy_from_slice(row);
                 continue;
             }

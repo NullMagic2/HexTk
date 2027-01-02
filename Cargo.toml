@@ -23,6 +23,14 @@ path = "src/lib.rs"
 test = true
 doctest = false
 
+# Keep CPU rendering responsive during development, with debug checks enabled.
+[profile.dev.package.hex-toolkit]
+opt-level = 1
+
+# Keep the test suite quick to build.
+[profile.test.package.hex-toolkit]
+opt-level = 0
+
 [features]
 # Opt-in UI thread counters for the incremental rendering tests.
 render-diagnostics = []

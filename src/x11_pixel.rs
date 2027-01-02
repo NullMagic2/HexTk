@@ -209,7 +209,7 @@ impl ImagePlan {
         {
             return Err(limit("image dimensions or signed destination extent"));
         }
-        if !format.has_alpha() && !RgbaPixel::all_opaque(surface.pixels()) {
+        if !format.has_alpha() && !surface.known_opaque() && !RgbaPixel::all_opaque(surface.pixels()) {
             return Err(unsup("core TrueColor upload requires opaque pixels"));
         }
         let max_req = (usize::from(server_words) * WORD_BYTES).min(MAX_X11_IMAGE_REQUEST_BYTES);
@@ -239,7 +239,7 @@ impl ImagePlan {
         let stride = self.format.stride(tile.width);
         let len = PUT_IMAGE_BYTES + (stride * tile.height as usize).div_ceil(WORD_BYTES) * WORD_BYTES;
         let bpp = usize::from(self.format.pixmap.bits_per_pixel / 8);
-        let xrgb = self.format.little_endian && bpp == WORD_BYTES && !self.format.has_alpha()
+        let native32 = self.format.little_endian && bpp == WORD_BYTES
             && [self.format.red.mask, self.format.green.mask, self.format.blue.mask] == super::X11_RGBA_VISUAL_MASKS;
         let mut hdr = [0u8; PUT_IMAGE_BYTES];
         hdr[0] = 72; hdr[1] = 2;
@@ -251,20 +251,25 @@ impl ImagePlan {
         hdr[16..18].copy_from_slice(&tile.destination.x.to_le_bytes());
         hdr[18..20].copy_from_slice(&tile.destination.y.to_le_bytes());
         hdr[21] = self.format.visual.depth;
-        if !xrgb { bytes.clear(); }
+        if !native32 { bytes.clear(); }
         bytes.resize(len, 0);
         bytes[..PUT_IMAGE_BYTES].copy_from_slice(&hdr);
+        let pixels = surface.pixels();
         for row in 0..tile.height as usize {
             let (inp, out) = ((tile.source_y as usize + row) * self.width as usize + tile.source_x as usize, PUT_IMAGE_BYTES + row * stride);
-            if xrgb {
-                for (p, w) in surface.pixels()[inp..inp + tile.width as usize].iter().zip(bytes[out..out + stride].chunks_exact_mut(4)) {
-                    let rgba = u32::from_be_bytes([p.red, p.green, p.blue, p.alpha]);
-                    w.copy_from_slice(&(rgba >> 8).to_le_bytes());
+            let src = &pixels[inp..inp + tile.width as usize];
+            // Both common TrueColor visuals use BGR byte order. Only translucent
+            // ARGB rows need the general premultiplication path.
+            if native32 && (!self.format.has_alpha() || surface.known_opaque() || RgbaPixel::all_opaque(src)) {
+                let pad = if self.format.has_alpha() { 255 } else { 0 };
+                let dst = bytes[out..out + stride].as_chunks_mut::<4>().0;
+                for (p, word) in src.iter().zip(dst) {
+                    *word = [p.blue, p.green, p.red, pad];
                 }
                 continue;
             }
-            for col in 0..tile.width as usize {
-                let px = self.format.pixel(surface.pixels()[inp + col]);
+            for (col, &p) in src.iter().enumerate() {
+                let px = self.format.pixel(p);
                 let dst = &mut bytes[out + col * bpp..][..bpp];
                 if self.format.little_endian { dst.copy_from_slice(&px.to_le_bytes()[..bpp]); }
                 else { dst.copy_from_slice(&px.to_be_bytes()[4 - bpp..]); }
